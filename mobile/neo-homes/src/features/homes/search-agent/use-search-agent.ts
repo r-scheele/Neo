@@ -9,7 +9,7 @@
 
 import { useCallback, useState, useRef } from "react";
 
-import { searchAgentApi } from "./api";
+import { searchAgentApi, type BrowseBudgetReplies } from "./api";
 import { parseGenerativeAction, isAllowedHomesRoute, type HomesGenerativeCard, type HomesGenerativeCardAction, type HomesGenerativeScreen } from "./card-schema";
 
 export type SearchAgentState = {
@@ -33,7 +33,7 @@ export type SearchAgentActions = {
   refreshSearches: () => Promise<void>;
   refreshMatches: () => Promise<void>;
   createDraft: () => Promise<void>;
-  capture: (text: string) => Promise<void>;
+  capture: (text: string, budgetReplies?: BrowseBudgetReplies) => Promise<void>;
   runAction: (action: HomesGenerativeCardAction, payloadOverride?: Record<string, unknown>) => Promise<void>;
   clearError: () => void;
   clearNotice: () => void;
@@ -140,9 +140,9 @@ export function useSearchAgent(options: { onNavigate?: (route: string) => void; 
   }, [run]);
 
   const capture = useCallback(
-    async (text: string) => {
+    async (text: string, budgetReplies?: BrowseBudgetReplies) => {
       const criteria = screen?.cards.find(card => card.type === "search_criteria_card");
-      const result = await run(() => searchAgentApi.capture(text, criteria?.data.searchId as string | undefined, criteria?.version));
+      const result = await run(() => searchAgentApi.capture(text, criteria?.data.searchId as string | undefined, criteria?.version, budgetReplies));
       if (!result) return;
       setPlannerStatus(result.planner);
       if (result.outcome === "capture_failed") setError(result.planner?.message ?? "Neo could not capture that description. Use the structured controls.");

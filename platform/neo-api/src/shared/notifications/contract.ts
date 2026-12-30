@@ -1,0 +1,112 @@
+export const DEFAULT_NOTIFICATION_TIMEZONE = "Africa/Lagos";
+export const NOTIFICATION_PURPOSES = ["task_updates", "job_updates", "price_drop_alerts", "apartment_match_alerts", "scholarship_match_alerts"] as const;
+export type NotificationPurpose = typeof NOTIFICATION_PURPOSES[number];
+
+type NotificationEvent =
+  | { eventType: "task_progress"; data: { phase: "started" | "completed" | "no_change"; count: number } }
+  | { eventType: "task_action_required"; data: { action: "review" | "provide_input" } };
+
+export type NotificationIntent = NotificationEvent & {
+  version: 1;
+  participantId: string;
+  workspaceId?: string;
+  taskId?: string;
+  routeId: string;
+  purpose: NotificationPurpose;
+  priority: "normal" | "action_required";
+  delivery: { mode: "immediate" | "daily_digest" | "weekly_digest" } | { mode: "scheduled"; at: string };
+  timezone?: string;
+  deduplicationKey: string;
+  groupKey?: string;
+  supersedeKey?: string;
+  expiresAt: string;
+  sensitivity: "public" | "private";
+  language: string;
+  cost: { estimatedMinor: number | null; currency: string };
+  correlationId: string;
+  requiresEntitlement?: boolean;
+  /** An action-required message about the task's own pause; it is sent while the task is paused. */
+  aboutPause?: true;
+};
+
+export function instant(value: unknown): string | undefined {
+  if (typeof value !== "string" || !/^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d{3})?Z$/.test(value)) return;
+  if (!Number.isFinite(Date.parse(value))) return;
+  const iso = new Date(value).toISOString();
+  if (iso === value || iso.replace(".000Z", "Z") === value) return iso;
+}
+
+export function isTimezone(value: unknown): value is string {
+  if (typeof value !== "string" || value.length > 80) return false;
+  try {
+    new Intl.DateTimeFormat("en", { timeZone: value });
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function isKey(value: unknown): value is string {
+  return typeof value === "string" && /^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,159}$/.test(value);
+}
+
+export function isLanguage(value: unknown): value is string {
+  return typeof value === "string" && /^[a-z]{2,3}(?:_[A-Z]{2})?$/.test(value);
+}
+
+export function isPurpose(value: unknown): value is NotificationPurpose {
+  return NOTIFICATION_PURPOSES.some((purpose) => purpose === value);
+}
+
+export function isInteger(value: unknown, min: number, max: number): value is number {
+  return typeof value === "number" && Number.isInteger(value) && value >= min && value <= max;
+}
+
+export function hasOnlyKeys(value: unknown, keys: readonly string[]): boolean {
+  return value !== null && typeof value === "object" && !Array.isArray(value)
+    && (Object.getPrototypeOf(value) === Object.prototype || Object.getPrototypeOf(value) === null)
+    && Object.keys(value).every((key) => keys.includes(key));
+}
+
+export function validateNotificationIntent(intent: NotificationIntent): NotificationIntent & { timezone: string } {
+  const bad = () => new Error("Invalid notification intent.");
+  if (!hasOnlyKeys(intent, [
+    "version", "eventType", "data", "participantId", "workspaceId", "taskId", "routeId", "purpose", "priority",
+    "delivery", "timezone", "deduplicationKey", "groupKey", "supersedeKey", "expiresAt", "sensitivity",
+    "language", "cost", "correlationId", "requiresEntitlement", "aboutPause",
+  ]) || intent.version !== 1) throw bad();
+  if (![intent.participantId, intent.routeId, intent.deduplicationKey, intent.correlationId].every(isKey)
+    || ![intent.workspaceId, intent.taskId, intent.groupKey, intent.supersedeKey].every((id) => id === undefined || isKey(id))
+    || !isPurpose(intent.purpose) || !["normal", "action_required"].includes(intent.priority)
+    || !["public", "private"].includes(intent.sensitivity) || !isLanguage(intent.language)
+    || (intent.requiresEntitlement !== undefined && typeof intent.requiresEntitlement !== "boolean")) throw bad();
+  const timezone = intent.timezone ?? DEFAULT_NOTIFICATION_TIMEZONE;
+  const expiresAt = instant(intent.expiresAt);
+  if (!expiresAt || !isTimezone(timezone) || !hasOnlyKeys(intent.cost, ["estimatedMinor", "currency"])
+    || (intent.cost.estimatedMinor !== null && !isInteger(intent.cost.estimatedMinor, 0, 2_147_483_647))
+    || typeof intent.cost.currency !== "string" || !/^[A-Z]{3}$/.test(intent.cost.currency)) throw bad();
+  if (!hasOnlyKeys(intent.delivery, ["mode", "at"])) throw bad();
+  let delivery = intent.delivery;
+  if (delivery.mode === "scheduled") {
+    const at = instant(delivery.at);
+    if (!at || at >= expiresAt) throw bad();
+    delivery = { mode: "scheduled", at };
+  } else if (!["immediate", "daily_digest", "weekly_digest"].includes(delivery.mode) || "at" in delivery) {
+    throw bad();
+  }
+  if (intent.eventType === "task_progress") {
+    if (!hasOnlyKeys(intent.data, ["phase", "count"]) || !["started", "completed", "no_change"].includes(intent.data.phase)
+      || !isInteger(intent.data.count, 0, 100_000) || (intent.data.phase === "no_change" && intent.data.count !== 0)) throw bad();
+  } else if (intent.eventType === "task_action_required") {
+    if (!hasOnlyKeys(intent.data, ["action"]) || !["review", "provide_input"].includes(intent.data.action)) throw bad();
+  } else {
+    throw bad();
+  }
+  if (intent.aboutPause !== undefined && (intent.aboutPause !== true || intent.eventType !== "task_action_required"
+    || !intent.taskId || !["immediate", "scheduled"].includes(delivery.mode))) throw bad();
+  return { ...intent, timezone, expiresAt, delivery };
+}
+
+export function notificationCategory(purpose: NotificationPurpose): "utility" | "marketing" {
+  return purpose === "task_updates" || purpose === "job_updates" ? "utility" : "marketing";
+}

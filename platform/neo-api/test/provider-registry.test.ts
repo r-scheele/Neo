@@ -306,7 +306,7 @@ test("provider registry authenticates staff, preserves legacy grants, publishes 
 
     await assert.rejects(db.execute("UPDATE neo_provider_revisions SET revision = 99 WHERE id = $1", [revisionId]), { code: "55000" });
     await assert.rejects(db.execute("DELETE FROM neo_provider_revisions WHERE id = $1", [revisionId]), { code: "55000" });
-    await assert.rejects(db.execute("TRUNCATE neo_provider_revisions"), { code: "55000" });
+    await assert.rejects(db.execute("TRUNCATE neo_provider_revisions CASCADE"), { code: "55000" });
 
     const discovered = (await discoverPublishedProviderCandidates(db, select, directory)).find(({ providerId }) => providerId === legacy.providerId);
     assert.ok(discovered);

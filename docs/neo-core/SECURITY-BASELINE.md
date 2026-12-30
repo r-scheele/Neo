@@ -48,12 +48,28 @@ restricted operational data. It changes when the
 session secret rotates. Scheduled completion measures the durable worker result,
 including work that settles without a provider handoff.
 
+Queued operation traces use a server-owned ID and an exact tenant match.
+Workspace lookup requires an active operator permission, and the global queue
+view requires a platform operations administrator. Trace records contain fixed
+stages, outcomes, times and attempt counts. Provider summaries use only the
+runtime environment, capability and outcome as dimensions. HTTP 429 events
+include the fixed rate-limit rule. Erasure sweep warnings include only a count
+and opaque hold IDs.
+
+Erasure retires queue traces and removes their queue telemetry. Linked
+lifecycle evidence outside the queue is kept with its source, identity,
+provider, trace links and metadata removed. This also applies to the previous
+Commerce release's deleted-key updates and in-flight lifecycle inserts.
+
 | Surface | Limit per minute, per caller and method |
 | --- | ---: |
 | Registration, resume and status or checkout | 60 |
 | Applicant upload | 45 |
 | Document download | 30 |
 | Session-protected programme creation, editing, reports, review, organiser task review, profile memory and booking routes | 120 |
+| Creator and order claim and verify | 10 per address and operation |
+| Homes signed-in reads and writes | 120 reads and 60 writes per participant |
+| Seller writes outside existing programme rules | 60 per verified seller |
 
 The new review, definition, document download and upload buckets use a keyed
 digest of the verified session user ID when a session applies. Requests without
@@ -68,6 +84,18 @@ from the right while each hop matches a configured range. With no setting Neo
 trusts only loopback and warns that anonymous traffic can share a proxy bucket.
 Existing Neo Core-only `TRUSTED_PROXY_HOPS` continues for private proxy peers
 when CIDRs are unset.
+
+When deployment cannot resolve a client address, creator and order claims use a
+shared limit of 600 per minute per operation. Homes sign-out remains available
+during a quota refusal or counter outage. The
+[actor limit tests](../../platform/neo-api/test/rate-limit-actors.test.ts) check
+these limits and the `Retry-After` response with synthetic providers on PostgreSQL.
+
+The WhatsApp paid-work guard can record 10 AI turns or 5 speech jobs per
+participant per minute, with one cooldown notice. Retries reuse the inbox
+decision. The queue assigns the cooldown notice its trace and removes it on
+erasure along with the decision. Commerce AI and speech callers still need to
+invoke the guard before paid work.
 
 Staging and production require an `AUTH_SESSION_SECRET` of at least 32 characters.
 

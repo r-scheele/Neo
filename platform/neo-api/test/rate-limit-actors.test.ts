@@ -316,7 +316,7 @@ test("paid-work guard isolates verified participants and queues one notice acros
     assert.equal(JSON.parse(notices[0]!.canonical_payload_json).message.toPhoneNumber, phone);
     assert.match(JSON.parse(notices[0]!.canonical_payload_json).message.body, /reached the limit.*try again/);
     assert.equal(notices[0]!.aggregate_id, actor.id);
-    assert.match(notices[0]!.trace_id, /^[a-f0-9-]{36}$/);
+    assert.match(notices[0]!.trace_id, /^trace_[a-f0-9-]{36}$/);
     assert.notEqual(notices[0]!.trace_id, denied);
     assert.doesNotMatch(JSON.stringify([notices[0]!.idempotency_key, notices[0]!.trace_id, notices[0]!.aggregate_id]), /23480000000/);
     const sequences = () => db.query("SELECT aggregate_type, aggregate_id FROM outbox_aggregate_sequences");
@@ -371,7 +371,7 @@ test("paid-work guard isolates verified participants and queues one notice acros
     const erasedNotice = () => db.queryOne(`SELECT aggregate_id, idempotency_key, trace_id, canonical_payload_json, response_json, status
       FROM outbox_commands WHERE id = $1`, [notices[0]!.id]);
     const marker = `erased:${noticeClaim!.id}`;
-    assert.deepEqual(await erasedNotice(), { aggregate_id: marker, idempotency_key: marker, trace_id: marker,
+    assert.deepEqual(await erasedNotice(), { aggregate_id: marker, idempotency_key: marker, trace_id: "[erased]",
       canonical_payload_json: "{}", response_json: null, status: "cancelled" });
     assert.deepEqual(await sequences(), []);
     await assert.rejects(deliverWhatsAppOutboxCommand(db, typedNotice, provider), { name: "InboundMessageErasedError" });

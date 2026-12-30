@@ -1,3 +1,4 @@
+import { eraseHomesOriginNeoTasks } from "../neo-core/task-privacy";
 import { randomUUID } from "node:crypto";
 
 import {
@@ -5,8 +6,10 @@ import {
   PARTICIPANT_ERASURE_TEXT_PLACEHOLDER, type ParticipantErasureColumns,
 } from "../neo-core/data-classification";
 import { insertAuditLogAsync } from "../shared/audit";
+import { DURABLE_DISPATCH_COMMAND_TYPES } from "../shared/durable-queue";
 import type { AppDatabase } from "../shared/db";
-import { canonicalParticipantPhoneKeyOf, withCanonicalParticipantLock } from "../shared/identity";
+import { canonicalParticipantPhoneKeyOf, homesErasurePhoneKey, withCanonicalParticipantLock } from "../shared/identity";
+import { withHomesCapabilityDispatchGate } from "../shared/platform/homes-capability-dispatch";
 import { eraseWhatsAppPaidNotices } from "../shared/whatsapp-rate-limit";
 
 /** The confirmed request that authorizes an erasure. Its ID reaches the restricted redaction routine. */
@@ -79,7 +82,7 @@ export async function deleteHomesParticipantData(db: AppDatabase, input: {
     // The number pattern and the subject IDs select rows below; neither ever edits text.
     const selectors = phoneKey ? (await transaction.queryOne<{ pattern: string; subjects: string[] }>(
       "SELECT homes_privacy_phone_pattern($3) AS pattern, homes_privacy_subject_ids($1, $2, $3) AS subjects",
-      [input.tenantId, participant.id, phoneKey.slice(-10)],
+      [input.tenantId, participant.id, homesErasurePhoneKey(phoneKey)],
     ))! : undefined;
     // Safety reports still open when the request was made keep their evidence for staff. Held
     // first, so every step below can leave the held rows alone.
@@ -168,6 +171,12 @@ export async function deleteHomesParticipantData(db: AppDatabase, input: {
       "UPDATE homes_participants SET user_id = NULL, erased_at = $1, updated_at = $1 WHERE id = $2",
       [now, participant.id],
     );
+    if (input.authority.kind === "homes_privacy_request" && canonicalParticipantId) {
+      await eraseHomesOriginNeoTasks(transaction, {
+        participantId: canonicalParticipantId, homesParticipantId: participant.id,
+        requestId: input.authority.requestId, now,
+      });
+    }
     const redacted = phoneKey
       ? (await transaction.queryOne<{ counts: Record<string, number> | string }>(
         "SELECT homes_privacy_redact_participant_history($1, $2, $3, $4) AS counts",
@@ -202,9 +211,9 @@ export async function deleteHomesParticipantData(db: AppDatabase, input: {
     });
     return { searchesDeleted: searches.length, listingsWithdrawn: listings.changes, alertsSuppressed: alerts.changes, holds: held.reports.length };
   };
-  return canonicalParticipantPhoneKeyOf(current.canonical_phone)
+  return withHomesCapabilityDispatchGate(db, input.tenantId, [input.participantId], async () => canonicalParticipantPhoneKeyOf(current.canonical_phone)
     ? await withCanonicalParticipantLock(db, current.canonical_phone, async (transaction) => await erase(transaction))
-    : await db.transaction(erase);
+    : await db.transaction(erase));
 }
 
 /** Erases the Homes participant linked to a canonical user, for canonical account erasure. */
@@ -323,7 +332,7 @@ export async function releaseHomesErasureHold(
     const phoneKey = hold.retained_phone ? canonicalParticipantPhoneKeyOf(hold.retained_phone) : undefined;
     // Without a canonical number erasure replaced no registry text, and neither does release.
     const pattern = phoneKey
-      ? (await transaction.queryOne<{ pattern: string }>("SELECT homes_privacy_phone_pattern($1) AS pattern", [phoneKey.slice(-10)]))!.pattern
+      ? (await transaction.queryOne<{ pattern: string }>("SELECT homes_privacy_phone_pattern($1) AS pattern", [homesErasurePhoneKey(phoneKey)]))!.pattern
       : "$^";
     const textRedacted = phoneKey
       ? await replaceClassifiedParticipantText(transaction, { tenantId: hold.tenant_id, participantId: hold.participant_id, pattern, held: released })
@@ -366,13 +375,13 @@ const HELD_NUMBER_DIGITS = /[0-9\uff10-\uff19\u0660-\u0669\u06f0-\u06f9]/g;
  * whatever the text is about. Staff can read a held number in the held report, and what they write
  * goes to append-only history, staged confirmations and idempotency caches that no later erasure
  * scope reaches, so it is cut once at each such write boundary, before it is stored. Any match
- * holds 10 recognised digits, so text with fewer is returned as is; otherwise one indexed lookup of
- * the tenant's active holds, and the pattern runs only for holds whose 10 digits the text contains.
+ * holds at least 8 recognised digits, so text with fewer is returned as is; otherwise one indexed lookup of
+ * the tenant's active holds, and the pattern runs only for holds whose digits the text contains.
  * Once a hold has ended its number is gone and text written after that is kept as written
  * (ENG-PLAN-0088 2.9).
  */
 export async function cutHeldNumbersFromStaffText<T extends string | null | undefined>(db: AppDatabase, tenantId: string, text: T): Promise<T> {
-  if (!text || (text.match(HELD_NUMBER_DIGITS)?.length ?? 0) < 10) return text;
+  if (!text || (text.match(HELD_NUMBER_DIGITS)?.length ?? 0) < 8) return text;
   return (await db.queryOne<{ text: string }>("SELECT homes_privacy_cut_held_numbers($1, $2) AS text", [tenantId, text]))!.text as T;
 }
 
@@ -496,8 +505,10 @@ async function eraseAuditSnapshots(
  */
 async function revokeHomesAccess(
   db: AppDatabase,
-  input: { tenantId: string; participantId: string; phone: string; now: string; pattern?: string; subjects: string[];
-    held: HomesErasureHeldRows; canonicalParticipantId: string | null },
+  input: {
+    tenantId: string; participantId: string; phone: string; now: string; pattern?: string; subjects: string[];
+    held: HomesErasureHeldRows; canonicalParticipantId: string | null;
+  },
 ): Promise<Record<string, number>> {
   const { tenantId, participantId, phone, now, subjects } = input;
   // Without a canonical number there is nothing to match: this pattern matches no text.
@@ -507,7 +518,7 @@ async function revokeHomesAccess(
   const counts: Record<string, number> = {};
   const paidNotices = input.canonicalParticipantId
     ? await eraseWhatsAppPaidNotices(db, input.canonicalParticipantId, now, { domain: "homes", tenantId }) : 0;
-  const digits = key.slice(-10);
+  const digits = homesErasurePhoneKey(key).replace(/^\+/, "");
   // Queue work first, while the challenge rows that bind auth sends still exist. Homes
   // conversation keys are `<route>:<number>`; they are read from the keys themselves, never
   // from payloads, which another fulfilment step may already have blanked.
@@ -524,11 +535,11 @@ async function revokeHomesAccess(
   counts.outboxCommands = paidNotices + await count(
     `UPDATE outbox_commands SET privacy_erased_at = $1, canonical_payload_json = '{}', response_json = NULL, error_message = NULL,
        provider_reference = NULL, lease_owner = NULL, lease_expires_at = NULL,
-       aggregate_id = 'erased:' || id, trace_id = CASE WHEN trace_id ~ $4 THEN '[erased]' ELSE trace_id END,
+       aggregate_id = 'erased:' || id, trace_id = '[erased]',
        status = CASE WHEN status IN ('pending', 'retry', 'processing') THEN 'cancelled' ELSE status END,
        error_type = CASE WHEN status = 'processing' THEN 'privacy_erased_in_flight'
          WHEN status IN ('pending', 'retry') THEN 'privacy_erased' ELSE error_type END, updated_at = $1
-     WHERE domain = 'homes' AND tenant_id = $2 AND privacy_erased_at IS NULL AND (
+     WHERE domain = 'homes' AND tenant_id = $2 AND NOT (command_type = ANY($7::text[])) AND privacy_erased_at IS NULL AND (
        aggregate_id = ANY($3::text[])
        OR (aggregate_type = 'homes_auth_challenge' AND aggregate_id IN (
          SELECT id FROM homes_mobile_auth_challenges WHERE tenant_id = $2 AND canonical_participant_phone_key(canonical_phone) = $5))
@@ -546,23 +557,69 @@ async function revokeHomesAccess(
            AND EXISTS (SELECT 1 FROM homes_introductions introduction WHERE introduction.tenant_id = $2
              AND $6 IN (introduction.seeker_participant_id, introduction.lister_participant_id)
              AND strpos(canonical_payload_json, '"introductionId":"' || introduction.id || '"') > 0)))))`,
-    [now, tenantId, keys, pattern, key, participantId],
+    [now, tenantId, keys, pattern, key, participantId, DURABLE_DISPATCH_COMMAND_TYPES],
   );
   if (keys.length > 0) await db.execute("DELETE FROM outbox_aggregate_sequences WHERE aggregate_id = ANY($1::text[])", [keys]);
   counts.inboxEvents = await count(
     `UPDATE inbox_events SET privacy_erased_at = $1, conversation_key = 'erased:' || id, payload_json = '{}', result_json = NULL,
-       error_message = NULL, write_eligible = 0, lease_owner = NULL, lease_expires_at = NULL, trace_id = CASE WHEN trace_id ~ $4 THEN '[erased]' ELSE trace_id END,
+       error_message = NULL, write_eligible = 0, lease_owner = NULL, lease_expires_at = NULL, trace_id = '[erased]',
        paid_ai_allowed = NULL, paid_speech_allowed = NULL,
        status = CASE WHEN status IN ('completed', 'dead_letter') THEN status ELSE 'dead_letter' END,
        error_type = CASE WHEN status IN ('completed', 'dead_letter') THEN error_type ELSE 'privacy_erased' END, updated_at = $1
      WHERE domain = 'homes' AND tenant_id = $2 AND privacy_erased_at IS NULL AND conversation_key = ANY($3::text[])`,
-    [now, tenantId, keys, pattern],
+    [now, tenantId, keys],
   );
   // Reviewed WhatsApp, app and staff actions keep their outcome, not the person. One the
   // participant acted in, or whose actor or session names the number, loses actor, session,
   // payload, result and summary. Elsewhere a payload, summary or result naming the number does the
   // same, except on one of the participant's subjects, handled next.
   const participantActed = "(actor_id IN ($4, $5, 'participant:' || $5) OR COALESCE(actor_id, '') ~ $3 OR COALESCE(session_id, '') ~ $3)";
+  const capabilityApprovals = await db.query<{ id: string; subject_id: string }>(
+    `SELECT id, subject_id FROM platform_pending_confirmations WHERE tenant_id = $1 AND domain = 'homes'
+       AND subject_type = 'homes_provider_capability' AND actor_id NOT LIKE 'deleted:%'
+       AND (actor_id IN ($3, $4, 'participant:' || $4, $6) OR actor_id ~ $2 OR session_id ~ $2
+         OR subject_id = ANY($5::text[]) OR subject_id = $4 OR canonical_payload_json ~ $2
+         OR displayed_summary ~ $2 OR COALESCE(result_json, '') ~ $2)
+       ORDER BY id FOR UPDATE`,
+    [tenantId, pattern, phone, participantId, subjects, input.canonicalParticipantId],
+  );
+  const capabilityApprovalIds = capabilityApprovals.map(({ id }) => id);
+  if (capabilityApprovals.length > 0) {
+    const commands = await db.query<{ id: string }>(
+      `SELECT id FROM outbox_commands WHERE tenant_id = $1 AND domain = 'homes' AND command_type = ANY($3::text[])
+        AND action_id = ANY($2::text[]) AND privacy_erased_at IS NULL ORDER BY id FOR UPDATE`,
+      [tenantId, capabilityApprovalIds, DURABLE_DISPATCH_COMMAND_TYPES],
+    );
+    const commandIds = commands.map(({ id }) => id);
+    counts.outboxCommands += await count(
+      `UPDATE outbox_commands SET privacy_erased_at = $1, canonical_payload_json = '{}',
+         response_json = CASE
+           WHEN (status = 'reconciling' OR (status = 'processing' AND response_json::jsonb ->> 'dispatchState' = 'started'))
+             THEN '{"dispatchState":"started","outcome":"unknown"}'
+           WHEN status = 'completed' THEN '{"dispatchState":"started","outcome":"settled"}'
+           ELSE NULL END,
+         status = CASE WHEN (status = 'reconciling' OR (status = 'processing' AND response_json::jsonb ->> 'dispatchState' = 'started'))
+             THEN 'reconciling' WHEN status IN ('pending', 'retry', 'processing') THEN 'cancelled' ELSE status END,
+         reconciliation_status = CASE
+           WHEN (status = 'reconciling' OR (status = 'processing' AND response_json::jsonb ->> 'dispatchState' = 'started'))
+             THEN 'pending' ELSE reconciliation_status END,
+         error_type = CASE WHEN (status = 'reconciling' OR (status = 'processing' AND response_json::jsonb ->> 'dispatchState' = 'started'))
+           THEN 'ErasedDispatchNeedsReview' ELSE error_type END,
+         provider_reference = NULL, provider = '[erased]', action_id = NULL, error_message = NULL,
+         lease_owner = NULL, lease_expires_at = NULL, aggregate_id = 'erased:' || id, trace_id = 'erased:' || id,
+         idempotency_key = 'erased:' || id, updated_at = $1
+       WHERE tenant_id = $2 AND domain = 'homes' AND command_type = ANY($4::text[])
+         AND id = ANY($3::text[]) AND privacy_erased_at IS NULL`,
+      [now, tenantId, commandIds, DURABLE_DISPATCH_COMMAND_TYPES],
+    );
+    await db.execute(
+      `DELETE FROM outbox_aggregate_sequences sequence
+       WHERE sequence.aggregate_type = ANY($2::text[]) AND sequence.aggregate_id = ANY($1::text[])
+         AND NOT EXISTS (SELECT 1 FROM outbox_commands command WHERE command.aggregate_type = sequence.aggregate_type
+           AND command.aggregate_id = sequence.aggregate_id AND command.privacy_erased_at IS NULL)`,
+      [capabilityApprovals.map(({ subject_id }) => subject_id), DURABLE_DISPATCH_COMMAND_TYPES],
+    );
+  }
   counts.confirmations = await count(
     `UPDATE platform_pending_confirmations SET canonical_payload_json = '{}', displayed_summary = 'Homes personal data deleted',
        actor_id = 'deleted:' || id, session_id = 'deleted:' || id, result_json = NULL, confirmation_event_id = NULL,
@@ -573,6 +630,16 @@ async function revokeHomesAccess(
          AND (canonical_payload_json ~ $3 OR displayed_summary ~ $3 OR COALESCE(result_json, '') ~ $3)))`,
     [now, tenantId, pattern, phone, participantId, subjects],
   );
+  if (capabilityApprovals.length > 0) {
+    await db.execute(
+      `UPDATE platform_pending_confirmations SET canonical_payload_json = '{}', result_json = NULL,
+         displayed_summary = 'Homes personal data deleted', actor_id = 'deleted:' || id, subject_id = 'deleted:' || id,
+         session_id = 'deleted:' || id, idempotency_key = 'deleted:' || id, confirmation_event_id = NULL,
+         confirmation_digest = NULL, payload_digest = 'deleted:' || id, updated_at = $1,
+         status = CASE WHEN status IN ('awaiting_confirmation', 'executing') THEN 'invalidated' ELSE status END
+       WHERE tenant_id = $2 AND domain = 'homes' AND id = ANY($3::text[])`, [now, tenantId, capabilityApprovalIds],
+    );
+  }
   // A staff or system action on one of the participant's subjects keeps who did it, its session,
   // status and confirmation event. Its shown summary and payload are generated from the subject
   // (an agent registration copies the whole profile), so they are the participant's and go whole,

@@ -773,7 +773,9 @@ export function createSendboxLogisticsProviderFromEnv(env: RuntimeEnv): Logistic
       signal: AbortSignal.timeout(15_000),
     });
     const payload = await response.json() as Record<string, unknown>;
-    if (!response.ok) throw new Error(sendboxError(payload) ?? `Sendbox request failed (${response.status}).`);
+    if (!response.ok) {
+      throw Object.assign(new Error(sendboxError(payload) ?? `Sendbox request failed (${response.status}).`), { status: response.status });
+    }
     return ((payload.data && typeof payload.data === "object" ? payload.data : payload) as T);
   };
   const address = (value: LogisticsAddress) => {
@@ -900,7 +902,9 @@ export function createKwikLogisticsProviderFromEnv(env: RuntimeEnv): LogisticsPr
   const api = async <T>(path: string, init: RequestInit = {}): Promise<T> => {
     const response = await fetch(new URL(path, `${baseUrl}/`), { ...init, headers: { Accept: "application/json", ...(init.body ? { "Content-Type": "application/json" } : {}), ...init.headers }, signal: AbortSignal.timeout(15_000) });
     const payload = (await response.json()) as { status?: number | boolean; message?: string; data?: T };
-    if (!response.ok || payload.status === false || payload.status === 100 || payload.status === 101 || payload.status === 404 || !payload.data) throw new Error(payload.message ?? `Kwik request failed (${response.status}).`);
+    if (!response.ok || payload.status === false || payload.status === 100 || payload.status === 101 || payload.status === 404 || !payload.data) {
+      throw Object.assign(new Error(payload.message ?? `Kwik request failed (${response.status}).`), { status: response.status });
+    }
     return payload.data;
   };
   const login = () => session ??= api<{ access_token: string; vendor_details: { vendor_id: number; user_id: number } }>("vendor_login", { method: "POST", body: JSON.stringify({ domain_name: new URL(baseUrl).hostname, email: env.KWIK_CLIENT_ID, password: env.KWIK_CLIENT_SECRET, api_login: 1 }) }).then((data) => ({ accessToken: requireText(data.access_token, "Kwik access token"), vendorId: data.vendor_details.vendor_id, userId: data.vendor_details.user_id }));

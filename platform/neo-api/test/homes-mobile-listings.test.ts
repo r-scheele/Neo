@@ -412,6 +412,10 @@ test("MV-L5 review is exact, a stale confirmation is refused, and publishing hap
 
     const view = await getHomesMobilePublishedListing(db, { tenantId: TENANT, listingId: draft.id });
     assert.ok(view);
+    const browse = await callRouteWithoutSession(db, "GET", "/api/homes/listings/browse?text=" +
+      encodeURIComponent("I need a 2 bedroom flat in Gwarinpa, my salary is 90k monthly"));
+    assert.equal(browse.status, 200);
+    assert.ok(browse.body.listings.some((listing: { id: string }) => listing.id === draft.id));
     assert.equal(view.status, "published");
     assert.equal(view.media.length, 2);
     assert.equal("latitude" in view, false);

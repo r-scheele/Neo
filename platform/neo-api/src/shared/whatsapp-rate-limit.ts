@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import type { AppDatabase } from "./db";
 import { enqueueOutboxCommand, getInboxEvent, isRetryablePostgresError, TransientProviderError } from "./durable-queue";
 import { assertInboundEventNotErased, canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant, withCanonicalParticipantLock } from "./identity";
@@ -79,7 +78,7 @@ async function decideWhatsAppPaidWork(db: AppDatabase, input: PaidWorkInput): Pr
         commandType: "whatsapp_send", provider: event.provider,
         aggregateType: WHATSAPP_PAID_NOTICE, aggregateId: actor.userId,
         idempotencyKey: `${notice.name}:${noticeHash}:${event.id}`,
-        orderingSequence: 0, traceId: randomUUID(), now: now.toISOString(),
+        orderingSequence: 0, now: now.toISOString(),
         payload: {
           sourceEventId: event.id, routeId: route.routeId,
           message: {
@@ -99,7 +98,7 @@ export async function eraseWhatsAppPaidNotices(db: AppDatabase, userId: string, 
   const erased = await db.execute(
     `UPDATE outbox_commands SET privacy_erased_at = $1, canonical_payload_json = '{}', response_json = NULL,
        error_message = NULL, provider_reference = NULL, lease_owner = NULL, lease_expires_at = NULL,
-       aggregate_id = 'erased:' || id, idempotency_key = 'erased:' || id, trace_id = 'erased:' || id,
+       aggregate_id = 'erased:' || id, idempotency_key = 'erased:' || id, trace_id = '[erased]',
        status = CASE WHEN status IN ('pending', 'retry', 'processing', 'reconciling') THEN 'cancelled' ELSE status END,
        error_type = CASE WHEN status = 'processing' THEN 'privacy_erased_in_flight'
          WHEN status IN ('pending', 'retry', 'reconciling') THEN 'privacy_erased' ELSE error_type END,

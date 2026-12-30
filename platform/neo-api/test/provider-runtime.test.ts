@@ -389,9 +389,10 @@ test("a routed Homes message executes the Homes module and never creates Commerc
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM message_events"))?.count, 0);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_listings"))?.count, 1);
     const lifecycle = await db.query<{ metadata_json: string }>(
-      "SELECT metadata_json FROM platform_lifecycle_events WHERE domain = 'homes' ORDER BY occurred_at, id",
+      "SELECT metadata_json FROM platform_lifecycle_events WHERE domain = 'homes' AND source_type IN ('inbox_event','outbox_command') ORDER BY occurred_at, id",
     );
-    assert.equal(lifecycle.some((event) => JSON.parse(event.metadata_json).routeId === "homes-primary"), true);
+    assert.deepEqual(lifecycle, []);
+    assert.equal(result.outbox?.traceId, receipt.event.traceId);
   } finally {
     await db.close();
   }
@@ -556,13 +557,8 @@ test("the same phone has isolated Commerce and Homes conversations and replies t
     assert.equal(commerceGreeting?.messageType, "text");
     assert.equal(commerceGreeting?.interactive, undefined);
     const homesGreeting = sends[2]?.message;
-    assert.equal(homesGreeting?.body, "Hi, I’m Neo. Tell me what you need, or choose an option below.");
-    assert.equal(homesGreeting?.interactive?.type, "button");
-    assert.deepEqual(homesGreeting.interactive.buttons, [
-      { id: "Find an apartment", title: "Find an apartment" },
-      { id: "List an apartment", title: "List an apartment" },
-      { id: "help", title: "Help" },
-    ]);
+    assert.equal(homesGreeting?.body, "Hi, I’m Neo. I’m still being tested, so I can’t promise what I can do yet. Tell me what you need.");
+    assert.equal(homesGreeting?.interactive, undefined);
     assert.equal(sends.filter((send) => send.route === "commerce").every((send) => !/share the property's whatsapp location|apartment type/i.test(send.message.body ?? "")), true);
     assert.match(sends[3]?.message.body ?? "", /area|reference location/i);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 0);

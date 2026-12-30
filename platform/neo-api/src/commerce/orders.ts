@@ -168,6 +168,7 @@ type LinkedPayoutTransferRow = {
   status: "queued" | "processing" | "reconciling" | "paid" | "failed" | "cancelled";
   outbox_command_id: string | null;
   provider_reference: string | null;
+  started_at: string | null;
   outbox_status: "pending" | "processing" | "retry" | "reconciling" | "completed" | "dead_letter" | "cancelled" | null;
   outbox_attempts: number | null;
   outbox_provider_reference: string | null;
@@ -695,7 +696,7 @@ export async function requestOrderRefundByBuyer(
       });
     }
     await transaction.execute(
-      "UPDATE payouts SET status = 'held', amount = 0, reason = $1, updated_at = $2 WHERE order_id = $3 AND status IN ('pending', 'eligible', 'held', 'processing', 'failed')",
+      "UPDATE payouts SET status = 'held', amount = 0, reason = $1, updated_at = $2 WHERE order_id = $3 AND status IN ('pending', 'eligible', 'held', 'dispute_held', 'processing', 'failed')",
       ["Buyer refund request is awaiting finance operations review.", now, before.id],
     );
     const changed = await transaction.execute(
@@ -719,7 +720,7 @@ export async function requestOrderRefundByBuyer(
 
 async function linkedPayoutTransferRows(db: AppDatabase, orderId: string): Promise<LinkedPayoutTransferRow[]> {
   return await db.query<LinkedPayoutTransferRow>(
-    `SELECT attempt.id, attempt.payout_id, attempt.status, attempt.outbox_command_id, attempt.provider_reference,
+    `SELECT attempt.id, attempt.payout_id, attempt.status, attempt.outbox_command_id, attempt.provider_reference, attempt.started_at,
             command.status AS outbox_status, command.attempts AS outbox_attempts,
             command.provider_reference AS outbox_provider_reference, command.response_json AS outbox_response_json,
             command.reconciliation_status AS outbox_reconciliation_status, command.lease_owner AS outbox_lease_owner
@@ -767,14 +768,17 @@ function assertRefundPayoutState(
       }
       cancellable.push(attempt);
     }
-    if (attempt.status === "cancelled" && attempt.outbox_status !== "cancelled") {
+    // A worker that had already claimed a cancelled transfer stops before the provider and can leave its command dead-lettered.
+    const stoppedBeforeProvider = attempt.outbox_status === "dead_letter" && !attempt.started_at && !attempt.provider_reference
+      && !attempt.outbox_provider_reference && !attempt.outbox_response_json;
+    if (attempt.status === "cancelled" && attempt.outbox_status !== "cancelled" && !stoppedBeforeProvider) {
       throw new BuyerOrderRemedyError("state_changed", "A cancelled payout transfer has inconsistent delivery state. Reconciliation is required.");
     }
   }
   return cancellable;
 }
 
-async function withAdvisoryLocks<T>(db: AppDatabase, keys: string[], action: () => Promise<T>): Promise<T> {
+export async function withAdvisoryLocks<T>(db: AppDatabase, keys: string[], action: () => Promise<T>): Promise<T> {
   const [key, ...remaining] = keys;
   return key ? await db.withAdvisoryLock(key, () => withAdvisoryLocks(db, remaining, action)) : await action();
 }

@@ -187,9 +187,19 @@ Add the selected Meta, payment, logistics, OpenAI, identity-resolution, and MinI
 
 Store a Meta system-user token as a Coolify secret for production. The temporary token created by Meta's dashboard is only for development checks; Meta does not rotate it or write a replacement into this application's environment.
 
-One-origin local environments keep using `APP_URL`. In production, if Coolify leaves any specialized origin equal to the public root, Neo derives the canonical `app.`, `api.`, or `docs.` subdomain from `PUBLIC_SITE_URL`; an explicitly distinct origin still wins. `withneo.app` serves the Neo parent site, `shop.withneo.app` is the Neo Commerce site, `app.withneo.app` is used for protected buyer/seller/admin links, `api.withneo.app` is used for provider callbacks and service health, and `docs.withneo.app` serves public integration guidance. The application root redirects to the public site; deep application routes remain directly accessible. `shopwithneo.com` may redirect only after these replacements pass readiness and TLS checks.
+One-origin local environments keep using `APP_URL`. In production, if Coolify leaves any specialized origin equal to the public root, Neo derives the canonical `app.`, `api.`, or `docs.` subdomain from `PUBLIC_SITE_URL`; an explicitly distinct origin still wins. `withneo.app` serves the Neo parent site, `shop.withneo.app` serves shop, product, checkout and legal pages (its root, and the root of `homes.withneo.app`, redirect to `withneo.app`), `app.withneo.app` is used for protected buyer/seller/admin links, `api.withneo.app` is used for provider callbacks and service health, and `docs.withneo.app` serves public integration guidance. The application root redirects to the Neo homepage; deep application routes remain directly accessible.
 
 The docs host serves a complete public engineering portal from the same container. Its deep routes (for example `/system-architecture`, `/whatsapp`, `/financial-ledger`, and `/deployment-operations`) must be forwarded to the application rather than rewritten to `/`. Local one-origin development exposes equivalent paths beneath `/docs`. Deployment verification must check the docs homepage, a direct deep link, a documentation 404, Mermaid rendering, and mobile navigation.
+
+### The older address
+
+`shopwithneo.com` and `www.shopwithneo.com` answer with a permanent redirect (308) to `shop.withneo.app` that keeps the path and query; their root continues to `withneo.app`. Three things must stay in place, set up in this order on 24 December 2026:
+
+1. In the `shopwithneo.com` Cloudflare zone, the A records for the bare host and `www` point at the production server, DNS only.
+2. Both hosts are listed under Domains in the production Coolify application, which issues and renews their certificates.
+3. Production sets `NEO_LEGACY_COMMERCE_SITE_URL=https://shopwithneo.com`.
+
+Leave the zone's MX and TXT records alone: they carry email for the domain. The `api.`, `app.` and `docs.` hosts of the old zone still point at the retired server and do not work.
 
 ## External callbacks
 
@@ -246,3 +256,32 @@ When the existing Meta account is shared, `STAGING_ACKNOWLEDGED_SHARED_WABA_ID` 
 Use test Paystack or Flutterwave credentials. Sendbox uses its [documented staging origin](https://docs.sendbox.co/api/basics), and Dojah uses its [sandbox origin](https://dojah.io/blog/testing-kyc-integration-fintech). Kwik stays on mock or manual delivery until its sandbox can be verified. Verify scoped provider credentials and callback URLs in #91 before opening ingress.
 
 To roll back, pause staging ingress and workers, reconcile any accepted provider work, then restore the previous isolated image and its matching environment configuration as a pair. Verify the release, staging destinations and queue state before resuming.
+
+## WhatsApp assistant: what it remembers and sees
+
+With `ASSISTANT_TOOLS_ENABLED=true` the model reads this person's first message, the last 30 messages of the chat
+(both sides, up to 90 days old) and the last three messages in which they said what to call them ("my name is …",
+"call me …", "I am called …"). The name therefore survives a long chat. A name given any other way, such as
+"I'm Ada", is only remembered while it is within the last 30 messages.
+
+The assistant answers chat, any message the planner failed to read, and shopping requests Neo's catalogue cannot
+serve: no product named, nothing listed, or another shop (Jumia, Konga, Jiji, Temu, AliExpress, Amazon, Shein)
+asked for. Pending confirmations, payments, returns and seller steps never go to it.
+
+A JPEG, PNG or WEBP photo of up to 5 MB, with or without a caption, is sent to the model with the message. The photo
+is not stored by Neo, but it does leave for OpenAI, so the privacy notice has to cover it. Photos a step is waiting
+for (payment receipts, return evidence, product listings), forwarded photos and photos during a support hold are
+never sent. To check: send a photo and ask "what is this?", then give your name, chat for a while and ask for it.
+
+## Self-hosted web search (SearXNG)
+
+Neo can search with its own [SearXNG](https://github.com/searxng/searxng) instead of a paid service.
+
+1. Add a Coolify service from the `searxng/searxng` image, pinned to a digest, with no public domain.
+2. Give it `/etc/searxng/settings.yml` with `use_default_settings: true`, a random `server.secret_key`,
+   `server.limiter: false` and `search.formats: [html, json]`. The limiter can stay off only while the service is private.
+3. Set `SEARXNG_URL` on the application to the service's internal address, and `WEB_LOOKUP_ENABLED=true`.
+4. `WEB_SEARCH_DAILY_LIMIT_PER_PERSON` caps each person's searches in 24 hours (default 20).
+
+Search engines often block server addresses. SearXNG then answers with no results and lists the engines under
+`unresponsive_engines`, and Neo logs them. Check real queries from the server before relying on it.

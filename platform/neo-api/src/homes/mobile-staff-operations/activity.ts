@@ -30,7 +30,7 @@ const CATEGORY_QUERIES: Record<Exclude<StaffActivityCategory, "staff">, { sql: s
   search: {
     sql: `SELECT events.id, events.event_type, 'homes_search' AS subject_type, events.subscription_id AS subject_id,
                 events.actor_id, events.source_event_id, events.metadata_json, events.created_at
-         FROM homes_search_events events WHERE events.tenant_id = $1`,
+         FROM homes_search_events events WHERE events.tenant_id = $1 AND events.event_type NOT IN ('search_offer_rendered', 'search_offer_retired', 'search_offer_passed')`,
     subjectExpression: "events.subscription_id",
   },
   connection: {
@@ -48,7 +48,7 @@ const CATEGORY_QUERIES: Record<Exclude<StaffActivityCategory, "staff">, { sql: s
   journey: {
     sql: `SELECT events.id, events.event_type, 'homes_journey' AS subject_type, events.subject_id,
                   events.actor_id, events.source_event_id, events.metadata_json, events.created_at
-           FROM homes_journey_events events WHERE events.tenant_id = $1`,
+           FROM homes_journey_events events WHERE events.tenant_id = $1 AND events.event_type NOT IN ('review_prompt_shown', 'review_prompt_retired')`,
     subjectExpression: "events.subject_id",
   },
 };
