@@ -30,6 +30,8 @@ type VerifiedSignal = NeoTaskSignalSource & {
 
 const CONTRACT = "neo-task-wake@1";
 const WORKER_DOMAIN = "neo-task";
+/** A dead-lettered expiry is tried again after this long, so a deadline is never abandoned or retried in a loop. */
+const EXPIRY_RETRY_MS = 3_600_000;
 const terminal = new Set(["completed", "cancelled", "expired", "failed", "compensated"]);
 const toIso = (date: string | Date | null | undefined) => date == null ? undefined : new Date(date).toISOString();
 
@@ -227,7 +229,8 @@ async function claimKey(tx: AppDatabase, rule: RuleRow, kind: "timer" | "expire"
 
 async function advanceRule(tx: AppDatabase, scope: Scope, rule: RuleRow, now: string) {
   const { task } = scope;
-  if ((rule.status !== "active" && rule.status !== "exhausted") || terminal.has(task.state)
+  // Every status reaches the deadline check: a superseded or failed rule has no next run but still expires its task.
+  if (terminal.has(task.state)
     || await tx.queryOne("SELECT id FROM neo_task_wake_occurrences WHERE rule_id = $1 AND status = 'queued'", [rule.id])) return false;
   const deadline = toIso(task.deadline_at);
   const nextDueAt = toIso(rule.next_due_at);
@@ -306,7 +309,7 @@ export async function sweepNeoTaskWakes(db: AppDatabase, at = new Date().toISOSt
       WHERE rule.status = 'active' AND signal.received_at <= $1
       UNION
       SELECT rule.id FROM neo_tasks task JOIN neo_task_wake_rules rule ON rule.task_id = task.id
-      WHERE rule.status IN ('active', 'exhausted') AND task.deadline_at <= $1
+      WHERE rule.status <> 'stopped' AND task.deadline_at <= $1
     ), candidates AS (
       SELECT rule.task_id, LEAST(task.deadline_at, rule.next_due_at,
         neo_task_ready_wake_signal(rule.*, task, 'infinity')) AS due,
@@ -314,7 +317,7 @@ export async function sweepNeoTaskWakes(db: AppDatabase, at = new Date().toISOSt
           LEAST(task.deadline_at, rule.next_due_at, neo_task_ready_wake_signal(rule.*, task, 'infinity')), task.id) AS tenant_rank
       FROM due_rule_ids JOIN neo_task_wake_rules rule ON rule.id = due_rule_ids.id
       JOIN neo_tasks task ON task.id = rule.task_id
-      WHERE rule.status IN ('active', 'exhausted') AND NOT neo_task_terminal(task.state)
+      WHERE rule.status <> 'stopped' AND NOT neo_task_terminal(task.state)
         AND NOT neo_task_erased_scope(task.id)
         -- Mirror the stored-owner refusals. A refused task would otherwise hold a page slot on every sweep.
         AND CASE WHEN task.tenant_id IS NULL
@@ -324,7 +327,11 @@ export async function sweepNeoTaskWakes(db: AppDatabase, at = new Date().toISOSt
         END
         AND NOT EXISTS (SELECT 1 FROM neo_task_wake_occurrences occurrence WHERE occurrence.rule_id = rule.id AND occurrence.status = 'queued')
         AND (
-          (task.deadline_at <= $1 AND NOT neo_task_wake_signal_before_expiry(task.id, task.deadline_at))
+          (task.deadline_at <= $1 AND NOT neo_task_wake_signal_before_expiry(task.id, task.deadline_at)
+            AND NOT EXISTS (SELECT 1 FROM neo_task_wake_occurrences failed
+              JOIN outbox_commands command ON command.id = failed.outbox_id
+              WHERE failed.rule_id = rule.id AND failed.kind = 'expire' AND failed.status = 'failed'
+                AND command.updated_at::timestamptz > $2::timestamptz))
           OR (
             neo_task_wake_owner_authorized(task) AND task.state IN ('running', 'waiting_timer', 'waiting_signal') AND (
               (rule.rule->>'kind' = 'event' AND
@@ -340,7 +347,8 @@ export async function sweepNeoTaskWakes(db: AppDatabase, at = new Date().toISOSt
           )
         )
     )
-    SELECT task_id FROM candidates WHERE due <= $1 ORDER BY tenant_rank, due, task_id LIMIT 20`, [now],
+    SELECT task_id FROM candidates WHERE due <= $1 ORDER BY tenant_rank, due, task_id LIMIT 20`,
+    [now, new Date(Date.parse(now) - EXPIRY_RETRY_MS).toISOString()],
   );
   let queued = 0;
   let failures = 0;
@@ -396,7 +404,7 @@ async function recordWaitFact(tx: AppDatabase, scope: Scope, occurrence: Occurre
 async function executeWake(tx: AppDatabase, scope: Scope, rule: RuleRow, wake: Occurrence, now: string): Promise<WakeOutcome> {
   const { task, ancestors } = scope;
   if (wake.revision !== rule.revision || terminal.has(task.state)
-    || (rule.status !== "active" && !(rule.status === "exhausted" && wake.kind === "expire"))) return "fenced";
+    || (rule.status !== "active" && wake.kind !== "expire")) return "fenced";
   const sameFence = task.execution_epoch === wake.task_epoch && ancestors.length === wake.ancestor_epochs.length
     && ancestors.every(({ id, epoch }, i) => id === wake.ancestor_epochs[i]?.id && epoch === wake.ancestor_epochs[i]?.epoch);
   const deadline = toIso(task.deadline_at);

@@ -390,6 +390,53 @@ test("migration 177 upgrades existing task data once and preserves adjacent migr
   }
 });
 
+test("a superseded rule still expires its task, after a descendant's timely receipt", async () => {
+  await withDb(async (db) => {
+    let root = await task(db, { root: true, deadlineAt: deadline });
+    await save(db, root, { kind: "one_off", at: late });
+    root = await customer(db, root, { operation: "edit", details: { purpose: "Synthetic reminder, reworded",
+      definition: { version: 1, completion: { kind: "settled_children", minSuccessful: 1 } }, deadlineAt: deadline } }, start);
+    assert.equal((await getNeoTaskWake(db, actor, root.id, start))?.status, "superseded");
+
+    const child = await task(db, { parentId: root.id, wait: "vendor" });
+    const rule = registration("vendor-superseded");
+    const wake = await save(db, child, rule);
+    const { ingress, issue } = signalIngress();
+    assert.equal(await ingress(db, issue(await stamped(db, child, rule, wake, monday))), "accepted");
+    assert.equal((await sweepNeoTaskWakes(db, deadline)).queued, 1);
+    assert.deepEqual((await worker(db, deadline)).outbox?.response, { outcome: "signal" });
+    assert.equal((await getNeoTask(db, actor, root.id)).state, "running");
+    assert.equal((await sweepNeoTaskWakes(db, deadline)).queued, 1);
+    assert.deepEqual((await worker(db, deadline)).outbox?.response, { outcome: "expired" });
+    assert.equal((await getNeoTask(db, actor, root.id)).state, "expired");
+  });
+});
+
+test("a dead-lettered wake or expiry does not leave its task live past the deadline", async () => {
+  await withDb(async (db) => {
+    const target = await task(db, { deadlineAt: deadline });
+    await save(db, target, { kind: "immediate" });
+    const deadLetter = async (now: string) => {
+      const claimed = await claimNextOutboxCommand(db, "crash", { now, leaseMs: 1, includeTaskWakes: true });
+      await db.execute("UPDATE outbox_commands SET attempts = max_attempts WHERE id = $1", [claimed!.id]);
+      const failed = (await worker(db, new Date(Date.parse(now) + 1000).toISOString())).outbox;
+      assert.equal(failed?.status, "dead_letter");
+    };
+    assert.equal((await sweepNeoTaskWakes(db, start)).queued, 1);
+    await deadLetter(start);
+    assert.equal((await getNeoTaskWake(db, actor, target.id, start))?.status, "failed");
+    assert.equal((await sweepNeoTaskWakes(db, monday)).queued, 0);
+
+    assert.equal((await sweepNeoTaskWakes(db, deadline)).queued, 1);
+    await deadLetter(deadline);
+    assert.equal((await sweepNeoTaskWakes(db, late)).queued, 0);
+    const retry = "2025-06-02T11:01:00.000Z";
+    assert.equal((await sweepNeoTaskWakes(db, retry)).queued, 1);
+    assert.deepEqual((await worker(db, retry)).outbox?.response, { outcome: "expired" });
+    assert.equal((await getNeoTask(db, actor, target.id)).state, "expired");
+  });
+});
+
 test("an abandoned deadline or dead-lettered occurrence cannot block another child, and erasure scrubs queued work", async () => {
   await withDb(async (db) => {
     const root = await task(db, { root: true });
