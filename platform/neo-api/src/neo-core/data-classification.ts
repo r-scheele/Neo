@@ -92,6 +92,22 @@ const fields = (list: string) => [...cols(list)];
 
 export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[] = [
   {
+    table: "neo_personal_items", category: "workspace_metadata",
+    privacySensitiveFields: fields("reference participant_id facts web_facts review"),
+    nonSensitiveFields: fields("version state expires_at review_until"),
+    retention: { kind: "while_active", note: "Keep the owner's listing until participant erasure." },
+    deletion: { method: "participant_erase", note: "Delete on owner erasure or deletion." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_personal_item_versions", category: "audit",
+    privacySensitiveFields: fields("reference facts"),
+    nonSensitiveFields: fields("version state expires_at recorded_at"),
+    retention: { kind: "while_active", note: "Keep revision history with the listing." },
+    deletion: { method: "participant_erase", note: "Cascade with the erased listing." },
+    legalHold: "not_applicable",
+  },
+  {
     table: "neo_notification_attempts", category: "audit",
     privacySensitiveFields: fields("id delivery_id claim provider_reference"),
     nonSensitiveFields: fields("provider account_id address_id environment mode state estimated_minor currency observed_minor started_at updated_at"),
@@ -352,6 +368,22 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     nonSensitiveFields: [],
     retention: { kind: "while_active", note: "Applied and dismissed opportunities prevent repeats." },
     deletion: { method: "participant_erase", note: "The users erasure trigger deletes the participant's rows." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_demand_requests", category: "workspace_metadata",
+    privacySensitiveFields: [...cols("participant_id fingerprint state requirements version expires_at confirmed_at created_at updated_at")],
+    nonSensitiveFields: [...cols("id")],
+    retention: { kind: "while_active", note: "Private product requests last, finished ones included, until the participant is erased." },
+    deletion: { method: "participant_erase", note: "eraseParticipantDemandRequests deletes the participant's rows. Deleting the user cascades." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_demand_request_sources", category: "workspace_metadata",
+    privacySensitiveFields: [...cols("participant_id source_key")],
+    nonSensitiveFields: [...cols("request_id")],
+    retention: { kind: "while_active", note: "Event keys last as long as the request they created or matched." },
+    deletion: { method: "participant_erase", note: "Cascades with the erased request." },
     legalHold: "not_applicable",
   },
   {

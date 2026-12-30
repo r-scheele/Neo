@@ -849,7 +849,7 @@ test("a rejected Meta Flow preserves error details and automatically delivers it
     },
   };
   globalThis.fetch = (async (_url, init) => {
-    requests.push(JSON.parse(String(init?.body)) as Record<string, any>);
+    requests.push(JSON.parse(await new Response(init?.body).text()) as Record<string, any>);
     if (requests.length === 1) {
       return new Response(JSON.stringify(providerError), { status: 400, headers: { "content-type": "application/json" } });
     }

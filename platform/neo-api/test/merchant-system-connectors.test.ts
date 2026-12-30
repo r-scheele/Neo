@@ -71,11 +71,11 @@ type AdapterState = {
 };
 
 test("connector registration is capability-specific and a second adapter needs no commerce branch", () => {
-  const first = deterministicAdapter("fisco-test", initialState());
-  const second = deterministicAdapter("bumpa-test", initialState());
+  const first = deterministicAdapter("first-system-test", initialState());
+  const second = deterministicAdapter("second-system-test", initialState());
   const registry = createMerchantSystemConnectorRegistry([first, second]);
 
-  assert.deepEqual([...registry.keys()], ["fisco-test", "bumpa-test"]);
+  assert.deepEqual([...registry.keys()], ["first-system-test", "second-system-test"]);
   assert.throws(() => createMerchantSystemConnectorRegistry([first, first]), /Duplicate merchant-system provider/);
   assert.throws(() => createMerchantSystemConnectorRegistry([{
     providerId: "broken",
@@ -87,7 +87,7 @@ test("connector registration is capability-specific and a second adapter needs n
 test("owner scope, disabled state, missing capabilities, and malformed responses fail before unsafe effects", async () => {
   await withFixture(async (db, fixture) => {
     const state = initialState();
-    const registry = createMerchantSystemConnectorRegistry([deterministicAdapter("fisco-test", state)]);
+    const registry = createMerchantSystemConnectorRegistry([deterministicAdapter("first-system-test", state)]);
     const pending = await createConnection(db, registry, fixture, ALL_CAPABILITIES, false);
 
     assert.equal((await readMerchantSystemInventory(db, registry, {
@@ -142,7 +142,7 @@ test("owner scope, disabled state, missing capabilities, and malformed responses
 test("synchronization converges, discovery uses only fresh offers, and native checkout stays separate", async () => {
   await withFixture(async (db, fixture) => {
     const state = initialState();
-    const registry = createMerchantSystemConnectorRegistry([deterministicAdapter("fisco-test", state)]);
+    const registry = createMerchantSystemConnectorRegistry([deterministicAdapter("first-system-test", state)]);
     await createConnection(db, registry, fixture, ALL_CAPABILITIES, true);
 
     assert.deepEqual(await syncMerchantSystemCatalogue(db, registry, {
@@ -196,7 +196,7 @@ test("synchronization converges, discovery uses only fresh offers, and native ch
 test("authenticated seller questions use the registered catalogue, order, and attention reads with freshness", async () => {
   await withFixture(async (db, fixture) => {
     const state = initialState();
-    const registry = createMerchantSystemConnectorRegistry([deterministicAdapter("fisco-test", state)]);
+    const registry = createMerchantSystemConnectorRegistry([deterministicAdapter("first-system-test", state)]);
     await createConnection(db, registry, fixture, ALL_CAPABILITIES, true);
 
     const inventory = await executeMerchantSystemSellerRead(db, registry, { actorUserId: fixture.owner.id, message: "How many AirPods do I have left?", now: NOW });
@@ -212,7 +212,7 @@ test("authenticated seller questions use the registered catalogue, order, and at
     assert.equal(sales.status, "ok");
     if (sales.status === "ok") {
       assert.equal(sales.value.sellerOrderContext?.list?.salesSummary?.gross, 12_500_00);
-      assert.equal(sales.value.sellerOrderContext?.list?.salesSummary?.providerSource.providerId, "fisco-test");
+      assert.equal(sales.value.sellerOrderContext?.list?.salesSummary?.providerSource.providerId, "first-system-test");
     }
     assert.deepEqual(state.lastSalesRange, { from: "2026-08-31T00:00:00.000+01:00", to: "2026-08-31T23:59:59.999+01:00" });
 
@@ -242,7 +242,7 @@ test("the WhatsApp facade routes all four seller questions through one provider-
   await withFixture(async (db, fixture) => {
     const state = initialState();
     refreshState(state);
-    const registry = createMerchantSystemConnectorRegistry([deterministicAdapter("fisco-test", state)]);
+    const registry = createMerchantSystemConnectorRegistry([deterministicAdapter("first-system-test", state)]);
     await createConnection(db, registry, fixture, ALL_CAPABILITIES, true);
     const ask = async (id: string, body: string) => await ingestWhatsAppWebhook(db, {
       verifiedEvent: inbound(id, fixture.owner.phoneNumber, body),
@@ -259,14 +259,14 @@ test("the WhatsApp facade routes all four seller questions through one provider-
     const low = await ask("merchant-read-low", "Which products are running low?");
     assert.match(low.outboundMessage?.body ?? "", /1 current item needs attention/i);
     assert.match(JSON.stringify(low.outboundMessage?.rawPayload), /Low stock: USB C/);
-    assert.match(JSON.stringify(low.outboundMessage?.rawPayload), /2 available in fisco-test/i);
+    assert.match(JSON.stringify(low.outboundMessage?.rawPayload), /2 available in first-system-test/i);
   });
 });
 
 test("provider order creation is exact-confirmed, once-only, revalidated, and reconciled after ambiguity", async () => {
   await withFixture(async (db, fixture) => {
     const state = initialState();
-    const registry = createMerchantSystemConnectorRegistry([deterministicAdapter("fisco-test", state)]);
+    const registry = createMerchantSystemConnectorRegistry([deterministicAdapter("first-system-test", state)]);
     await createConnection(db, registry, fixture, ALL_CAPABILITIES, true);
 
     const preview = await previewMerchantSystemOrderCreation(db, registry, {
@@ -331,7 +331,7 @@ test("provider order creation is exact-confirmed, once-only, revalidated, and re
 test("payment reminders require consent and exact confirmation, enforce frequency, and reconcile unknown outcomes", async () => {
   await withFixture(async (db, fixture) => {
     const state = initialState(fixture.buyer.phoneNumber);
-    const registry = createMerchantSystemConnectorRegistry([deterministicAdapter("fisco-test", state)]);
+    const registry = createMerchantSystemConnectorRegistry([deterministicAdapter("first-system-test", state)]);
     await createConnection(db, registry, fixture, ALL_CAPABILITIES, true);
 
     const withoutConsent = await previewMerchantSystemPaymentReminders(db, registry, { actorUserId: fixture.owner.id, merchantId: fixture.merchant.id, now: NOW });
@@ -380,7 +380,7 @@ test("payment reminders require consent and exact confirmation, enforce frequenc
 test("signed webhook receipt deduplicates and health, audit, replay, and errors expose no credential", async () => {
   await withFixture(async (db, fixture) => {
     const state = initialState();
-    const registry = createMerchantSystemConnectorRegistry([deterministicAdapter("fisco-test", state)]);
+    const registry = createMerchantSystemConnectorRegistry([deterministicAdapter("first-system-test", state)]);
     const connection = await createConnection(db, registry, fixture, ALL_CAPABILITIES, true);
     const event = JSON.stringify({
       eventId: "evt-1",
@@ -389,12 +389,12 @@ test("signed webhook receipt deduplicates and health, audit, replay, and errors 
       type: "order.changed",
       order: state.orders[0],
     });
-    assert.deepEqual(await receiveMerchantSystemWebhook(db, registry, { providerId: "fisco-test", rawBody: event, signature: "wrong", now: NOW }), {
+    assert.deepEqual(await receiveMerchantSystemWebhook(db, registry, { providerId: "first-system-test", rawBody: event, signature: "wrong", now: NOW }), {
       status: "unavailable", code: "webhook_signature_or_payload_invalid",
     });
-    const received = await receiveMerchantSystemWebhook(db, registry, { providerId: "fisco-test", rawBody: event, signature: "valid-signature", now: NOW });
+    const received = await receiveMerchantSystemWebhook(db, registry, { providerId: "first-system-test", rawBody: event, signature: "valid-signature", now: NOW });
     assert.equal(received.status, "ok");
-    const duplicate = await receiveMerchantSystemWebhook(db, registry, { providerId: "fisco-test", rawBody: event, signature: "valid-signature", now: NOW });
+    const duplicate = await receiveMerchantSystemWebhook(db, registry, { providerId: "first-system-test", rawBody: event, signature: "valid-signature", now: NOW });
     assert.equal(duplicate.status, "ok");
     if (received.status === "ok" && duplicate.status === "ok") {
       assert.equal(duplicate.value.duplicate, true);
@@ -409,7 +409,7 @@ test("signed webhook receipt deduplicates and health, audit, replay, and errors 
     const audits = await auditLogsForEntity(db, "merchant_system_connection", connection.id);
     const publicEvidence = JSON.stringify({ health, audits, error: await readMerchantSystemInventory(db, new Map(), { actorUserId: fixture.owner.id, merchantId: fixture.merchant.id, now: NOW }) });
     assert.doesNotMatch(publicEvidence, /vault:merchant|account-1|credential-secret-value/i);
-    assert.match(publicEvidence, /fisco-test/);
+    assert.match(publicEvidence, /first-system-test/);
     assert.deepEqual(replayMerchantSystemResult({ health }).effects, { providerCalls: 0, databaseReads: 0, databaseWrites: 0 });
   });
 });
@@ -417,7 +417,7 @@ test("signed webhook receipt deduplicates and health, audit, replay, and errors 
 test("privacy completion blocks on merchant-system evidence, then revokes and scrubs the connection", async () => {
   await withFixture(async (db, fixture) => {
     const state = initialState();
-    const registry = createMerchantSystemConnectorRegistry([deterministicAdapter("fisco-test", state)]);
+    const registry = createMerchantSystemConnectorRegistry([deterministicAdapter("first-system-test", state)]);
     const connection = await createConnection(db, registry, fixture, ALL_CAPABILITIES, true);
     await syncMerchantSystemCatalogue(db, registry, { actorUserId: fixture.owner.id, merchantId: fixture.merchant.id, now: NOW });
     const opened = await createPrivacyDeletionRequest(db, { userId: fixture.owner.id, phoneNumber: fixture.owner.phoneNumber });
@@ -438,13 +438,13 @@ test("privacy completion blocks on merchant-system evidence, then revokes and sc
     });
     assert.equal(blocked.status, "fulfilment_blocked");
     const task = (await privacyFulfilmentTasksForRequest(db, opened.request.id))
-      .find((candidate) => candidate.category === "provider_records" && candidate.provider === "fisco-test");
+      .find((candidate) => candidate.category === "provider_records" && candidate.provider === "first-system-test");
     assert.equal(task?.reasonCode, "provider_evidence_required");
     await recordPrivacyProviderFulfilmentEvidence(db, {
       actor: { actorType: "admin", actorId: admin.id },
       taskId: task!.id,
       outcome: "deleted",
-      providerReference: "fisco-reviewed-deletion-1",
+      providerReference: "reviewed-deletion-1",
       notes: "Reviewed provider deletion evidence.",
       now: NOW,
     });

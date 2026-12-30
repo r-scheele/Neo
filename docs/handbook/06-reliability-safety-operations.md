@@ -52,6 +52,34 @@ PostgreSQL provides:
 
 Late conversation events are preserved but write-ineligible. A fresh confirmation is required when old context may no longer be valid.
 
+## Requests that are sent once
+
+Node's `fetch` sends a request a second time by itself when a server answers HTTP 421, unless the body can be read only once. `shared/send-once.ts` sends the body that way and reports a 421 as an unknown outcome, so it is reconciled and never read as a refusal. Use it for any new provider request that sends, charges, refunds, books or pays.
+
+| Outbound request | Sent by | What stops a second business action |
+| --- | --- | --- |
+| Paystack and Flutterwave checkout | `sendOnce` | One send per attempt, and a stable payment reference |
+| Paystack and Flutterwave refund | `sendOnce` | One send. No provider idempotency guarantee is verified for either endpoint |
+| Paystack transfer | `sendOnce` | One send, a stable transfer reference and reconciliation |
+| Kwik and Sendbox booking | `sendOnce` | One send per attempt. Whether either courier refuses a repeated booking is unverified |
+| WhatsApp message | `sendOnce` | One send; a queued send with an unknown outcome is reconciled. A direct send only reports the error |
+| Application form submission | Browser runtime, same one-shot body | Attempt reservation in `neo_application_attempts` |
+| Paystack transfer recipient, courier sign-in and quotes, WhatsApp media upload | `fetch` | Nothing is charged, booked or delivered by these |
+| Meta catalogue batch and permission removal | `fetch` | Repeating it gives the same result (upsert by retailer ID, removal) |
+| Model, web search, map and canary requests | `fetch` | No business action in normal operation; a repeat costs provider usage |
+| Public reads and Firecrawl | `shared/guarded-https.ts` (Node `https`) | `https` does not resend |
+
+`test/send-once.test.ts` checks that the adapters send once. `test/send-once-state.test.ts` follows a 421 through the queue for a checkout, a refund and a WhatsApp message: the command ends `reconciling`, the records stay unsettled, and nothing is sent again. Both use a local server only.
+
+`sendOnce` cannot follow a 307, 308, 301 or 302 redirect, because the body cannot be read again. The request fails and is treated like a dropped connection.
+
+This stops the resend inside one attempt only. Before, a 421 was resent automatically; now it needs the handling for an unknown outcome, which has known gaps:
+
+- A refund whose outcome is unknown stays `reconciling` with no provider reference, so it cannot be polled or asked for again. Only a signed refund webhook moves it. Check the provider dashboard.
+- A queued checkout whose outcome is unknown leaves the order `payment_pending` with no payment link and no message to the buyer. Staff must establish the outcome with the provider, mark the payment failed, and run `npm run queue:ops -- reconcile-failed <commandId> --note=<reason>` before a new checkout is sent.
+- A queued WhatsApp message with an unknown outcome holds back later queued messages in that conversation until it is reconciled.
+- A direct courier booking can be confirmed again, and recovering an unknown checkout or booking needs a stored provider response.
+
 ## Idempotency layers
 
 Idempotency is not one global token. Neo binds it at the level where duplication matters:
@@ -194,7 +222,8 @@ neither a temporary table nor a function planted earlier on the session path can
 Homes participant first, before any fulfilment category and while queue keys still hold the number
 (keys are read from `conversation_key` and `aggregate_id`, never from payloads), then deletes
 checkout identity proofs and sets `identity_state = 'erased'`. Expired
-proofs are purged hourly.
+proofs are purged hourly. The same identity step deletes the account's scoped web handoff records
+(`platform_pending_confirmations`, domain `web-handoff`), and its proof fails while one remains.
 
 ### Ownership
 
