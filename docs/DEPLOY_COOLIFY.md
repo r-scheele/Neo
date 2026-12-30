@@ -266,6 +266,8 @@ is not stored by Neo, but it does leave for OpenAI, so the privacy notice has to
 for (payment receipts, return evidence, product listings), forwarded photos and photos during a support hold are
 never sent. To check: send a photo and ask "what is this?", then give your name, chat for a while and ask for it.
 
+The public privacy page (`/privacy`, `src/shared/legal-pages.ts`) states that OpenAI receives messages, photos, recent chat and self-described details, and that search providers receive search terms. Update it whenever what the assistant sends changes.
+
 ## Self-hosted web search (SearXNG)
 
 Neo can search with its own [SearXNG](https://github.com/searxng/searxng) instead of a paid service.

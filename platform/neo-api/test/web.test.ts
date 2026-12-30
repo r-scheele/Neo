@@ -256,7 +256,7 @@ test("public legal pages describe privacy, terms, and deletion without exposing 
 
     assert.equal(privacy?.status, 200);
     assert.match(String(privacy?.body), /Neo Privacy Policy/);
-    assert.match(String(privacy?.body), /OpenAI for constrained conversation planning/);
+    assert.match(String(privacy?.body), /OpenAI to understand and answer your messages \(including photos you send/);
     assert.match(String(privacy?.body), /does not collect or store raw card details/);
     assert.equal(terms?.status, 200);
     assert.match(String(terms?.body), /Neo Terms of Service/);
