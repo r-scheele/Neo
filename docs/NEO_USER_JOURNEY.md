@@ -793,3 +793,19 @@ When the default-off hybrid-supply route is enabled and the native catalogue has
 - **How the person interacts:** Read the final result, open the reference if useful, then finish or take the next logical action.
 - **Recommended writing:** “{Outcome} is complete.” Add only the evidence or reference useful to the person.
 - **Primary action:** Contextual next step or `Done`
+
+## Checking job matches and reports in WhatsApp (#546)
+
+On the first-party Commerce WhatsApp route, send “Show my job matches” for up to three openings
+from the existing catalogue using confirmed preferences. Uncertain eligibility is labelled.
+“Show my job reports” returns dated counts from up to three tasks, with the latest report per task.
+Neither command submits an application. A new customer can ask “Abeg help me find work” to see
+the limits. Starting a search, confirming a CV, purchasing monitoring and scheduling submissions
+are still unavailable through this conversation.
+
+A buyer asking “Can you contact the seller?” gets a reply explaining that nobody was contacted.
+This request must not open a shop for the buyer (#951).
+
+From `platform/neo-api` with a dedicated local `NEO_TEST_POSTGRES_URL`, run
+`node --import tsx --test test/neo-job-report-tap.test.ts` to check the signed messages,
+two customers, eligible and uncertain openings, reports and absence of new tasks or merchants.
