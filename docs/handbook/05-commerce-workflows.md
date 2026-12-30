@@ -89,6 +89,42 @@ A continuous merchant-system connection is different from the one-time Meta impo
 
 The existing registered seller catalogue, attention, and order reads can receive provider-grounded facts without adding provider-specific conversation tools. Discovery reads synchronized current projections through the normal catalogue search. A projected provider variant is rejected by Neo's native order authority; provider price, stock, customer, connection, and variant must instead be re-read through the exact provider action before confirmation. See [Merchant-system connectors](../MERCHANT_SYSTEM_CONNECTORS.md).
 
+## Selling one personal item
+
+Only the first part of this exists: a person without a shop can sign in as themselves on the web. Nothing can be listed, reviewed, published or sold through it, and no WhatsApp entry offers it.
+
+`/sell` is served only when all of these hold, and is otherwise the ordinary not-found page:
+
+- `APP_ENV` is `local` or `test`, `MOCK_WHATSAPP_PROVIDER` is on and `AUTH_SESSION_SECRET` is set;
+- the composition supplies an owner-session delivery adapter and channel routes, with exactly one enabled Commerce WhatsApp route for that environment;
+- that route's tenant belongs to the canonical participant set.
+
+The ordinary dev server supplies no composition, so `/sell` is absent there, in staging and in production. There is no real code delivery.
+
+The person enters a WhatsApp number, then a 6-digit code. Signing in uses the existing Neo account and creates no account, shop, seller role or Homes participant. `src/commerce/owner-session.ts` owns the rules:
+
+| Case | Result |
+| --- | --- |
+| Number with no eligible account (unknown, suspended, with an open deletion request or erased) | The same code page and limits as an eligible number. No code is delivered. |
+| Second code within 60 seconds, or a sixth within 15 minutes | Refused; try again later. |
+| Wrong, old, used or expired code (10 minutes), a sixth attempt, or a deletion request filed after the code was sent | One common "that code did not work" answer. |
+| Cross-site, unsigned, repeated, unknown or oversized form fields | Refused before anything changes. |
+
+A session lasts 12 hours, in a cookie limited to `/sell`. It ends on sign-out, on a new sign-in in the same browser, when the account's phone number or state changes and when the account is erased. It is also refused while a deletion request is open. It grants nothing in Homes or the seller pages, and their sessions grant nothing here.
+
+Erasure deletes both the codes and the sessions (migration 198). The identity purge removes expired codes after one day and expired sessions after seven.
+
+### Before real code delivery
+
+Mock delivery is not evidence that `/sell` is safe to open to real numbers. Each of these is unmet and needs its own review first:
+
+| Gate | What is missing |
+| --- | --- |
+| Response timing | An eligible number waits for delivery and others do not, so timing can reveal an account. Delivery must be queued outside the request, with comparable timing for both. |
+| Throttling | Limits are per number only. Add limits per source and in total, to bound message cost and the rows a flood across many numbers creates. |
+| Sibling-domain cookies | Another host under the same parent domain can plant a cookie with these names. Bind or prefix the cookies (`__Host-` requires `Path=/`) or control every sibling host, and test a planted nonce and session. |
+| Failure visibility | A failed delivery is silently discarded. Record it without the number or code, alert on it and define retries, while keeping the page answer unchanged. |
+
 ## Discovery and offer selection
 
 A normal successful search sends one current Meta product list with the best three to five matches. An explicit request for more options, comparison, or filters may open the signed buyer checkout Flow.

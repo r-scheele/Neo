@@ -163,6 +163,8 @@ const identityHandler = defineHandler({
         + (SELECT COUNT(*) FROM neo_job_daily_reports WHERE participant_id = $1)
         + (SELECT COUNT(*) FROM neo_demand_requests WHERE participant_id = $1)
         + (SELECT COUNT(*) FROM platform_pending_confirmations WHERE domain = 'web-handoff' AND actor_id = $1)
+        + (SELECT COUNT(*) FROM commerce_web_challenges WHERE user_id = $1)
+        + (SELECT COUNT(*) FROM commerce_web_sessions WHERE user_id = $1)
         + (SELECT COUNT(*) FROM homes_participants WHERE user_id = $1) AS count`,
       [subject.userId, subject.requestId, deletedSubjectReference(subject), subject.phoneNumber],
     );
@@ -181,6 +183,8 @@ const identityHandler = defineHandler({
     await db.execute("DELETE FROM neo_job_daily_reports WHERE participant_id = $1", [subject.userId]);
     await eraseParticipantDemandRequests(db, subject.userId);
     await db.execute("DELETE FROM platform_pending_confirmations WHERE domain = 'web-handoff' AND actor_id = $1", [subject.userId]);
+    await db.execute("DELETE FROM commerce_web_challenges WHERE user_id = $1", [subject.userId]);
+    await db.execute("DELETE FROM commerce_web_sessions WHERE user_id = $1", [subject.userId]);
     await db.execute("DELETE FROM buyer_order_auth_challenges WHERE user_id = $1", [subject.userId]);
     await db.execute("DELETE FROM buyer_order_sessions WHERE user_id = $1", [subject.userId]);
     await db.execute("DELETE FROM seller_auth_challenges WHERE user_id = $1", [subject.userId]);
@@ -247,6 +251,8 @@ const identityHandler = defineHandler({
         + (SELECT COUNT(*) FROM neo_job_daily_reports WHERE participant_id = $1)
         + (SELECT COUNT(*) FROM neo_demand_requests WHERE participant_id = $1)
         + (SELECT COUNT(*) FROM platform_pending_confirmations WHERE domain = 'web-handoff' AND actor_id = $1)
+        + (SELECT COUNT(*) FROM commerce_web_challenges WHERE user_id = $1)
+        + (SELECT COUNT(*) FROM commerce_web_sessions WHERE user_id = $1)
         + (SELECT COUNT(*) FROM homes_participants WHERE user_id = $1) AS count`,
       [subject.userId, subject.requestId, deletedSubjectReference(subject), subject.phoneNumber],
     );

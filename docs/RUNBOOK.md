@@ -64,6 +64,28 @@ The mock WhatsApp provider returns the verification code in the challenge
 response, and the sign-in screen fills it automatically. Use a canonical number
 that exists in the database; the local demo participant is `0800 000 0071`.
 
+## Personal item owner sign-in (`/sell`, local and test only)
+
+`npm run dev` does not serve `/sell`: it supplies no delivery adapter. A composition must pass `ownerSession: { delivery, routes }` to `createAppServer`, with a mock `delivery.deliver` and one enabled Commerce WhatsApp route. See [Selling one personal item](handbook/05-commerce-workflows.md#selling-one-personal-item) for the other conditions and the refusals.
+
+Check it against the test database (set `NEO_TEST_POSTGRES_URL` for a different one):
+
+```bash
+cd platform/neo-api
+npm run db:test:ensure
+APP_ENV=test MOCK_WHATSAPP_PROVIDER=true MOCK_AI_PROVIDER=true MOCK_PAYMENT_PROVIDER=true \
+  node --import tsx --test test/owner-session.test.ts
+```
+
+To clean up, sign out on the page. To end every owner session and pending code in a local database:
+
+```sql
+UPDATE commerce_web_sessions SET revoked_at = now() WHERE revoked_at IS NULL;
+DELETE FROM commerce_web_challenges;
+```
+
+To switch it off, stop supplying the composition. Keep the two tables and their privacy handling.
+
 ## Sandbox payment callback (local only)
 
 The sandbox provider signs callbacks with `HOMES_ACCESS_SANDBOX_SECRET` over the
