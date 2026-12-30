@@ -49,6 +49,19 @@ function ruleReceipt(row: RuleRow) {
   };
 }
 
+/** How the latest run ended. A rule that ended without one reports the run it repeats, or that it was skipped. */
+async function lastOutcome(db: AppDatabase, rule: RuleRow): Promise<WakeOutcome | "queued" | "skipped" | undefined> {
+  const exhausted = rule.status === "exhausted";
+  const lastSlot = neoTaskNominalAt(rule.rule, Math.max(rule.next_index - 1, 0), rule.effective_at.toISOString());
+  const occurrence = await db.queryOne<{ status: WakeOutcome | "queued" }>(
+    `SELECT status FROM neo_task_wake_occurrences WHERE rule_id = $1 AND (revision = $2
+       OR ($3::boolean AND kind = 'timer' AND due_at = $4::timestamptz AND status NOT IN ('fenced', 'failed')))
+     ORDER BY (revision = $2) DESC, due_at DESC, (status = 'fenced'), id LIMIT 1`,
+    [rule.id, rule.revision, exhausted, lastSlot ?? null],
+  );
+  return occurrence?.status ?? (exhausted ? "skipped" : undefined);
+}
+
 export async function saveNeoTaskWake(
   db: AppDatabase, actor: NeoTaskActor, input: {
     taskId: string; expectedTaskVersion: number; expectedRevision: number; rule: NeoTaskWakeRule;
@@ -63,7 +76,12 @@ export async function saveNeoTaskWake(
     const sameWait = rule.kind !== "event" || (existing?.status === "active"
       && (task.state !== "waiting_signal" || existing.wait_version === task.state_version));
     if (existing && sameWait && ["active", "exhausted"].includes(existing.status)
-      && JSON.stringify(normaliseNeoTaskWakeRule(existing.rule)) === JSON.stringify(rule)) return ruleReceipt(existing);
+      && JSON.stringify(normaliseNeoTaskWakeRule(existing.rule)) === JSON.stringify(rule)) {
+      // Saving against the current revision asks again for a wake that ended without running. An older revision is a replay.
+      const askedAgain = existing.status === "exhausted" && existing.revision === input.expectedRevision
+        && ["fenced", "skipped"].includes(await lastOutcome(tx, existing) ?? "");
+      if (!askedAgain) return ruleReceipt(existing);
+    }
     if ((existing?.revision ?? 0) !== input.expectedRevision) throw new NeoTaskError("stale", "Task wake revision changed.");
     if (rule.kind === "event" && (rule.deadlineAt <= now
       || (task.state === "waiting_signal" && task.wait_reason !== rule.reason))) invalidWake("This signal does not match an open wait.");
@@ -92,22 +110,20 @@ export function getNeoTaskWake(db: AppDatabase, actor: NeoTaskActor, taskId: str
   return withNeoTaskWakeScope(db, taskId, actor, async (tx, { task, ancestors }) => {
     const rule = await readRule(tx, task.id);
     if (!rule) return;
-    const state = await tx.queryOne<{ paused: boolean; deadline: Date | null; last_outcome: WakeOutcome | "queued" | null }>(
+    const state = await tx.queryOne<{ paused: boolean; deadline: Date | null }>(
       `WITH ancestry AS (
-         SELECT state, deadline_at FROM neo_tasks WHERE id = ANY($2::text[])
+         SELECT state, deadline_at FROM neo_tasks WHERE id = ANY($1::text[])
        )
        SELECT (SELECT bool_or(state = 'paused') FROM ancestry) AS paused,
-         (SELECT min(deadline_at) FROM ancestry) AS deadline,
-         (SELECT occurrence.status FROM neo_task_wake_occurrences occurrence WHERE occurrence.rule_id = $1
-          AND occurrence.revision = $3 ORDER BY due_at DESC, (status = 'fenced'), id LIMIT 1) AS last_outcome`,
-      [rule.id, [task.id, ...ancestors.map(({ id }) => id)], rule.revision],
+         (SELECT min(deadline_at) FROM ancestry) AS deadline`,
+      [[task.id, ...ancestors.map(({ id }) => id)]],
     );
     const deadlineAt = toIso(state!.deadline);
     const deadlinePassed = Boolean(deadlineAt && deadlineAt <= wakeInstant(at));
     const receipt = ruleReceipt(rule);
     return { ...receipt, paused: state!.paused, deadlinePassed, deadlineAt, taskState: task.state,
       nextDueAt: state!.paused || deadlinePassed ? undefined : receipt.nextDueAt,
-      lastOutcome: state!.last_outcome ?? undefined };
+      lastOutcome: await lastOutcome(tx, rule) };
   });
 }
 
@@ -200,12 +216,13 @@ async function queueOccurrence(tx: AppDatabase, scope: Scope, rule: RuleRow, inp
   return true;
 }
 
+/** A run that ended without delivering, under any revision, leaves its instant open. A delivered run keeps its key. */
 async function claimKey(tx: AppDatabase, rule: RuleRow, kind: "timer" | "expire", due: string, key: string) {
-  const refused = await tx.queryOne<{ count: number }>(
+  const undelivered = await tx.queryOne<{ count: number }>(
     `SELECT count(*)::int AS count FROM neo_task_wake_occurrences
-     WHERE rule_id = $1 AND revision = $2 AND kind = $3 AND due_at = $4 AND status = 'fenced'`, [rule.id, rule.revision, kind, due],
+     WHERE rule_id = $1 AND kind = $2 AND due_at = $3 AND status IN ('fenced', 'failed')`, [rule.id, kind, due],
   );
-  return refused!.count ? `${key}:${refused!.count}` : key;
+  return undelivered!.count ? `${key}:${undelivered!.count}` : key;
 }
 
 async function advanceRule(tx: AppDatabase, scope: Scope, rule: RuleRow, now: string) {
@@ -237,9 +254,11 @@ async function advanceRule(tx: AppDatabase, scope: Scope, rule: RuleRow, now: st
   if (!scope.canWake || !nextDueAt || rule.rule.kind === "event" || nextDueAt > now || (deadline && deadline <= now)
     || !(task.state === "running" || task.state === "waiting_timer") || !await predecessorsAvailable(tx, task.id, now)) return false;
 
+  // Only a pause during this registration suppresses its ticks. The owner saved the rule knowing about earlier ones.
   const latestResume = await tx.queryOne<{ resume: Date | null }>(
-    "SELECT max(recorded_at) AS resume FROM neo_task_events WHERE task_id = ANY($1::text[]) AND operation = 'resume'",
-    [[task.id, ...scope.ancestors.map(({ id }) => id)]],
+    `SELECT max(recorded_at) AS resume FROM neo_task_events WHERE task_id = ANY($1::text[]) AND operation = 'resume'
+       AND CASE WHEN task_id = $2 THEN state_version > $3 ELSE recorded_at > $4 END`,
+    [[task.id, ...scope.ancestors.map(({ id }) => id)], task.id, rule.registration_version, rule.effective_at],
   );
   const resumedAt = toIso(latestResume?.resume);
   let next = nextDueAt as string | undefined;
@@ -253,10 +272,19 @@ async function advanceRule(tx: AppDatabase, scope: Scope, rule: RuleRow, now: st
     }
     next = neoTaskNominalAt(rule.rule, ++index, rule.effective_at.toISOString());
   }
-  const skip = "missed" in rule.rule && rule.rule.missed === "skip"
-    && due !== undefined && Date.parse(now) - Date.parse(due) >= NEO_TASK_WAKE_GRACE_MS;
+  const prior = await tx.queryOne<{ due_at: Date; status: string; missed_count: number }>(
+    `SELECT due_at, status, missed_count FROM neo_task_wake_occurrences WHERE rule_id = $1 AND revision = $2 AND kind = 'timer'
+     ORDER BY due_at DESC, (status = 'fenced') LIMIT 1`, [rule.id, rule.revision],
+  );
+  const priorDue = toIso(prior?.due_at);
+  // A refused run and the ticks it stood for are still undelivered, unless a pause has since suppressed them.
+  const undelivered = prior?.status === "fenced" && (!resumedAt || priorDue! >= resumedAt || rule.rule.kind === "deadline")
+    ? prior.missed_count + (priorDue === due ? 0 : 1) : 0;
+  // The skip policy judges lateness when a run is first accepted. A refused last run stays due.
+  const skip = "missed" in rule.rule && rule.rule.missed === "skip" && due !== undefined && priorDue !== due
+    && Date.parse(now) - Date.parse(due) >= NEO_TASK_WAKE_GRACE_MS;
   const queued = Boolean(due && !skip && await queueOccurrence(tx, scope, rule, {
-    kind: "timer", due, key: await claimKey(tx, rule, "timer", due, `time:${due}`), missed: candidates - 1,
+    kind: "timer", due, key: await claimKey(tx, rule, "timer", due, `time:${due}`), missed: candidates - 1 + undelivered,
   }, now));
   const advanced = await tx.execute(
     `UPDATE neo_task_wake_rules SET next_index = $2, next_due_at = $3, status = $4
