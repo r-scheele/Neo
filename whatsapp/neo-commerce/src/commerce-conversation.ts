@@ -32,7 +32,7 @@ import { BuyerGroupDealActionError, confirmGroupDealParticipation, stageGroupDea
 import { BUYER_CHECKOUT_FLOW_KEY, DELIVERY_ADDRESS_FLOW_CONTRACT, DELIVERY_ADDRESS_FLOW_KEY, DELIVERY_ADDRESS_FLOW_START_SCREEN, isDeliveryAddressFlowKey, isBuyerCheckoutFlowKey, isPaymentMethodFlowKey, isSellerIdentityFlowKey, PAYMENT_METHOD_FLOW_CONTRACT, PAYMENT_METHOD_FLOW_KEY, PAYMENT_METHOD_FLOW_START_SCREEN, SELLER_IDENTITY_FLOW_CONTRACT, SELLER_IDENTITY_FLOW_KEY, SELLER_IDENTITY_FLOW_START_SCREEN, validateDeliveryAddressFlowResponse, validateBuyerCheckoutFlowResponse, validatePaymentMethodFlowResponse, WhatsAppFlowContractError, type ValidatedDeliveryAddressFlowResponse, type ValidatedPaymentMethodFlowResponse, type BuyerCheckoutDiscoveryFilters, type WhatsAppFlowSubjectType } from "../../../platform/neo-api/src/shared/whatsapp-flow-contracts";
 import { BuyerCheckoutFlowError, completeBuyerCheckoutFlowSession, createBuyerCheckoutFlowSession, validateBuyerCheckoutFlowCompletion } from "./buyer-checkout-flow";
 import { digestWhatsAppFlowToken, issueWhatsAppFlowToken, verifyWhatsAppFlowToken, WhatsAppFlowTokenError } from "../../../platform/neo-api/src/shared/whatsapp-flow-token";
-import { changeSellerShopNameOnceAction, executeSellerOrderFulfilmentAction, normalizeSellerShopName, openSellerProtectedHandoffAction, publishSellerProductAction, queueSellerCustomerFollowUpAction, registerSellerWorkspaceAction, type SellerOrderFulfilmentActionFact } from "../../../platform/neo-api/src/commerce/seller-conversation-actions";
+import { changeSellerShopNameOnceAction, executeSellerOrderFulfilmentAction, normalizeSellerShopName, openSellerProtectedHandoffAction, publishSellerProductAction, queueSellerCustomerFollowUpAction, type SellerOrderFulfilmentActionFact } from "../../../platform/neo-api/src/commerce/seller-conversation-actions";
 import { createSellerAuthChallenge, sellerVerifyPath } from "../../../platform/neo-api/src/commerce/seller-auth";
 import { issueSellerHandoffPath } from "../../../platform/neo-api/src/commerce/seller-handoff-link";
 import { BuyerOrderRemedyError, buyerOrderCancellationEligibility, buyerOrderRefundEligibility, calculateOrderTotals, cancelUnpaidOrderByBuyer, createOrderFromCart, createOrderFromVariant, getBuyerCart, getOrder, orderDisplayName, ordersForMerchant, replaceActiveBuyerCart, requestOrderRefundByBuyer, type CartRecord, type OrderRecord } from "../../../platform/neo-api/src/commerce/orders";
@@ -187,27 +187,12 @@ function groundCategoryBrowsePlan(session: ConversationPlannerInput["session"]):
   };
 }
 
-function groundSellerEntryPlan(session: ConversationPlannerInput["session"]): ConversationPlan {
-  return groundSellerRegistrationActionPlan({
-    intent: "seller_registration",
-    roleContext: "seller",
-    confidence: 1,
-    replyMode: "button",
-    action: "none",
-    selectionIndex: 0,
-    needsClarification: false,
-    clarificationQuestion: "",
-    language: "en-NG",
-    reason: "deterministic seller entry action",
-    intents: [{ type: "seller_registration_action", confidence: 1 }],
-    extractedEntities: {},
-    proposedStateChanges: [],
-    requiredTools: ["create_seller_workspace"],
-    missingInformation: [],
-    requiresConfirmation: false,
-    confirmationProvided: true,
-    responsePlan: "Create or resume exactly one identity-bound seller workspace without starting verification.",
-  });
+function groundSellerEntryPlan(): ConversationPlan {
+  return {
+    intent: "seller_registration", roleContext: "seller", confidence: 1, replyMode: "text",
+    action: "none", selectionIndex: 0, needsClarification: false, clarificationQuestion: "",
+    language: "en-NG", reason: "Check existing shop access only.",
+  };
 }
 
 function groundForwardedSellerProductPlan(): ConversationPlan {
@@ -700,15 +685,15 @@ export async function ingestWhatsAppWebhook(
   } else if (pureGreetingRequested || supportContinueRequested || returnLaterContinueRequested || returnLaterCloseRequested || savedIntentChoice || notificationControl || returnIssueMenuRequested || returnIssueChoice) {
     planned = groundGreetingPlan(planningSession);
   } else if (sellerForwardedMetaReference) {
-    planned = groundSellerEntryPlan(planningSession);
+    planned = groundSellerEntryPlan();
   } else if (sellerForwardedMessage) {
     planned = groundForwardedSellerProductPlan();
   } else if (categoryBrowseRequested) {
     planned = groundCategoryBrowsePlan(planningSession);
   } else if (sellerEntryRequested || sellerHandoffRequested) {
-    planned = groundSellerEntryPlan(planningSession);
+    planned = groundSellerEntryPlan();
   } else if (activeShopNameChange || event.catalogOrder) {
-    planned = activeShopNameChange ? groundSellerEntryPlan(planningSession) : groundGreetingPlan(planningSession);
+    planned = activeShopNameChange ? groundSellerEntryPlan() : groundGreetingPlan(planningSession);
   } else if (selectedCategory) {
     planned = groundSelectedCategoryPlan(selectedCategory, event.body ?? "");
   } else if (checkoutRetryRequested || checkoutEditActionId) {
@@ -862,7 +847,10 @@ export async function ingestWhatsAppWebhook(
   // The buyer may append any question or description after naming the seller.
   const sellerContact = openTurn && !event.forwarded
     && /^(?:(?:please|can you|could you|abeg|help me) )*(?:contact|message|ask|call) (?:the |this |that )?(?:seller|vendor)\b/i.test(event.body?.trim().replace(/\s+/g, " ") ?? "");
-  const directReply = jobTurn || sellerContact;
+  const personalSale = commerceEnabled && openTurn && !event.forwarded
+    && /^(?:i (?:want to |wanna )?(?:start )?sell(?:ing)?|sell my|i wan sell)\b/i.test(event.body?.trim() ?? "");
+  const noShopReply = "I haven’t opened a shop. Personal listings aren’t available here yet.";
+  const directReply = jobTurn || sellerContact || personalSale;
   const assistantTurn = !directReply && input.assistantToolsEnabled && conversationPlanner.assist && openTurn && !event.forwarded
     && (!existingUserIdentity || existingUserIdentity.identity_state === "active")
     && plan.action === "none" && plan.selectionIndex === 0 && !asksAboutWebAccess(event.body ?? "")
@@ -974,6 +962,7 @@ export async function ingestWhatsAppWebhook(
   const preparedConversationalReply: PreparedConversationalReply | undefined = directReply
     ? { kind: "chat", knownHelpPhrase: false, source: "fallback",
         body: sellerContact ? "I haven’t contacted anyone. I can’t message a seller on your behalf here."
+          : personalSale ? noShopReply
           : "I can’t start a new job search, apply for you or schedule updates here. You can ask “Show my job matches” or “Show my job reports”." }
     : conversationalTurn
     ? await prepareConversationalReply(conversationPlanner, { kind: conversationalTurn.kind, body: event.body ?? "", capabilities: chatCapabilities, history: conversationHistory, ...(conversationalTurn.alongsideTask ? { alongsideTask: true } : {}) }, conversationalTurn.knownHelpPhrase)
@@ -1087,7 +1076,7 @@ export async function ingestWhatsAppWebhook(
     // A command that binds to real work (seller attention, reorder, order history, a product, cart, order, goal or seller
     // workflow reference, a shop status check or shop verification) always reaches its own handler, even when it also
     // sounds like a goodbye or a question about Neo.
-    const conversationalReply = preparedConversationalReply
+    let conversationalReply = preparedConversationalReply
       && !preparedConversationalReply.alongsideTask
       && !sellerAttentionRequested
       && !buyerReorderRequested
@@ -1236,16 +1225,6 @@ export async function ingestWhatsAppWebhook(
       decisionTrace = createConversationDecisionTrace(plan, event.body, decisionTrace.id);
       route = routeFromConversationPlan(plan);
     }
-    const sellerRegistrationAction = plan.intent === "seller_registration"
-      && !sellerWorkspaceStatusRead
-      && !isSellerIdentityFlowKey(event.flowResponse?.flow_type)
-      && !isSellerVerificationRequest(event.body)
-      && !isSensitiveIdentityMessage(event.body);
-    if (sellerRegistrationAction) {
-      plan = groundSellerRegistrationActionPlan(plan);
-      decisionTrace = createConversationDecisionTrace(plan, event.body, decisionTrace.id);
-      route = routeFromConversationPlan(plan);
-    }
     const verificationFlowWithoutConsent = isSellerIdentityFlowKey(event.flowResponse?.flow_type) && !hasExplicitVerificationConsent(event);
     const sellerProtectedHandoffAction = !sellerWorkspaceStatusRead && !verificationFlowWithoutConsent
       && (isSellerVerificationRequest(event.body) || (isSellerIdentityFlowKey(event.flowResponse?.flow_type) && hasExplicitVerificationConsent(event)));
@@ -1365,11 +1344,39 @@ export async function ingestWhatsAppWebhook(
         responsePlan: "Resolve the selected product only from the latest bounded result outcome.",
       };
     }
+    // A seller label is not authority to create a workspace or grant an owner role.
+    const pendingShop = isActiveSellerRegistration(activeMetadata) || isActiveProductCreation(activeMetadata);
+    const sellerStep = route.intent === "seller_registration" || route.intent === "product_creation"
+      || (pendingShop && route.intent === "unknown") || sellerProtectedHandoffAction;
+    const ownerAction = (route.intent === "seller_orders" && !sellerOrderReadMode)
+      || (route.intent === "seller_customers" && !sellerCustomerReadMode);
+    const checkWorkspace = commerceEnabled && !supportRequested && !conversationSupportHold && !input.lateEvent
+      && !hasSensitiveIdentityEvent(event) && !verificationFlowWithoutConsent && !sellerWorkspaceStatusRead
+      && !sellerProductReadMode && !sellerWorkflowReference && !directReply && (sellerStep || ownerAction);
+    const shopUser = checkWorkspace
+      ? await findOrCreateWhatsAppUser(transaction, event.fromPhoneNumber, "seller", event.channelRoute) : undefined;
+    const existingShop = shopUser && await merchantForOwner(transaction, shopUser.id);
+    const missingWorkspace = checkWorkspace && (!existingShop || (sellerStep && !await storeForMerchant(transaction, existingShop.id)));
+    const retirePrompt = missingWorkspace && pendingShop;
+    if (missingWorkspace) {
+      conversationalReply = { kind: "chat", knownHelpPhrase: false, source: "fallback",
+        body: ownerAction || existingShop ? "I couldn’t verify access to that shop."
+          : noShopReply };
+      plan = { ...plan, intent: "unknown", roleContext: "unknown", action: "none", requiredTools: [],
+        proposedStateChanges: [], semanticDelta: undefined, confirmationProvided: false, needsClarification: false };
+      decisionTrace = createConversationDecisionTrace(plan, event.body, decisionTrace.id);
+      route = routeFromConversationPlan(plan);
+    }
     const explicitIntentSwitch = Boolean(boundedProductReference || boundedWorkflowReference || buyerGoalTerminalReference || sellerWorkflowReference)
       || isExplicitIntentSwitch(planningSession?.currentIntent, route.intent, event.body);
     let metadata = explicitIntentSwitch && !buyerGoalTerminalReference && !categoryBrowseRequested
       ? resetEphemeralConversationMetadata(activeMetadata)
       : activeMetadata;
+    if (retirePrompt) {
+      metadata = { ...metadata };
+      delete metadata.sellerRegistration;
+      delete metadata.productCreation;
+    }
     if (boundedOrderNumber) metadata = { ...metadata, orderTracking: { orderNumber: boundedOrderNumber } };
     if (sellerWorkflowReference?.status === "resolved" && sellerWorkflowReference.request.operation === "resume") {
       if (sellerWorkflowReference.request.workflow === "seller_orders") {
@@ -1467,7 +1474,6 @@ export async function ingestWhatsAppWebhook(
         || Boolean(sellerCustomerReadMode)
         || sellerWorkspaceStatusRead
         || Boolean(sellerProductReadMode)
-        || sellerRegistrationAction
         || sellerProtectedHandoffAction
         || sellerProductPublicationAction
         || Boolean(sellerOrderActionIntent)
@@ -1632,7 +1638,7 @@ export async function ingestWhatsAppWebhook(
                   : isPrivacyRequest
                     ? "privacy_request"
                     : commerceEnabled ? route.intent : "unknown";
-    const user = await findOrCreateWhatsAppUser(db, event.fromPhoneNumber, !commerceEnabled || isWebLookupTurn || directReply ? "assistant" : isBuyerDiscovery || buyerOrderHistoryRequested || buyerReorderRequested || Boolean(savedIntentChoice) || Boolean(notificationControl) ? "buyer" : isSellerPayouts || isSellerOrders || isSellerCustomers || sellerAttentionRequested ? "seller" : route.roleContext, event.channelRoute);
+    const user = shopUser ?? await findOrCreateWhatsAppUser(db, event.fromPhoneNumber, !commerceEnabled || isWebLookupTurn || directReply || missingWorkspace ? "assistant" : isBuyerDiscovery || buyerOrderHistoryRequested || buyerReorderRequested || Boolean(savedIntentChoice) || Boolean(notificationControl) ? "buyer" : isSellerPayouts || isSellerOrders || isSellerCustomers || sellerAttentionRequested ? "seller" : route.roleContext, event.channelRoute);
     let roleContext =
       isSellerRegistration || isProductCreation || isSellerPayouts || isSellerOrders || isSellerCustomers || sellerAttentionRequested ? "seller" : isBuyerDiscovery || buyerOrderHistoryRequested || buyerReorderRequested ? "buyer" : route.roleContext === "unknown" ? roleContextForUser(user) : route.roleContext;
     let currentIntent: ChatIntent = parsedIntent;
@@ -2401,6 +2407,11 @@ export async function ingestWhatsAppWebhook(
       state = session.state;
       nextMetadata = metadata;
       commerceState = previousCommerceState;
+      if (retirePrompt) {
+        currentIntent = "unknown";
+        roleContext = roleContextForUser(user);
+        state = "identified";
+      }
       let reply = conversationalReply.body;
       if ((jobTurn === "reports" || jobTurn === "matches") && event.channelRoute) {
         const context = await isCanonicalParticipantTenant(transaction, event.channelRoute.tenantId)
@@ -3632,7 +3643,7 @@ async function sellerWorkspaceStatusReadReply(
     const blocker = execution?.blocker ?? "verified_seller_workspace_required";
     const body = blocker.includes("reference")
       ? "I could not revalidate that seller setup checkpoint. I did not create a shop, start verification, or change any status. Ask me to check your current shop status again."
-      : "I could not find an existing shop and store owned by this WhatsApp account. I did not create either one or start verification. Open a shop first, then ask me to check its status.";
+      : "I could not find an existing shop and store owned by this WhatsApp account. I did not create either one or start verification.";
     const responseComposition = input.groundedResponseEnabled
       ? composeGroundedSellerWorkspaceStatusResponse({ purpose: blocker.includes("reference") ? "seller_workspace_stale" : "seller_workspace_access_denied", blocker, body })
       : undefined;
@@ -3994,7 +4005,7 @@ async function advanceSellerOrders(
   if (input.plannedRead) {
     return await sellerOrderReadReply(db, input, input.plannedRead);
   }
-  const { merchant } = await ensureSellerWorkspaceViaTypedAction(db, input.user, new Date(input.now));
+  const merchant = await existingSellerMerchant(db, input.user);
   const answer = optional(input.body);
 
   const existing = input.metadata.sellerOrders;
@@ -4468,7 +4479,7 @@ async function advanceSellerCustomers(
   if (input.plannedRead) {
     return await sellerCustomerReadReply(db, input, input.plannedRead);
   }
-  const { merchant } = await ensureSellerWorkspaceViaTypedAction(db, input.user, new Date(input.now));
+  const merchant = await existingSellerMerchant(db, input.user);
   const answer = optional(input.body);
 
   const existing = input.metadata.sellerCustomers;
@@ -7964,7 +7975,7 @@ async function advanceProductCreation(
   responseComposition?: GroundedBuyerDiscoveryResponse;
   toolExecution?: ConversationToolExecution;
 }> {
-  const { merchant, store } = await ensureSellerWorkspaceViaTypedAction(db, input.user, new Date(input.now));
+  const { merchant, store } = await existingSellerWorkspace(db, input.user);
 
   const existing = input.metadata.productCreation;
   const answer = optional(input.event.body);
@@ -8728,24 +8739,23 @@ async function findOrCreateWhatsAppUser(db: AppDatabase, phoneNumber: string, ro
     ? canonicalEntryFromVerifiedRoute(route, normalizedPhoneNumber) : undefined;
   const resolved = canonical ? await resolveCanonicalParticipant(db, canonical) : undefined;
   const existing = resolved ? await getUser(db, resolved.userId) : await findUserByPhoneNumber(db, normalizedPhoneNumber);
-  if (canonical && !resolved && (!existing || (await db.queryOne<{ identity_state: string }>("SELECT identity_state FROM users WHERE id = $1", [existing.id]))?.identity_state !== "active")) {
+  if (canonical && !resolved && (roleContext === "seller" || !existing || (await db.queryOne<{ identity_state: string }>("SELECT identity_state FROM users WHERE id = $1", [existing.id]))?.identity_state !== "active")) {
     throw new Error("This WhatsApp number needs an identity review before Neo can continue.");
   }
 
   if (existing) {
     if (roleContext === "buyer" && !existing.roles.includes("buyer")) return await addUserRole(db, existing.id, "buyer");
-    if (roleContext === "seller" && !existing.roles.includes("merchant_owner") && !existing.roles.includes("merchant_staff")) return await addUserRole(db, existing.id, "merchant_owner");
     return existing;
   }
 
-  if (roleContext === "assistant") {
+  if (roleContext === "assistant" || roleContext === "seller") {
     const participant = await insertCanonicalUser(db, normalizedPhoneNumber);
     if (!participant) throw new Error("This WhatsApp number needs an identity review before Neo can continue.");
     return getUser(db, participant.id);
   }
   return await createUser(db, {
     phoneNumber: normalizedPhoneNumber,
-    roles: roleContext === "seller" ? ["merchant_owner"] : ["buyer"],
+    roles: ["buyer"],
   });
 }
 
@@ -8780,9 +8790,8 @@ async function advanceSellerRegistration(
   responseComposition?: GroundedBuyerDiscoveryResponse;
   toolExecution?: ConversationToolExecution;
 }> {
-  const existingMerchant = await merchantForOwner(db, input.user.id);
   if (input.handoffRequest) {
-    const { merchant, store } = await ensureSellerWorkspaceViaTypedAction(db, input.user, new Date(input.now));
+    const { merchant, store } = await existingSellerWorkspace(db, input.user);
     const challenge = await createSellerAuthChallenge(db, input.user.phoneNumber);
     const current = merchant.pickupAddressId ? "Review or update your current private courier handoff point." : "Add a private courier handoff point so buyers can get a delivery price.";
     return {
@@ -8825,7 +8834,7 @@ async function advanceSellerRegistration(
     };
   }
   if (input.verificationRequest) {
-    const { merchant, store } = await ensureSellerWorkspaceViaTypedAction(db, input.user, new Date(input.now));
+    const { merchant, store } = await existingSellerWorkspace(db, input.user);
     if (input.identityVerification) {
       const updated = await getMerchant(db, merchant.id);
       const verified = input.identityVerification.status === "verified" && updated.verificationStatus === "verified" && updated.kycLevel === "identity_verified";
@@ -8907,13 +8916,9 @@ async function advanceSellerRegistration(
     };
   }
 
-  const action = await registerSellerWorkspaceAction(db, {
-    actorUserId: input.user.id,
-    actorPhoneNumber: input.user.phoneNumber,
-    idempotencyKey: `seller-workspace:${input.user.id}`,
-    now: new Date(input.now),
-  });
-  const shopNameStep = input.metadata.sellerRegistration?.step;
+  const { merchant, store } = await existingSellerWorkspace(db, input.user);
+  const shopNameStep = isInitialSellerEntryRequest(input.body) || isStartFreshShopRequest(input.body)
+    ? undefined : input.metadata.sellerRegistration?.step;
   if (isShopNameChangeRequest(input.body) || shopNameStep === "shop_name" || shopNameStep === "shop_name_confirm") {
     const cancelled = isShopNameChangeCancellation(input.body);
     if (cancelled) {
@@ -8924,14 +8929,14 @@ async function advanceSellerRegistration(
         returning: true,
       });
       return {
-        sellerRegistration: { step: "completed", merchantId: action.merchant.id, storeId: action.store.id },
+        sellerRegistration: { step: "completed", merchantId: merchant.id, storeId: store.id },
         state: "seller_shop_name_change_cancelled",
-        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, prependMessageBody(workspace, `${action.store.name} stays unchanged.`), input.now),
-        merchant: action.merchant,
-        store: action.store,
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, prependMessageBody(workspace, `${store.name} stays unchanged.`), input.now),
+        merchant,
+        store,
       };
     }
-    if (action.store.nameChangedAt) {
+    if (store.nameChangedAt) {
       const workspace = await sellerWorkspaceEntryMessage(db, {
         user: input.user,
         appUrl: input.appUrl,
@@ -8939,19 +8944,19 @@ async function advanceSellerRegistration(
         returning: true,
       });
       return {
-        sellerRegistration: { step: "completed", merchantId: action.merchant.id, storeId: action.store.id },
+        sellerRegistration: { step: "completed", merchantId: merchant.id, storeId: store.id },
         state: "seller_shop_name_change_already_used",
-        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, prependMessageBody(workspace, `Your one shop-name change has already been used. ${action.store.name} stays unchanged.`), input.now),
-        merchant: action.merchant,
-        store: action.store,
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, prependMessageBody(workspace, `Your one shop-name change has already been used. ${store.name} stays unchanged.`), input.now),
+        merchant,
+        store,
       };
     }
     const pending = input.metadata.sellerRegistration;
     if (pending?.step === "shop_name_confirm" && isBoundShopNameConfirmation(input.body, pending)) {
       const changed = await changeSellerShopNameOnceAction(db, {
         actorUserId: input.user.id,
-        merchantId: action.merchant.id,
-        storeId: action.store.id,
+        merchantId: merchant.id,
+        storeId: store.id,
         name: required(pending.proposedShopName, "Proposed shop name"),
         now: new Date(input.now),
       });
@@ -8971,69 +8976,67 @@ async function advanceSellerRegistration(
     }
     if (isShopNameChangeRequest(input.body) && shopNameStep !== "shop_name" && shopNameStep !== "shop_name_confirm") {
       return {
-        sellerRegistration: { step: "shop_name", merchantId: action.merchant.id, storeId: action.store.id },
+        sellerRegistration: { step: "shop_name", merchantId: merchant.id, storeId: store.id },
         state: "seller_shop_name_collect",
-        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(`Your shop is currently ${action.store.name}. Send the new name. You can change it only once.`), input.now),
-        merchant: action.merchant,
-        store: action.store,
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(`Your shop is currently ${store.name}. Send the new name. You can change it only once.`), input.now),
+        merchant,
+        store,
       };
     }
     try {
       const proposedShopName = normalizeSellerShopName(required(input.body, "Shop name"));
-      if (proposedShopName.toLocaleLowerCase("en-NG") === action.store.name.toLocaleLowerCase("en-NG")) {
+      if (proposedShopName.toLocaleLowerCase("en-NG") === store.name.toLocaleLowerCase("en-NG")) {
         throw new Error("Send a different shop name, or cancel.");
       }
       const shopNameConfirmationId = randomUUID();
       return {
-        sellerRegistration: { step: "shop_name_confirm", merchantId: action.merchant.id, storeId: action.store.id, proposedShopName, shopNameConfirmationId },
+        sellerRegistration: { step: "shop_name_confirm", merchantId: merchant.id, storeId: store.id, proposedShopName, shopNameConfirmationId },
         state: "seller_shop_name_confirm",
         outboundMessage: await insertOutboundWhatsAppMessage(
           db,
           input.session,
           input.provider,
-          interactiveButtons(`Change your shop name from ${action.store.name} to ${proposedShopName}? You can do this only once.`, [
+          interactiveButtons(`Change your shop name from ${store.name} to ${proposedShopName}? You can do this only once.`, [
             { id: shopNameConfirmationActionId(shopNameConfirmationId), title: "Confirm shop name" },
             { id: "Cancel shop name", title: "Cancel" },
           ]),
           input.now,
         ),
-        merchant: action.merchant,
-        store: action.store,
+        merchant,
+        store,
       };
     } catch (error) {
       const reason = error instanceof Error ? error.message : "Send a valid shop name.";
       return {
-        sellerRegistration: { step: "shop_name", merchantId: action.merchant.id, storeId: action.store.id },
+        sellerRegistration: { step: "shop_name", merchantId: merchant.id, storeId: store.id },
         state: "seller_shop_name_collect",
         outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(`${reason} Send a new shop name, or type Cancel.`), input.now),
-        merchant: action.merchant,
-        store: action.store,
+        merchant,
+        store,
       };
     }
   }
   if (isConnectExistingShopRequest(input.body)) {
     if (!input.catalogImportEnabled || !input.appUrl) {
       return {
-        sellerRegistration: { step: "completed", merchantId: action.merchant.id, storeId: action.store.id },
+        sellerRegistration: { step: "completed", merchantId: merchant.id, storeId: store.id },
         state: "seller_catalog_connection_unavailable",
         outboundMessage: await insertOutboundWhatsAppMessage(
           db,
           input.session,
           input.provider,
           interactiveButtons("Connecting an existing Meta shop is not available in this rollout. Your Neo shop is saved.", [
-            { id: "Start Fresh", title: "Start fresh" },
             { id: "Get Help", title: "Get help" },
           ]),
           input.now,
         ),
-        merchant: action.merchant,
-        store: action.store,
-        toolExecution: { tool: "create_seller_workspace", status: "executed", result: action.fact, evidence: { receiptId: action.receiptId } },
+        merchant,
+        store,
       };
     }
     const challenge = await createSellerAuthChallenge(db, input.user.phoneNumber);
     return {
-      sellerRegistration: { step: "completed", merchantId: action.merchant.id, storeId: action.store.id },
+      sellerRegistration: { step: "completed", merchantId: merchant.id, storeId: store.id },
       state: "seller_catalog_connection_handoff",
       outboundMessage: await insertOutboundWhatsAppMessage(
         db,
@@ -9047,62 +9050,36 @@ async function advanceSellerRegistration(
         ),
         input.now,
       ),
-      merchant: action.merchant,
-      store: action.store,
-      toolExecution: { tool: "create_seller_workspace", status: "executed", result: action.fact, evidence: { receiptId: action.receiptId } },
-    };
-  }
-  if (!existingMerchant && isInitialSellerEntryRequest(input.body) && input.catalogImportEnabled) {
-    return {
-      sellerRegistration: { step: "completed", merchantId: action.merchant.id, storeId: action.store.id },
-      state: "seller_onboarding_choice",
-      outboundMessage: await insertOutboundWhatsAppMessage(
-        db,
-        input.session,
-        input.provider,
-        sellerOnboardingChoiceMessage(),
-        input.now,
-      ),
-      merchant: action.merchant,
-      store: action.store,
-      toolExecution: { tool: "create_seller_workspace", status: "executed", result: action.fact, evidence: { receiptId: action.receiptId } },
+      merchant,
+      store,
     };
   }
   const message = await sellerWorkspaceEntryMessage(db, {
     user: input.user,
     appUrl: input.appUrl,
     attentionEnabled: input.attentionEnabled === true,
-    returning: Boolean(existingMerchant) && !isStartFreshShopRequest(input.body),
+    returning: true,
   });
-  const body = outboundMessageBody(normalizeOutboundMessage(input.session, message)) ?? "Let’s set up your store. We’ll start with the basics.";
   return {
-    sellerRegistration: { step: "completed", merchantId: action.merchant.id, storeId: action.store.id },
+    sellerRegistration: { step: "completed", merchantId: merchant.id, storeId: store.id },
     state: "seller_workspace_ready",
     outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, message, input.now),
-    merchant: action.merchant,
-    store: action.store,
-    responseComposition: composeGroundedSellerActionResponse({ purpose: "seller_registration_completed", tool: "create_seller_workspace", fact: action.fact, body }),
-    toolExecution: { tool: "create_seller_workspace", status: "executed", result: action.fact, evidence: { receiptId: action.receiptId } },
+    merchant,
+    store,
   };
 }
 
-async function ensureSellerWorkspaceViaTypedAction(
-  db: AppDatabase,
-  user: UserRecord,
-  now: Date,
-): Promise<{ merchant: MerchantRecord; store: StoreRecord }> {
-  const action = await registerSellerWorkspaceAction(db, {
-    actorUserId: user.id,
-    actorPhoneNumber: user.phoneNumber,
-    idempotencyKey: `seller-workspace:${user.id}`,
-    now,
-  });
-  return { merchant: action.merchant, store: action.store };
+async function existingSellerMerchant(db: AppDatabase, user: UserRecord): Promise<MerchantRecord> {
+  const merchant = await merchantForOwner(db, user.id);
+  if (!merchant) throw new Error("No existing shop for this account.");
+  return merchant;
 }
 
-function progressiveShopName(phoneNumber: string): string {
-  const suffix = digits(phoneNumber).slice(-4) || "shop";
-  return `WhatsApp Shop ${suffix}`;
+async function existingSellerWorkspace(db: AppDatabase, user: UserRecord) {
+  const merchant = await existingSellerMerchant(db, user);
+  const store = await storeForMerchant(db, merchant.id);
+  if (!store) throw new Error("No existing store for this account.");
+  return { merchant, store };
 }
 
 async function insertOutboundWhatsAppMessage(
@@ -13080,13 +13057,6 @@ function sellerSetupCompleteMessage(): WhatsAppOutboundMessageContent {
   return interactiveButtons("Send your first product with its price and stock. You can also attach a photo.", [
     { id: "Add product", title: "Add product" },
     { id: "View orders", title: "View orders" },
-  ]);
-}
-
-function sellerOnboardingChoiceMessage(): WhatsAppOutboundMessageContent {
-  return interactiveButtons(`Welcome 👋\n\nI’m ${neoBrand("neo").name}. Bring in an authorized Meta catalog or start with a new ${neoBrand("neo").name} catalogue.`, [
-    { id: "Connect Existing Shop", title: "Connect shop" },
-    { id: "Start Fresh", title: "Start fresh" },
   ]);
 }
 

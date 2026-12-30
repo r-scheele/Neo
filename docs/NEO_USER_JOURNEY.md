@@ -327,16 +327,16 @@ When the default-off hybrid-supply route is enabled and the native catalogue has
 
 # Seller journey
 
-## 1. Enter seller mode
+## 1. Use an existing shop
 
 - **Best response display:** One chat summary with up to three native quick actions. Never prefer the seller dashboard merely because an application URL is configured; web is an explicit persistent-workspace choice.
 - **What the seller sees:** Store name, setup progress, urgent work, and one recommendation
-- **How the seller interacts:** A new seller chooses `Connect shop` or `Start fresh`. `Connect shop` opens one owner-bound protected link; it never asks for a Meta token, phone number, or catalog details in chat. A returning seller instead receives the contextual current-work summary. Persistent multi-record work opens only when the chosen task needs it.
+- **How the seller interacts:** WhatsApp no longer opens shops. After a search, “I want to start selling” leaves the buyer’s results available. Personal listings are unavailable in chat. Existing owners can still use their shop. `Connect shop` opens one owner-bound protected link; it never asks for a Meta token, phone number, or catalog details in chat. A returning seller instead receives the contextual current-work summary. Persistent multi-record work opens only when the chosen task needs it.
 - **Existing-shop path:** `Connect shop` → protected Meta Embedded Signup → select one catalog returned by the authorized business → review every ready, needs-review, conflict, and rejected item → confirm the exact preview → import unpublished Neo drafts. `Disconnect Meta business` opens an exact second review; confirmation revokes remote access, cancels open previews, and purges Neo's encrypted token without deleting imported drafts. Neo never silently discovers a catalog, exposes the server token to the browser, publishes imported products, or enables an implied two-way sync.
 - **Merchant-system path:** A separately authorized merchant-system connection keeps the provider as the source of truth. Provider-backed catalogue, inventory, sales, unpaid-order, and low-stock reads use the existing seller read tools with source and freshness evidence. Creating a provider order or reminder starts with a read-only exact preview, then explicit confirmation and reconciliation; no live merchant-system route is available and no partner integration is planned.
 - **Forwarded-product rule:** A forwarded text or photo from a known seller enters the ordinary saved-draft review path. A structured forwarded product reference (`catalog_id` plus `product_retailer_id`) may open the protected catalog path, but cannot supply a complete listing or bypass Meta authorization.
-- **Recommended writing:** **Returning:** “Welcome back to {store}. You have {count} item(s) needing attention.” **New:** “Welcome. Bring in an authorized Meta catalog or start with a new Neo catalogue.”
-- **Primary action:** `Connect shop`, `Start fresh`, `View attention`, `Add a product`, or `Continue setup`
+- **Recommended writing:** **Returning:** “Welcome back to {store}. You have {count} item(s) needing attention.” **Personal sale:** “I haven’t opened a shop. Personal listings aren’t available here yet.”
+- **Primary action:** `Connect shop`, `View attention`, `Add a product`, or `Continue setup`
 
 ## 2. Complete store setup
 
