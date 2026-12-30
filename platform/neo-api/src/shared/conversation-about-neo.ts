@@ -86,6 +86,8 @@ export type ConversationalReplyContext = {
 
 export type ConversationHistory = {
   firstMessage?: string;
+  /** Earlier messages in which this person said what to call them, kept after they leave the recent ones. */
+  aboutThemselves?: readonly string[];
   /** Oldest first, without the message being answered. */
   recent: ReadonlyArray<{ from: "person" | "neo"; text: string }>;
 };
@@ -98,14 +100,15 @@ function promptHistory(history: ConversationHistory) {
     .slice(0, 300).join("");
   return {
     ...(history.firstMessage ? { firstMessage: clean(history.firstMessage) } : {}),
+    ...(history.aboutThemselves?.length ? { aboutThemselves: history.aboutThemselves.map(clean) } : {}),
     history: history.recent.map(({ from, text }) => ({ from, text: clean(text) })),
   };
 }
 
 /** Recent chat with links, secure-page tokens, codes and account numbers removed, as every model prompt must receive it. */
 export function redactedConversationHistory(history: ConversationHistory): ConversationHistory {
-  const { firstMessage, history: recent } = promptHistory(history);
-  return { ...(firstMessage ? { firstMessage } : {}), recent };
+  const { history: recent, ...rest } = promptHistory(history);
+  return { ...rest, recent };
 }
 
 export type ConversationalReplyWriter = (input: ConversationalReplyContext) => Promise<string>;

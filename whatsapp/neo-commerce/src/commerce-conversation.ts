@@ -1,4 +1,5 @@
-import { createOpenAiAssistant, type AssistantTool, type AssistantTurnResult, type AssistantTurnRunner } from "../../../platform/neo-api/src/shared/assistant-turn";
+import { jobMatchesReply, jobRequest, latestJobReportReply } from "./job-report-presentation";
+import { createOpenAiAssistant, type AssistantTool, type AssistantTurnInput, type AssistantTurnResult, type AssistantTurnRunner }from "../../../platform/neo-api/src/shared/assistant-turn";
 import { assertStagingCommerceWrite, stagingCommerceWriteRefusal } from "../../../platform/neo-api/src/commerce/staging-writes";
 import { neoBrand } from "../../../platform/neo-api/src/shared/brand";
 import { confirmedChoices, type FeatureChoice } from "../../../platform/neo-api/src/shared/confirmed-features";
@@ -7,7 +8,7 @@ import { buyerFacingStoreName } from "../../../platform/neo-api/src/commerce/buy
 import { createSortableId, type DisputeType } from "../../../platform/neo-api/src/shared/domain";
 import { parseNigerianPriceConstraint, stripNigerianPriceConstraint } from "../../../platform/neo-api/src/commerce/commerce-language";
 import { catalogueOverview, catalogueSummaryForStore, getProduct, getProductVariant, publishedCatalogueVariant, searchPublishedProducts, type CatalogueOverview, type CatalogueSearchResult, type ProductRecord, type ProductVariantRecord } from "../../../platform/neo-api/src/commerce/catalog";
-import { createExternalCheckoutRoute, recordCommerceSupplySearch, selectExternalSupplyOffer, type CommerceSupplyOrchestrator, type PersistedCommerceSupplyOffer } from "../../../platform/neo-api/src/commerce/commerce-supply";
+import { createExternalCheckoutRoute, rankCommerceSupplyOffers, recordCommerceSupplySearch, selectExternalSupplyOffer, type CommerceSupplyOrchestrator, type PersistedCommerceSupplyOffer } from "../../../platform/neo-api/src/commerce/commerce-supply";
 import { addUserRole, addressForUser, createAddress, createUser, getMerchant, findUserByPhoneNumber, getUser, getStore, merchantForOwner, storeForMerchant, type MerchantRecord, type StoreRecord, type UserRecord } from "../../../platform/neo-api/src/commerce/commerce";
 import { createReorderCart, listBuyerOrders, requestOrderSupportSubject, type BuyerOrderSummary, type ReorderCandidate, type SupportCaseSubjectType } from "../../../platform/neo-api/src/commerce/buyer-retention";
 import { sellerCustomerForMerchant, sellerCustomersForMerchant, sellerFollowUpBody, sellerFollowUpPermission, type SellerCustomerRecord, type SellerFollowUpTemplate } from "../../../platform/neo-api/src/commerce/customers";
@@ -854,22 +855,52 @@ export async function ingestWhatsAppWebhook(
     && !returnLaterContinueRequested
     && !(commerceEnabled && isReturnLaterCancelRequest(event.body))
     && event.messageType === "text";
-  // With assistant tools on, the model reads the chat and answers ordinary turns, and shopping searches Neo has nothing for.
-  const assistantTurn = input.assistantToolsEnabled && conversationPlanner.assist && openTurn && !event.forwarded
+  // With assistant tools on, the model reads the chat and answers ordinary turns, messages the planner failed on, and
+  // shopping requests Neo's catalogue cannot serve: no product named, nothing listed, or another shop asked for.
+  const jobTurn = openTurn && !event.forwarded && event.channelRoute?.domain === "commerce"
+    && jobRequest(event.body ?? "");
+  // The buyer may append any question or description after naming the seller.
+  const sellerContact = openTurn && !event.forwarded
+    && /^(?:(?:please|can you|could you|abeg|help me) )*(?:contact|message|ask|call) (?:the |this |that )?(?:seller|vendor)\b/i.test(event.body?.trim().replace(/\s+/g, " ") ?? "");
+  const directReply = jobTurn || sellerContact;
+  const assistantTurn = !directReply && input.assistantToolsEnabled && conversationPlanner.assist && openTurn && !event.forwarded
     && (!existingUserIdentity || existingUserIdentity.identity_state === "active")
     && plan.action === "none" && plan.selectionIndex === 0 && !asksAboutWebAccess(event.body ?? "")
     && (!commerceEnabled || leavesWorkflowsAlone(existingSession, event.body, now))
-    && ((plan.intent === "unknown" && plan.conversationalAct === "chat")
-      || (commerceEnabled && plan.intent === "buyer_discovery" && !plan.catalogueOverview && !input.supplyComparisonEnabled
-        && Boolean(plan.extractedEntities?.productQuery?.trim())
-        && !(await searchPublishedProducts(db, plan.extractedEntities!.productQuery!.trim(), 1, now)).length))
+    && (Boolean(plannerRecovery)
+      || (plan.intent === "unknown" && plan.conversationalAct === "chat")
+      || (commerceEnabled && plan.intent === "buyer_discovery" && !plan.catalogueOverview
+        && (OUTSIDE_SHOP_PATTERN.test(event.body ?? "")
+          || !plan.extractedEntities?.productQuery?.trim()
+          // With supply comparison on, a named product with nothing listed is its to search for.
+          || (!input.supplyComparisonEnabled
+            && !(await searchPublishedProducts(db, plan.extractedEntities.productQuery.trim(), 1, now)).length))))
     ? await answerWithAssistant(db, conversationPlanner.assist, {
         event, commerceEnabled, now,
         chatSessionId: existingSession?.id,
         webLookupProvider: webLookupLive ? input.webLookupProvider : undefined,
       })
     : undefined;
-  const webLookupCandidate = !assistantTurn && (!commerceEnabled || plan.intent === "unknown") && openTurn
+  // A photo no step is waiting for is something to talk about. Receipts, return evidence and product photos are not.
+  const photoCandidate = input.assistantToolsEnabled && conversationPlanner.assist
+    && event.messageType === "image" && event.media && !event.forwarded && !input.lateEvent
+    && !supportRequested && !conversationSupportHold && !awaitingTypedStep && !nativePaymentReceipt && !nativeReturnContinuation
+    && (!existingUserIdentity || existingUserIdentity.identity_state === "active")
+    && !hasSensitiveIdentityEvent(event)
+    && plan.action === "none" && plan.selectionIndex === 0 && (plan.intent === "unknown" || plan.intent === "buyer_discovery")
+    && (!commerceEnabled || leavesWorkflowsAlone(existingSession, event.body, now));
+  // A photo that cannot be read is left to the ordinary reply: a caption answered without it would be a guess.
+  const photo = photoCandidate && event.media ? await downloadPhoto(provider, event.media) : undefined;
+  const photoTurn = photo && conversationPlanner.assist
+    ? await answerWithAssistant(db, conversationPlanner.assist, {
+        event, commerceEnabled, now,
+        chatSessionId: existingSession?.id,
+        webLookupProvider: webLookupLive ? input.webLookupProvider : undefined,
+        image: photo,
+      })
+    : undefined;
+  const answeredTurn = assistantTurn ?? photoTurn;
+  const webLookupCandidate = !directReply && !answeredTurn && (!commerceEnabled || plan.intent === "unknown") && openTurn
     ? detectWebLookupRequest({
         body: event.body,
         commerceEnabled,
@@ -879,8 +910,8 @@ export async function ingestWhatsAppWebhook(
       })
     : undefined;
   // Both kinds of reply answer the turn outright, leaving workflow state as it was.
-  let preparedWebLookupReply: WebLookupReplyResult | undefined = assistantTurn
-    ? { body: assistantTurn.reply, source: "sources", sourceUrls: assistantTurn.sourceUrls, latencyMs: assistantTurn.latencyMs }
+  let preparedWebLookupReply: WebLookupReplyResult | undefined = answeredTurn
+    ? { body: answeredTurn.reply, source: "sources", sourceUrls: answeredTurn.sourceUrls, latencyMs: answeredTurn.latencyMs }
     : undefined;
   if (webLookupCandidate) {
     if (existingUserIdentity && existingUserIdentity.identity_state !== "active") {
@@ -918,7 +949,7 @@ export async function ingestWhatsAppWebhook(
   // A question about Neo or a polite closing is answered as conversation: never a task, a clarification or a menu.
   // Like the greeting, the model writes it before the transaction, and a deterministic reply stands in when it cannot.
   // Explicit task commands that bind to real work are settled inside the transaction, where their handlers decide.
-  const conversationalTurn = preparedWebLookupReply
+  const conversationalTurn = directReply || preparedWebLookupReply
     ? undefined
     : conversationalReplyKind({
         body: event.body,
@@ -940,13 +971,17 @@ export async function ingestWhatsAppWebhook(
   const conversationHistory = conversationalTurn?.kind === "chat" && existingSession
     ? await readConversationHistory(db, existingSession.id, event.fromPhoneNumber, now).catch(() => undefined)
     : undefined;
-  const preparedConversationalReply = conversationalTurn
+  const preparedConversationalReply: PreparedConversationalReply | undefined = directReply
+    ? { kind: "chat", knownHelpPhrase: false, source: "fallback",
+        body: sellerContact ? "I haven’t contacted anyone. I can’t message a seller on your behalf here."
+          : "I can’t start a new job search, apply for you or schedule updates here. You can ask “Show my job matches” or “Show my job reports”." }
+    : conversationalTurn
     ? await prepareConversationalReply(conversationPlanner, { kind: conversationalTurn.kind, body: event.body ?? "", capabilities: chatCapabilities, history: conversationHistory, ...(conversationalTurn.alongsideTask ? { alongsideTask: true } : {}) }, conversationalTurn.knownHelpPhrase)
     : undefined;
   // A question asked alongside a shopping request keeps the request: it is searched, then the question is answered.
   if (preparedConversationalReply && !preparedConversationalReply.knownHelpPhrase && !preparedConversationalReply.alongsideTask) {
     // Conversation asks for no tool, state change or goal, whatever the planner proposed alongside it.
-    plan = { ...plan, requiredTools: [], proposedStateChanges: [], semanticDelta: undefined };
+    plan = { ...plan, ...(directReply ? { intent: "unknown" as const } : {}), requiredTools: [], proposedStateChanges: [], semanticDelta: undefined };
     decisionTrace = createConversationDecisionTrace(plan, event.body, decisionTrace.id);
     route = routeFromConversationPlan(plan);
   }
@@ -1597,7 +1632,7 @@ export async function ingestWhatsAppWebhook(
                   : isPrivacyRequest
                     ? "privacy_request"
                     : commerceEnabled ? route.intent : "unknown";
-    const user = await findOrCreateWhatsAppUser(db, event.fromPhoneNumber, !commerceEnabled || isWebLookupTurn ? "assistant" : isBuyerDiscovery || buyerOrderHistoryRequested || buyerReorderRequested || Boolean(savedIntentChoice) || Boolean(notificationControl) ? "buyer" : isSellerPayouts || isSellerOrders || isSellerCustomers || sellerAttentionRequested ? "seller" : route.roleContext, event.channelRoute);
+    const user = await findOrCreateWhatsAppUser(db, event.fromPhoneNumber, !commerceEnabled || isWebLookupTurn || directReply ? "assistant" : isBuyerDiscovery || buyerOrderHistoryRequested || buyerReorderRequested || Boolean(savedIntentChoice) || Boolean(notificationControl) ? "buyer" : isSellerPayouts || isSellerOrders || isSellerCustomers || sellerAttentionRequested ? "seller" : route.roleContext, event.channelRoute);
     let roleContext =
       isSellerRegistration || isProductCreation || isSellerPayouts || isSellerOrders || isSellerCustomers || sellerAttentionRequested ? "seller" : isBuyerDiscovery || buyerOrderHistoryRequested || buyerReorderRequested ? "buyer" : route.roleContext === "unknown" ? roleContextForUser(user) : route.roleContext;
     let currentIntent: ChatIntent = parsedIntent;
@@ -1753,7 +1788,7 @@ export async function ingestWhatsAppWebhook(
         })
       : undefined;
     const plannedExternalRecommendations = recordedSupply && (!recordedSupply.demand.nativeSupplyAvailable || input.supplyComparisonEnabled === true)
-      ? recordedSupply.offers
+      ? rankCommerceSupplyOffers(recordedSupply.offers)
           .filter((offer) => offer.providerKind !== "neo_native_seller" && (offer.availability === "listed" || offer.availability === "in_stock"))
           .slice(0, 3)
           .map(externalBuyerRecommendation)
@@ -2347,7 +2382,7 @@ export async function ingestWhatsAppWebhook(
       currentIntent = chatIntentValue(session.currentIntent) ?? "unknown";
       roleContext = commerceEnabled ? session.roleContext : "unknown";
       // A step left waiting before the chat went quiet is not revived by an assistant answer.
-      state = !commerceEnabled ? "web_lookup_answered" : assistantTurn && isInactiveConversation(session.lastMessageAt, now) ? "identified" : session.state;
+      state = !commerceEnabled ? "web_lookup_answered" : answeredTurn &&isInactiveConversation(session.lastMessageAt, now) ? "identified" : session.state;
       nextMetadata = metadata;
       commerceState = previousCommerceState;
       outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, textInputPrompt(preparedWebLookupReply.body), now);
@@ -2366,7 +2401,16 @@ export async function ingestWhatsAppWebhook(
       state = session.state;
       nextMetadata = metadata;
       commerceState = previousCommerceState;
-      outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, textInputPrompt(conversationalReply.body), now);
+      let reply = conversationalReply.body;
+      if ((jobTurn === "reports" || jobTurn === "matches") && event.channelRoute) {
+        const context = await isCanonicalParticipantTenant(transaction, event.channelRoute.tenantId)
+          && canonicalEntryFromVerifiedRoute(event.channelRoute, event.fromPhoneNumber);
+        const participant = context && await resolveCanonicalParticipant(transaction, context);
+        reply = participant && participant.userId === user.id
+          ? await (jobTurn === "matches" ? jobMatchesReply : latestJobReportReply)(transaction, user.id)
+          : "I couldn’t verify access to your job information here.";
+      }
+      outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, textInputPrompt(reply), now);
       conversationalReplySent = true;
     } else if (!commerceEnabled) {
       currentIntent = "unknown";
@@ -3026,7 +3070,7 @@ export async function ingestWhatsAppWebhook(
       ...(preparedConversationalReply
         ? { conversationalReply: { kind: preparedConversationalReply.kind, used: conversationalReplySent, ...(preparedConversationalReply.alongsideTask ? { alongsideTask: true } : {}), source: preparedConversationalReply.source, modelFailure: preparedConversationalReply.failure, modelRejection: preparedConversationalReply.rejection, modelViolations: preparedConversationalReply.violations, redrafted: preparedConversationalReply.redrafted, modelLatencyMs: preparedConversationalReply.latencyMs, promptVersion: CONVERSATIONAL_REPLY_PROMPT_VERSION, checkPromptVersion: CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, capabilityIds: chatCapabilities.map((capability) => capability.id) } }
         : {}),
-      ...(assistantTurn ? { assistant: { tools: assistantTurn.toolsUsed, latencyMs: assistantTurn.latencyMs } } : {}),
+      ...(answeredTurn ? { assistant: { tools: answeredTurn.toolsUsed, latencyMs: answeredTurn.latencyMs } } : {}),
       ...(preparedWebLookupReply
         ? { webLookup: { used: webLookupReplySent, provider: input.webLookupProvider?.name ?? "unconfigured", source: preparedWebLookupReply.source, reason: preparedWebLookupReply.reason, sourceCount: preparedWebLookupReply.sourceUrls.length, sourceUrls: preparedWebLookupReply.sourceUrls } }
         : {}),
@@ -9168,9 +9212,10 @@ async function answerWithAssistant(db: AppDatabase, assist: AssistantTurnRunner,
   now: string;
   chatSessionId?: string;
   webLookupProvider?: WebLookupProvider;
+  image?: AssistantTurnInput["image"];
 }): Promise<AssistantTurnResult | undefined> {
-  const message = turn.event.body?.trim();
-  if (!message || message.length > 1_000) return undefined;
+  const message = turn.event.body?.trim() ?? "";
+  if ((!message && !turn.image) || message.length > 1_000) return undefined;
   // A first message may need a search. Bind every read to its owner.
   const owner = await findOrCreateWhatsAppUser(db, turn.event.fromPhoneNumber, "assistant", turn.event.channelRoute);
   const identity = await db.queryOne<{ identity_state: string }>("SELECT identity_state FROM users WHERE id = $1", [owner.id]);
@@ -9215,8 +9260,24 @@ async function answerWithAssistant(db: AppDatabase, assist: AssistantTurnRunner,
       },
     }] : []),
   ];
-  return assist({ message, history, tools, now: turn.now });
+  return assist({ message, history, tools, now: turn.now, ...(turn.image ? { image: turn.image } : {}) });
 }
+
+/** The person asked about a shop that is not Neo, so Neo's own catalogue is not what they want. */
+const OUTSIDE_SHOP_PATTERN = /\b(?:jumia|konga|jiji|temu|aliexpress|amazon|shein)\b/i;
+
+const PHOTO_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
+
+/** Undefined when the photo cannot be read; the ordinary reply then answers the message. */
+async function downloadPhoto(provider: Pick<WhatsAppProvider, "downloadMedia">, media: NonNullable<WhatsAppInboundWebhookEvent["media"]>): Promise<AssistantTurnInput["image"]> {
+  const file = await provider.downloadMedia?.(media, { maxBytes: 5_000_000 }).catch(() => undefined);
+  return file && PHOTO_TYPES.has(file.contentType) ? { contentType: file.contentType, data: file.data } : undefined;
+}
+
+/** How people say what to call them. A question such as "what is my name?" matches none of these. */
+const NAME_STATEMENTS = ["my name is ", "my name's ", "my name’s ", "my name na ", "call me ", "i am called ", "i'm called ", "i’m called "];
+// "call me Ada" is a name; "call me tomorrow" and "can the rider call me when he arrives" are not.
+const NAME_STATEMENT = /\bmy name(?: is|'s|’s| na) |\bi(?: am|'m|’m) called |\bcall me (?!(?:back|later|now|today|tonight|tomorrow|please|pls|asap|when|if|on|at|in|by|before|after|again|once|instead)\b)\p{L}+(?: \p{L}+)?[.!]*$/iu;
 
 async function readConversationHistory(db: AppDatabase, chatSessionId: string, phoneNumber: string, now: string): Promise<ConversationHistory | undefined> {
   const owner = await db.queryOne<{ created_at: string }>(
@@ -9227,7 +9288,7 @@ async function readConversationHistory(db: AppDatabase, chatSessionId: string, p
   if (!owner) return undefined;
   // A first contact's message is stamped just before its account row is written.
   const since = new Date(Math.max(Date.parse(owner.created_at) - 60_000, Date.parse(now) - CONVERSATION_HISTORY_MAX_AGE_MS)).toISOString();
-  const [first, latest] = await Promise.all([
+  const [first, latest, named] = await Promise.all([
     db.queryOne<{ body: string }>(
       `SELECT body FROM message_events
        WHERE chat_session_id = $1 AND created_at >= $2 AND direction = 'inbound' AND body IS NOT NULL
@@ -9240,10 +9301,19 @@ async function readConversationHistory(db: AppDatabase, chatSessionId: string, p
        ORDER BY created_at DESC, id DESC LIMIT 30`,
       [chatSessionId, since],
     ),
+    db.query<{ body: string }>(
+      `SELECT body FROM message_events
+       WHERE chat_session_id = $1 AND created_at >= $2 AND direction = 'inbound'
+         AND (${NAME_STATEMENTS.map((_, index) => `lower(body) LIKE $${index + 3}`).join(" OR ")})
+       ORDER BY created_at DESC, id DESC LIMIT 20`,
+      [chatSessionId, since, ...NAME_STATEMENTS.map((phrase) => `%${phrase}%`)],
+    ),
   ]);
   if (!latest.length) return undefined;
+  const names = named.map((row) => row.body).filter((body) => NAME_STATEMENT.test(body.trim())).slice(0, 3).reverse();
   return {
     firstMessage: first?.body,
+    ...(names.length ? { aboutThemselves: names } : {}),
     recent: latest.reverse().map((row) => ({ from: row.direction === "inbound" ? "person" as const : "neo" as const, text: row.body })),
   };
 }

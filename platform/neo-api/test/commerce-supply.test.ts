@@ -41,7 +41,7 @@ function offer(input: Partial<CommerceSupplyOffer> = {}): CommerceSupplyOffer {
 
 const unusedDb = undefined as unknown as AppDatabase;
 
-test("supply orchestration retains alternatives, deduplicates provider refreshes, and prefers a comparably priced native listing", async () => {
+test("supply orchestration retains alternatives, deduplicates provider refreshes, and ranks stronger evidence above a lower price", async () => {
   const nativeOffer = offer({
     providerId: "neo-native",
     providerKind: "neo_native_seller",
@@ -76,6 +76,18 @@ test("supply orchestration retains alternatives, deduplicates provider refreshes
     ["external_fixture", "cheapest_reliable"],
   ]);
   assert.deepEqual(ranked[1]?.signals, ["cheapest_reliable", "fastest_delivery"]);
+});
+
+test("a native checkout does not outrank an equally suitable cheaper offer", () => {
+  const external = offer();
+  const native = offer({
+    providerId: "neo-native", providerKind: "neo_native_seller", price: external.price + 400_000,
+    checkoutRoute: { type: "neo_checkout" },
+  });
+  const supply = createCommerceSupplyOrchestrator();
+  for (const candidates of [[native, external], [external, native]]) {
+    assert.equal(supply.rank(candidates)[0]?.providerId, external.providerId);
+  }
 });
 
 test("supply orchestration rejects low-confidence or unconfirmed-availability matches and bounds unavailable providers", async () => {

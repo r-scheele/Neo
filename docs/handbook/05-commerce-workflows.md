@@ -63,7 +63,7 @@ A forwarded seller text/photo is only draft input. A structured referred product
 
 ### Continuous merchant-system connections
 
-A continuous merchant-system connection is different from the one-time Meta import above. Fisco, and a future Bumpa adapter, keep authority over their products, variants, inventory, orders, customers, and payment state. Neo stores only bounded projections, external-ID mappings, cursors, freshness, pending confirmations, idempotency mappings, and redacted evidence.
+A continuous merchant-system connection is different from the one-time Meta import above. No live adapter exists and no partner integration is planned. Under this contract a connected system keeps authority over its products, variants, inventory, orders, customers, and payment state. Neo stores only bounded projections, external-ID mappings, cursors, freshness, pending confirmations, idempotency mappings, and redacted evidence.
 
 The existing registered seller catalogue, attention, and order reads can receive provider-grounded facts without adding provider-specific conversation tools. Discovery reads synchronized current projections through the normal catalogue search. A projected provider variant is rejected by Neo's native order authority; provider price, stock, customer, connection, and variant must instead be re-read through the exact provider action before confirmation. See [Merchant-system connectors](../MERCHANT_SYSTEM_CONNECTORS.md).
 

@@ -355,6 +355,22 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     legalHold: "not_applicable",
   },
   {
+    table: "neo_demand_requests", category: "workspace_metadata",
+    privacySensitiveFields: [...cols("participant_id fingerprint state requirements version expires_at confirmed_at created_at updated_at")],
+    nonSensitiveFields: [...cols("id")],
+    retention: { kind: "while_active", note: "Private product requests last, finished ones included, until the participant is erased." },
+    deletion: { method: "participant_erase", note: "eraseParticipantDemandRequests deletes the participant's rows. Deleting the user cascades." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_demand_request_sources", category: "workspace_metadata",
+    privacySensitiveFields: [...cols("participant_id source_key")],
+    nonSensitiveFields: [...cols("request_id")],
+    retention: { kind: "while_active", note: "Event keys last as long as the request they created or matched." },
+    deletion: { method: "participant_erase", note: "Cascades with the erased request." },
+    legalHold: "not_applicable",
+  },
+  {
     table: "neo_firecrawl_reads",
     category: "workspace_metadata",
     privacySensitiveFields: ["participant_user_id", "request_json", "result_json", "cursor", "source_addresses"],

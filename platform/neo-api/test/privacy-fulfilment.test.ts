@@ -5,6 +5,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 
 import { createUser, getUser } from "../src/commerce/commerce";
+import { createDemandRequest } from "../src/neo-core/demand-requests";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 import { confirmationWebHandoffStore } from "../src/shared/platform/web-handoff-store";
 import { issueScopedWebHandoff } from "../src/shared/presentation/web-handoff";
@@ -111,6 +112,10 @@ test("local privacy handlers converge idempotently and prove every postcondition
     for (const actorId of [buyer.id, "another-account"]) {
       await issueScopedWebHandoff({ store: handoffs, claims: handoffClaims(actorId) });
     }
+    const neighbour = await createUser(db, { phoneNumber: "+2348011100003", roles: ["buyer"], name: "Neighbour" });
+    for (const owner of [buyer.id, neighbour.id]) {
+      await createDemandRequest(db, owner, { sourceKey: "privacy-wanted", requirements: { product: "PlayStation 5" } });
+    }
     const opened = await createPrivacyDeletionRequest(db, { userId: buyer.id, phoneNumber: buyer.phoneNumber });
     const admin = await createAdmin(db, "2");
     const storage = memoryStorage();
@@ -149,6 +154,8 @@ test("local privacy handlers converge idempotently and prove every postcondition
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM chat_sessions WHERE user_id = $1 OR phone_number = $2", [buyer.id, buyer.phoneNumber]))?.count, 0);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM private_uploads WHERE owner_user_id = $1", [buyer.id]))?.count, 0);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM commerce_demand_ledger_entries WHERE buyer_id = $1", [buyer.id]))?.count, 0);
+    assert.deepEqual((await db.query<{ participant_id: string }>("SELECT participant_id FROM neo_demand_requests")).map((row) => row.participant_id), [neighbour.id]);
+    assert.deepEqual((await db.query<{ participant_id: string }>("SELECT participant_id FROM neo_demand_request_sources")).map((row) => row.participant_id), [neighbour.id]);
     assert.equal(storage.keys().length, 0);
     assert.equal(
       (await db.queryOne<{ count: number }>(
@@ -221,6 +228,10 @@ test("local privacy handlers converge idempotently and prove every postcondition
     const [task] = await privacyFulfilmentTasksForRequest(db, opened.request.id);
     const proof = () => identity.postcondition(db, { subject, task: task!, now: new Date().toISOString() });
     assert.equal((await proof()).fulfilled, true);
+    await db.execute(`INSERT INTO neo_demand_requests (id, participant_id, fingerprint, state, requirements, version, expires_at, created_at, updated_at)
+      SELECT 'leftover', $1, fingerprint, state, requirements, version, expires_at, created_at, updated_at FROM neo_demand_requests LIMIT 1`, [buyer.id]);
+    assert.equal((await proof()).fulfilled, false, "a surviving request leaves the identity step unproven");
+    await db.execute("DELETE FROM neo_demand_requests WHERE id = 'leftover'");
     await issueScopedWebHandoff({ store: handoffs, claims: handoffClaims(buyer.id) });
     assert.equal((await proof()).fulfilled, false);
   });
