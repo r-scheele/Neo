@@ -68,7 +68,7 @@ import { commerceChatCapabilities } from "./commerce-capabilities";
 import type { WhatsAppInboundWebhookEvent, WhatsAppProvider, WhatsAppOutboundMessage, WhatsAppOutboundDelivery, WhatsAppOutboundMessagePayload } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
 import { DEFAULT_PRESENTATION_ROUTE_CAPABILITIES, offerIdFromControlId, renderPresentation, resolveOfferReply, type Interaction, type InteractionChoice, type InteractionScope, type PresentationOffer } from "../../../platform/neo-api/src/shared/presentation";
 import { withoutBoundChoiceState } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
-import { handleSavedRequestTurn, savedRequestIntent } from "./saved-requests";
+import { handleSavedRequestTurn, savedRequestIntent, savedRequestProduct } from "./saved-requests";
 import { parseNotificationCommand } from "../../../platform/neo-api/src/shared/notifications/preferences";
 import { bindChoices, choiceSubjectVersion, isBoundControlId, resolveBoundChoice, tappedLabel } from "./commerce-bound-choices";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -687,6 +687,14 @@ export async function ingestWhatsAppWebhook(
     && event.body?.startsWith("saved-request:") ? event.body : undefined;
   const savedRequestPrompt = event.messageType === "text" && !event.forwarded && existingSession
     ? activeConversationMetadata(readChatMetadata(existingSession), existingSession.lastMessageAt, now).savedRequestPrompt : undefined;
+  // Commerce never forwards the message, switches the verified route or opens a Homes search.
+  const homesSearch = commerceEnabled && event.messageType === "text" && !event.forwarded && !event.referredProduct
+    && !input.lateEvent && !conversationSupportHold && !lexicalSupportRequested && !explicitSupportInteraction
+    && !notificationControl && !savedIntentChoice && !hasSensitiveIdentityEvent(event)
+    && (!existingUserIdentity || existingUserIdentity.identity_state === "active")
+    && existingSession?.state !== "buyer_order_payment_pending"
+    && (!existingSession || savedRequestPrompt || !awaitsTypedStepAnswer(existingSession, readChatMetadata(existingSession), now))
+    && isHousingSearch(event.body);
   const savedRequestTurn = {
     body: event.body,
     controlId: savedRequestControl,
@@ -697,7 +705,7 @@ export async function ingestWhatsAppWebhook(
       && !leavesSavedRequestPrompt(event.body) ? savedRequestPrompt : undefined,
   };
   // A saved request turn is private: it never reaches the planner or a model, even when it cannot be acted on now.
-  const savedRequestOwned = Boolean(input.savedRequestsEnabled) && commerceEnabled && !savedIntentChoice
+  const savedRequestOwned = !homesSearch && Boolean(input.savedRequestsEnabled) && commerceEnabled && !savedIntentChoice
     && Boolean(savedRequestIntent(savedRequestTurn));
   const savedRequestsOpen = Boolean(input.savedRequestsEnabled) && commerceEnabled && !input.lateEvent && !conversationSupportHold
     && !lexicalSupportRequested && !explicitSupportInteraction && !notificationControl && !hasSensitiveIdentityEvent(event)
@@ -712,7 +720,7 @@ export async function ingestWhatsAppWebhook(
   const plannerStartedAt = performance.now();
   if (lexicalSupportRequested || explicitSupportInteraction || (conversationSupportHold && !pureGreetingRequested)) {
     planned = groundHumanSupportEscalationPlan(pausedSupportPlan(planningSession), Boolean(existingSupportCase));
-  } else if (savedRequestOwned || privateReply || pureGreetingRequested || supportContinueRequested || returnLaterContinueRequested || returnLaterCloseRequested || savedIntentChoice || notificationControl || returnIssueMenuRequested || returnIssueChoice) {
+  } else if (homesSearch || savedRequestOwned || privateReply || pureGreetingRequested || supportContinueRequested || returnLaterContinueRequested || returnLaterCloseRequested || savedIntentChoice || notificationControl || returnIssueMenuRequested || returnIssueChoice) {
     planned = groundGreetingPlan(planningSession);
   } else if (sellerForwardedMetaReference) {
     planned = groundSellerEntryPlan();
@@ -878,7 +886,7 @@ export async function ingestWhatsAppWebhook(
   const sellerContact = openTurn && !event.forwarded
     && /^(?:(?:please|can you|could you|abeg|help me) )*(?:contact|message|ask|call) (?:the |this |that )?(?:seller|vendor)\b/i.test(event.body?.trim().replace(/\s+/g, " ") ?? "");
   const noShopReply = "I haven’t opened a shop. Personal listings aren’t available here yet.";
-  const directReply = jobTurn || sellerContact || savedRequestOwned || Boolean(privateReply);
+  const directReply = homesSearch || jobTurn || sellerContact || savedRequestOwned || Boolean(privateReply);
   const assistantTurn = !directReply && input.assistantToolsEnabled && conversationPlanner.assist && openTurn && !event.forwarded
     && (!existingUserIdentity || existingUserIdentity.identity_state === "active")
     && plan.action === "none" && plan.selectionIndex === 0 && !asksAboutWebAccess(event.body ?? "")
@@ -989,7 +997,8 @@ export async function ingestWhatsAppWebhook(
     : undefined;
   const preparedConversationalReply: PreparedConversationalReply | undefined = directReply
     ? { kind: "chat", knownHelpPhrase: false, source: "fallback",
-        body: sellerContact ? "I haven’t contacted anyone. I can’t message a seller on your behalf here."
+        body: homesSearch ? "For a home search, send your request to Neo Homes on WhatsApp. I haven’t shared it or saved a shopping request."
+          : sellerContact ? "I haven’t contacted anyone. I can’t message a seller on your behalf here."
           : privateReply ? privateReply.body
           : "I can’t start a new job search, apply for you or schedule updates here. You can ask “Show my job matches” or “Show my job reports”." }
     : conversationalTurn
@@ -1538,6 +1547,10 @@ export async function ingestWhatsAppWebhook(
       ? { ...decisionTrace, entities: {}, proposedStateChanges: [] }
       : decisionTrace;
     let commerceState = applyConversationDecision(previousCommerceState, applicableDecisionTrace, now);
+    if (plan.intent === "buyer_discovery" && event.messageType === "text" && event.body && !event.referredProduct) {
+      const changedProduct = reconcileSearchBudget(event.body, previousCommerceState.buyer, commerceState.buyer);
+      if (changedProduct && isExplicitBuyerPriceLimitRemoval(event.body)) dialoguePolicyNotice = undefined;
+    }
     const previousInboundBody = await latestInboundMessageBody(transaction, session.id);
     // Conversation about Neo or a goodbye runs no workflow read or write. Only a known help phrasing ("help", "menu",
     // "what can you do") also resets the ephemeral workflow, as it always has; any other such turn leaves the task untouched.
@@ -1723,6 +1736,7 @@ export async function ingestWhatsAppWebhook(
           now,
         })
       : undefined;
+    const discoveryQuery = isBuyerDiscovery ? commerceSearchQuery(event.body, commerceState, metadata) : undefined;
     const readPlan: ConversationReadPlanResult = !commerceEnabled || isWebLookupTurn
       ? { plan: [], results: [], executed: [], missing: [] }
       : merchantSystemRead?.status === "ok"
@@ -1731,8 +1745,8 @@ export async function ingestWhatsAppWebhook(
         ? failedMerchantSystemSellerReadPlan(merchantSystemSellerReadRequest!, merchantSystemRead.code)
         : await (input.conversationReadPlanExecutor ?? executeConversationReadPlan)(transaction, {
       requiredTools: decisionTrace.requiredTools,
-      searchQuery: isBuyerDiscovery && !catalogueOverviewRequested ? buyerSearchQuery(event.body, commerceState) : undefined,
-      groupDealQuery: isPublicGroupDealSearch ? buyerSearchQuery(event.body, commerceState) : undefined,
+      searchQuery: isBuyerDiscovery && !catalogueOverviewRequested ? discoveryQuery : undefined,
+      groupDealQuery: isPublicGroupDealSearch ? discoveryQuery : undefined,
       now: new Date(now),
       selectedVariantId: metadata.buyerDiscovery?.selectedVariantId,
       orderReference: isOrderTracking
@@ -1796,11 +1810,11 @@ export async function ingestWhatsAppWebhook(
       ? undefined
       : await retentionAwareBuyerRecommendations(transaction, {
           buyerId: user.id,
-          query: buyerSearchQuery(event.body, commerceState) ?? "",
+          query: discoveryQuery ?? "",
           results: readPlan.catalogueResults,
           enabled: Boolean(input.retentionPersonalizationEnabled),
         });
-    const supplyQuery = isBuyerDiscovery ? buyerSearchQuery(event.body, commerceState) : undefined;
+    const supplyQuery = discoveryQuery;
     const recordedSupply = input.supplyOrchestrator && supplyQuery && readPlan.catalogueResults !== undefined
       ? await recordCommerceSupplySearch(transaction, {
           buyerId: user.id,
@@ -4726,7 +4740,7 @@ async function advanceBuyerDiscovery(
   responseComposition?: GroundedBuyerDiscoveryResponse;
 }> {
   const answer = optional(input.body);
-  const structuredSearchQuery = buyerSearchQuery(answer, input.commerceState);
+  const structuredSearchQuery = commerceSearchQuery(answer, input.commerceState, input.metadata);
   const existing = input.metadata.buyerDiscovery;
 
   if (input.session.state === "buyer_order_payment_pending" && input.event.media && (input.event.messageType === "image" || input.event.messageType === "document")) {
@@ -11994,9 +12008,62 @@ function isCategoryBrowseRequest(body: string): boolean {
     || /^(?:suggest(?: me)?(?: something)?|show me (?:something|someting) else|any recommendations?|what (?:else|(?:other|pther) (?:thing|things|item|items|product|products)) can i buy)$/.test(normalizedCategoryBrowseText(body));
 }
 
+function isHousingSearch(body = ""): boolean {
+  const words = (savedRequestProduct(body) ?? body).trim().toLowerCase().replace(/\s+/g, " ").replace(/^(?:please\s+)?(?:(?:find|show|get)\s+(?:me\s+)?|i (?:want|need)\s+|(?:i'm |i am )?looking for\s+)?(?:(?:to )?(?:rent|buy)\s+)?(?:an?\s+)?/, "");
+  if (/^home[.!?]*$/.test(words)) return false;
+  // "Flats" can be shoes. Require a rental or bedroom cue for the plural.
+  if (/^flats\b/.test(words) && !/\brent\b/i.test(body)) return false;
+  return /^(?:\d+[- ]?(?:bed(?:room)?s?|br)\s+)?(?:apartments?|flats?|houses?|homes?|self[- ]contain(?:ed)?)(?:[.!?]*$|\s+(?:in|around|near|at|for rent|to rent|to buy|under|below|within)\b)/.test(words)
+    || /^\d+[- ]?(?:bed(?:room)?s?|br)\s+(?:in|around|near)\b/.test(words);
+}
+
+type SearchBuyer = CommerceSessionState["buyer"];
+
+// The planner can include the spoken amount in the product, with punctuation changed.
+// Keep price in the numeric fields only, so the catalogue and the save offer see one limit.
+function reconcileSearchBudget(body: string, previous: SearchBuyer, buyer: SearchBuyer) {
+  const price = parseNigerianPriceConstraint(body);
+  const unlimited = isExplicitBuyerPriceLimitRemoval(body);
+  let product = buyer.productQuery ?? "";
+  const storageOnly = /^(?:only )?\d+\s*(?:gb|tb)$/i.test(product);
+  if (!storageOnly && !price && !unlimited && previous.minimumPriceNaira === undefined && previous.maximumPriceNaira === undefined) return false;
+  if (price) {
+    const tokens = normalizedCategoryBrowseText(price.matchedText).split(" ");
+    product = product.replace(new RegExp("(?<![a-z0-9])" + tokens.join("[.,\\s-]+") + "(?![a-z0-9])", "i"), " ");
+  }
+  if (unlimited) product = product.replace(/\b(?:at\s+)?(?:any price|no (?:price )?limit|no budget)\b/i, " ");
+  product = product.replace(/\s+/g, " ").replace(/^[ ,;]+|[ ,;]+$/g, "");
+  const prior = previous.productQuery;
+  if (prior && (price || unlimited) && (!product || /^(?:make )?it$/i.test(product))) product = prior;
+  const identity = (value: string) => normalizedCategoryBrowseText(value).replace(/^(?:an?|the) /, "");
+  const refinement = prior && (identity(product) === identity(prior)
+    || /^(?:it (?:in|with)|(?:in )?(?:size|colour|color))\b/i.test(product)
+    || storageOnly);
+  if (prior && storageOnly) {
+    const size = product.replace(/^only /i, "");
+    const storage = /\b\d+\s*(?:gb|tb)\b/i;
+    product = storage.test(prior) ? prior.replace(storage, size) : prior + " " + size;
+  }
+  if (prior && refinement && /^it /i.test(product)) product = prior + product.slice(2);
+  if (product) buyer.productQuery = product;
+  else delete buyer.productQuery;
+  const changedProduct = Boolean(prior && product && !refinement);
+  if (unlimited || (changedProduct && price?.minimumPriceNaira === undefined)) delete buyer.minimumPriceNaira;
+  if (unlimited || (changedProduct && price?.maximumPriceNaira === undefined)) delete buyer.maximumPriceNaira;
+  return changedProduct;
+}
+
+function commerceSearchQuery(body: string | undefined, state: CommerceSessionState, metadata: ChatMetadata) {
+  const query = buyerSearchQuery(body, state);
+  const price = parseNigerianPriceConstraint(body ?? "") ?? parseNigerianPriceConstraint(metadata.buyerDiscovery?.query ?? "");
+  return price?.maximumPriceNaira && price.maximumPriceNaira === state.buyer.maximumPriceNaira
+    && /^(?:at most|maximum|up to|not more than)\b/i.test(price.matchedText)
+    ? query?.replace(/\bunder (?=₦)/, "at most ") : query;
+}
+
 function isExplicitBuyerPriceLimitRemoval(body: string | undefined): boolean {
   const value = body?.toLowerCase().replaceAll(/[’']/g, "'").replaceAll(/[^a-z0-9₦]+/g, " ").trim() ?? "";
-  return /\bany price\b(?:\s+(?:is|will be))?\s*(?:cool|fine|okay|ok|good|works?)?\b/.test(value)
+  return /\bno limit\b/.test(value) || /\bany price\b(?:\s+(?:is|will be))?\s*(?:cool|fine|okay|ok|good|works?)?\b/.test(value)
     || /\b(?:no|without)(?:\s+(?:a|the|any))?\s+(?:budget|price limit|price range)\b/.test(value)
     || /\bprice (?:doesn'?t|does not) matter\b/.test(value)
     || /\b(?:ignore|remove|drop|forget)(?:\s+(?:the|my|that|previous|old))?\s+(?:budget|price|price limit|price range|range)\b/.test(value)
