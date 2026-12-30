@@ -106,13 +106,15 @@ The existing registered seller catalogue, attention, and order reads can receive
 
 ## Selling one personal item
 
-A person without a shop can sign in on the web, prepare an item and send it for staff review. Staff can approve, reject or withdraw approval. Publishing it, confirming a resume and changing a live price have no web step yet, and no WhatsApp entry offers any of this.
+A person without a shop can sign in on the web, prepare an item and send it for staff review. Staff can approve, reject or withdraw approval. Publishing it, confirming a resume and changing a live price have no web step yet, and chat alone cannot publish an item.
 
 `/sell` is served only when all of these hold, and is otherwise the ordinary not-found page:
 
 - `APP_ENV` is `local` or `test`, `MOCK_WHATSAPP_PROVIDER` is on and `AUTH_SESSION_SECRET` is set;
 - the composition supplies an owner-session delivery adapter and channel routes, with exactly one enabled Commerce WhatsApp route for that environment;
 - that route's tenant belongs to the canonical participant set.
+
+In a loopback WhatsApp Lab test, pass a mock delivery adapter through `startWhatsAppLab({ ownerSession: { delivery } })`. Send “I want to sell my iPhone 13 for ₦350k.” The matching Commerce route offers only the ordinary `/sell` address. Sign in separately and enter the public details again. No chat text, photos, codes or account identifiers travel in the link. Without the adapter the Lab keeps the private preparation prompt. Verify with `test/owner-handoff.test.ts`.
 
 The ordinary dev server supplies no composition, so `/sell` is absent there, in staging and in production. There is no real code delivery.
 

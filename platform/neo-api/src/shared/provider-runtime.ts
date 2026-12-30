@@ -113,6 +113,7 @@ export type RuntimeWorkerDependencies = {
   retentionReorderEnabled?: boolean;
   retentionSavedIntentsEnabled?: boolean;
   retentionAlertsEnabled?: boolean;
+  ownerEntry?: (route: { tenantId: string; routeId: string }) => Promise<string | undefined>;
   savedRequestsEnabled?: boolean;
   retentionPersonalizationEnabled?: boolean;
   supplyOrchestrator?: CommerceSupplyOrchestrator;
@@ -835,6 +836,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         retentionReorderEnabled: dependencies.retentionReorderEnabled,
         retentionSavedIntentsEnabled: dependencies.retentionSavedIntentsEnabled,
         retentionAlertsEnabled: dependencies.retentionAlertsEnabled,
+        ownerEntry: dependencies.ownerEntry,
         savedRequestsEnabled: dependencies.savedRequestsEnabled,
         retentionPersonalizationEnabled: dependencies.retentionPersonalizationEnabled,
         supplyOrchestrator: dependencies.supplyOrchestrator,

@@ -445,6 +445,7 @@ export async function ingestWhatsAppWebhook(
     retentionSavedIntentsEnabled?: boolean;
     retentionAlertsEnabled?: boolean;
     retentionPersonalizationEnabled?: boolean;
+    ownerEntry?: (route: { tenantId: string; routeId: string }) => Promise<string | undefined>;
     /** Private product requests (#976). Only the local Lab turns this on. */
     savedRequestsEnabled?: boolean;
     supplyOrchestrator?: CommerceSupplyOrchestrator;
@@ -705,7 +706,7 @@ export async function ingestWhatsAppWebhook(
   const privateReply = commerceEnabled && !input.lateEvent && !conversationSupportHold && !savedRequest
     && !lexicalSupportRequested && !explicitSupportInteraction && !notificationControl && !savedIntentChoice
     && (!existingUserIdentity || existingUserIdentity.identity_state === "active")
-    ? personalSaleGuidance(event, existingSession, now) : undefined;
+    ? await personalSaleGuidance(event, existingSession, now, input.ownerEntry) : undefined;
   let plannerRecovery: { planner: string } | undefined;
   let planned: ConversationPlan;
   const plannerStartedAt = performance.now();
@@ -12031,8 +12032,9 @@ function isSupportContinueRequest(body: string | undefined): boolean {
 }
 
 // Only the prompt survives the turn. Chat details and attachments never become listing inputs.
-function personalSaleGuidance(event: WhatsAppInboundWebhookEvent, session: ChatSessionRecord | undefined, now: string):
-  { body: string; prompt?: ChatMetadata["personalSalePrompt"] } | undefined {
+async function personalSaleGuidance(event: WhatsAppInboundWebhookEvent, session: ChatSessionRecord | undefined, now: string,
+  ownerEntry?: (route: { tenantId: string; routeId: string }) => Promise<string | undefined>):
+  Promise<{ body: string; prompt?: ChatMetadata["personalSalePrompt"] } | undefined> {
   if (event.forwarded || event.flowResponse || event.catalogOrder || event.referredProduct || event.location
     || hasSensitiveIdentityEvent(event) || !["text", "image", "audio"].includes(event.messageType)) return;
   const metadata = session && activeConversationMetadata(readChatMetadata(session), session.lastMessageAt, now);
@@ -12045,9 +12047,13 @@ function personalSaleGuidance(event: WhatsAppInboundWebhookEvent, session: ChatS
   if (prompt && /^cancel$/i.test(text)) return { body: "I’ve closed this prompt. Nothing was listed." };
   if (prompt === "intent" && /^buy$/i.test(text)) return { body: "What would you like to buy? Please type the item name." };
   if (/^(?:i (?:want to |wanna )?(?:start )?sell(?:ing)?|sell my|i wan sell)\b/i.test(text) || (prompt && /^sell$/i.test(text))) {
+    const entry = event.channelRoute && await ownerEntry?.(event.channelRoute);
+    if (entry) return { prompt: "private", body: `I haven’t opened a shop. Sign in to enter your item and photos separately for review. Nothing from this chat is copied.\n${entry}\nType Cancel to close this prompt.` };
     return { prompt: "private", body: "I haven’t opened a shop. Personal listings aren’t available here yet. To prepare privately, check the item’s condition, faults and asking price. Keep your details and photos with you. Type Cancel to close this prompt." };
   }
   if (prompt === "private" && (event.messageType === "image" || /^(?:yes|publish|confirm|edit)$|^(?:actually|correction)\b/i.test(text))) {
+    const entry = event.channelRoute && await ownerEntry?.(event.channelRoute);
+    if (entry) return { prompt, body: `Nothing was listed. Enter the details and photos separately on the site.\n${entry}` };
     return { prompt, body: "Nothing was listed. You’ll need to enter details and upload photos separately when the listing site is available." };
   }
 }
