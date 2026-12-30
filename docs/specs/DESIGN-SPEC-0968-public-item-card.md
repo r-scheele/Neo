@@ -18,10 +18,12 @@ Use the [#956 service](ENG-PLAN-0956-personal-items.md) and the
 [#975 approval record](ENG-PLAN-0975-owner-publication.md). Never expose the private item object.
 The current owner and matching reads need an additional server-only public read that requires no buyer
 identity. Never pass a fabricated recipient to lockCurrentPersonalItem. In one short transaction lock
-the active owner, item, media and approval in that order. Validate the exact approved version, tenant,
+the active owner and item, then use #975's approval and derivative lock order. Validate the exact approved version, tenant,
 state, expiry, suspension, deletion, review and current policy. Return only allowlisted public fields.
 Use the same check for HTML, images, card downloads, share actions and the #959 link resolver. Reuse
-existing locks when called by the matcher. On contention return a temporary refusal without old content.
+existing locks when called by the matcher. Propagate lock contention to #959 for whole-transaction retry.
+On public routes return a temporary refusal without old content. Recheck eligibility after rendering
+and before serving a card. Discard the result if the version or approval changed.
 
 #332, #459 and #453 are open work. Require trusted approval of independently submitted web material,
 including the processed derivative, before rendering any image. Never pass a private upload ID, storage
