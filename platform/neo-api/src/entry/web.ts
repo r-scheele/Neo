@@ -1,3 +1,5 @@
+import { publicItemResponse } from "./public-item";
+import type { PublicItemSite } from "../commerce/public-item";
 import { neoProviderRegistryResponse } from "./neo-provider-registry";
 import { approveHomesStaffHandoff, HomesStaffAuthorizationError } from "../homes/homes-staff-authorization";
 import { homesPhotoResponse } from "../homes/homes-photos";
@@ -231,6 +233,7 @@ type WebRequestContext = {
   resolveNeoSession?: NeoProgrammeSessionResolver;
   /** Local and test only: owner sign-in with a mock code delivery. Absent means /sell does not exist. */
   ownerSession?: OwnerSessionComposition;
+  publicItems?: PublicItemSite;
   origin?: string;
   fetchSite?: string;
   formProof?: string;
@@ -472,6 +475,10 @@ export async function webResponseForRequest(
   request?: WebRequestContext,
 ): Promise<WebResponse | undefined> {
   const url = new URL(requestUrl ?? "/", applicationUrl(env));
+  if (url.pathname.startsWith("/i/")) {
+    if (!request?.publicItems || !["local", "test"].includes(env.APP_ENV)) return undefined;
+    return publicItemResponse(db, request.publicItems, method ?? "", url.pathname);
+  }
   const resolveNeoSession: NeoProgrammeSessionResolver = request?.resolveNeoSession
     ?? ((seller) => resolveNeoProgrammeSession(db, seller, request?.cookie, env.AUTH_SESSION_SECRET));
   const document = /^\/(workspace|seller)\/documents\/([A-Za-z0-9_-]{1,200})\/([A-Za-z0-9_-]{1,200})$/.exec(url.pathname);

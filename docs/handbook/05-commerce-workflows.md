@@ -152,6 +152,12 @@ An approval lasts 90 days. A paused item keeps it, and an unchanged confirmed re
 
 The plan asked for the check to be injected into the item service. It is a separate module imported directly instead, so there is no cycle and no caller can supply a weaker check.
 
+### Personal item links in local tests
+
+Confirming an independently approved publication issues a random link. Opening it does not save a request, grant permission or contact anyone. The stable link follows approved price changes and resumes. A link to a particular version shows a change notice instead of a different price. A pause hides the listing. Withdrawal, a withdrawn approval or a deletion request revokes the link.
+
+Only an explicit choice at publication permits a sold or expired notice. That notice shows no item details and lasts at most seven days, subject to continuing approval. Open pages recheck at the earlier cutoff using elapsed time, even if the device clock is wrong. The page shows no contact, chat, raw description or upload reference. No share controls, photos, reports or private actions are offered by this page yet. General publication remains off.
+
 ### Photos and the decoder
 
 `src/commerce/personal-image-processor.ts` uses `sharp` 0.35.6 (pinned; libvips 8.18.8). It blocks every libvips loader except JPEG, PNG and WebP for the whole process, refuses animated, damaged and oversized images, applies orientation and writes a copy without EXIF, XMP or colour profile. The original upload is kept privately and can never be published.
