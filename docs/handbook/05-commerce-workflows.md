@@ -4,6 +4,28 @@ Conversation helps a person move through a workflow. Domain services decide whet
 
 This chapter explains the main commerce lifecycles and why their boundaries exist.
 
+## Personal items
+
+The backend service in `platform/neo-api/src/commerce/personal-items.ts` uses the verified participant's user ID. It requires no shop or financial onboarding. No customer channel or alert sender is connected by this change.
+
+1. Use `savePersonalItemDraft` to save supplied facts privately. Pass the previous reference and version to update a draft. `readPersonalItem` returns the owner's draft and missing fields.
+2. Publication and price changes require complete, separately collected web facts and a one-use server receipt. The trusted web publisher must bind the submission digest, owner, listing, version and action. Never copy chat data or attachments into that form. The tests mock the publisher. No live publisher is connected.
+3. Use `reviewPersonalItem` and show the proposed terms before calling `confirmPersonalItem` with the owner's token. A review lasts 15 minutes. A new review or draft edit invalidates the previous one.
+4. Publish once. The owner can change the price, pause, resume, withdraw or mark the whole item sold. Each change creates a new version. Resuming preserves the original deadline. Expired, sold and withdrawn items cannot reopen.
+
+Use `getPublicPersonalItem` for a current card. It excludes the owner ID, description, upload IDs and review data. Only eligible product images included in the confirmed listing receive version-specific references. Those references do not grant file access.
+
+Real matching must stay off until #975 can verify current staff approval for the exact published version. A web receipt alone does not establish approval. For matching and dispatch, follow #959 in one short transaction on every attempt.
+
+1. Take the buyer's canonical participant advisory lock with `withNotificationParticipant` before any row lock.
+2. Call `lockCurrentDemand` to lock the buyer's user row and check the current request.
+3. Call `lockCurrentPersonalItem(tx, reference, expectedVersion, excludeParticipantId)` with the buyer's canonical user ID. Lock the listing owner, item and eligible media in that order with `NOWAIT`.
+4. Call #975's `isApprovedPublication(tx, reference, version)` in the same transaction. Suppress the match if any check is missing, stale or denied. Recheck consent and eligibility. Lock the pair and notification rows last.
+
+On PostgreSQL error `55P03`, roll back and retry the whole transaction. Suspension invalidates previous reviews and versions. A pending deletion request immediately hides the item, even before erasure starts or if final deletion is blocked.
+
+Check with `node --import tsx --test test/personal-items.test.ts` from `platform/neo-api` using a private local `NEO_TEST_POSTGRES_URL` and mock providers.
+
 ## Catalogue and inventory
 
 ### Problem

@@ -2,6 +2,7 @@ import { createHash, createHmac } from "node:crypto";
 
 import type { PayoutRecipientType } from "./domain";
 import { isRemoteDeployedEnv, type RuntimeEnv } from "./env";
+import { sendOnce } from "./send-once";
 
 export type HostedPayoutVerificationStart = {
   hostedUrl: string;
@@ -210,7 +211,7 @@ export function createPaystackPayoutProvider(config: { secretKey: string; baseUr
   const baseUrl = (config.baseUrl?.trim() || "https://api.paystack.co").replace(/\/$/, "");
   const timeoutMs = config.timeoutMs ?? 10_000;
   const request = async <T>(path: string, init: RequestInit = {}): Promise<T> => {
-    const response = await fetch(`${baseUrl}${path}`, {
+    const response = await (path === "/transfer" ? sendOnce : fetch)(`${baseUrl}${path}`, {
       ...init,
       headers: { Authorization: `Bearer ${secretKey}`, ...(init.body ? { "Content-Type": "application/json" } : {}), ...init.headers },
       signal: init.signal ?? AbortSignal.timeout(timeoutMs),

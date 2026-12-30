@@ -7,7 +7,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { buyerFacingStoreName } from "../../../platform/neo-api/src/commerce/buyer-facing-store";
 import { createSortableId, type DisputeType } from "../../../platform/neo-api/src/shared/domain";
 import { parseNigerianPriceConstraint, stripNigerianPriceConstraint } from "../../../platform/neo-api/src/commerce/commerce-language";
-import { catalogueOverview, catalogueSummaryForStore, getProductVariant, lockVariantStock, publishedCatalogueVariant, searchPublishedProducts, type CatalogueOverview, type CatalogueSearchResult, type ProductRecord, type ProductVariantRecord } from "../../../platform/neo-api/src/commerce/catalog";
+import { catalogueOverview, catalogueSummaryForStore, getProduct, getProductVariant, lockVariantStock, publishedCatalogueVariant, searchPublishedProducts, type CatalogueOverview, type CatalogueSearchResult, type ProductRecord, type ProductVariantRecord } from "../../../platform/neo-api/src/commerce/catalog";
 import { createExternalCheckoutRoute, rankCommerceSupplyOffers, recordCommerceSupplySearch, selectExternalSupplyOffer, type CommerceSupplyOrchestrator, type PersistedCommerceSupplyOffer } from "../../../platform/neo-api/src/commerce/commerce-supply";
 import { addUserRole, addressForUser, createAddress, createUser, getMerchant, findUserByPhoneNumber, getUser, getStore, merchantForOwner, storeForMerchant, type MerchantRecord, type StoreRecord, type UserRecord } from "../../../platform/neo-api/src/commerce/commerce";
 import { createReorderCart, listBuyerOrders, requestOrderSupportSubject, type BuyerOrderSummary, type ReorderCandidate, type SupportCaseSubjectType } from "../../../platform/neo-api/src/commerce/buyer-retention";
@@ -37,13 +37,13 @@ import { createSellerAuthChallenge, sellerVerifyPath } from "../../../platform/n
 import { issueSellerHandoffPath } from "../../../platform/neo-api/src/commerce/seller-handoff-link";
 import { BuyerOrderRemedyError, buyerOrderCancellationEligibility, buyerOrderRefundEligibility, calculateOrderTotals, cancelUnpaidOrderByBuyer, cartLockKey, createOrderFromCart, createOrderFromVariant, getBuyerCart, getOrder, orderDisplayName, ordersForMerchant, replaceActiveBuyerCart, requestOrderRefundByBuyer, type CartRecord, type OrderRecord } from "../../../platform/neo-api/src/commerce/orders";
 import { getPayment, initiatePayment, paymentForOrder, processPaymentWebhook, processPaymentWebhookEvent, queuePaymentInitialization, submitPaymentReceipt, type PaymentProvider, type PaymentRecord, type PaymentWebhookEvent } from "../../../platform/neo-api/src/shared/payments";
-import { PendingActionError, beginPendingActionExecution, cancelPendingAction, completePendingAction, createPendingCancelOrderAction, createPendingPlaceOrderAction, createPendingPrivacyDeletionRequestAction, createPendingRefundRequestAction, getPendingAction, invalidatePendingAction, latestOpenPendingAction, parsePendingActionCancellation, parsePendingActionConfirmation, parsePendingGroupDealParticipationConfirmation, parsePendingOrderRemedyConfirmation, parsePendingPrivacyDeletionCancellation, parsePendingPrivacyDeletionConfirmation, pendingActionCancellationId, pendingActionConfirmationId, pendingGroupDealParticipationConfirmationId, validatePendingActionConfirmation, type PendingActionRecord, type PendingCancelOrderPayload, type PendingPlaceOrderPayload, type PendingGroupDealParticipationPayload, type PendingRefundRequestPayload, type PendingPrivacyDeletionRequestPayload, type StagedDeliveryAddress } from "../../../platform/neo-api/src/shared/pending-actions";
+import { PendingActionError, beginPendingActionExecution, cancelPendingAction, completePendingAction, completedPendingAction, createPendingCancelOrderAction, createPendingPlaceOrderAction, createPendingPrivacyDeletionRequestAction, createPendingRefundRequestAction, getPendingAction, invalidatePendingAction, latestOpenPendingAction, parsePendingActionCancellation, parsePendingActionConfirmation, parsePendingGroupDealParticipationConfirmation, parsePendingOrderRemedyConfirmation, parsePendingPrivacyDeletionCancellation, parsePendingPrivacyDeletionConfirmation, pendingActionCancellationId, pendingActionConfirmationId, pendingGroupDealParticipationConfirmationId, validatePendingActionConfirmation, type PendingActionRecord, type PendingCancelOrderPayload, type PendingPlaceOrderPayload, type PendingGroupDealParticipationPayload, type PendingRefundRequestPayload, type PendingPrivacyDeletionRequestPayload, type StagedDeliveryAddress } from "../../../platform/neo-api/src/shared/pending-actions";
 import { creatorPayoutsForCreator, merchantPayoutReadSnapshot } from "../../../platform/neo-api/src/commerce/payouts";
 import { activePayoutAccountForMerchant } from "../../../platform/neo-api/src/shared/identity";
 import { payoutTransferAttemptsForOwner } from "../../../platform/neo-api/src/shared/payout-execution";
 import { payoutEligibilityForOwner } from "../../../platform/neo-api/src/shared/payout-verification";
 import { canonicalEntryFromVerifiedRoute, insertCanonicalUser, isCanonicalParticipantTenant, resolveCanonicalParticipant } from "../../../platform/neo-api/src/shared/identity";
-import { createPrivacyDeletionRequest, privacyDeletionRequestForPhone, type PrivacyRequestRecord } from "../../../platform/neo-api/src/shared/privacy";
+import { createPrivacyDeletionRequest, getPrivacyRequest, privacyDeletionRequestForPhone, type PrivacyRequestRecord } from "../../../platform/neo-api/src/shared/privacy";
 import { privacyDeletionChannelAdapter, privacyDeletionReviewBody, type PrivacyChannelOutcome, type PrivacyDeletionChannelAdapter } from "../../../platform/neo-api/src/shared/privacy-channel-adapter";
 import { orderRemedyCancellationSummary, orderRemedyChannelAdapter, orderRemedyRefundStatus, orderRemedyRefundSummary, type OrderRemedyChannelAdapter, type OrderRemedyChannelOutcome } from "../../../platform/neo-api/src/shared/order-remedy-channel-adapter";
 import { rankPersonalisedDiscovery } from "../../../platform/neo-api/src/shared/retention-personalization";
@@ -546,12 +546,14 @@ export async function ingestWhatsAppWebhook(
   const boundChoice = commerceEnabled && categoryResolution.kind === "none"
     ? await resolveTurnChoice(db, existingSession, event, now)
     : { kind: "none" as const };
-  if (boundChoice.kind === "stale_tap" || boundChoice.kind === "repeat_tap" || boundChoice.kind === "expired_order_card") {
+  if (boundChoice.kind === "stale_tap" || boundChoice.kind === "repeat_tap" || boundChoice.kind === "repeat_publication" || boundChoice.kind === "stale_publication" || boundChoice.kind === "expired_order_card") {
     return answerTapWithoutTurn(db, {
       event: { ...event, body: boundChoice.label },
       provider, now, routeConversationIdentity, inboxEvent: input.lateEvent ? undefined : input.inboxEvent,
       respond: boundChoice.kind === "repeat_tap"
         ? (transaction, session) => repeatLastChoiceReplies(transaction, session, { provider, appUrl: input.appUrl, now, eventId: event.eventId })
+        : boundChoice.kind === "repeat_publication" || boundChoice.kind === "stale_publication"
+          ? (transaction, session) => sendPublishedProductReply(transaction, session, provider, now, boundChoice.kind === "stale_publication")
         : boundChoice.kind === "expired_order_card"
           ? (transaction, session) => sendFreshOrderCard(transaction, session, {
             provider, appUrl: input.appUrl, now, eventId: event.eventId, orderId: boundChoice.orderId,
@@ -2191,9 +2193,12 @@ export async function ingestWhatsAppWebhook(
           );
         } catch (error) {
           if (!(error instanceof PendingActionError)) throw error;
-          const invalidOutcome = privacyChannelAdapter.confirmationInvalid();
-          state = invalidOutcome.state;
-          outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, privacyChannelOutcomeMessage(invalidOutcome), now);
+          // A second tap on a confirmation that did submit a request reports that request as it stands now.
+          const used = await completedPendingAction(transaction, { ...pendingPrivacyDeletionConfirmation, actionType: "request_privacy_deletion", chatSessionId: session.id, actorUserId: user.id });
+          if (used?.resultEntityIds?.privacyRequestId) privacyRequest = await getPrivacyRequest(transaction, used.resultEntityIds.privacyRequestId);
+          const usedOutcome = privacyRequest ? privacyChannelAdapter.status(privacyRequest) : privacyChannelAdapter.confirmationInvalid();
+          state = usedOutcome.state;
+          outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, privacyChannelOutcomeMessage(usedOutcome), now);
         }
       } else if (pendingPrivacyDeletionCancellation) {
         try {
@@ -3255,6 +3260,12 @@ export async function ingestWhatsAppWebhook(
         ? { controlId: used.controlId, label: used.label, stateVersion: session.stateVersion + 1, at: now, messageIds: turnChoices.messageIds, ...(orderId ? { orderId, orderCard: await orderCardDigest(transaction, orderId) } : {}) }
         : undefined;
       nextMetadata = { ...nextMetadata, presentation: { ...nextMetadata.presentation, lastChoiceTap } };
+    }
+    const publication = nextMetadata.productCreation;
+    const publicationToken = productPublicationToken(event.body);
+    if (state === "product_creation_published" && publicationToken && publication?.productId && publication.variantId) {
+      const lastPublication = { confirmation: publicationToken, productId: publication.productId, variantId: publication.variantId, messageIds: turnChoices.messageIds };
+      nextMetadata = { ...nextMetadata, presentation: { ...nextMetadata.presentation, lastPublication } };
     }
     // Anything sent from here on would have no stored offer, so it keeps its own ids.
     turnChoices.sessionId = undefined;
@@ -4735,6 +4746,10 @@ async function advanceBuyerDiscovery(
         responseComposition: confirmed.response,
       };
     } catch (error) {
+      if (error instanceof PendingActionError
+        && await completedPendingAction(db, { ...groupDealConfirmation, actionType: "join_group_deal", chatSessionId: input.session.id, actorUserId: input.user.id })) {
+        return usedConfirmationReply(db, input, existing);
+      }
       if (error instanceof BuyerGroupDealActionError && error.code === "writes_disabled") {
         const body = "Neo's commerce safety switch is on. Your group-deal confirmation is still pending, and no address, participation, stock reservation, order, or audit change was made. You can confirm again when writes resume.";
         const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
@@ -4834,7 +4849,7 @@ async function advanceBuyerDiscovery(
       };
     } catch (error) {
       if (!(error instanceof PendingActionError) && !(error instanceof BuyerCheckoutFlowError)) throw error;
-      return pendingActionRecoveryReply(db, input, existing, "That checkout review is no longer available. Resume the current cart to review fresh delivery and payment details.");
+      return pendingActionRecoveryReply(db, input, existing, "That checkout review is no longer available. Resume the current cart to review fresh delivery and payment details.", checkoutEditActionId);
     }
   }
 
@@ -4867,7 +4882,7 @@ async function advanceBuyerDiscovery(
       };
     } catch (error) {
       if (!(error instanceof PendingActionError)) throw error;
-      return pendingActionRecoveryReply(db, input, existing, "That checkout action is no longer available. Please start a fresh checkout.");
+      return pendingActionRecoveryReply(db, input, existing, "That checkout action is no longer available. Please start a fresh checkout.", cancellation.actionId);
     }
   }
 
@@ -7102,8 +7117,22 @@ async function advancePendingOrderConfirmation(
     };
   } catch (error) {
     if (!(error instanceof PendingActionError)) throw error;
-    return pendingActionRecoveryReply(db, input, existing, error.message);
+    return pendingActionRecoveryReply(db, input, existing, error.message, confirmation.actionId);
   }
+}
+
+/** A second tap on a card that was already carried out. The chat stays where it was, such as waiting for the payment. */
+async function usedConfirmationReply(
+  db: AppDatabase,
+  input: { session: ChatSessionRecord; provider: WhatsAppProvider; now: string },
+  existing: BuyerDiscoveryMetadata | undefined,
+) {
+  return {
+    buyerDiscovery: existing ?? { step: "results" as const, recommendations: [] },
+    state: input.session.state,
+    outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt("This confirmation has already been used or is no longer available."), input.now),
+    recommendations: existing?.recommendations,
+  };
 }
 
 async function pendingActionRecoveryReply(
@@ -7111,8 +7140,13 @@ async function pendingActionRecoveryReply(
   input: { session: ChatSessionRecord; provider: WhatsAppProvider; user: UserRecord; groundedResponseEnabled: boolean; now: string },
   existing: BuyerDiscoveryMetadata | undefined,
   message: string,
+  tappedActionId?: string,
 ) {
   const open = await latestOpenPendingAction<PendingPlaceOrderPayload>(db, input.session.id, "place_order");
+  if (!open && tappedActionId
+    && await completedPendingAction(db, { actionId: tappedActionId, actionType: "place_order", chatSessionId: input.session.id, actorUserId: input.user.id })) {
+    return usedConfirmationReply(db, input, existing);
+  }
   const body = open ? pendingOrderConfirmationBody(open, message) : message;
   const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
     purpose: "checkout_recovery",
@@ -12468,6 +12502,10 @@ function hasBoundProductPublishConfirmation(draft: ProductCreationMetadata): boo
   return Boolean(draft.checkpointId && draft.publishConfirmationFor?.trim());
 }
 
+function productPublicationToken(answer: string | undefined): string | undefined {
+  return isProductPublicationActionPayload(answer) ? answer!.slice(answer!.indexOf(":") + 1) : undefined;
+}
+
 function productPublishConfirmationId(confirmationToken: string): string {
   return `confirm_publish:${confirmationToken}`;
 }
@@ -12736,7 +12774,7 @@ const STALE_CHOICE_REPLY = "That option is out of date, so I did not change anyt
 
 type TurnChoice =
   | { kind: "matched"; reply: string; label: string; controlId: string; offerId: string; tapped: boolean; retire: boolean; orderCard: boolean }
-  | { kind: "stale_tap" | "repeat_tap" | "held_tap"; label: string }
+  | { kind: "stale_tap" | "repeat_tap" | "repeat_publication" | "stale_publication" | "held_tap"; label: string }
   | { kind: "expired_order_card"; label: string; orderId: string }
   | { kind: "none" };
 
@@ -12755,7 +12793,8 @@ async function resolveTurnChoice(
   const metadata = session ? readChatMetadata(session) : undefined;
   const presentation = metadata?.presentation;
   const current = presentation?.choiceOffer;
-  if (!tapped && (!current || event.messageType !== "text")) return { kind: "none" };
+  const publicationToken = productPublicationToken(body);
+  if (!tapped && !publicationToken && (!current || event.messageType !== "text")) return { kind: "none" };
 
   const offers = [current, presentation?.heldChoiceOffer].filter((offer): offer is PresentationOffer => Boolean(offer));
   const last = presentation?.lastChoiceTap;
@@ -12763,6 +12802,12 @@ async function resolveTurnChoice(
   // While support holds the conversation, the normal paused path handles the message.
   if (session && (session.automationStatus === "paused" || (await openSupportCaseForSession(db, session.id))?.automationScope === "conversation")) {
     return tapped ? { kind: "held_tap", label } : { kind: "none" };
+  }
+  // A publication card acts only on the draft it was shown for. Without one it is never read as an answer or a search.
+  if (session && publicationToken) {
+    const label = /^confirm/i.test(body) ? "Confirm publish" : "Cancel";
+    if (presentation?.lastPublication?.confirmation === publicationToken) return { kind: "repeat_publication", label };
+    return metadata?.productCreation?.step === "confirm" ? { kind: "none" } : { kind: "stale_publication", label };
   }
   // The same tap again with nothing in between: it was already acted on.
   if (tapped && session && last?.controlId === body && last.stateVersion === session.stateVersion
@@ -12851,6 +12896,30 @@ async function repeatLastChoiceReplies(
     session.id,
   ]);
   return { outboundMessage, supersedes: true };
+}
+
+/** A later tap on a confirmed publication card. A first reply still queued is left to arrive; otherwise the product is shown as it is now. */
+async function sendPublishedProductReply(db: AppDatabase, session: ChatSessionRecord, provider: WhatsAppProvider, now: string, stale: boolean): Promise<TapReply> {
+  // A newer turn may still be waiting to show its draft. Advancing the event would drop that reply.
+  if (session.latestProcessedEventId && await db.queryOne(
+    `SELECT 1 FROM message_events m
+     JOIN outbox_commands c ON m.provider_message_id = 'outbox:' || c.id
+     WHERE m.chat_session_id = $1 AND m.direction = 'outbound'
+       AND c.status IN ('pending', 'processing', 'retry')
+       AND c.canonical_payload_json::jsonb->>'sourceEventId' = $2 LIMIT 1`,
+    [session.id, session.latestProcessedEventId],
+  )) return { supersedes: false };
+
+  if (stale) return sendOutOfDateReply(db, session, provider, STALE_CHOICE_REPLY, now);
+  const last = readChatMetadata(session).presentation!.lastPublication!;
+  for (const messageId of last.messageIds) if ((await readSentReply(db, messageId)).pending) return { supersedes: false };
+
+  const merchant = session.userId ? await merchantForOwner(db, session.userId) : undefined;
+  const product = await getProduct(db, last.productId);
+  const store = await getStore(db, product.storeId);
+  if (!merchant || store.merchantId !== merchant.id || product.status !== "published") return sendOutOfDateReply(db, session, provider, STALE_CHOICE_REPLY, now);
+  const content = productPublishedMessage(product, await getProductVariant(db, last.variantId), merchant, store, "already");
+  return { outboundMessage: await insertOutboundWhatsAppMessage(db, session, provider, content, now), supersedes: true };
 }
 
 /** The order as it stands now, with buttons that work again, sent in place of running an old tap. */
@@ -13134,8 +13203,8 @@ function productPublicationConfirmationMessage(
   ]);
 }
 
-function productPublishedMessage(product: ProductRecord, variant: ProductVariantRecord, merchant: MerchantRecord, store: StoreRecord): WhatsAppOutboundMessageContent {
-  const published = `${product.title} is now published. Price: ${formatSellerNaira(product.basePrice)}. Stock: ${variant.quantityAvailable}.`;
+function productPublishedMessage(product: ProductRecord, variant: ProductVariantRecord, merchant: MerchantRecord, store: StoreRecord, when: "now" | "already" = "now"): WhatsAppOutboundMessageContent {
+  const published = `${product.title} is ${when} published. Price: ${formatSellerNaira(product.basePrice)}. Stock: ${variant.quantityAvailable}.`;
 
   if (merchant.verificationStatus === "verified") {
     return sellerActionMenuMessage(`${published}\n✓ ${store.name} is a verified shop, so buyers will see its badge.`);

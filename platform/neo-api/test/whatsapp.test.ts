@@ -164,8 +164,8 @@ test("Meta WhatsApp provider sends outbound text through Graph messages API", as
       commandContext: { commandId: "test-command", idempotencyKey: "test-send", attempt: 1,
         timeoutMs: 10_000, traceId: "test-trace", statusCallbackData: "test-status-correlation" },
     });
-    const headers = requestInit?.headers as Record<string, string>;
-    const body = JSON.parse(String(requestInit?.body));
+    const headers = Object.fromEntries(new Headers(requestInit?.headers)) as Record<string, string>;
+    const body = JSON.parse(await new Response(requestInit?.body).text());
 
     assert.equal(requestUrl, "https://graph.facebook.com/v25.0/1165764879947784/messages");
     assert.equal(requestInit?.method, "POST");
@@ -196,7 +196,7 @@ test("Meta WhatsApp provider uploads private media before sending by media id", 
     const form = requestInit?.body as FormData;
     assert.equal(requestUrl, "https://graph.facebook.com/v25.0/phone/media");
     assert.equal(requestInit?.method, "POST");
-    assert.equal((requestInit?.headers as Record<string, string>).authorization, "Bearer token");
+    assert.equal((Object.fromEntries(new Headers(requestInit?.headers)) as Record<string, string>).authorization, "Bearer token");
     assert.equal(form.get("messaging_product"), "whatsapp");
     assert.equal(form.get("type"), "image/jpeg");
     assert.equal((form.get("file") as File).name, "inside.jpg");
@@ -210,7 +210,7 @@ test("Meta WhatsApp provider sends native documents and locations through Graph"
   const originalFetch = globalThis.fetch;
   const payloads: Array<Record<string, unknown>> = [];
   globalThis.fetch = (async (_url, init) => {
-    payloads.push(JSON.parse(String(init?.body)) as Record<string, unknown>);
+    payloads.push(JSON.parse(await new Response(init?.body).text()) as Record<string, unknown>);
     return new Response(JSON.stringify({ messages: [{ id: `wamid.outbound-${payloads.length}` }] }), { status: 200 });
   }) as typeof fetch;
   try {
@@ -237,7 +237,7 @@ test("Meta WhatsApp media download authenticates both reads and enforces the dec
   const calls: Array<{ url: string; authorization?: string }> = [];
   let mediaUrl = "https://lookaside.fbsbx.com/whatsapp_business/attachments/receipt";
   globalThis.fetch = (async (url, init) => {
-    calls.push({ url: String(url), authorization: (init?.headers as Record<string, string> | undefined)?.authorization });
+    calls.push({ url: String(url), authorization: (Object.fromEntries(new Headers(init?.headers)) as Record<string, string>)?.authorization });
     if (String(url).endsWith("/v25.0/media-1")) {
       return new Response(JSON.stringify({ url: mediaUrl, mime_type: "application/pdf", file_size: bytes.length, sha256: digest }), { status: 200 });
     }
@@ -364,7 +364,7 @@ test("Meta WhatsApp provider sends outbound interactive list messages through Gr
         sections: [{ title: "Top picks", rows: [{ id: "1", title: "1. Ankara Wax", description: "NGN 7,500.00" }] }],
       },
     });
-    const body = JSON.parse(String(requestInit?.body)) as {
+    const body = JSON.parse(await new Response(requestInit?.body).text()) as {
       type: string;
       interactive: { type: string; body: { text: string }; action: { button: string; sections: { rows: { id: string; title: string }[] }[] } };
     };
@@ -445,7 +445,7 @@ test("Meta WhatsApp provider sends product image previews with captions", async 
       mediaUrl: "https://shop.withneo.app/assets/seed/catalogue/category-01/product-01.webp",
       body: "1. Black loafers\nNGN 45,000.00 · Verified seller",
     });
-    const body = JSON.parse(String(requestInit?.body)) as { type: string; image: { link: string; caption: string } };
+    const body = JSON.parse(await new Response(requestInit?.body).text()) as { type: string; image: { link: string; caption: string } };
 
     assert.equal(body.type, "image");
     assert.equal(body.image.link, "https://shop.withneo.app/assets/seed/catalogue/category-01/product-01.webp");
@@ -460,7 +460,7 @@ test("Meta WhatsApp provider attaches native reply buttons to image and video de
   const originalFetch = globalThis.fetch;
   const payloads: any[] = [];
   globalThis.fetch = (async (_url, init) => {
-    payloads.push(JSON.parse(String(init?.body)));
+    payloads.push(JSON.parse(await new Response(init?.body).text()));
     return new Response(JSON.stringify({ messages: [{ id: `wamid.media.${payloads.length}` }] }), { status: 200, headers: { "content-type": "application/json" } });
   }) as typeof fetch;
   try {
@@ -496,7 +496,7 @@ test("Meta WhatsApp provider sends native product lists and Flows", async () => 
   const originalFetch = globalThis.fetch;
   const payloads: any[] = [];
   globalThis.fetch = (async (_url, init) => {
-    payloads.push(JSON.parse(String(init?.body)));
+    payloads.push(JSON.parse(await new Response(init?.body).text()));
     return new Response(JSON.stringify({ messages: [{ id: `wamid.${payloads.length}` }] }), { status: 200, headers: { "content-type": "application/json" } });
   }) as typeof fetch;
 
@@ -649,8 +649,8 @@ test("OpenAI conversation planner requests structured intent output", async () =
       session: { roleContext: "seller", currentIntent: "unknown", state: "identified" },
       capabilities: ["Find products from sellers on Neo", "Show your payout summary"],
     });
-    const headers = requestInit?.headers as Record<string, string>;
-    const body = JSON.parse(String(requestInit?.body)) as {
+    const headers = Object.fromEntries(new Headers(requestInit?.headers)) as Record<string, string>;
+    const body = JSON.parse(await new Response(requestInit?.body).text()) as {
       model: string;
       input: { role: string; content: string }[];
       text: {
@@ -710,7 +710,7 @@ test("OpenAI conversation planner requests structured intent output", async () =
     assert.match(body.input[0]!.content, /catalogueOverview true/);
     // With Commerce off the planner still separates questions about the person and questions beside a buying message.
     await planner.plan({ body: "Do you know who I am?", messageType: "text", commerceEnabled: false });
-    const assistantPrompt = (JSON.parse(String(requestInit?.body)) as typeof body).input[0]!.content;
+    const assistantPrompt = (JSON.parse(await new Response(requestInit?.body).text()) as typeof body).input[0]!.content;
     assert.match(assistantPrompt, /A question about the person themself, such as who they are, their name or what Neo knows about them, is chat, not about_neo/);
     assert.match(assistantPrompt, /keep buyer_discovery and set conversationalAct to chat so the question is answered too/);
     assert.doesNotMatch(body.input[0]!.content, /For broad shopping interest with no product or category, use buyer_discovery with needsClarification true/);
@@ -3812,6 +3812,13 @@ test("native catalog cart stages address and quote until its one-time action is 
     assert.equal(replay.order, undefined);
     assert.equal(replay.payment, undefined);
     assert.match(replay.outboundMessage?.body ?? "", /already been used|no longer available/i);
+    // The chat still waits for the payment, also after the Cancel button of the card that was paid from.
+    const dismissed = await ingest({ eventId: "native-dismiss-after-confirm", providerMessageId: "native-dismiss-after-confirm", fromPhoneNumber: "+2348022222299", messageType: "interactive", body: `dismiss_checkout:${action.id}` });
+    assert.doesNotMatch(dismissed.outboundMessage?.body ?? "", /fresh checkout/i);
+    for (const later of [replay, dismissed]) {
+      assert.equal(later.session.state, completed.session.state);
+      assert.deepEqual((later.session.metadata as { buyerDiscovery?: unknown }).buyerDiscovery, (completed.session.metadata as { buyerDiscovery?: unknown }).buyerDiscovery);
+    }
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM orders"))?.count, 1);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM payments"))?.count, 1);
     assert.equal((await db.queryOne<{ count: number }>(
@@ -5989,6 +5996,12 @@ test("buyer can discover an active group deal through WhatsApp", async () => {
     const confirmedDecision = await db.queryOne<{ tool_results_json: string; response_composition_json: string }>("SELECT tool_results_json, response_composition_json FROM conversation_decisions WHERE message_event_id = $1", [confirmed.message.id]);
     assert.match(confirmedDecision?.tool_results_json ?? "", /\"tool\":\"join_group_deal\"/);
     assert.equal((JSON.parse(confirmedDecision?.response_composition_json ?? "{}") as GroundedBuyerDiscoveryResponse).purpose, "group_deal_participation_result");
+
+    const again = await ingestGroupAction({ eventId: "wa-event-group-confirm-again", body: `confirm_group_deal:${action.id}:${action.payload_digest}` });
+    assert.match(again.outboundMessage?.body ?? "", /already been used/i);
+    assert.doesNotMatch(again.outboundMessage?.body ?? "", /start again/i);
+    assert.equal(again.session.state, "buyer_group_deal_joined");
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM group_deal_participants"))?.count, 1);
   });
 });
 
