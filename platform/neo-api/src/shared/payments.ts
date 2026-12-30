@@ -23,6 +23,7 @@ import {
 } from "./operations/convergence-scanner";
 import { type OrderRecord, getOrder, orderDisplayName } from "../commerce/orders";
 import { privateUploadPath, requirePrivateUpload } from "./uploads";
+import { sendOnce } from "./send-once";
 
 type PaymentRow = {
   id: string;
@@ -291,7 +292,7 @@ export function createPaystackPaymentProvider(input: { secretKey: string; baseUr
     name: "paystack",
     async initiatePayment(request) {
       const payWithTransfer = request.method === "bank_transfer" || request.method === "virtual_account";
-      const response = await fetch(`${baseUrl}${payWithTransfer ? "/charge" : "/transaction/initialize"}`, {
+      const response = await sendOnce(`${baseUrl}${payWithTransfer ? "/charge" : "/transaction/initialize"}`, {
         method: "POST",
         headers: {
           authorization: `Bearer ${required(input.secretKey, "Paystack secret key")}`,
@@ -372,7 +373,7 @@ export function createPaystackPaymentProvider(input: { secretKey: string; baseUr
       };
     },
     async createRefund(request) {
-      const response = await fetch(`${baseUrl}/refund`, {
+      const response = await sendOnce(`${baseUrl}/refund`, {
         method: "POST",
         headers: { authorization: `Bearer ${required(input.secretKey, "Paystack secret key")}`, "content-type": "application/json" },
         body: JSON.stringify({ transaction: request.providerReference, amount: request.amount, currency: request.currency, customer_note: request.reason, merchant_note: request.idempotencyKey }),
@@ -496,7 +497,7 @@ export function createFlutterwavePaymentProvider(input: { secretKey: string; web
       const email = request.customerEmail ?? fallbackPaymentEmail(request);
       const txRef = (request.idempotencyKey ?? request.commandId ?? request.orderNumber).replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 100);
       const amount = request.amount / 100;
-      const response = await fetch(`${baseUrl}/payments`, {
+      const response = await sendOnce(`${baseUrl}/payments`, {
         method: "POST",
         headers: { authorization: `Bearer ${secretKey}`, "content-type": "application/json" },
         body: JSON.stringify({
@@ -522,7 +523,7 @@ export function createFlutterwavePaymentProvider(input: { secretKey: string; web
     },
     async createRefund(request) {
       if (!request.providerTransactionId) throw new Error("Flutterwave refund requires the provider transaction id captured from the signed payment event.");
-      const response = await fetch(`${baseUrl}/transactions/${encodeURIComponent(request.providerTransactionId)}/refund`, {
+      const response = await sendOnce(`${baseUrl}/transactions/${encodeURIComponent(request.providerTransactionId)}/refund`, {
         method: "POST",
         headers: { authorization: `Bearer ${secretKey}`, "content-type": "application/json", "x-idempotency-key": request.idempotencyKey, "x-trace-id": request.traceId ?? request.idempotencyKey },
         body: JSON.stringify({ amount: request.amount / 100, comments: request.reason, callbackurl: request.callbackUrl }),

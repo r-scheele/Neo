@@ -508,7 +508,7 @@ test("WhatsApp Lab retains actually delivered Homes photos and videos after link
   const wireMessages: any[] = [];
   globalThis.fetch = (async (url, init) => {
     if (String(url).startsWith("https://graph.facebook.com/")) {
-      wireMessages.push(JSON.parse(String(init?.body)));
+      wireMessages.push(JSON.parse(await new Response(init?.body).text()));
       return new Response(JSON.stringify({ messages: [{ id: "wamid.local-media-parity" }] }), { status: 200, headers: { "content-type": "application/json" } });
     }
     return originalFetch(url, init);

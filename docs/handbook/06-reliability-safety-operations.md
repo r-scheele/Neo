@@ -52,6 +52,27 @@ PostgreSQL provides:
 
 Late conversation events are preserved but write-ineligible. A fresh confirmation is required when old context may no longer be valid.
 
+## Requests that are sent once
+
+Node's `fetch` sends a request a second time by itself when a server answers HTTP 421, unless the body can be read only once. `shared/send-once.ts` sends the body that way and reports a 421 as an unknown outcome, so it is reconciled and never read as a refusal. Use it for any new provider request that sends, charges, refunds, books or pays.
+
+| Outbound request | Sent by | What stops a second business action |
+| --- | --- | --- |
+| Paystack and Flutterwave checkout | `sendOnce` | One send per attempt, and a stable payment reference |
+| Paystack and Flutterwave refund | `sendOnce` | One send. No provider idempotency guarantee is verified for either endpoint |
+| Paystack transfer | `sendOnce` | One send, a stable transfer reference and reconciliation |
+| Kwik and Sendbox booking | `sendOnce` | One send per attempt. Whether either courier refuses a repeated booking is unverified |
+| WhatsApp message | `sendOnce` | One send; a queued send with an unknown outcome is reconciled. A direct send only reports the error |
+| Application form submission | Browser runtime, same one-shot body | Attempt reservation in `neo_application_attempts` |
+| Paystack transfer recipient, courier sign-in and quotes, WhatsApp media upload | `fetch` | Nothing is charged, booked or delivered by these |
+| Meta catalogue batch and permission removal | `fetch` | Repeating it gives the same result (upsert by retailer ID, removal) |
+| Model, web search, map and canary requests | `fetch` | No business action in normal operation; a repeat costs provider usage |
+| Public reads and Firecrawl | `shared/guarded-https.ts` (Node `https`) | `https` does not resend |
+
+`sendOnce` cannot follow a 307, 308, 301 or 302 redirect, because the body cannot be read again. The request fails and is treated like a dropped connection.
+
+This stops the resend inside one attempt only. What happens to an unknown outcome afterwards is unchanged, and has known gaps: a direct courier booking can be confirmed again, and recovering an unknown checkout or booking needs a stored provider response.
+
 ## Idempotency layers
 
 Idempotency is not one global token. Neo binds it at the level where duplication matters:
