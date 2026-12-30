@@ -170,6 +170,7 @@ type Command = IngressCommand
 
 const MARKETING_PURPOSES = NOTIFICATION_PURPOSES.filter((purpose) => notificationCategory(purpose) === "marketing");
 const STOPPED_REPLIES: Record<NotificationPurpose, string> = {
+  item_match_alerts: "Item alerts are off.",
   task_updates: "Task updates are off.", job_updates: "Job updates are off.", price_drop_alerts: "Price drop alerts are off.",
   apartment_match_alerts: "Apartment alerts are off.", scholarship_match_alerts: "Scholarship alerts are off.",
 };
@@ -186,6 +187,7 @@ export function parseNotificationCommand(body: unknown): Command | undefined {
   if (["start notifications", "start alerts", "turn on notifications", "subscribe", "opt in", "opt-in"].includes(text)) {
     return { kind: "opt_in" };
   }
+  if (text === "stop item alerts") return { kind: "stop_purpose", purpose: "item_match_alerts" };
   if (text === "stop promotions") return { kind: "stop_marketing" };
   if (text === "stop price alerts" || text === "stop price drop alerts") return { kind: "stop_purpose", purpose: "price_drop_alerts" };
   if (text === "stop apartment alerts") return { kind: "stop_purpose", purpose: "apartment_match_alerts" };

@@ -67,6 +67,8 @@ Workspace shortcuts: `npm run dev:api`, `npm run dev:mobile`, `npm run typecheck
 - Notifications and payments are idempotent; provider callbacks are signature-verified before any write.
 - No secret in the app bundle. Keep values out of `EXPO_PUBLIC_*`, `.env` files are gitignored.
 - Migrations are additive and numbered; the canonical identity/data model is not duplicated.
+- Standing grant (2026-12-28): an agent may commit, push, open and merge its own pull request into
+  `programme/neo-core` once every CI check passes. `main` deploys production and stays outside this grant.
 - Never commit, push, open/ready/merge a PR, deploy, charge money, send real WhatsApp messages, or
   dispatch a real inspector without explicit human authorization covering the action. Record any
   applicable standing programme grant and preserve its limits.

@@ -23,6 +23,7 @@ import {
 } from "./operations/convergence-scanner";
 import { type OrderRecord, getOrder, orderDisplayName } from "../commerce/orders";
 import { privateUploadPath, requirePrivateUpload } from "./uploads";
+import { sendOnce } from "./send-once";
 
 type PaymentRow = {
   id: string;
@@ -291,7 +292,7 @@ export function createPaystackPaymentProvider(input: { secretKey: string; baseUr
     name: "paystack",
     async initiatePayment(request) {
       const payWithTransfer = request.method === "bank_transfer" || request.method === "virtual_account";
-      const response = await fetch(`${baseUrl}${payWithTransfer ? "/charge" : "/transaction/initialize"}`, {
+      const response = await sendOnce(`${baseUrl}${payWithTransfer ? "/charge" : "/transaction/initialize"}`, {
         method: "POST",
         headers: {
           authorization: `Bearer ${required(input.secretKey, "Paystack secret key")}`,
@@ -372,7 +373,7 @@ export function createPaystackPaymentProvider(input: { secretKey: string; baseUr
       };
     },
     async createRefund(request) {
-      const response = await fetch(`${baseUrl}/refund`, {
+      const response = await sendOnce(`${baseUrl}/refund`, {
         method: "POST",
         headers: { authorization: `Bearer ${required(input.secretKey, "Paystack secret key")}`, "content-type": "application/json" },
         body: JSON.stringify({ transaction: request.providerReference, amount: request.amount, currency: request.currency, customer_note: request.reason, merchant_note: request.idempotencyKey }),
@@ -496,7 +497,7 @@ export function createFlutterwavePaymentProvider(input: { secretKey: string; web
       const email = request.customerEmail ?? fallbackPaymentEmail(request);
       const txRef = (request.idempotencyKey ?? request.commandId ?? request.orderNumber).replace(/[^A-Za-z0-9._-]/g, "-").slice(0, 100);
       const amount = request.amount / 100;
-      const response = await fetch(`${baseUrl}/payments`, {
+      const response = await sendOnce(`${baseUrl}/payments`, {
         method: "POST",
         headers: { authorization: `Bearer ${secretKey}`, "content-type": "application/json" },
         body: JSON.stringify({
@@ -522,7 +523,7 @@ export function createFlutterwavePaymentProvider(input: { secretKey: string; web
     },
     async createRefund(request) {
       if (!request.providerTransactionId) throw new Error("Flutterwave refund requires the provider transaction id captured from the signed payment event.");
-      const response = await fetch(`${baseUrl}/transactions/${encodeURIComponent(request.providerTransactionId)}/refund`, {
+      const response = await sendOnce(`${baseUrl}/transactions/${encodeURIComponent(request.providerTransactionId)}/refund`, {
         method: "POST",
         headers: { authorization: `Bearer ${secretKey}`, "content-type": "application/json", "x-idempotency-key": request.idempotencyKey, "x-trace-id": request.traceId ?? request.idempotencyKey },
         body: JSON.stringify({ amount: request.amount / 100, comments: request.reason, callbackurl: request.callbackUrl }),
@@ -689,7 +690,8 @@ export async function reconcilePaymentManually(
   },
 ): Promise<ManualPaymentReconciliationResult> {
   return await db.transaction(async (transaction) => {
-    const beforePayment = await lockPaymentWithOrder(transaction, { id: input.paymentId }) ?? await getPayment(transaction, input.paymentId);
+    const beforePayment = await lockPaymentWithOrder(transaction, { id: input.paymentId });
+    if (!beforePayment) throw new Error(`Payment not found: ${input.paymentId}`);
     const beforeOrder = await getOrder(transaction, beforePayment.orderId);
 
     assertManualPaymentReconciliationAllowed({
@@ -1202,7 +1204,7 @@ export async function processPaymentWebhookEvent(
 
   return await db.transaction(async (transaction) => {
     // Locked before the duplicate check, so a repeated event that arrives together with the first one is seen as a duplicate.
-    const lockedPayment = await lockPaymentWithOrder(transaction, { provider: providerName, providerReference: event.providerReference });
+    const beforePayment = await lockPaymentWithOrder(transaction, { provider: providerName, providerReference: event.providerReference });
     const duplicate = await transaction.queryOne<WebhookEventRow>(
       "SELECT payment_id FROM payment_webhook_events WHERE provider = $1 AND provider_event_id = $2",
       [providerName, event.eventId],
@@ -1214,7 +1216,8 @@ export async function processPaymentWebhookEvent(
       return { payment, order, duplicate: true };
     }
 
-    const beforePayment = lockedPayment ?? await paymentByProviderReference(transaction, providerName, event.providerReference);
+    // Initialization can commit after a lock miss. A plain reread would see the payment without locking its order.
+    if (!beforePayment) throw new Error(`Payment not found for provider reference: ${event.providerReference}`);
     const beforeOrder = await getOrder(transaction, beforePayment.orderId);
 
     if (providerName === "paystack" && (event.amount === undefined || event.currency === undefined || (event.status === "confirmed" && (!event.orderId || !event.orderNumber)))) {
@@ -1359,16 +1362,6 @@ const PAYMENT_STATUS_TRANSITIONS: Record<PaymentStatus, PaymentStatus[]> = {
   partially_refunded: ["refunded"],
   refunded: [],
 };
-
-async function paymentByProviderReference(db: AppDatabase, provider: PaymentProviderName, providerReference: string): Promise<PaymentRecord> {
-  const row = await db.queryOne<PaymentRow>("SELECT * FROM payments WHERE provider = $1 AND provider_reference = $2", [provider, providerReference]);
-
-  if (!row) {
-    throw new Error(`Payment not found for provider reference: ${providerReference}`);
-  }
-
-  return mapPayment(row);
-}
 
 function mapPayment(row: PaymentRow): PaymentRecord {
   return {

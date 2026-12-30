@@ -346,6 +346,7 @@ test("small talk and general questions are answered in full, but never with mone
     assert.equal(acceptableConversationalReply({ kind: "about_neo", capabilities }, unusable), undefined, unusable);
   }
   // A goodbye never promises an alert either.
+  assert.deepEqual(reviewConversationalReply({ kind: "about_neo", capabilities }, "I can open a shop on Neo for you."), { rejection: "ability_claim" });
   assert.deepEqual(reviewConversationalReply({ kind: "closing", capabilities }, "Take care, I'll let you know when it's back"), { rejection: "ability_claim" });
   assert.deepEqual(reviewConversationalReply({ kind: "closing", capabilities }, "Take care, it'll arrive soon."), { rejection: "commerce_fact" });
   assert.deepEqual(reviewConversationalReply({ kind: "closing", capabilities }, "Bye! It'll get to you tomorrow 👋"), { rejection: "commerce_fact" });

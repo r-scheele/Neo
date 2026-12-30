@@ -203,64 +203,22 @@ export async function runOperationsConvergenceScan(
         plan.resolvedCount, plan.activeBlockCount, now, now],
     );
 
-    for (const item of plan.findings) {
-      const caseId = item.existing?.id ?? randomUUID();
-      const eventType = !item.existing ? "opened" : item.existing.status === "resolved" ? "reopened" : "observed";
-      if (!item.existing) {
-        await transaction.execute(
-          `INSERT INTO operations_convergence_cases (
-            id, detector, source_type, source_id, provider, severity, status, owner_admin_id,
-            dependent_effect, scope_type, scope_id, occurrence_count, summary, evidence_json,
-            first_seen_at, last_seen_at, acknowledged_at, resolved_at, created_at, updated_at
-          ) VALUES ($1, $2, $3, $4, $5, $6, 'open', $7, $8, $9, $10, 1, $11, $12, $13, $14, NULL, NULL, $15, $16)`,
-          [caseId, item.finding.detector, item.finding.sourceType, item.finding.sourceId,
-            item.finding.provider ?? null, item.finding.severity, input.ownerAdminId,
-            item.finding.dependentEffect ?? null, item.finding.scopeType ?? null, item.finding.scopeId ?? null,
-            item.finding.summary, canonicalJson(item.finding.evidence), now, now, now, now],
-        );
-      } else {
-        await transaction.execute(
-          `UPDATE operations_convergence_cases
-           SET provider = $1, severity = $2,
-             status = CASE WHEN status = 'resolved' THEN 'open' ELSE status END,
-             owner_admin_id = $3,
-             dependent_effect = $4, scope_type = $5, scope_id = $6,
-             occurrence_count = occurrence_count + 1, summary = $7, evidence_json = $8,
-             last_seen_at = $9, acknowledged_at = CASE WHEN status = 'resolved' THEN NULL ELSE acknowledged_at END,
-             resolved_at = NULL, updated_at = $10
-           WHERE id = $11`,
-          [item.finding.provider ?? null, item.finding.severity, input.ownerAdminId,
-            item.finding.dependentEffect ?? null, item.finding.scopeType ?? null, item.finding.scopeId ?? null,
-            item.finding.summary, canonicalJson(item.finding.evidence), now, now, caseId],
-        );
-      }
-      await insertCaseEvent(transaction, scanId, caseId, eventType, item.finding.evidence, now);
+    // The first change to a block makes payouts retry later until this commits. So all cases are written before any block.
+    const found = plan.findings.map((item) => ({ ...item, caseId: item.existing?.id ?? randomUUID() }));
+    await recordFindings(transaction, { scanId, ownerAdminId: input.ownerAdminId, found, now });
+    await resolveCases(transaction, { scanId, cases: plan.resolutions.map((item) => item.existing), now });
+    for (const item of found) {
       await reconcileEffectBlock(transaction, {
         scanId,
-        caseId,
+        caseId: item.caseId,
         finding: item.finding,
         existing: item.block,
         shouldBlock: mode === "blocking" && Boolean(item.finding.dependentEffect),
         now,
       });
     }
-
     for (const item of plan.resolutions) {
-      await transaction.execute(
-        `UPDATE operations_convergence_cases
-         SET status = 'resolved', resolved_at = $1, updated_at = $2
-         WHERE id = $3 AND status IN ('open', 'acknowledged')`,
-        [now, now, item.existing.id],
-      );
-      await insertCaseEvent(transaction, scanId, item.existing.id, "resolved", {
-        detector: item.existing.detector,
-        sourceType: item.existing.source_type,
-        sourceId: item.existing.source_id,
-        reason: "The scanner no longer detects this condition.",
-      }, now);
-      if (item.block?.status === "active") {
-        await releaseEffectBlock(transaction, scanId, item.existing.id, item.block, now);
-      }
+      if (item.block?.status === "active") await releaseEffectBlock(transaction, scanId, item.existing.id, item.block, now);
     }
 
     return {
@@ -419,6 +377,28 @@ async function detectFindings(
         leaseExpired: row.status === "processing",
       },
       ...dependency,
+    });
+  }
+
+  // Every wait for a lock renews the command's updated_at, so the check above never reports a payout that keeps waiting.
+  // It sets no effect block: a block would fail the payout, which can still be sent once the lock is free.
+  // It has no LIMIT: the scan closes the case of any payout left out. Each owner has at most one queued payout per currency.
+  const waitingPayouts = await db.query<{ command_id: string; status: string; provider: string; payout_id: string; created_at: string }>(
+    `SELECT command.id AS command_id, command.status, attempt.provider, attempt.payout_id, attempt.created_at
+     FROM payout_transfer_attempts attempt JOIN outbox_commands command ON command.id = attempt.outbox_command_id
+     WHERE attempt.status = 'queued' AND attempt.created_at <= $1
+     ORDER BY attempt.created_at, attempt.id`,
+    [agedCommandCutoff],
+  );
+  for (const row of waitingPayouts) {
+    findings.push({
+      detector: "aged_command",
+      sourceType: "outbox_command",
+      sourceId: row.command_id,
+      provider: row.provider,
+      severity: "critical",
+      summary: `Payout ${row.payout_id} is still waiting to be sent.`,
+      evidence: { commandType: "payout_transfer", status: row.status, payoutId: row.payout_id, queuedAt: row.created_at },
     });
   }
 
@@ -993,21 +973,96 @@ async function releaseEffectBlock(
   }, now);
 }
 
+type CaseEvent = {
+  caseId: string;
+  eventType: "opened" | "observed" | "reopened" | "resolved" | "block_activated" | "block_released";
+  details: Record<string, unknown>;
+};
+
 async function insertCaseEvent(
   db: AppDatabase,
   scanId: string,
   caseId: string,
-  eventType: "opened" | "observed" | "reopened" | "resolved" | "block_activated" | "block_released",
+  eventType: CaseEvent["eventType"],
   details: Record<string, unknown>,
   now: string,
 ): Promise<void> {
-  await db.execute(
-    `INSERT INTO operations_convergence_case_events (
-      id, case_id, scan_id, event_key, event_type, details_json, created_at
-    ) VALUES ($1, $2, $3, $4, $5, $6, $7)
-    ON CONFLICT (event_key) DO NOTHING`,
-    [randomUUID(), caseId, scanId, `${scanId}:${caseId}:${eventType}`, eventType, canonicalJson(details), now],
-  );
+  await insertCaseEvents(db, scanId, [{ caseId, eventType, details }], now);
+}
+
+async function insertCaseEvents(db: AppDatabase, scanId: string, events: CaseEvent[], now: string): Promise<void> {
+  await inBatches(events, async (batch) => await db.execute(
+    `INSERT INTO operations_convergence_case_events (id, case_id, scan_id, event_key, event_type, details_json, created_at)
+     SELECT item.id, item.case_id, $2, item.event_key, item.event_type, item.details, $3
+     FROM json_to_recordset($1::json) AS item(id text, case_id text, event_key text, event_type text, details text)
+     ON CONFLICT (event_key) DO NOTHING`,
+    [JSON.stringify(batch.map((event) => ({
+      id: randomUUID(), case_id: event.caseId, event_key: `${scanId}:${event.caseId}:${event.eventType}`,
+      event_type: event.eventType, details: canonicalJson(event.details),
+    }))), scanId, now],
+  ));
+}
+
+async function recordFindings(
+  db: AppDatabase,
+  input: { scanId: string; ownerAdminId: string; found: Array<{ caseId: string; finding: Finding; existing?: CaseRow }>; now: string },
+): Promise<void> {
+  const columns = "id text, detector text, source_type text, source_id text, provider text, severity text, dependent_effect text, scope_type text, scope_id text, summary text, evidence text";
+  const values = (batch: typeof input.found) => JSON.stringify(batch.map(({ caseId, finding }) => ({
+    id: caseId, detector: finding.detector, source_type: finding.sourceType, source_id: finding.sourceId, provider: finding.provider,
+    severity: finding.severity, dependent_effect: finding.dependentEffect, scope_type: finding.scopeType, scope_id: finding.scopeId,
+    summary: finding.summary, evidence: canonicalJson(finding.evidence),
+  })));
+  await inBatches(input.found.filter((item) => !item.existing), async (batch) => await db.execute(
+    `INSERT INTO operations_convergence_cases (
+      id, detector, source_type, source_id, provider, severity, status, owner_admin_id,
+      dependent_effect, scope_type, scope_id, occurrence_count, summary, evidence_json,
+      first_seen_at, last_seen_at, acknowledged_at, resolved_at, created_at, updated_at
+    ) SELECT item.id, item.detector, item.source_type, item.source_id, item.provider, item.severity, 'open', $2,
+      item.dependent_effect, item.scope_type, item.scope_id, 1, item.summary, item.evidence, $3, $3, NULL, NULL, $3, $3
+     FROM json_to_recordset($1::json) AS item(${columns})`,
+    [values(batch), input.ownerAdminId, input.now],
+  ));
+  await inBatches(input.found.filter((item) => item.existing), async (batch) => await db.execute(
+    `UPDATE operations_convergence_cases AS stored
+     SET provider = item.provider, severity = item.severity,
+       status = CASE WHEN stored.status = 'resolved' THEN 'open' ELSE stored.status END,
+       owner_admin_id = $2,
+       dependent_effect = item.dependent_effect, scope_type = item.scope_type, scope_id = item.scope_id,
+       occurrence_count = stored.occurrence_count + 1, summary = item.summary, evidence_json = item.evidence,
+       last_seen_at = $3, acknowledged_at = CASE WHEN stored.status = 'resolved' THEN NULL ELSE stored.acknowledged_at END,
+       resolved_at = NULL, updated_at = $3
+     FROM json_to_recordset($1::json) AS item(${columns})
+     WHERE stored.id = item.id`,
+    [values(batch), input.ownerAdminId, input.now],
+  ));
+  await insertCaseEvents(db, input.scanId, input.found.map(({ caseId, finding, existing }) => ({
+    caseId, eventType: !existing ? "opened" : existing.status === "resolved" ? "reopened" : "observed", details: finding.evidence,
+  })), input.now);
+}
+
+async function resolveCases(db: AppDatabase, input: { scanId: string; cases: CaseRow[]; now: string }): Promise<void> {
+  await inBatches(input.cases, async (batch) => await db.execute(
+    `UPDATE operations_convergence_cases
+     SET status = 'resolved', resolved_at = $1, updated_at = $1
+     WHERE id = ANY($2::text[]) AND status IN ('open', 'acknowledged')`,
+    [input.now, batch.map((item) => item.id)],
+  ));
+  await insertCaseEvents(db, input.scanId, input.cases.map((item) => ({
+    caseId: item.id,
+    eventType: "resolved",
+    details: {
+      detector: item.detector,
+      sourceType: item.source_type,
+      sourceId: item.source_id,
+      reason: "The scanner no longer detects this condition.",
+    },
+  })), input.now);
+}
+
+/** Keeps a scan with thousands of cases to a few statements of a limited size. */
+async function inBatches<T>(items: T[], write: (batch: T[]) => Promise<unknown>): Promise<void> {
+  for (let start = 0; start < items.length; start += 500) await write(items.slice(start, start + 500));
 }
 
 function commandDependency(commandType: string, aggregateType: string, aggregateId: string): Pick<Finding, "dependentEffect" | "scopeType" | "scopeId"> {
