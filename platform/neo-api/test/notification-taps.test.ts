@@ -2,6 +2,8 @@ import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
 import test from "node:test";
 
+import { createOrResumeHomesSearchDraft } from "../src/homes/homes-searches";
+import { renderHomesOffer } from "../../../whatsapp/neo-homes/src/homes-offers";
 import { createNeoTask, getNeoTask, transitionNeoTask } from "../src/neo-core/tasks";
 import { mockConversationPlanner } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
@@ -280,6 +282,19 @@ test("a claimed Homes support request keeps the conversation with staff", () => 
      VALUES ('support-tap', 'neo', $1, 'support', 'claimed', $2, '{}', 'Help', 'tap-support', $3, $3)`, [id, f.participantId, start]);
   await assertStaffOwned(f, sent);
   assert.ok(f.replies.some(({ body }) => /staff member owns/i.test(body ?? "")), JSON.stringify(f.replies));
+}, { route: homesRoute, runtime: { homesEnabled: true } }));
+
+test("answering a Homes notification tap moves on from the prompt on screen", () => withDb(async (f) => {
+  const button = await f.notify(await f.createTask());
+  const draft = await createOrResumeHomesSearchDraft(f.db, { tenantId: "neo", phoneNumber: phone, actorId: phone, conversationIdentity: "homes-tap", sourceRouteId: homesRoute.routeId, sourceEventId: "tap-search", traceId: "tap-search", now: start });
+  await renderHomesOffer(f.db, { tenantId: "neo", sourceEventId: "tap-offer", traceId: "tap-offer", event: { fromPhoneNumber: phone } },
+    { subscriptionId: draft.subscription.id, participantId: draft.participant.id, version: draft.subscription.version },
+    { version: "1", purpose: "homes:search:set-notification-consent", body: "Alerts?", scope: { participant: draft.participant.id, workspace: "neo", goal: draft.subscription.id },
+      expiresAt: shift(start, 15 * minute), choices: [{ key: "decline", label: "No alerts", action: { id: "homes:search:set-notification-consent", args: { reply: "no thanks" } }, effect: "consequential" }] }, start);
+  await f.receive([{ id: "wamid.tap-offer", payload: button(RESUME) }]);
+  await f.work();
+  assert.equal(f.replies.length, 1);
+  assert.ok(await f.db.queryOne("SELECT id FROM homes_search_events WHERE event_type = 'search_offer_retired'"), "the prompt is no longer on screen");
 }, { route: homesRoute, runtime: { homesEnabled: true } }));
 
 test("a Commerce conversation hold keeps the conversation with support", () => withDb(async (f) => {

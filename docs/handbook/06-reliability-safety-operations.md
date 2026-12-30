@@ -194,7 +194,8 @@ neither a temporary table nor a function planted earlier on the session path can
 Homes participant first, before any fulfilment category and while queue keys still hold the number
 (keys are read from `conversation_key` and `aggregate_id`, never from payloads), then deletes
 checkout identity proofs and sets `identity_state = 'erased'`. Expired
-proofs are purged hourly.
+proofs are purged hourly. The same identity step deletes the account's scoped web handoff records
+(`platform_pending_confirmations`, domain `web-handoff`), and its proof fails while one remains.
 
 ### Ownership
 

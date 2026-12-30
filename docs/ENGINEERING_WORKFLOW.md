@@ -276,6 +276,8 @@ git diff --check
 
 `test:postgres:sharded` runs the same files as `npm test` on two workers instead of one. It needs
 `max_locks_per_transaction` of at least 512; [the runbook](RUNBOOK.md) shows how to set it.
+It is also much faster per test: it migrates one template database, and each test database is a copy of it.
+Use it for single files too: `npm run test:postgres:sharded -- test/orders.test.ts`.
 
 Keep local checks short:
 

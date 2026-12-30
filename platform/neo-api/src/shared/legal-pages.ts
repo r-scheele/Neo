@@ -52,7 +52,7 @@ export function renderPrivacyPolicyPage(docsHref = "/docs"): string {
   return legalPage("/privacy", "Privacy Policy", "How Neo handles personal information.", `
       <h1>Neo Privacy Policy</h1>
       <p class="lede">This notice explains how Neo handles personal information when people use Neo Commerce and Neo Homes through WhatsApp and the web.</p>
-      <p class="effective">Effective 10 July 2026</p>
+      <p class="effective">Effective 30 December 2026</p>
       <section><h2>Information we collect</h2><ul>
         <li>Names, WhatsApp phone numbers, account roles, and seller business information.</li>
         <li>WhatsApp messages and the conversation state needed to understand and complete requests.</li>
@@ -61,7 +61,7 @@ export function renderPrivacyPolicyPage(docsHref = "/docs"): string {
         <li>Security, audit, webhook, and service-health records needed to operate and protect the service.</li>
       </ul></section>
       <section><h2>How we use information</h2><p>We use this information to run accounts and shops, show useful products and homes, process orders and payments, coordinate delivery, make introductions after both sides agree, provide support, prevent abuse, keep required records, and improve Neo.</p></section>
-      <section><h2>Who receives information</h2><p>We share only what is needed with the buyer or seller involved in a transaction and with service providers that run Neo, including Meta for WhatsApp messaging, OpenAI for constrained conversation planning, Paystack for hosted payments, storage providers, hosting providers, and couriers once live delivery is available. Those providers process information under their own terms and safeguards.</p></section>
+      <section><h2>Who receives information</h2><p>We share only what is needed with the buyer or seller involved in a transaction and with service providers that run Neo, including Meta for WhatsApp messaging, OpenAI to understand and answer your messages (including photos you send, recent chat messages and details you tell Neo about yourself, such as your name), search providers that receive search terms when Neo looks something up online, Paystack for hosted payments, storage providers, hosting providers, and couriers once live delivery is available. Those providers process information under their own terms and safeguards.</p></section>
       <section><h2>Retention and security</h2><p>We retain information only as long as needed for the service, fraud prevention, disputes, accounting, and legal obligations. Access is restricted by role, sensitive uploads are private, provider callbacks are signature-checked, and important actions are audited. No internet service can guarantee absolute security.</p></section>
       <section><h2>Your choices and rights</h2><p>You may ask to access, correct, object to processing of, or delete your personal information. You may also withdraw optional marketing consent. Start a request using the instructions on our <a href="/data-deletion">data deletion page</a>. Some transaction or security records may be retained where the law requires or permits it.</p></section>
       <section><h2>Changes</h2><p>We may update this notice as Neo and its providers change. The effective date above identifies the current version.</p></section>
