@@ -1,5 +1,6 @@
 import { createHash, randomUUID } from "node:crypto";
 
+import { enqueueMatch } from "./item-match-jobs";
 import { insertAuditLogAsync } from "../shared/audit";
 import type { AppDatabase } from "../shared/db";
 import { lockAvailableParticipant } from "./opportunity-matching";
@@ -170,6 +171,7 @@ async function save(tx: AppDatabase, participantId: string, row: Row, action: st
   [row.id, row.state, JSON.stringify(row.requirements), fingerprint(row.requirements), row.expires_at.toISOString(),
     row.confirmed_at?.toISOString() ?? null, new Date(now).toISOString()]);
   await audit(tx, participantId, saved!, action);
+  if (saved!.state === "active") await enqueueMatch(tx, { requestId: row.id, version: saved!.version, after: "" });
   return view(saved!, now);
 }
 
@@ -320,4 +322,12 @@ export async function lockCurrentDemand(tx: AppDatabase, requestId: string, vers
 
 export async function eraseParticipantDemandRequests(db: AppDatabase, participantId: string): Promise<void> {
   await db.execute("DELETE FROM neo_demand_requests WHERE participant_id = $1", [participantId]);
+}
+
+export function listDemandCandidates(db: AppDatabase, productKeys: string[], after: string, limit: number) {
+  return db.query<{ requestId: string; participantId: string; version: number }>(
+    `SELECT request.id AS "requestId", request.participant_id AS "participantId", request.version
+     FROM neo_demand_requests request JOIN users participant ON participant.id=request.participant_id
+     WHERE ${MATCHABLE} AND request.id > $2 AND neo_match_key(requirements->>'product') = ANY($3::text[])
+     ORDER BY request.id LIMIT $4`, [new Date().toISOString(), after, productKeys, limit]);
 }

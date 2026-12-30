@@ -25,7 +25,7 @@ let phones = 0;
 
 before(async () => { db = openTestDatabase(); await runMigrations(db); });
 after(async () => { await db?.close(); });
-beforeEach(async () => { await db.execute("TRUNCATE neo_demand_requests, neo_demand_request_sources"); });
+beforeEach(async () => { await db.execute("TRUNCATE neo_item_matches, neo_demand_requests, neo_demand_request_sources"); });
 
 const person = async () => (await createUser(db, { phoneNumber: `+23480955${String(++phones).padStart(5, "0")}`, roles: ["buyer"], name: "Wanting" })).id;
 const create = (owner: string, requirements: unknown = TANKE, sourceKey = "message-1", now = NOW) =>

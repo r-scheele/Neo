@@ -1,6 +1,7 @@
 import { createHash, randomUUID } from "node:crypto";
 import { confirmationWebHandoffStore } from "../shared/platform/web-handoff-store";
 import { planScopedWebHandoffSubmit } from "../shared/presentation/web-handoff";
+import { enqueueMatch } from "../neo-core/item-match-jobs";
 import { insertAuditLogAsync } from "../shared/audit";
 import type { AppDatabase } from "../shared/db";
 import { resolveCanonicalParticipant, type CanonicalParticipantContext } from "../shared/identity";
@@ -184,7 +185,9 @@ export function confirmPersonalItem(db: AppDatabase, context: CanonicalParticipa
       WHERE reference=$1 AND review_until > clock_timestamp() AND (expires_at IS NULL OR expires_at > clock_timestamp())`,
     [reference, state, JSON.stringify(facts), facts.durationDays]);
     if (!result.changes) throw new Error("Stale personal item review.");
-    return record(tx, user, await owned(tx, user, reference), action);
+    const saved = await owned(tx, user, reference);
+    if (state === "published") await enqueueMatch(tx, { reference, version: saved.version, after: "" });
+    return record(tx, user, saved, action);
   });
 }
 
@@ -212,4 +215,13 @@ export async function getPublicPersonalItem(db: AppDatabase, reference: string, 
   return { reference, version, name, condition, area, priceKobo, quantity, acceptsOffers, fulfilment, faults,
     model, size, variant, storageGB, batteryHealthPercent, expiresAt: expires_at.toISOString(),
     mediaReferences: (facts.imageIds ?? []).map((_, index) => [reference, version, index].join("/")) };
+}
+
+export function listItemCandidates(db: AppDatabase, productKey: string, after: string, limit: number) {
+  return db.query<{ reference: string; participantId: string; version: number }>(
+    `SELECT i.reference, i.participant_id AS "participantId", i.version
+     FROM neo_personal_items i JOIN users u ON u.id=i.participant_id
+     WHERE i.state='published' AND i.expires_at > now() AND ${eligibleOwner} AND i.reference > $1
+       AND (neo_match_key(web_facts->>'name')=$2 OR neo_match_key(web_facts->>'model')=$2)
+     ORDER BY i.reference LIMIT $3`, [after, productKey, limit]);
 }
