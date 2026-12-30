@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 
+import { createAddress, createMerchant, createStore, createUser } from "../src/commerce/commerce";
 import type { ChatIntent, ProductCreationMetadata } from "../src/shared/commerce-conversation-contracts";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 import { createMockWhatsAppSignature } from "../src/shared/whatsapp-provider";
@@ -24,6 +25,16 @@ async function withDb(fn: (db: AppDatabase) => Promise<void>): Promise<void> {
   } finally {
     await db.close();
   }
+}
+
+async function withShop(fn: (db: AppDatabase) => Promise<void>): Promise<void> {
+  await withDb(async (db) => {
+    const owner = await createUser(db, { phoneNumber: SELLER, roles: ["merchant_owner"] });
+    const pickup = await createAddress(db, { userId: owner.id, recipientName: "Tote Shop", phoneNumber: SELLER, line1: "20 Warehouse Road", city: "Ikeja", state: "Lagos" });
+    const merchant = await createMerchant(db, { ownerUserId: owner.id, businessName: "Tote Shop", category: "fashion", whatsappNumber: SELLER, pickupAddressId: pickup.id, status: "active" });
+    await createStore(db, { merchantId: merchant.id, name: "Tote Shop", slug: "tote-shop", status: "active" });
+    await fn(db);
+  });
 }
 
 async function send(db: AppDatabase, from: string, body: string, options: { tap?: boolean; intent?: ChatIntent } = {}): Promise<Result> {
@@ -110,7 +121,7 @@ test("a cancelled, expired, altered or foreign Confirm request still submits not
 });
 
 test("Confirm publish or its Cancel tapped again says the product is already published and starts no draft", async () => {
-  await withDb(async (db) => {
+  await withShop(async (db) => {
     const card = await publicationCard(db);
     const published = await tap(db, SELLER, card.confirm);
     assert.match(said(published), /^Blue Tote Bag is now published\./);
@@ -132,7 +143,7 @@ test("Confirm publish or its Cancel tapped again says the product is already pub
 
 for (const [name, details] of [["an empty draft", ""], ["a draft with missing details", ": Red scarf"], ["a complete draft", ": Red scarf, ₦7,000, 4 available"]] as const) {
   test(`Confirm publish tapped again leaves ${name} begun since untouched`, async () => {
-    await withDb(async (db) => {
+    await withShop(async (db) => {
       const card = await publicationCard(db);
       const { session } = await tap(db, SELLER, card.confirm);
       await addProduct(db, `Add product${details}`);
@@ -149,7 +160,7 @@ for (const [name, details] of [["an empty draft", ""], ["a draft with missing de
 }
 
 test("the next product still publishes, and a card from before it is out of date", async () => {
-  await withDb(async (db) => {
+  await withShop(async (db) => {
     const first = await publicationCard(db);
     await tap(db, SELLER, first.confirm);
     const second = await publicationCard(db, "Red scarf, ₦7,000, 4 available");
