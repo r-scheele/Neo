@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "./db";
+import { withLegacyNotificationPolicy } from "./notifications/preferences";
 import { enqueueOutboxCommand } from "./durable-queue";
 import { notificationConsentForBuyer, type NotificationPurpose } from "./saved-intents";
 
@@ -95,7 +96,8 @@ export async function scheduleRetentionAlert(
 
   const triggerReference = triggerReferenceFor(input.fact);
   const idempotencyKey = `retention-alert:${input.buyerId}:${input.savedIntentId ?? "checkout"}:${input.fact.triggerType}:${triggerReference}`;
-  return await db.withAdvisoryLock(`retention-alert:${input.buyerId}`, async () => await db.transaction(async (transaction) => {
+  return await withLegacyNotificationPolicy(db, input.buyerId, async (transaction, blocked) => {
+    if (blocked) return { duplicate: false, blockedReasons: ["neo_notification_opt_out"] };
     const existing = await transaction.queryOne<DeliveryRow>("SELECT * FROM buyer_notification_deliveries WHERE idempotency_key = $1", [idempotencyKey]);
     if (existing) return { delivery: mapDelivery(existing), duplicate: true, blockedReasons: [] };
     const now = input.now ?? new Date().toISOString();
@@ -127,7 +129,7 @@ export async function scheduleRetentionAlert(
         JSON.stringify({ eligibility: "consented", purpose, frequencyPolicy: "neo-retention-v1" }), now, now],
     );
     return { delivery: await getNotificationDelivery(transaction, id), duplicate: false, blockedReasons: [] };
-  }));
+  });
 }
 
 export async function queueDueRetentionAlert(
@@ -136,8 +138,10 @@ export async function queueDueRetentionAlert(
 ): Promise<{ delivery: NotificationDelivery; duplicate: boolean }> {
   const blockers = activationBlockers(input.activation);
   if (blockers.length) throw new Error(`Retention alert delivery is blocked: ${blockers.join(", ")}.`);
-  return await db.withAdvisoryLock(`notification-delivery:${input.deliveryId}`, async () => await db.transaction(async (transaction) => {
+  const initial = await getNotificationDelivery(db, input.deliveryId);
+  return await withLegacyNotificationPolicy(db, initial.buyerId, async (transaction, blocked) => {
     const before = await getNotificationDelivery(transaction, input.deliveryId);
+    if (blocked) return { delivery: before, duplicate: before.status !== "scheduled" };
     if (before.status === "queued") return { delivery: before, duplicate: true };
     if (before.status === "cancelled") return { delivery: before, duplicate: true };
     if (before.status !== "scheduled") throw new Error("Only a scheduled retention alert can be queued.");
@@ -173,7 +177,7 @@ export async function queueDueRetentionAlert(
       [command.id, now, before.id],
     );
     return { delivery: await getNotificationDelivery(transaction, before.id), duplicate };
-  }));
+  });
 }
 
 export async function getNotificationDelivery(db: AppDatabase, id: string): Promise<NotificationDelivery> {

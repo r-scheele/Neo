@@ -324,8 +324,8 @@ function composeGroundedHumanSupportResponseImpl(input: { fact: HumanSupportActi
   const handling = fact.automationScope === "conversation"
     ? "Automated commerce is paused until an assigned support admin reviews the conversation and explicitly resumes it."
     : fact.automationScope === "subject"
-      ? "Only the affected support request is paused. You can keep shopping, working, and tracking orders while support reviews it."
-      : "Support is reviewing this in parallel. You can keep shopping, working, and tracking orders.";
+      ? "Only the affected support request is paused. You can keep using Neo while support reviews it."
+      : "Support is reviewing this in parallel. You can keep using Neo.";
   return {
     version: GROUNDED_RESPONSE_COMPOSER_VERSION,
     purpose,
@@ -758,6 +758,8 @@ function composeGroundedBuyerDiscoveryResponseImpl(input:
       nativeCatalogue: boolean;
       buyerCheckoutFlowAvailable?: boolean;
       deliveryQuoteBlocked?: boolean;
+      /** False when a no-result reply has nothing to browse (no category is listed and no alert is offered): plain text. */
+      browseAvailable?: boolean;
     }
   | {
       purpose: "selection_unavailable";
@@ -839,7 +841,7 @@ function composeGroundedBuyerDiscoveryResponseImpl(input:
         groundedFacts,
         recovery: "change_search_or_browse",
         nextStep: "change_search_or_browse",
-        surface: "buttons",
+        surface: input.browseAvailable === false ? "text" : "buttons",
         body: joinAcknowledgment(acknowledgment, `I couldn’t find ‘${shortText(query, 80)}’ in stock right now.`),
       };
     }

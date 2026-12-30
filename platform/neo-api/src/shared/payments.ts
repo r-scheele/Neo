@@ -340,7 +340,7 @@ export function createPaystackPaymentProvider(input: { secretKey: string; baseUr
         | undefined;
 
       if (!response.ok || !body?.status || !body.data?.reference) {
-        throw new Error(`Paystack payment initialization failed: ${body?.message ?? response.statusText}`);
+        throw Object.assign(new Error(`Paystack payment initialization failed: ${body?.message ?? response.statusText}`), { status: response.status });
       }
 
       if (payWithTransfer) {
@@ -379,7 +379,9 @@ export function createPaystackPaymentProvider(input: { secretKey: string; baseUr
         signal: AbortSignal.timeout(request.timeoutMs ?? 10_000),
       });
       const body = await response.json().catch(() => undefined) as { status?: boolean; message?: string; data?: { id?: number | string; refund_reference?: string; status?: string } } | undefined;
-      if (!response.ok || !body?.status || !body.data) throw new Error(`Paystack refund failed: ${body?.message ?? response.statusText}`);
+      if (!response.ok || !body?.status || !body.data) {
+        throw Object.assign(new Error(`Paystack refund failed: ${body?.message ?? response.statusText}`), { status: response.status });
+      }
       const status = body.data.status === "processed" ? "succeeded" : "pending";
       return { providerReference: String(body.data.refund_reference ?? body.data.id ?? request.idempotencyKey), status, rawPayload: body };
     },
@@ -513,7 +515,7 @@ export function createFlutterwavePaymentProvider(input: { secretKey: string; web
       const body = (await response.json().catch(() => undefined)) as { status?: string; message?: string; data?: { link?: string } } | undefined;
 
       if (!response.ok || body?.status !== "success" || !body.data?.link) {
-        throw new Error(`Flutterwave payment initialization failed: ${body?.message ?? response.statusText}`);
+        throw Object.assign(new Error(`Flutterwave payment initialization failed: ${body?.message ?? response.statusText}`), { status: response.status });
       }
 
       return { providerReference: txRef, method: "payment_link", status: "pending", checkoutUrl: body.data.link };
@@ -527,7 +529,9 @@ export function createFlutterwavePaymentProvider(input: { secretKey: string; web
         signal: AbortSignal.timeout(request.timeoutMs ?? 10_000),
       });
       const body = await response.json().catch(() => undefined) as { status?: string; message?: string; data?: { id?: number | string; refund_id?: number | string; status?: string } } | undefined;
-      if (!response.ok || body?.status !== "success" || !body.data) throw new Error(`Flutterwave refund failed: ${body?.message ?? response.statusText}`);
+      if (!response.ok || body?.status !== "success" || !body.data) {
+        throw Object.assign(new Error(`Flutterwave refund failed: ${body?.message ?? response.statusText}`), { status: response.status });
+      }
       return { providerReference: String(body.data.refund_id ?? body.data.id ?? request.idempotencyKey), status: body.data.status === "succeeded" ? "succeeded" : "pending", rawPayload: body };
     },
     async getRefundBalance(currency) {

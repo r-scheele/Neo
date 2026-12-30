@@ -57,7 +57,7 @@ export function homesDeploymentQualificationTarget(input: {
     throw new Error("Homes qualification requires a full lowercase immutable application commit.");
   }
   const allowlist = [...new Set(input.closedBetaPhoneNumbers)].sort();
-  if (allowlist.some((phone) => !/^\+234[789]\d{9}$/.test(phone))) {
+  if (allowlist.some((phone) => !/^\+(?:234[789]\d{9}|(?!234)[1-9]\d{7,14})$/.test(phone))) {
     throw new Error("Homes qualification requires canonical Homes-only beta phone numbers.");
   }
   if (input.openBetaEnabled ? allowlist.length > 0 : allowlist.length === 0) {

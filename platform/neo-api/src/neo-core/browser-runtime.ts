@@ -33,7 +33,10 @@ type FixtureBinding = { workspaceId: string; origin: string; credentialRef: stri
 export interface NeoBrowserFixtureAdapter {
   execute(input: FixtureBinding & {
     runId: string; phase: Phase; signal: AbortSignal; enabled: () => boolean;
-    request: (url: string, init?: Pick<RequestInit, "method" | "headers" | "body">) => Promise<Response>;
+    request: (url: string, init?: Pick<RequestInit, "method" | "headers" | "body"> & {
+      reserveSubmit?: (tx: AppDatabase) => Promise<boolean>;
+      submitNotSent?: (reason: "stopped_before_fetch" | "connection_refused") => Promise<void>;
+    }) => Promise<Response>;
   }): Promise<boolean>;
 }
 
@@ -85,7 +88,7 @@ async function audit(db: AppDatabase, row: Row, action: string, now: string, act
 
 export function createNeoBrowserFixtureRuntime(db: AppDatabase, config: {
   environment: "local" | "test"; enabled: () => boolean; fixture: FixtureBinding;
-  adapter: NeoBrowserFixtureAdapter; now?: () => Date;
+  adapter: NeoBrowserFixtureAdapter; now?: () => Date; applicationReceipts?: true;
 }) {
   const fixture = { ...config.fixture };
   if (!ORIGIN.test(fixture.origin) || !KEY.test(fixture.credentialRef)) throw new BrowserRunError("invalid_input");
@@ -454,15 +457,41 @@ export function createNeoBrowserFixtureRuntime(db: AppDatabase, config: {
         const row = await current(tx, command);
         if (row?.step_claim !== claim || await workerRefusal(tx, row, phase, command, now())) return false;
         if (method === "POST") {
-          if (row.submit_pending) return false;
+          if (row.submit_pending || (init?.reserveSubmit && !await init.reserveSubmit(tx))) return false;
           // Stop can commit as soon as this transaction ends, before fetch sends the POST.
           row.submit_pending = true;
           await save(tx, row);
         }
         return true;
       });
-      if (!allowed || closed || !active()) throw new BrowserRunError("blocked");
-      const response = await fetch(target, { method, headers, body: init?.body, signal, redirect: "manual" });
+      if (!allowed) throw new BrowserRunError("blocked");
+      if (closed || !active()) {
+        if (method === "POST") await init?.submitNotSent?.("stopped_before_fetch");
+        throw new BrowserRunError("blocked");
+      }
+      let response: Response;
+      try {
+        if (method === "POST") {
+          const payload = new Response(init?.body);
+          const body = await payload.blob();
+          if (closed || !active()) {
+            await init?.submitNotSent?.("stopped_before_fetch");
+            throw new BrowserRunError("blocked");
+          }
+          const contentType = payload.headers.get("content-type");
+          if (contentType && !headers.has("content-type")) headers.set("content-type", contentType);
+          headers.set("content-length", String(body.size));
+          // A one-shot stream prevents fetch from replaying a POST after a 421.
+          response = await fetch(target, { method, headers, body: body.stream(), duplex: "half", signal, redirect: "manual" });
+        } else {
+          response = await fetch(target, { method, headers, body: init?.body, signal, redirect: "manual" });
+        }
+      } catch (error) {
+        const cause = error instanceof TypeError ? error.cause as NodeJS.ErrnoException | undefined : undefined;
+        // A refused TCP connection to the exact loopback endpoint has sent no HTTP request.
+        if (method === "POST" && cause?.code === "ECONNREFUSED") await init?.submitNotSent?.("connection_refused");
+        throw error;
+      }
       if (response.status >= 300 && response.status < 400) {
         void response.body?.cancel().catch(() => undefined);
         denyNavigation();
@@ -514,6 +543,17 @@ export function createNeoBrowserFixtureRuntime(db: AppDatabase, config: {
   return {
     start, preview, confirm, browserStep: { workspaceId: fixture.workspaceId, execute: browserStep },
     get: (actor: Actor, id: string) => withRun(actor, id, async (_tx, row) => view(row)),
+    reconcileReceipt: (actor: Actor, id: string, settle: (tx: AppDatabase) => Promise<boolean>) =>
+      withRun(actor, id, async (tx, row) => {
+        if (!config.applicationReceipts || !enabled() || row.phase !== "verify"
+          || (row.status !== "blocked" && row.status !== "stopped") || !await settle(tx)) return false;
+        const at = now();
+        row.status = "verified";
+        row.failure = null;
+        await save(tx, row);
+        await audit(tx, row, "receipt_reconciled", at, actor.actorUserId);
+        return true;
+      }),
     takeover: (actor: Actor, id: string) => control(actor, id, "takeover"),
     handback: (actor: Actor, id: string) => control(actor, id, "handback"),
     stop: (actor: Actor, id: string) => control(actor, id, "stop"),

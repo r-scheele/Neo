@@ -2,7 +2,7 @@ import { readdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { Pool, type PoolClient, type PoolConfig } from "pg";
 
-import { migrationSqlForDialect } from "./migration-sql";
+import { applySqlMigration } from "./migration-sql";
 
 type QueryResult = { rows: Array<Record<string, unknown>> };
 
@@ -36,6 +36,28 @@ export async function runPostgresMigrations(databaseUrl: string, migrationsDir: 
 export async function runPostgresMigrationsWithClient(client: PostgresMigrationClient, migrationsDir: string = MIGRATIONS_DIR): Promise<string[]> {
   const appliedMigrations: string[] = [];
 
+  const session = {
+    execute: (sql: string, params?: unknown[]) => client.query(sql, params),
+    queryOne: async (sql: string, params?: unknown[]) => (await client.query(sql, params)).rows[0],
+  };
+  const db = {
+    ...session,
+    async transaction(action: (tx: typeof session) => Promise<void>) {
+      await client.query("BEGIN;");
+      try {
+        await action(session);
+        await client.query("COMMIT;");
+      } catch (error) {
+        await client.query("ROLLBACK;");
+        throw error;
+      }
+    },
+    async withAdvisoryLock(key: string, action: () => Promise<void>) {
+      await client.query("SELECT pg_advisory_lock(hashtext($1))", [key]);
+      try { await action(); }
+      finally { await client.query("SELECT pg_advisory_unlock(hashtext($1))", [key]); }
+    },
+  };
   await client.query("CREATE TABLE IF NOT EXISTS schema_migrations (id TEXT PRIMARY KEY, applied_at TEXT NOT NULL);");
 
   for (const fileName of readdirSync(migrationsDir).filter((file) => file.endsWith(".sql")).sort()) {
@@ -45,17 +67,8 @@ export async function runPostgresMigrationsWithClient(client: PostgresMigrationC
       continue;
     }
 
-    await client.query("BEGIN;");
-
-    try {
-      await client.query(migrationSqlForDialect(readFileSync(join(migrationsDir, fileName), "utf8"), "postgres"));
-      await client.query("INSERT INTO schema_migrations (id, applied_at) VALUES ($1, $2)", [fileName, new Date().toISOString()]);
-      await client.query("COMMIT;");
-      appliedMigrations.push(fileName);
-    } catch (error) {
-      await client.query("ROLLBACK;");
-      throw error;
-    }
+    const ran = await applySqlMigration(db, fileName, readFileSync(join(migrationsDir, fileName), "utf8"), "postgres");
+    if (ran) appliedMigrations.push(fileName);
   }
 
   return appliedMigrations;

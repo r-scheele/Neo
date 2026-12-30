@@ -217,6 +217,10 @@ test("MV-MOB-03 natural-language capture fills the search and asks for a clarifi
     const created = await call("POST", "/api/homes/search-agent/searches");
     const searchId = (cardOf(created.payload.screen, "search_criteria_card")?.data as { searchId: string }).searchId;
 
+    const salary = await call("POST", "/api/homes/search-agent/capture", { text: "My salary is 90k monthly." });
+    assert.equal(salary.status, 200);
+    assert.deepEqual(await db.queryOne("SELECT max_rent_minor_units FROM homes_search_subscriptions WHERE id = $1", [searchId]), { max_rent_minor_units: null });
+
     const captured = await call("POST", "/api/homes/search-agent/capture", { text: "I need 2 bedroom around Gwarinpa, nothing pass ₦4m." });
     assert.equal(captured.status, 200);
     assert.equal(captured.payload.outcome, "capture_clarification_needed");
@@ -224,6 +228,26 @@ test("MV-MOB-03 natural-language capture fills the search and asks for a clarifi
     const criteriaCard = cardOf(captured.payload.screen, "search_criteria_card");
     assert.equal((criteriaCard?.data as { apartmentType?: string }).apartmentType, "2 bedroom");
     assert.equal((criteriaCard?.data as { areaLabel?: string }).areaLabel, "Gwarinpa");
+    const budgetRow = () => db.queryOne(
+      "SELECT apartment_type, area_label, max_rent_minor_units, max_upfront_minor_units, unresolved_budget_minor_units, notification_consent FROM homes_search_subscriptions WHERE id = $1", [searchId],
+    );
+    const pending = {
+      apartment_type: "2 bedroom", area_label: "Gwarinpa", max_rent_minor_units: null,
+      max_upfront_minor_units: null, unresolved_budget_minor_units: 400_000_000, notification_consent: false,
+    };
+    assert.deepEqual(await budgetRow(), pending);
+
+    for (const text of ["If I get a raise, I need 2 bedroom around Gwarinpa, nothing pass ₦3m.",
+      "I need 2 bedroom around Gwarinpa, nothing pass ₦3m if I get a raise."]) {
+      const conditional = await call("POST", "/api/homes/search-agent/capture", { text });
+      assert.deepEqual(await budgetRow(), pending, text);
+      assert.match(String(conditional.payload.clarification), /₦4m your rent limit/);
+    }
+
+    const someoneElsesBudget = await call("POST", "/api/homes/search-agent/capture", {
+      text: "I need 2 bedroom around Gwarinpa, my sister’s budget is ₦3m.",
+    });
+    assert.match(String(someoneElsesBudget.payload.clarification), /₦4m your rent limit/);
 
     const budget = await call("POST", `/api/homes/search-agent/searches/${searchId}/budget`, { maxRentMinorUnits: 4_000_000_00, maxRentPeriod: "annual" });
     assert.equal(budget.status, 200);
@@ -271,6 +295,55 @@ test("MV-MOB-03B the existing budget interface persists either meaning without l
       );
       assert.equal(row?.unresolved_budget_minor_units, null);
       assert.equal(row?.fee_treatment, meaning);
+    }
+  } finally { await db.close(); }
+});
+
+test("Homes capture keeps clear search wording and leaves a location-qualified budget pending", async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    for (const [index, [text, apartment, amount]] of ([
+      ["Please, I need 2 bedroom around Gwarinpa, nothing pass ₦3m.", "2 bedroom", 300_000_000],
+      ["I need a furnished 2 bedroom around Gwarinpa, nothing pass ₦3m.", "2 bedroom", 300_000_000],
+      ["I need an unfurnished 2 bedroom around Gwarinpa, nothing pass ₦3m.", "2 bedroom", 300_000_000],
+      ["I need a studio in Gwarinpa once approved, nothing pass ₦3m.", "studio", 400_000_000],
+      ["I need a studio in Gwarinpa pending approval, nothing pass ₦3m.", "studio", 400_000_000],
+      ["I need a studio in Gwarinpa pending loan approval, nothing pass ₦3m.", "studio", 400_000_000],
+      ["I need a studio in Gwarinpa pending bank approval, nothing pass ₦3m.", "studio", 400_000_000],
+      ["I need a studio in Gwarinpa pending mortgage pre-approval, nothing pass ₦3m", "studio", 400_000_000],
+      ["I need a studio in Gwarinpa pending my bank's final loan approval, nothing pass ₦3m", "studio", 400_000_000],
+      ["I need a studio in Gwarinpa pending my bank’s final mortgage pre-approval, nothing pass ₦3m", "studio", 400_000_000],
+      ["I need a studio in Gwarinpa pending my mortgage being approved, nothing pass ₦3m", "studio", 400_000_000],
+      ["I need a studio in Gwarinpa pending final loan sign-off, nothing pass ₦3m", "studio", 400_000_000],
+      ["I need a studio in Gwarinpa pending final, written loan approval, nothing pass ₦3m", "studio", 400_000_000],
+      ["I need a studio in Gwarinpa pending a viewing but I already have bank approval. Nothing pass ₦3m", "studio", 300_000_000],
+      ["I need a studio in Gwarinpa pending a viewing\nMy bank already gave approval.\nNothing pass ₦3m", "studio", 300_000_000],
+      ["I need a studio in Gwarinpa; nothing pass ₦3m. My loan already has approval.", "studio", 300_000_000],
+      ["I need a studio in Gwarinpa; nothing pass ₦3m. My bank has already approved my loan.", "studio", 300_000_000],
+      ["I need a studio in Gwarinpa. My bank has already approved my loan. Nothing pass ₦3m.", "studio", 300_000_000],
+      ["I need a studio in Gwarinpa; nothing pass ₦3m. My bank has not approved my loan.", "studio", 400_000_000],
+      ["I need a studio in Gwarinpa; nothing pass ₦3m\nOnly if my mortgage goes through.", "studio", 400_000_000],
+      ["I need a studio in Gwarinpa; nothing pass ₦3m. Only when my bank approves the loan.", "studio", 400_000_000],
+      ["I need a studio in Gwarinpa; nothing pass ₦3m. I can only pay that if the bank approves my loan.", "studio", 400_000_000],
+      ["I need a studio in Gwarinpa; nothing pass ₦3m. That would be my sister’s limit.", "studio", 400_000_000],
+      ["I need a studio in Gwarinpa; nothing pass ₦3m. My sister can spend that on her own flat.", "studio", 400_000_000],
+      ["I need a studio in Gwarinpa after my loan is approved, nothing pass ₦3m.", "studio", 400_000_000],
+    ] as const).entries()) {
+      const session = await sessionFor(db, `+23480000004${50 + index}`);
+      const call = harness(db, session);
+      const created = await call("POST", "/api/homes/search-agent/searches");
+      const searchId = (cardOf(created.payload.screen, "search_criteria_card")?.data as { searchId: string }).searchId;
+      const readBudget = () => db.queryOne("SELECT area_label, apartment_type, max_rent_minor_units, max_upfront_minor_units, unresolved_budget_minor_units, notification_consent FROM homes_search_subscriptions WHERE id = $1", [searchId]);
+      await call("POST", "/api/homes/search-agent/capture", { text: "I need 2 bedroom around Gwarinpa, nothing pass ₦4m." });
+      const captured = await call("POST", "/api/homes/search-agent/capture", { text });
+      const pending = { area_label: "Gwarinpa", apartment_type: apartment, max_rent_minor_units: null,
+        max_upfront_minor_units: null, unresolved_budget_minor_units: amount, notification_consent: false };
+      assert.equal(captured.payload.outcome, "capture_clarification_needed");
+      assert.deepEqual(await readBudget(), pending, text);
+      const confirmed = await call("POST", "/api/homes/search-agent/capture", { text: "Total upfront" });
+      assert.equal(confirmed.payload.outcome, "capture_applied");
+      assert.deepEqual(await readBudget(), { ...pending, max_upfront_minor_units: amount, unresolved_budget_minor_units: null }, text);
     }
   } finally { await db.close(); }
 });

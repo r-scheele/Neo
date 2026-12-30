@@ -2,6 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "../../shared/db";
 import { canonicalParticipantPhoneKeyOf, withCanonicalParticipantLock } from "../../shared/identity";
+import { withHomesCapabilityDispatchGate } from "../../shared/platform/homes-capability-dispatch";
 import { deleteHomesParticipantData, HOMES_ERASURE_HOLD_RETAINED_RECORD } from "../homes-privacy";
 import { confirmHomesSearchAction, stageHomesSearchAction } from "../homes-searches";
 import { revokeHomesDeviceTokensForParticipant } from "./devices";
@@ -241,19 +242,37 @@ export async function createHomesPrivacyRequest(
  * The Homes information deletion keeps the records the platform must keep, so
  * the request ends in an honest state that names what stayed and why.
  */
+const confirmingErasure = new WeakMap<AppDatabase, Map<string, Promise<HomesPrivacyRequest>>>();
+
 export async function confirmHomesPrivacyRequest(
   db: AppDatabase,
   input: { tenantId: string; participantId: string; requestId: string; confirmationEventId: string; now?: string },
 ): Promise<HomesPrivacyRequest> {
-  // Erasure and credential issuance share the canonical participant lock, taken first.
-  const participant = await db.queryOne<{ canonical_phone: string }>(
-    "SELECT canonical_phone FROM homes_participants WHERE id = $1 AND tenant_id = $2",
-    [input.participantId, input.tenantId],
+  const request = await db.queryOne<PrivacyRequestRow>(
+    "SELECT * FROM homes_privacy_requests WHERE id = $1 AND tenant_id = $2 AND participant_id = $3",
+    [input.requestId, input.tenantId, input.participantId],
   );
-  const confirm = () => confirmHomesPrivacyRequestLocked(db, input);
-  return participant && canonicalParticipantPhoneKeyOf(participant.canonical_phone)
-    ? await withCanonicalParticipantLock(db, participant.canonical_phone, async () => await confirm())
-    : await confirm();
+  if (!request) throw new Error("Homes privacy request is not available for this participant.");
+  if (request.status === "completed" || request.status === "completed_with_retained_records") return mapPrivacyRequest(request);
+  if (request.request_type === "search_deletion") return confirmHomesPrivacyRequestLocked(db, input);
+
+  const key = JSON.stringify([input.tenantId, input.participantId, input.requestId]);
+  let waiting = confirmingErasure.get(db);
+  if (!waiting) confirmingErasure.set(db, waiting = new Map());
+  const existing = waiting.get(key);
+  if (existing) return existing;
+  const operation = withHomesCapabilityDispatchGate(db, input.tenantId, [input.participantId], async () => {
+    const participant = await db.queryOne<{ canonical_phone: string }>(
+      "SELECT canonical_phone FROM homes_participants WHERE id = $1 AND tenant_id = $2",
+      [input.participantId, input.tenantId],
+    );
+    const confirm = () => confirmHomesPrivacyRequestLocked(db, input);
+    return participant && canonicalParticipantPhoneKeyOf(participant.canonical_phone)
+      ? withCanonicalParticipantLock(db, participant.canonical_phone, confirm)
+      : confirm();
+  });
+  waiting.set(key, operation);
+  try { return await operation; } finally { waiting.delete(key); }
 }
 
 async function confirmHomesPrivacyRequestLocked(

@@ -87,12 +87,20 @@ Then refresh the checkout screen in the app and tap Activate.
 - `npm run db:start` and `npm test` default to Docker container `neo-postgres-test` on
   `127.0.0.1:5432/neo_test`. Override `NEO_TEST_POSTGRES_URL` when targeting a custom local port
   (such as `127.0.0.1:5549/neo_test`) or a dedicated per-worktree database (`neo_test_<issue>`).
+- CI skips the PostgreSQL and WhatsApp Lab jobs when a pull request changes only Markdown in `docs/` or
+  the repository root. `Verify` still checks that content. `.github/scripts/docs-only.sh` holds the rule.
 - For the sharded CI command locally, start the test database first and run
   `npm run test:postgres:sharded` in `platform/neo-api`. Set `NEO_TEST_POSTGRES_WORKERS`
   to 1–4 (local default 2). Each worker creates and drops its own test database.
+  The runner also migrates one template database (`neo_test_tpl_*`). When a test calls `runMigrations`
+  on an untouched `openTestDatabase()`, it gets a copy of that template instead of running every
+  migration again. Plain `node --test` has no template and migrates each time.
+  CI splits the files across four machines with `NEO_TEST_POSTGRES_SHARD` (`1/4` to `4/4`).
+  The check named `PostgreSQL tests` passes only when all four parts pass.
   The full suite includes the WhatsApp Lab tests, which require exclusive use of their fixed ports and databases.
   For parallel runs, PostgreSQL needs `max_locks_per_transaction` of at least 256 per worker.
-  For the disposable `db:start` container, set the CI value once and restart it:
+  `db:start` creates its container with the CI value and `synchronous_commit=off`, so a crash can lose the last
+  moments of writes to any database in it. For a container created before that, set it once and restart:
   ```sh
   docker exec neo-postgres-test psql -U neo -d neo_test -c 'ALTER SYSTEM SET max_locks_per_transaction = 1024'
   docker restart neo-postgres-test

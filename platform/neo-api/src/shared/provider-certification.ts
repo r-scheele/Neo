@@ -357,6 +357,7 @@ export function createCertifiedWhatsAppProvider(db: AppDatabase, provider: Whats
     name: provider.name,
     verifyWebhookSignature: (rawBody, signature) => provider.verifyWebhookSignature(rawBody, signature),
     parseInboundWebhook: (rawBody) => provider.parseInboundWebhook(rawBody),
+    parseInboundWebhookBatch: provider.parseInboundWebhookBatch ? (rawBody) => provider.parseInboundWebhookBatch!(rawBody) : undefined,
     downloadMedia: provider.downloadMedia ? (media) => provider.downloadMedia!(media) : undefined,
     uploadMedia: provider.uploadMedia ? async (file) => {
       if (!file.toPhoneNumber || !await isClosedBetaPhoneAuthorized(db, closedBeta, file.toPhoneNumber)) await assertProviderCertification(db, gate);

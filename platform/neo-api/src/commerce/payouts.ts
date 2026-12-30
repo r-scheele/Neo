@@ -20,11 +20,15 @@ import {
   calculateCreatorCommission,
   ensurePaymentSettlement,
   recipientSettlementBalance,
+  recipientSettlementBeforePayouts,
   settlementRecoveryAllocatedForPayment,
 } from "../shared/finance/ledger";
 import { getOrder, type OrderRecord, ordersForMerchant } from "./orders";
 import { type PaymentRecord, paymentForOrder } from "../shared/payments";
 import { payoutHoldReasonForMerchant } from "../shared/risk";
+
+/** A release before #798 wrote this for a payout stopped by a chargeback or refund. It means `held`. */
+type StoredPayoutStatus = PayoutStatus | "dispute_held";
 
 type PayoutRow = {
   id: string;
@@ -34,7 +38,7 @@ type PayoutRow = {
   order_id: string | null;
   amount: number;
   currency: Currency;
-  status: PayoutStatus;
+  status: StoredPayoutStatus;
   reason: string | null;
   scheduled_for: string | null;
   paid_at: string | null;
@@ -89,13 +93,11 @@ export async function payoutLedgerForMerchant(db: AppDatabase, merchantId: strin
   for (const order of await ordersForMerchant(db, merchantId)) {
     const payment = await paymentForOrder(db, order.id);
 
-    if (payment?.status === "confirmed") {
-      items.push({
-        order,
-        payment,
-        payout: await ensureMerchantPayout(db, order, payment, riskHoldReason),
-      });
-    }
+    if (!payment) continue;
+    const payout = payment.status === "confirmed"
+      ? await ensureMerchantPayout(db, order, payment, riskHoldReason)
+      : await paidPayoutForOrder(db, "merchant", merchantId, order.id, payment.id);
+    if (payout) items.push({ order, payment, payout });
   }
 
   items.sort((left, right) => payoutRank(left.payout.status) - payoutRank(right.payout.status) || right.order.updatedAt.localeCompare(left.order.updatedAt));
@@ -107,7 +109,7 @@ export async function payoutLedgerForMerchant(db: AppDatabase, merchantId: strin
 }
 
 export async function merchantPayoutReadSnapshot(db: AppDatabase, merchantId: string): Promise<MerchantPayoutReadSnapshot> {
-  const payoutRows = await db.query<{ status: PayoutStatus; amount: number; item_count: number }>(
+  const payoutRows = await db.query<{ status: StoredPayoutStatus; amount: number; item_count: number }>(
     `SELECT status, COALESCE(SUM(amount), 0) AS amount, COUNT(*) AS item_count
      FROM payouts
      WHERE recipient_type = 'merchant' AND recipient_id = $1 AND currency = 'NGN'
@@ -130,13 +132,13 @@ export async function merchantPayoutReadSnapshot(db: AppDatabase, merchantId: st
   const totals: Partial<Record<PayoutStatus, number>> = {};
   let itemCount = 0;
   for (const row of payoutRows) {
-    assertPayoutStatus(row.status);
+    const status = payoutStatus(row.status);
     const amount = Number(row.amount);
     const count = Number(row.item_count);
     if (!Number.isSafeInteger(amount) || amount < 0 || !Number.isSafeInteger(count) || count < 0) {
       throw new Error("Persisted payout ledger totals are invalid.");
     }
-    totals[row.status] = amount;
+    totals[status] = (totals[status] ?? 0) + amount;
     itemCount += count;
   }
   const balance = (accountCode: string): number => {
@@ -162,11 +164,11 @@ export async function creatorPayoutForOrder(db: AppDatabase, orderId: string): P
 
   const payment = await paymentForOrder(db, order.id);
 
-  if (payment?.status !== "confirmed") {
-    return undefined;
-  }
-
+  if (!payment) return undefined;
   const link = await getAffiliateLink(db, order.attributionId);
+  if (payment.status !== "confirmed") {
+    return await paidPayoutForOrder(db, "creator", link.creatorId, order.id, payment.id);
+  }
   const campaign = await getAffiliateCampaign(db, link.campaignId);
   const hasReturnCase = await latestReturnCaseForOrder(db, order.id) !== undefined;
   const inferred = inferCreatorPayout(order, hasReturnCase);
@@ -175,15 +177,16 @@ export async function creatorPayoutForOrder(db: AppDatabase, orderId: string): P
     payment,
     releaseState: inferred.status === "eligible" ? "releasable" : "held",
   });
-  const balance = await recipientSettlementBalance(db, {
+  const owned = {
     paymentId: payment.id,
-    recipientType: "creator",
+    recipientType: "creator" as const,
     recipientId: link.creatorId,
     currency: payment.currency,
-  });
+  };
+  const balance = await recipientSettlementBalance(db, owned);
   const expectedCommission = calculateCreatorCommission(campaign, order);
   const recoveryOffset = await settlementRecoveryAllocatedForPayment(db, { paymentId: payment.id, ownerType: "creator", ownerId: link.creatorId });
-  assertRecipientLedgerBalance(balance.total, expectedCommission - recoveryOffset, "Creator");
+  assertRecipientLedgerBalance(await recipientSettlementBeforePayouts(db, owned), expectedCommission - recoveryOffset, "Creator");
 
   return await ensureOrderPayout(db, {
     actorId: "creator-payout-ledger",
@@ -225,14 +228,15 @@ async function ensureMerchantPayout(db: AppDatabase, order: OrderRecord, payment
     payment,
     releaseState: inferred.status === "eligible" ? "releasable" : "held",
   });
-  const balance = await recipientSettlementBalance(db, {
+  const owned = {
     paymentId: payment.id,
-    recipientType: "merchant",
+    recipientType: "merchant" as const,
     recipientId: order.merchantId,
     currency: payment.currency,
-  });
+  };
+  const balance = await recipientSettlementBalance(db, owned);
   const recoveryOffset = await settlementRecoveryAllocatedForPayment(db, { paymentId: payment.id, ownerType: "merchant", ownerId: order.merchantId });
-  assertRecipientLedgerBalance(balance.total, settlementResult.allocation.netOwners.merchant - recoveryOffset, "Merchant");
+  assertRecipientLedgerBalance(await recipientSettlementBeforePayouts(db, owned), settlementResult.allocation.netOwners.merchant - recoveryOffset, "Merchant");
 
   return await ensureOrderPayout(db, {
     actorId: "payout-ledger",
@@ -335,14 +339,16 @@ async function ensureOrderPayout(
       return existing;
     }
 
-    await transaction.execute(
+    // A transfer can be queued after the read above. Its status is never overwritten here.
+    const changed = await transaction.execute(
       `UPDATE payouts
        SET payment_id = $1, amount = $2, currency = $3, status = $4, reason = $5, scheduled_for = $6, updated_at = $7
-       WHERE id = $8`,
+       WHERE id = $8 AND status NOT IN ('processing', 'paid', 'failed')`,
       [input.payment.id, input.amount, input.payment.currency, input.status, input.reason, input.scheduledFor ?? null, new Date().toISOString(), existing.id],
     );
 
     const updated = await getPayout(transaction, existing.id);
+    if (changed.changes === 0) return updated;
     await insertAuditLogAsync(transaction, {
       actor: { actorType: "system", actorId: input.actorId },
       action: "payout.status_changed",
@@ -371,6 +377,17 @@ async function payoutForOrder(db: AppDatabase, recipientType: PayoutRecipientTyp
     [recipientType, recipientId, orderId],
   );
   return row ? mapPayout(row) : undefined;
+}
+
+async function paidPayoutForOrder(
+  db: AppDatabase,
+  recipientType: PayoutRecipientType,
+  recipientId: string,
+  orderId: string,
+  paymentId: string,
+): Promise<PayoutRecord | undefined> {
+  const payout = await payoutForOrder(db, recipientType, recipientId, orderId);
+  return payout?.status === "paid" && payout.paymentId === paymentId ? payout : undefined;
 }
 
 async function latestPayoutSettlementPolicy(
@@ -449,7 +466,6 @@ function payoutRank(status: PayoutStatus): number {
 
 function mapPayout(row: PayoutRow): PayoutRecord {
   assertPayoutRecipientType(row.recipient_type);
-  assertPayoutStatus(row.status);
   assertCurrency(row.currency);
 
   return {
@@ -460,7 +476,7 @@ function mapPayout(row: PayoutRow): PayoutRecord {
     orderId: row.order_id ?? undefined,
     amount: row.amount,
     currency: row.currency,
-    status: row.status,
+    status: payoutStatus(row.status),
     reason: row.reason ?? undefined,
     scheduledFor: row.scheduled_for ?? undefined,
     paidAt: row.paid_at ?? undefined,
@@ -476,10 +492,12 @@ function assertPayoutRecipientType(value: string): asserts value is PayoutRecipi
   }
 }
 
-function assertPayoutStatus(value: string): asserts value is PayoutStatus {
+function payoutStatus(value: string): PayoutStatus {
+  if (value === "dispute_held") return "held";
   if (!isPayoutStatus(value)) {
     throw new Error(`Invalid payout status: ${value}`);
   }
+  return value;
 }
 
 function assertCurrency(value: string): asserts value is Currency {
