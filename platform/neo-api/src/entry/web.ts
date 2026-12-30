@@ -17,6 +17,7 @@ import { neoApplicationEditingResponse } from "./neo-application-editing";
 import { neoProgrammePageResponse, type NeoProgrammePageExport } from "./neo-programme-pages";
 import { resolveNeoProgrammeSession, type NeoProgrammeSessionResolver } from "./neo-programme-session";
 import { neoProgrammeReviewResponse } from "./neo-programme-reviews";
+import { ownerSessionResponse, type OwnerSessionComposition } from "./owner-publication";
 import { isNeoPublicRegistrationPath, neoPublicRegistrationResponse } from "./neo-public-registration";
 import type { NeoDocumentInspection } from "../neo-core/document-collection";
 import { abujaFootballRosterExport } from "../neo-core/football-competition";
@@ -228,6 +229,10 @@ type WebRequestContext = {
   neoApplicationCreationPlanner?: NeoApplicationCreationPlanner;
   linkNeoSubmission?: (scope: { workspaceId: string; submissionId: string }) => void;
   resolveNeoSession?: NeoProgrammeSessionResolver;
+  /** Local and test only: owner sign-in with a mock code delivery. Absent means /sell does not exist. */
+  ownerSession?: OwnerSessionComposition;
+  origin?: string;
+  fetchSite?: string;
 };
 
 export type WebResponse = {
@@ -491,6 +496,12 @@ export async function webResponseForRequest(
     });
   }
   const textBody = bodyText(rawBody);
+  if (request?.ownerSession && (url.pathname === "/sell" || url.pathname.startsWith("/sell/"))) {
+    const owner = await ownerSessionResponse(db, env, new URL(applicationUrl(env)).origin, method, url.pathname, request.ownerSession, {
+      body: textBody, contentType: request.contentType, cookie: request.cookie, origin: request.origin, fetchSite: request.fetchSite,
+    }, pageShell);
+    if (owner) return owner;
+  }
   const brandHosts = neoBrandHostnames(env);
   const requestHostname = request?.hostname ?? url.hostname;
 
