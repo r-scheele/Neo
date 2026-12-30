@@ -58,6 +58,14 @@ export default async function* report(suite: AsyncIterable<TestEvent>) {
   }
 }
 
+/** `2/4` keeps the second of four fixed slices, so separate machines can each run one. */
+export function slice(files: string[], shard: string | undefined) {
+  if (!shard) return files;
+  const [, index, total] = /^(\d+)\/(\d+)$/.exec(shard)?.map(Number) ?? [];
+  if (!(index >= 1 && index <= total)) throw new Error("Set NEO_TEST_POSTGRES_SHARD to a slice such as 1/4");
+  return partition(files, total)[index - 1] ?? [];
+}
+
 export async function runWorker(files: string[], env: NodeJS.ProcessEnv, label: string, signal?: AbortSignal) {
   if (!files.length) throw new Error(`${label} has no assigned test files`);
   const child = spawn(process.execPath, [
@@ -101,6 +109,14 @@ export async function runWorker(files: string[], env: NodeJS.ProcessEnv, label: 
   return summary.tests;
 }
 
+async function migrateTemplate(url: string) {
+  const { openDatabase, runMigrations } = await import("../src/shared/db");
+  const { TEMPLATE_SCHEMA } = await import("../src/shared/postgres-worker");
+  const db = openDatabase(url, { schema: TEMPLATE_SCHEMA, dropSchemaOnClose: false });
+  try { await runMigrations(db); }
+  finally { await db.close(); }
+}
+
 async function main() {
   const { runPostgresMigrations } = await import("../src/shared/postgres-migrations");
   const workers = Number(process.env.NEO_TEST_POSTGRES_WORKERS ?? 2);
@@ -108,7 +124,7 @@ async function main() {
   const discovered = [...new Set(globSync(testGlobs))].sort();
   const requested = process.argv.slice(2);
   if (requested.some((file) => !discovered.includes(file))) throw new Error("Pass paths from the PostgreSQL test suite");
-  const files = requested.length ? [...new Set(requested)] : discovered;
+  const files = slice(requested.length ? [...new Set(requested)] : discovered, process.env.NEO_TEST_POSTGRES_SHARD);
   if (!files.length) throw new Error("No PostgreSQL test files found");
 
   const base = new URL(process.env.NEO_TEST_POSTGRES_URL || process.env.POSTGRES_DATABASE_URL
@@ -127,6 +143,10 @@ async function main() {
   process.on("SIGTERM", interrupt);
   admin.on("error", (error) => stop.abort(error));
   const created: string[] = [];
+  // Every test database is a copy of this one, so the migrations run once instead of once per test.
+  // A runner started by a test must build its own template, not copy the outer one.
+  delete process.env.NEO_TEST_POSTGRES_TEMPLATE;
+  const template = `neo_test_tpl_${randomUUID().slice(0, 8)}`;
   const start = performance.now();
   try {
     await admin.connect();
@@ -138,6 +158,11 @@ async function main() {
         throw new Error(`Set PostgreSQL max_locks_per_transaction to at least ${minimum} for ${shards.length} workers, then restart PostgreSQL`);
       }
     }
+
+    await admin.query(`CREATE DATABASE "${template}"`);
+    created.push(template);
+    await migrateTemplate(new URL(`/${template}`, base).href);
+    await admin.query(`ALTER DATABASE "${template}" WITH ALLOW_CONNECTIONS false`);
 
     const results = await Promise.allSettled(shards.map(async (shard, index) => {
       const label = `pg ${index + 1}`;
@@ -153,6 +178,9 @@ async function main() {
         NEO_TEST_POSTGRES_URL: url.href,
         POSTGRES_DATABASE_URL: url.href,
         DATABASE_URL: url.href,
+        NEO_TEST_POSTGRES_TEMPLATE: template,
+        // The slice is already chosen; a test that starts the runner again must see all of its own files.
+        NEO_TEST_POSTGRES_SHARD: undefined,
       };
       console.log(`[${label}] ${shard.length} files on ${name}`);
       await runPostgresMigrations(url.href);
@@ -171,6 +199,9 @@ async function main() {
         cleanup.on("error", (error) => console.error("PostgreSQL cleanup connection failed", error));
         try {
           await cleanup.connect();
+          // Tests that stopped before closing leave their copies behind.
+          const { rows } = await cleanup.query("SELECT datname FROM pg_database WHERE shobj_description(oid, 'pg_database') = $1", [template]);
+          created.push(...rows.map((row) => String(row.datname)));
           const drops = await Promise.allSettled(created.map((name) => cleanup.query(`DROP DATABASE "${name}" WITH (FORCE)`)));
           const failures = drops.filter((result) => result.status === "rejected");
           if (failures.length) throw new AggregateError(failures.map((result) => result.reason), "PostgreSQL shard cleanup failed");

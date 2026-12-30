@@ -1311,20 +1311,30 @@ test("privacy request intake and admin review use the async-only database contra
       asyncOnly.execute("DELETE FROM privacy_fulfilment_assessments WHERE privacy_request_id = $1", [opened.request.id]),
       /append-only/i,
     );
-    const rejected = await reviewPrivacyRequest(asyncOnly, {
+    await assert.rejects(reviewPrivacyRequest(asyncOnly, {
       actor: { actorType: "admin", actorId: "async-privacy-admin" },
       requestId: opened.request.id,
       status: "rejected",
-      notes: "Closed after the guarded assessment showed unimplemented categories.",
+      notes: "Synthetic attempt to reject after fulfilment started.",
+    }), /Erasure has already started/);
+    assert.equal((await getPrivacyRequest(asyncOnly, opened.request.id)).status, "fulfilment_blocked");
+
+    const fourthBuyer = await createUser(asyncOnly, { phoneNumber: "+2348000000204", roles: ["buyer"] });
+    const neverStarted = await createPrivacyDeletionRequest(asyncOnly, { userId: fourthBuyer.id, phoneNumber: fourthBuyer.phoneNumber });
+    const rejected = await reviewPrivacyRequest(asyncOnly, {
+      actor: { actorType: "admin", actorId: "async-privacy-admin" },
+      requestId: neverStarted.request.id,
+      status: "rejected",
+      notes: "Synthetic rejection before fulfilment.",
     });
     assert.equal(rejected.status, "rejected");
     assert.ok(rejected.resolvedAt);
 
-    const reopened = await createPrivacyDeletionRequest(asyncOnly, { userId: buyer.id, phoneNumber: buyer.phoneNumber });
+    const reopened = await createPrivacyDeletionRequest(asyncOnly, { userId: fourthBuyer.id, phoneNumber: fourthBuyer.phoneNumber });
     const other = await createPrivacyDeletionRequest(asyncOnly, { userId: otherBuyer.id, phoneNumber: otherBuyer.phoneNumber });
     const third = await createPrivacyDeletionRequest(asyncOnly, { userId: thirdBuyer.id, phoneNumber: thirdBuyer.phoneNumber });
     assert.equal(reopened.duplicate, false);
-    assert.notEqual(reopened.request.id, opened.request.id);
+    assert.notEqual(reopened.request.id, neverStarted.request.id);
     await reviewPrivacyRequest(asyncOnly, {
       actor: { actorType: "admin", actorId: "async-privacy-admin" },
       requestId: other.request.id,
@@ -1336,13 +1346,13 @@ test("privacy request intake and admin review use the async-only database contra
     const queue = await privacyRequestsForReview(asyncOnly);
     const tiedPendingIds = queue.filter((request) => request.status === "pending" && [reopened.request.id, third.request.id].includes(request.id)).map((request) => request.id);
     assert.deepEqual(tiedPendingIds, [...tiedPendingIds].sort());
-    assert.deepEqual(queue.map((request) => request.status), ["pending", "pending", "in_review", "rejected"]);
+    assert.deepEqual(queue.map((request) => request.status), ["pending", "pending", "in_review", "fulfilment_blocked", "rejected"]);
 
     const audits = await asyncOnly.query<{ action: string; before_snapshot: string | null; after_snapshot: string }>(
       "SELECT action, before_snapshot, after_snapshot FROM audit_logs WHERE entity_type = 'privacy_request' AND entity_id = $1",
       [opened.request.id],
     );
-    assert.deepEqual(new Set(audits.map((audit) => audit.action)), new Set(["privacy_request.opened", "privacy_request.in_review", "privacy_request.fulfilment_blocked", "privacy_request.rejected"]));
+    assert.deepEqual(new Set(audits.map((audit) => audit.action)), new Set(["privacy_request.opened", "privacy_request.in_review", "privacy_request.fulfilment_blocked"]));
     const openedAudit = audits.find((audit) => audit.action === "privacy_request.opened");
     const reviewAudit = audits.find((audit) => audit.action === "privacy_request.in_review");
     const blockedAudit = audits.find((audit) => audit.action === "privacy_request.fulfilment_blocked");

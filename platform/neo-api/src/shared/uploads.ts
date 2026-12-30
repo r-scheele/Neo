@@ -78,6 +78,13 @@ export function createUploadStorageFromEnv(env: RuntimeEnv): UploadStorage {
   return env.MOCK_UPLOAD_PROVIDER || env.UPLOAD_PROVIDER === "local" ? createLocalUploadStorage(env) : createMinioUploadStorage(env);
 }
 
+export function createReadOnlyUploadStorageFromEnv(env: RuntimeEnv): Pick<UploadStorage, "get"> {
+  if (env.MOCK_UPLOAD_PROVIDER || env.UPLOAD_PROVIDER === "local") return createLocalUploadStorage(env);
+  const { bucket, client } = minioClientFromEnv(env, "current");
+  return { get: (key) => readMinioObject(client, bucket, key) };
+}
+
+
 export function createMinioCanaryStorageFromEnv(
   env: RuntimeEnv,
   credential: "current" | "invalid" = "current",

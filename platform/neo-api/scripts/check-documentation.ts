@@ -20,6 +20,7 @@ const markdownFiles = [
   "docs/ENGINEERING_WORKFLOW.md",
   "docs/RUNBOOK.md",
   "docs/specs/TEMPLATE-design-spec.md",
+  "docs/specs/DESIGN-SPEC-0515-notification-delivery.md",
   "docs/specs/TEMPLATE-engineering-plan.md",
   "docs/NEO_HOMES_PRODUCT_STRATEGY.md",
   "docs/NEO_SPEC.md",

@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en-NG">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Page not found | Neo</title>
+  <meta name="robots" content="noindex">
+  <meta name="theme-color" content="#ffffff">
+  <link rel="icon" type="image/png" href="/assets/brand/neo/neo-mark.png">
+  <link rel="preload" href="/assets/fonts/ojuju/Ojuju.woff2" as="font" type="font/woff2" crossorigin>
+  <style>
+    /* Same values as landing-parent.html. */
+    @font-face { font-family: Ojuju; src: url("/assets/fonts/ojuju/Ojuju.woff2") format("woff2"); font-weight: 200 800; font-display: swap; }
+    @font-face { font-family: "Source Sans 3"; src: url("/assets/fonts/source-sans-3/SourceSans3.woff2") format("woff2"); font-weight: 200 900; font-display: swap; }
+    @font-face { font-family: "Neo fallback"; src: local("Arial"), local("Roboto"); size-adjust: 91.5%; }
+    :root { --bg: #ffffff; --text: #13201d; --text-muted: #4b5a57; --action-hover: #32423e; --bubble: #cdefd9; --display: Ojuju, "Neo fallback", ui-sans-serif, system-ui, sans-serif; --body: "Source Sans 3", "Neo fallback", ui-sans-serif, system-ui, sans-serif; }
+    *, *::before, *::after { box-sizing: border-box; }
+    body { min-height: 100svh; margin: 0; padding: 0 clamp(1.25rem, 3.8vw, 4rem) 3rem; background: var(--bg); color: var(--text); font: 400 1.125rem/1.5 var(--body); -webkit-font-smoothing: antialiased; }
+    ::selection { background: var(--bubble); color: var(--text); }
+    a { color: inherit; }
+    :focus-visible { outline: 2px solid var(--text); outline-offset: 3px; border-radius: 4px; }
+    .brand { display: inline-flex; align-items: center; gap: 0.5rem; min-height: 4rem; font: 700 1.5rem/1.2 var(--display); text-decoration: none; }
+    main { padding-top: clamp(3rem, 12svh, 8rem); }
+    h1 { margin: 0; font: 700 clamp(2.5rem, 1.5rem + 5vw, 6rem)/1.12 var(--display); letter-spacing: -0.03em; text-wrap: balance; }
+    .said { display: inline-block; margin-top: 0.12em; padding: 0.02em 0.2em 0.14em; line-height: 1.08; border-radius: 0.28em 0.28em 0.06em 0.28em; background: var(--bubble); }
+    p { max-width: 65ch; margin: 1.5rem 0; color: var(--text-muted); font-size: 1.25rem; line-height: 1.4; }
+    .button { display: inline-flex; align-items: center; min-height: 3.25rem; padding: 0.5rem 1.5rem; border-radius: 12px; background: var(--text); color: var(--bg); font-weight: 700; text-decoration: none; }
+    @media (hover: hover) { .brand:hover { color: var(--text-muted); } .button:hover { background: var(--action-hover); } }
+    a { transition: background-color 180ms, color 180ms, opacity 180ms; }
+    a:active { opacity: 0.6; }
+    @media (prefers-reduced-motion: reduce) { a { transition: none; } }
+  </style>
+</head>
+<body>
+  <header><a class="brand" href="/"><img src="/assets/brand/neo/neo-mark.png" alt="" width="30" height="30">Neo</a></header>
+  <main>
+    <h1>This page <span class="said">isn’t here.</span></h1>
+    <p>The link may be old, or the address mistyped.</p>
+    <a class="button" href="/">Go to the homepage</a>
+  </main>
+</body>
+</html>

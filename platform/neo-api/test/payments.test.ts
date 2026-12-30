@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import assert from "node:assert/strict";
 import test from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { auditLogsForEntity } from "../src/shared/audit";
 import { createProduct, createProductVariant, publishProduct } from "../src/commerce/catalog";
@@ -13,6 +14,8 @@ import { getOutboxCommand, runDurableWorkerOnce } from "../src/shared/durable-qu
 import type { RuntimeEnv } from "../src/shared/env";
 import { createOrderFromVariant, getOrder } from "../src/commerce/orders";
 import { reconcileProviderCommandSucceeded } from "../src/shared/provider-runtime";
+import { observePaymentProvider } from "../src/shared/provider-operations";
+import { createQueueTelemetryWriter } from "../src/shared/queue-observability";
 import {
   assertManualPaymentReconciliationAllowed,
   canTransitionPaymentStatus,
@@ -397,6 +400,44 @@ test("queued payment initialization uses one stable provider key and persists su
     assert.equal((await paymentForOrder(db, fixture.orderId))?.checkoutUrl, "https://pay.test/stable");
     await deliverPaymentInitializationCommand(db, command, provider);
     assert.equal(calls, 1);
+  });
+});
+
+test("Paystack payment HTTP 503 telemetry follows the queue's existing final disposition", async () => {
+  await withPaymentFixtureAsync(async (db, fixture) => {
+    const writer = createQueueTelemetryWriter(db, () => undefined);
+    const originalFetch = globalThis.fetch;
+    const paths: string[] = [];
+    globalThis.fetch = async (url) => {
+      paths.push(new URL(String(url)).pathname);
+      return Response.json({ status: false, message: "Unavailable" }, { status: 503 });
+    };
+    try {
+      const provider = observePaymentProvider(createPaystackPaymentProvider({ secretKey: "synthetic", baseUrl: "https://payment.example.test" }));
+      const payment = await queuePaymentInitialization(db, {
+        orderId: fixture.orderId, method: "payment_link", provider,
+        actor: { actorType: "user", actorId: fixture.buyerId }, traceId: "synthetic-payment-503",
+      });
+      const result = await writer.observePass("test", () => runDurableWorkerOnce(db, {
+        inbox: () => undefined,
+        outbox: (command) => deliverPaymentInitializationCommand(db, command as Parameters<typeof deliverPaymentInitializationCommand>[1], provider),
+      }), (pass) => pass.outbox);
+      assert.equal(result.outbox?.status, "dead_letter");
+      assert.equal(result.outbox?.actionId, payment.id);
+      assert.equal((await paymentForOrder(db, fixture.orderId))?.status, "pending");
+      assert.deepEqual(paths, ["/transaction/initialize"]);
+      const deadline = performance.now() + 6_000;
+      const samples = () => db.query("SELECT outcome, attempts FROM neo_provider_attempt_minutes WHERE capability = 'payment'");
+      let rows = await samples();
+      while (rows.length === 0 && performance.now() < deadline) {
+        await delay(30);
+        rows = await samples();
+      }
+      assert.deepEqual(rows, [{ outcome: "final_failure", attempts: 1 }]);
+    } finally {
+      globalThis.fetch = originalFetch;
+      await writer.close();
+    }
   });
 });
 

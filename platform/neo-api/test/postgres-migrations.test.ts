@@ -59,6 +59,29 @@ test("rolls back a failed Postgres migration", async () => {
   }
 });
 
+test("the PostgreSQL CLI resumes a split migration and builds its index outside the transaction", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "neo-pg-migrations-"));
+  const fileName = "181_example.sql";
+  const client = new FakePostgresClient([`${fileName}:schema`]);
+  try {
+    writeFileSync(join(dir, fileName), `-- neo:online-index CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_queue ON queue(at);
+CREATE TABLE unused (id TEXT PRIMARY KEY);
+-- neo:after-schema
+UPDATE queue SET at = 'synthetic';`);
+    assert.deepEqual(await runPostgresMigrationsWithClient(client, dir), [fileName]);
+
+    const statements = client.queries.map(({ sql }) => sql);
+    const index = statements.indexOf("CREATE INDEX CONCURRENTLY IF NOT EXISTS idx_queue ON queue(at);");
+    const begin = statements.indexOf("BEGIN;");
+    assert.ok(index > statements.indexOf("SELECT pg_advisory_lock(hashtext($1))") && index < begin);
+    assert.equal(statements[begin + 1], "\nUPDATE queue SET at = 'synthetic';");
+    assert.equal(statements.at(-1), "SELECT pg_advisory_unlock(hashtext($1))");
+    assert.deepEqual(client.insertedMigrationIds, [fileName]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
 class FakePostgresClient implements PostgresMigrationClient {
   readonly insertedMigrationIds: string[] = [];
   readonly queries: Array<{ params?: unknown[]; sql: string }> = [];

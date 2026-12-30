@@ -93,7 +93,7 @@ test("SQL and TypeScript agree on the shared phone fixture table", async () => {
       assert.equal(sql, fixture.canonical, `SQL key for ${JSON.stringify(fixture.input)}`);
       assert.equal(canonicalParticipantPhoneKeyOf(fixture.input), fixture.canonical, `TypeScript key for ${JSON.stringify(fixture.input)}`);
       const homesEligible = (await db.queryOne<{ eligible: boolean }>(
-        "SELECT COALESCE(canonical_participant_phone_key($1) ~ '^\\+234[789][0-9]{9}$', FALSE) AS eligible", [fixture.input],
+        "SELECT COALESCE(canonical_participant_phone_key($1) ~ '^\\+(234[789][0-9]{9}|(?!234)[1-9][0-9]{1,14})$', FALSE) AS eligible", [fixture.input],
       ))?.eligible;
       assert.equal(homesEligible, fixture.homesEligible, `Homes eligibility for ${JSON.stringify(fixture.input)}`);
     }

@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
+import { isTimezone } from "./notifications/contract";
 import { configuredWhatsAppRouteCredential, parseWhatsAppNumberRoutes, parseWhatsAppRouteAccessTokens } from "./whatsapp-route-config";
 
 export type AppEnv = "local" | "test" | "staging" | "production";
@@ -33,11 +34,19 @@ export type RuntimeEnv = {
   POSTGRES_DATABASE_URL?: string;
   RUN_LIVE_INTEGRATION_TESTS: boolean;
   AUTOMATED_COMMERCE_WRITES_ENABLED?: boolean;
+  COMMERCE_WHATSAPP_ENABLED?: boolean;
+  WEB_LOOKUP_ENABLED?: boolean;
+  ASSISTANT_TOOLS_ENABLED?: boolean;
+  SEARXNG_URL?: string;
+  WEB_SEARCH_DAILY_LIMIT_PER_PERSON?: number;
+  FIRECRAWL_API_KEY?: string;
   CLOSED_BETA_PROVIDER_WRITES_ENABLED?: boolean;
   COMMERCE_OPEN_BETA_ENABLED?: boolean;
   CLOSED_BETA_PHONE_NUMBERS?: string[];
   CLOSED_BETA_INVITE_TOKEN?: string;
   PUBLIC_WHATSAPP_PHONE_NUMBER?: string;
+  /** The single public Neo number used by the parent landing page. Leave unset until it routes every capability (issue #87). */
+  NEO_WHATSAPP_PHONE_NUMBER?: string;
   CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED?: boolean;
   CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED?: boolean;
   CLOSED_BETA_REAL_MONEY_ENABLED?: boolean;
@@ -74,6 +83,9 @@ export type RuntimeEnv = {
   PAYOUT_CREDENTIAL_VERSION?: string;
   IDENTITY_CREDENTIAL_VERSION?: string;
   PROCESS_ROLE?: ProcessRole;
+  NEO_NOTIFICATION_DISPATCH_ENABLED?: boolean;
+  NEO_NOTIFICATION_TEMPLATE_MAX_AGE_HOURS?: number;
+  NEO_WHATSAPP_ACCOUNT_TIMEZONE?: string;
   WHATSAPP_DELIVERY_MODE?: ProviderDeliveryMode;
   PAYMENT_DELIVERY_MODE?: ProviderDeliveryMode;
   LOGISTICS_DELIVERY_MODE?: ProviderDeliveryMode;
@@ -97,6 +109,7 @@ export type RuntimeEnv = {
   HOMES_ACCESS_SANDBOX_SECRET?: string;
   HOMES_INSPECTION_SANDBOX_SECRET?: string;
   STAGING_ALLOWED_RECIPIENT_PHONES?: string[];
+  STAGING_OPEN_ACCESS_ENABLED?: boolean;
   STAGING_ACKNOWLEDGED_SHARED_WABA_ID?: string;
   PRODUCTION_FORBIDDEN_WABA_IDS?: string[];
   PRODUCTION_FORBIDDEN_PHONE_NUMBER_IDS?: string[];
@@ -205,6 +218,7 @@ const OPTIONAL_STRING_FIELDS = [
   "IDENTITY_CREDENTIAL_VERSION",
   "CLOSED_BETA_INVITE_TOKEN",
   "PUBLIC_WHATSAPP_PHONE_NUMBER",
+  "NEO_WHATSAPP_PHONE_NUMBER",
   "META_APP_ID",
   "META_APP_SECRET",
   "META_BUSINESS_ID",
@@ -302,12 +316,39 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     "AUTOMATED_COMMERCE_WRITES_ENABLED",
     issues,
   );
+  const commerceWhatsAppEnabled = readBoolean(
+    source.COMMERCE_WHATSAPP_ENABLED,
+    true,
+    "COMMERCE_WHATSAPP_ENABLED",
+    issues,
+  );
+  const webLookupEnabled = readBoolean(
+    source.WEB_LOOKUP_ENABLED,
+    false,
+    "WEB_LOOKUP_ENABLED",
+    issues,
+  );
+  const assistantToolsEnabled = readBoolean(
+    source.ASSISTANT_TOOLS_ENABLED,
+    false,
+    "ASSISTANT_TOOLS_ENABLED",
+    issues,
+  );
+  const webSearchDailyLimit = Number(source.WEB_SEARCH_DAILY_LIMIT_PER_PERSON?.trim() || 20);
+  if (!Number.isSafeInteger(webSearchDailyLimit) || webSearchDailyLimit < 1) {
+    issues.push("WEB_SEARCH_DAILY_LIMIT_PER_PERSON must be a whole number above zero.");
+  }
+  const searxngUrl = source.SEARXNG_URL?.trim() || undefined;
+  if (searxngUrl && !/^https?:$/.test(URL.parse(searxngUrl)?.protocol ?? "")) {
+    issues.push("SEARXNG_URL must be an http or https address.");
+  }
   const closedBetaProviderWritesEnabled = readBoolean(
     source.CLOSED_BETA_PROVIDER_WRITES_ENABLED,
     false,
     "CLOSED_BETA_PROVIDER_WRITES_ENABLED",
     issues,
   );
+  const stagingOpenAccessEnabled = readBoolean(source.STAGING_OPEN_ACCESS_ENABLED, false, "STAGING_OPEN_ACCESS_ENABLED", issues);
   const commerceOpenBetaEnabled = readBoolean(source.COMMERCE_OPEN_BETA_ENABLED, false, "COMMERCE_OPEN_BETA_ENABLED", issues);
   const closedBetaPhoneNumbers = readClosedBetaPhoneNumbers(source.CLOSED_BETA_PHONE_NUMBERS, issues);
   const closedBetaSandboxLogisticsEnabled = readBoolean(source.CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED, false, "CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED", issues);
@@ -348,6 +389,16 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
   }
   const processRole = readEnum(source.PROCESS_ROLE, "all", ["all", "web", "worker"] as const, "PROCESS_ROLE", issues);
   const defaultDeliveryMode: ProviderDeliveryMode = isRemoteDeployedEnv(appEnv) ? "outbox" : "direct";
+  const notificationDispatch = readBoolean(source.NEO_NOTIFICATION_DISPATCH_ENABLED, false, "NEO_NOTIFICATION_DISPATCH_ENABLED", issues);
+  const maxTemplateAgeHours = Number(source.NEO_NOTIFICATION_TEMPLATE_MAX_AGE_HOURS ?? "24");
+  if (!Number.isInteger(maxTemplateAgeHours) || maxTemplateAgeHours < 1 || maxTemplateAgeHours > 168) {
+    issues.push("NEO_NOTIFICATION_TEMPLATE_MAX_AGE_HOURS must be between 1 and 168.");
+  }
+  const accountTimeZone = source.NEO_WHATSAPP_ACCOUNT_TIMEZONE?.trim() || undefined;
+  if (accountTimeZone && !isTimezone(accountTimeZone)) issues.push("NEO_WHATSAPP_ACCOUNT_TIMEZONE must be an IANA time zone.");
+  if (notificationDispatch && appEnv !== "local" && appEnv !== "test") {
+    issues.push("NEO_NOTIFICATION_DISPATCH_ENABLED requires local or test mode until provider qualification.");
+  }
   const whatsappDeliveryMode = readEnum(source.WHATSAPP_DELIVERY_MODE, defaultDeliveryMode, ["direct", "outbox"] as const, "WHATSAPP_DELIVERY_MODE", issues);
   const paymentDeliveryMode = readEnum(source.PAYMENT_DELIVERY_MODE, defaultDeliveryMode, ["direct", "outbox"] as const, "PAYMENT_DELIVERY_MODE", issues);
   const logisticsDeliveryMode = readEnum(source.LOGISTICS_DELIVERY_MODE, defaultDeliveryMode, ["direct", "outbox"] as const, "LOGISTICS_DELIVERY_MODE", issues);
@@ -378,7 +429,14 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     TRUSTED_PROXY_HOPS: trustedProxyHops,
     RUN_LIVE_INTEGRATION_TESTS: runLiveIntegrationTests,
     AUTOMATED_COMMERCE_WRITES_ENABLED: automatedCommerceWritesEnabled,
+    COMMERCE_WHATSAPP_ENABLED: commerceWhatsAppEnabled,
+    WEB_LOOKUP_ENABLED: webLookupEnabled,
+    ASSISTANT_TOOLS_ENABLED: assistantToolsEnabled,
+    SEARXNG_URL: searxngUrl,
+    WEB_SEARCH_DAILY_LIMIT_PER_PERSON: webSearchDailyLimit,
+    FIRECRAWL_API_KEY: source.FIRECRAWL_API_KEY?.trim() || undefined,
     CLOSED_BETA_PROVIDER_WRITES_ENABLED: closedBetaProviderWritesEnabled,
+    STAGING_OPEN_ACCESS_ENABLED: stagingOpenAccessEnabled,
     COMMERCE_OPEN_BETA_ENABLED: commerceOpenBetaEnabled,
     CLOSED_BETA_PHONE_NUMBERS: closedBetaPhoneNumbers,
     CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED: closedBetaSandboxLogisticsEnabled,
@@ -410,6 +468,9 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     PRIVACY_FULFILMENT_V2_ENFORCED: privacyFulfilmentV2Enforced,
     PRIVACY_FULFILMENT_EXECUTION_ENABLED: privacyFulfilmentExecutionEnabled,
     PROCESS_ROLE: processRole,
+    NEO_NOTIFICATION_DISPATCH_ENABLED: notificationDispatch,
+    NEO_NOTIFICATION_TEMPLATE_MAX_AGE_HOURS: maxTemplateAgeHours,
+    NEO_WHATSAPP_ACCOUNT_TIMEZONE: accountTimeZone,
     WHATSAPP_DELIVERY_MODE: whatsappDeliveryMode,
     PAYMENT_DELIVERY_MODE: paymentDeliveryMode,
     LOGISTICS_DELIVERY_MODE: logisticsDeliveryMode,
@@ -464,6 +525,9 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
 
   validateHomesEnvironment(env, issues);
 
+  if (env.NEO_WHATSAPP_PHONE_NUMBER && !/^\+?\d{8,15}$/.test(env.NEO_WHATSAPP_PHONE_NUMBER.replace(/[\s-]/g, ""))) {
+    issues.push("NEO_WHATSAPP_PHONE_NUMBER must be an international phone number with 8 to 15 digits.");
+  }
   if (isRemoteDeployedEnv(appEnv) && env.COMMERCE_OPEN_BETA_ENABLED && !env.PUBLIC_WHATSAPP_PHONE_NUMBER) {
     issues.push("COMMERCE_OPEN_BETA_ENABLED requires PUBLIC_WHATSAPP_PHONE_NUMBER so public testers reach the exact Commerce route.");
   }
@@ -665,7 +729,8 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
 export function hasStagingEnvironmentMarkers(source: EnvSource): boolean {
   if (source.PROVIDER_CERTIFICATION_ENVIRONMENT?.trim().toLowerCase().startsWith("staging")
     || source.STAGING_ALLOWED_RECIPIENT_PHONES?.trim()
-    || source.STAGING_ACKNOWLEDGED_SHARED_WABA_ID?.trim()) return true;
+    || source.STAGING_ACKNOWLEDGED_SHARED_WABA_ID?.trim()
+    || source.STAGING_OPEN_ACCESS_ENABLED?.trim().toLowerCase() === "true") return true;
   try {
     const routes: unknown = JSON.parse(source.WHATSAPP_NUMBER_ROUTES ?? "null");
     return Array.isArray(routes) && routes.some((route) => route?.environment === "staging");
@@ -679,6 +744,7 @@ export function validateEnvironmentIsolation(env: RuntimeEnv): string[] {
   if (env.APP_ENV !== "staging") {
     if (env.STAGING_ALLOWED_RECIPIENT_PHONES?.length) issues.add("STAGING_ALLOWED_RECIPIENT_PHONES");
     if (env.STAGING_ACKNOWLEDGED_SHARED_WABA_ID) issues.add("STAGING_ACKNOWLEDGED_SHARED_WABA_ID");
+    if (env.STAGING_OPEN_ACCESS_ENABLED) issues.add("STAGING_OPEN_ACCESS_ENABLED");
     if (isProductionEnv(env)) {
       for (const field of BOOLEAN_FIELDS) if (env[field]) issues.add(field);
       if (env.HOMES_ACCESS_SANDBOX_SECRET) issues.add("HOMES_ACCESS_SANDBOX_SECRET");
@@ -825,8 +891,8 @@ function readClosedBetaPhoneNumbers(value: string | undefined, issues: string[],
   const values = Array.from(new Set(value.split(",").map((item) => item.trim()).filter(Boolean)));
   if (values.length > 20) issues.push(`${label} supports at most 20 testers.`);
   for (const phoneNumber of values) {
-    if (!/^\+234[789]\d{9}$/.test(phoneNumber)) {
-      issues.push(`${label} must contain canonical Nigerian WhatsApp numbers such as +2348012345678.`);
+    if (!/^\+(?:234[789]\d{9}|(?!234)[1-9]\d{7,14})$/.test(phoneNumber)) {
+      issues.push(`${label} must contain WhatsApp numbers with their country code, such as +2348012345678.`);
       break;
     }
   }
@@ -952,12 +1018,17 @@ export function neoParentSiteUrl(env: RuntimeEnv): string {
   return env.NEO_PARENT_SITE_URL ?? publicSiteUrl(env);
 }
 
+/** Where a link to the Neo homepage goes. Local work without a parent site stays on its own origin. */
+export function neoHomeHref(env: RuntimeEnv): string {
+  return env.NEO_PARENT_SITE_URL || env.APP_ENV === "production" ? neoParentSiteUrl(env).replace(/\/$/, "") : "/";
+}
+
 export function neoCommerceSiteUrl(env: RuntimeEnv): string {
   return env.NEO_COMMERCE_SITE_URL ?? publicSiteUrl(env);
 }
 
 export function neoHomesSiteUrl(env: RuntimeEnv): string {
-  return env.NEO_HOMES_SITE_URL ?? new URL("/homes", neoParentSiteUrl(env)).toString().replace(/\/$/, "");
+  return env.NEO_HOMES_SITE_URL ?? neoParentSiteUrl(env);
 }
 
 export function neoLegacyCommerceSiteUrl(env: RuntimeEnv): string | undefined {

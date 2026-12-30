@@ -85,6 +85,7 @@ export function validateNeoFormAnswers(input: {
   verifiedUploads?: ReadonlyMap<string, NeoVerifiedFormUpload>;
   // Null marks a generated identifier that has not been issued yet.
   retainedIdentifiers?: ReadonlyMap<string, string | null>;
+  retainedDraftUploads?: ReadonlyMap<string, string>;
 }): Record<string, AnswerRow | AnswerRow[]> {
   if (input.mode !== "draft" && input.mode !== "submit") throw formError("mode", "mode", "Choose draft or submit validation.");
   const form = projectNeoForm(input.definition, input.formKey);
@@ -117,8 +118,9 @@ export function validateNeoFormAnswers(input: {
         if (!section.repeatable && input.retainedIdentifiers?.get(key) === null) continue;
         if (field.type === "file_upload" && value !== undefined && value !== null) {
           const upload = typeof value === "string" ? input.verifiedUploads?.get(value) : undefined;
+          if (!upload && input.mode === "draft" && !section.repeatable && input.retainedDraftUploads?.get(key) === value) continue;
           if (!upload || (upload.fieldKey !== undefined && upload.fieldKey !== key)) {
-            throw formError(`${path}.${key}`, "verifiedUpload", "Provide a verified upload for this question.", field);
+            throw formError(`${path}.${key}`, "verifiedUpload", "Provide a verified upload for this question. Check the current document status.", field);
           }
           prepared[key] = { name: upload.name, mimeType: upload.mimeType, sizeBytes: upload.sizeBytes };
           uploadIds.set(key, value as string);
@@ -191,6 +193,9 @@ export function validateNeoFormAnswers(input: {
             }
           }
           result[field.key] = uploadIds.get(field.key) ?? normalized[field.key];
+        } else if (input.mode === "draft" && !section.repeatable && field.type === "file_upload"
+          && input.retainedDraftUploads?.has(field.key)) {
+          result[field.key] = input.retainedDraftUploads.get(field.key);
         } else if (input.mode === "submit" && field.required) {
           throw formError(`${path}.${field.key}`, "required", "An answer is required.", field);
         }
