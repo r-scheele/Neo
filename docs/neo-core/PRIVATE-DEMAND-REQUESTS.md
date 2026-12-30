@@ -48,9 +48,9 @@ A request is not messaging consent. `notify` records a preference; sending still
   match. It returns nothing if the request changed or stopped since it was read.
 - `withinPriceCeiling(ceiling, priceMinor)` applies the price boundary.
 - In the same transaction the matcher must also lock the listing with
-  `lockCurrentPersonalItem(tx, reference, expectedVersion, excludeParticipantId)`. #956 owns that function; it is not
-  built yet, so nothing may dispatch. #959 owns the lock order and revalidation.
-- Deduplicate on request id and version together with item reference and version.
+  `lockCurrentPersonalItem(tx, reference, expectedVersion, excludeParticipantId)`. [Personal matching](PERSONAL-MATCHING.md)
+  checks approval under that lock. Approval is not connected yet, so no live pairs or alerts are created.
+- Keep one pair per request and item, recording both versions on each successful evaluation.
 - A stop control must send the version the participant was shown and, on conflict, show the request again.
 
 The matcher must exclude listings owned by `participantId`, treat unknown offer attributes as unverified, and

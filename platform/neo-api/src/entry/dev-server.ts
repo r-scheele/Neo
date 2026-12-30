@@ -24,6 +24,7 @@ import { closeNeoProgrammeFromScheduledAction } from "../neo-core/programme-runt
 import { createNeoCoreTelemetry, operationErrorMetadata, readWorkspaceOperationTrace, type NeoCoreHttpOperation } from "../neo-core/operation-telemetry";
 import { buildNeoScheduledOutboxHandler } from "../neo-core/scheduled-actions";
 import { sweepNeoWorkflowDeadlines } from "../neo-core/workflow-engine";
+import { itemMatchingQueue } from "../commerce/item-matching";
 import { getNeoCampaignMockAdapter, neoApplicationMessagingQueue, receiveVerifiedNeoWhatsAppMessageStatuses, type NeoApplicationMessageAdapter } from "../neo-core/application-messaging";
 import { sweepNeoCommunicationCampaigns } from "../neo-core/communication-campaigns";
 import { configuredDocumentScanner } from "./neo-document-scanner";
@@ -352,6 +353,7 @@ export function createAppServer(input: { db: AppDatabase; ownerSession?: import(
   let lastNotificationSweep = 0;
   const workerHandlers = createRuntimeWorkerHandlers(db, {
     domainQueueRegistrations: [
+      itemMatchingQueue(),
       ...(notificationsEnabled ? [notificationQueue(notifications)] : []),
       neoApplicationMessagingQueue(applicationQueueAdapters, isNeoProgrammeMessageSourceEligible, campaignAdapters, staging ? {
         recipients: env.STAGING_OPEN_ACCESS_ENABLED ? undefined : new Set(env.STAGING_ALLOWED_RECIPIENT_PHONES),
