@@ -936,7 +936,7 @@ test("checkout uses Paystack hosted checkout when payment mock mode is disabled"
     try {
       globalThis.fetch = (async (url, init) => {
         if (String(url) === "https://api.paystack.co/transaction/initialize") {
-          const body = JSON.parse(String(init?.body)) as { reference: string; amount: number; callback_url?: string };
+          const body = JSON.parse(await new Response(init?.body).text()) as { reference: string; amount: number; callback_url?: string };
           assert.equal(body.amount, 18_500_00);
           assert.match(body.callback_url ?? "", /\/orders\/NEO-/);
 
@@ -1009,7 +1009,7 @@ test("Paystack webhook confirms payment and sends Meta WhatsApp updates when moc
         const target = String(url);
 
         if (target === "https://api.paystack.co/transaction/initialize") {
-          const body = JSON.parse(String(init?.body)) as { reference: string };
+          const body = JSON.parse(await new Response(init?.body).text()) as { reference: string };
           return new Response(
             JSON.stringify({
               status: true,
@@ -1023,7 +1023,7 @@ test("Paystack webhook confirms payment and sends Meta WhatsApp updates when moc
         }
 
         if (target.startsWith("https://graph.facebook.com/")) {
-          metaMessages.push(JSON.parse(String(init?.body)));
+          metaMessages.push(JSON.parse(await new Response(init?.body).text()));
           return new Response(JSON.stringify({ messages: [{ id: `wamid.${metaMessages.length}` }] }), {
             status: 200,
             headers: { "content-type": "application/json" },
@@ -1149,7 +1149,7 @@ test("Flutterwave webhook confirms payment once and sends Meta WhatsApp updates"
           return new Response(JSON.stringify({ status: "success", data: { link: "https://checkout.flutterwave.test/neo-webhook" } }), { status: 200, headers: { "content-type": "application/json" } });
         }
         if (target.startsWith("https://graph.facebook.com/")) {
-          metaMessages.push(JSON.parse(String(init?.body)));
+          metaMessages.push(JSON.parse(await new Response(init?.body).text()));
           return new Response(JSON.stringify({ messages: [{ id: `wamid.flutterwave.${metaMessages.length}` }] }), { status: 200, headers: { "content-type": "application/json" } });
         }
         return originalFetch(url, init);
@@ -3517,7 +3517,7 @@ test("seller customer follow-up queues Meta delivery without a direct provider c
     try {
       globalThis.fetch = (async (url, init) => {
         if (String(url).startsWith("https://graph.facebook.com/")) {
-          metaMessages.push(JSON.parse(String(init?.body)));
+          metaMessages.push(JSON.parse(await new Response(init?.body).text()));
           return new Response(JSON.stringify({ messages: [{ id: `wamid.followup.${metaMessages.length}` }] }), {
             status: 200,
             headers: { "content-type": "application/json" },

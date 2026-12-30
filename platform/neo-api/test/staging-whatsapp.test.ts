@@ -75,7 +75,7 @@ async function stagingReplies(t: TestContext, options: { senders: string[]; test
     t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
       const target = input instanceof Request ? input.url : String(input);
       if (target.startsWith("http://127.0.0.1:")) return await originalFetch(input, init);
-      metaSends.push(canonicalPhone(String((JSON.parse(String(init?.body ?? "{}")) as { to?: string }).to)));
+      metaSends.push(canonicalPhone(String((JSON.parse(await new Response(init?.body).text()) as { to?: string }).to)));
       return Response.json({ messages: [{ id: `wamid.synthetic-${metaSends.length}` }] });
     });
     const server = createAppServer({
