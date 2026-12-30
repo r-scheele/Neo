@@ -4,6 +4,13 @@ Conversation helps a person move through a workflow. Domain services decide whet
 
 This chapter explains the main commerce lifecycles and why their boundaries exist.
 
+## Private saved requests
+
+In the local WhatsApp Lab a buyer can keep a private request for something nobody is selling yet: it is shown back,
+saved only on confirmation, and can be edited, paused, resumed, marked found or cancelled. Pausing, resuming, marking found and cancelling
+are confirmed first. Only a tap on Neo's current button acts. It grants no alert consent. It is not
+available on staging or production. See [private product requests](../neo-core/PRIVATE-DEMAND-REQUESTS.md).
+
 ## Personal items
 
 In WhatsApp, send “I want to start selling” for private guidance. An uncaptioned photo outside an active task prompts Buy or Sell. For voice notes, type the request instead. Receipts, returns and existing merchant uploads stay in their own workflows. Cancel closes the personal prompt and leaves shopping choices available. The session keeps only the prompt type for this step. Ordinary chat history still applies. No listing, photo transfer or website link is created. Check this in WhatsApp Lab by sending Publish and Cancel, then selecting a result from the earlier search.

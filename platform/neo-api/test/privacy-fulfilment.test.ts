@@ -5,7 +5,7 @@ import { join, resolve } from "node:path";
 import test from "node:test";
 
 import { createUser, getUser } from "../src/commerce/commerce";
-import { createDemandRequest } from "../src/neo-core/demand-requests";
+import { createDemandRequest, openDemandReview } from "../src/neo-core/demand-requests";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 import { confirmationWebHandoffStore } from "../src/shared/platform/web-handoff-store";
 import { issueScopedWebHandoff } from "../src/shared/presentation/web-handoff";
@@ -114,7 +114,9 @@ test("local privacy handlers converge idempotently and prove every postcondition
     }
     const neighbour = await createUser(db, { phoneNumber: "+2348011100003", roles: ["buyer"], name: "Neighbour" });
     for (const owner of [buyer.id, neighbour.id]) {
-      await createDemandRequest(db, owner, { sourceKey: "privacy-wanted", requirements: { product: "PlayStation 5" } });
+      const { request } = await createDemandRequest(db, owner, { sourceKey: "privacy-wanted", requirements: { product: "PlayStation 5" } });
+      // A review left open when deletion starts.
+      await openDemandReview(db, owner, { tenantId: "neo", routeBinding: "privacy", action: "confirm", requestId: request.id, expectedVersion: request.version });
     }
     const opened = await createPrivacyDeletionRequest(db, { userId: buyer.id, phoneNumber: buyer.phoneNumber });
     const admin = await createAdmin(db, "2");
@@ -156,6 +158,7 @@ test("local privacy handlers converge idempotently and prove every postcondition
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM commerce_demand_ledger_entries WHERE buyer_id = $1", [buyer.id]))?.count, 0);
     assert.deepEqual((await db.query<{ participant_id: string }>("SELECT participant_id FROM neo_demand_requests")).map((row) => row.participant_id), [neighbour.id]);
     assert.deepEqual((await db.query<{ participant_id: string }>("SELECT participant_id FROM neo_demand_request_sources")).map((row) => row.participant_id), [neighbour.id]);
+    assert.deepEqual((await db.query<{ participant_id: string }>("SELECT participant_id FROM neo_demand_reviews")).map((row) => row.participant_id), [neighbour.id]);
     assert.equal(storage.keys().length, 0);
     assert.equal(
       (await db.queryOne<{ count: number }>(

@@ -1,10 +1,14 @@
 import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { once } from "node:events";
 import { after, before, beforeEach, test } from "node:test";
+import { setTimeout as delay } from "node:timers/promises";
 
 import { createUser, getUser } from "../src/commerce/commerce";
+import { createAppServer } from "../src/entry/dev-server";
 import {
   changeDemandRequest, createDemandRequest, DEMAND_MAX_OPEN, editDemandRequest, eraseParticipantDemandRequests,
+  approveDemandReview, DEMAND_REVIEW_MS, discardDemandReview, getDemandReview, openDemandReview, purgeExpiredDemandReviews, silenceDemandRequest,
   getDemandRequest, listDemandRequests, listMatchableDemand, lockCurrentDemand, parseDemandRequirements, withinPriceCeiling,
   type DemandRequirements,
 } from "../src/neo-core/demand-requests";
@@ -25,7 +29,7 @@ let phones = 0;
 
 before(async () => { db = openTestDatabase(); await runMigrations(db); });
 after(async () => { await db?.close(); });
-beforeEach(async () => { await db.execute("TRUNCATE neo_item_matches, neo_demand_requests, neo_demand_request_sources"); });
+beforeEach(async () => { await db.execute("TRUNCATE neo_item_matches, neo_demand_reviews, neo_demand_requests, neo_demand_request_sources"); });
 
 const person = async () => (await createUser(db, { phoneNumber: `+23480955${String(++phones).padStart(5, "0")}`, roles: ["buyer"], name: "Wanting" })).id;
 const create = (owner: string, requirements: unknown = TANKE, sourceKey = "message-1", now = NOW) =>
@@ -267,4 +271,153 @@ test("a locked match holds back a concurrent pause until it is done", async () =
   });
   await pausing;
   assert.deepEqual(events, ["match recorded", "paused"]);
+});
+
+// Alert choices arrive with phase C. Until then a stored one stands in for a choice made earlier.
+const choose = (id: string) => db.execute(
+  "UPDATE neo_demand_requests SET requirements = jsonb_set(requirements, '{notify}', '\"each_match\"') WHERE id = $1", [id]);
+const HERE = { tenantId: "neo", routeBinding: "route-a" };
+
+test("saving and editing store a silent request, and a repeat never rewrites one", async () => {
+  const owner = await person();
+  const { request } = await create(owner, { ...TANKE, notify: "each_match" });
+  assert.equal(request.requirements.notify, "none");
+  await choose(request.id);
+  const repeat = await create(owner, TANKE, "message-2");
+  assert.equal(repeat.duplicate, true);
+  assert.deepEqual([repeat.request.requirements.notify, repeat.request.version], ["each_match", 1]);
+  const edited = await editDemandRequest(db, owner, request.id,
+    { requirements: { ...TANKE, storageGb: 256, notify: "daily_digest" }, expectedVersion: 1 }, NOW);
+  assert.equal(edited.requirements.notify, "none");
+});
+
+test("pause and resume silence in the same write, legacy paused rows included, and leave other requests alone", async () => {
+  const owner = await person();
+  const first = await confirmed(owner);
+  const other = await confirmed(owner, { ...TANKE, product: "Galaxy S23" }, "message-2");
+  await choose(first.id);
+  await choose(other.id);
+  const paused = await act(owner, first.id, "pause", first.version);
+  assert.deepEqual([paused.state, paused.requirements.notify, paused.version], ["paused", "none", first.version + 1]);
+  // A row paused before this change still holds its old choice.
+  await choose(first.id);
+  const resumed = await act(owner, first.id, "resume", paused.version);
+  assert.deepEqual([resumed.state, resumed.requirements.notify, resumed.version], ["active", "none", paused.version + 1]);
+  await choose(first.id);
+  // The same resume delivered again, after a newer choice, changes nothing.
+  const repeated = await act(owner, first.id, "resume", paused.version);
+  assert.deepEqual([repeated.requirements.notify, repeated.version], ["each_match", resumed.version]);
+  assert.equal((await getDemandRequest(db, owner, other.id, NOW)).requirements.notify, "each_match");
+});
+
+test("turning alerts off needs no version, counts once and is not undone or redone by redelivery", async () => {
+  const owner = await person();
+  const request = await confirmed(owner);
+  await choose(request.id);
+  const quiet = await silenceDemandRequest(db, owner, request.id, "inbound-1", NOW);
+  assert.deepEqual([quiet.requirements.notify, quiet.version], ["none", request.version + 1]);
+  assert.equal((await silenceDemandRequest(db, owner, request.id, "inbound-2", NOW)).version, quiet.version);
+  await choose(request.id);
+  const replayed = await silenceDemandRequest(db, owner, request.id, "inbound-1", NOW);
+  assert.deepEqual([replayed.requirements.notify, replayed.version], ["each_match", quiet.version]);
+  // A first delivery of an older instruction still turns alerts off.
+  assert.equal((await silenceDemandRequest(db, owner, request.id, "inbound-0", NOW)).requirements.notify, "none");
+  await assert.rejects(silenceDemandRequest(db, await person(), request.id, "inbound-3", NOW), code("not_found"));
+});
+
+test("a reviewed replacement waits for its owner, keeps the expiry and applies once on its own route", async () => {
+  const owner = await person();
+  const request = await confirmed(owner);
+  const review = await openDemandReview(db, owner,
+    { ...HERE, action: "replace", requestId: request.id, expectedVersion: request.version, requirements: { ...TANKE, storageGb: 256 } }, NOW);
+  assert.equal((await getDemandRequest(db, owner, request.id, NOW)).requirements.storageGb, 128);
+  assert.equal((await getDemandReview(db, owner, review.id, "route-a", NOW))?.id, review.id);
+  assert.equal(await getDemandReview(db, owner, review.id, "route-b", NOW), undefined);
+  await assert.rejects(approveDemandReview(db, owner, review.id, "route-b", NOW), code("not_found"));
+  await assert.rejects(approveDemandReview(db, await person(), review.id, "route-a", NOW), code("not_found"));
+  const saved = await approveDemandReview(db, owner, review.id, "route-a", NOW);
+  assert.deepEqual([saved.requirements.storageGb, saved.version, saved.expiresAt], [256, request.version + 1, request.expiresAt]);
+  await assert.rejects(approveDemandReview(db, owner, review.id, "route-a", NOW), code("conflict"));
+  assert.equal((await getDemandRequest(db, owner, request.id, NOW)).version, saved.version);
+  assert.deepEqual(await db.queryOne("SELECT status, proposal FROM neo_demand_reviews WHERE id = $1", [review.id]),
+    { status: "consumed", proposal: null });
+});
+
+test("replaced, discarded, overtaken and expired reviews change nothing and keep no content", async () => {
+  const owner = await person();
+  const { request } = await create(owner);
+  const confirm = { ...HERE, action: "confirm", requestId: request.id, expectedVersion: request.version } as const;
+  const old = await openDemandReview(db, owner, confirm, NOW);
+  const fresh = await openDemandReview(db, owner, confirm, NOW);
+  await assert.rejects(approveDemandReview(db, owner, old.id, "route-a", NOW), code("conflict"));
+  await discardDemandReview(db, owner, fresh.id, "route-a", NOW);
+  await assert.rejects(approveDemandReview(db, owner, fresh.id, "route-a", NOW), code("conflict"));
+  assert.equal((await getDemandRequest(db, owner, request.id, NOW)).state, "cancelled");
+
+  const next = (await create(owner, TANKE, "message-2")).request;
+  Object.assign(request, next);
+  Object.assign(confirm, { requestId: next.id, expectedVersion: next.version });
+  const overtaken = await openDemandReview(db, owner, confirm, NOW);
+  const edited = await editDemandRequest(db, owner, request.id, { requirements: { ...TANKE, storageGb: 256 }, expectedVersion: 1 }, NOW);
+  await assert.rejects(approveDemandReview(db, owner, overtaken.id, "route-a", NOW), code("conflict"));
+  await assert.rejects(openDemandReview(db, owner, confirm, NOW), code("conflict"));
+  assert.equal((await db.queryOne<{ count: number }>("SELECT count(*)::int AS count FROM neo_demand_reviews WHERE proposal IS NOT NULL"))!.count, 0);
+
+  const late = await openDemandReview(db, owner, { ...confirm, expectedVersion: edited.version }, NOW);
+  await assert.rejects(approveDemandReview(db, owner, late.id, "route-a", NOW + DEMAND_REVIEW_MS), code("conflict"));
+  assert.equal((await getDemandRequest(db, owner, request.id, NOW)).state, "draft");
+  const incomplete = await openDemandReview(db, owner,
+    { ...HERE, action: "incomplete", requirements: TANKE, unsupported: ["battery above 85%"] }, NOW + DEMAND_REVIEW_MS);
+  assert.equal(await count("neo_demand_reviews"), 1);
+  await assert.rejects(approveDemandReview(db, owner, incomplete.id, "route-a", NOW + DEMAND_REVIEW_MS), code("conflict"));
+  await eraseParticipantDemandRequests(db, owner);
+  assert.equal(await count("neo_demand_reviews"), 0);
+});
+
+test("a failed approval leaves both the request and the review as they were", async () => {
+  const owner = await person();
+  const first = await confirmed(owner);
+  await confirmed(owner, { ...TANKE, product: "Galaxy S23" }, "message-2");
+  const review = await openDemandReview(db, owner,
+    { ...HERE, action: "replace", requestId: first.id, expectedVersion: first.version, requirements: { ...TANKE, product: "Galaxy S23" } }, NOW);
+  await assert.rejects(approveDemandReview(db, owner, review.id, "route-a", NOW), code("duplicate"));
+  assert.equal((await getDemandRequest(db, owner, first.id, NOW)).version, first.version);
+  assert.equal((await getDemandReview(db, owner, review.id, "route-a", NOW))?.id, review.id);
+});
+
+test("an abandoned proposal is deleted by the worker without another message", async () => {
+  const gone = await person();
+  const waiting = await person();
+  const abandoned = await openDemandReview(db, gone, { ...HERE, action: "incomplete", requirements: TANKE, unsupported: ["battery above 85%"] },
+    Date.now() - DEMAND_REVIEW_MS - 1_000);
+  const live = await openDemandReview(db, waiting, { ...HERE, action: "incomplete", requirements: TANKE, unsupported: ["battery above 85%"] });
+  const schema = (await db.queryOne<{ name: string }>("SELECT current_schema() AS name"))!.name;
+  const workerDb = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: false });
+  let finished = false;
+  // Nothing is uploaded here; the composed worker only needs a storage to start.
+  const uploadStorage = { get: async () => new Uint8Array(), put: async () => {}, remove: async () => {} } as never;
+  const worker = createAppServer({
+    db: workerDb, uploadStorage, env: {
+      APP_ENV: "test", APP_URL: "http://127.0.0.1", PROCESS_ROLE: "worker", AUTH_SESSION_SECRET: "synthetic-demand-worker-key",
+      MOCK_WHATSAPP_PROVIDER: true, MOCK_AI_PROVIDER: true, MOCK_PAYMENT_PROVIDER: true, MOCK_LOGISTICS_PROVIDER: true,
+      MOCK_IDENTITY_PROVIDER: true, MOCK_UPLOAD_PROVIDER: true, RUN_LIVE_INTEGRATION_TESTS: false,
+    },
+    workerEnabled: () => !finished, onWorkerStateChange: (running) => { finished = !running; },
+  });
+  worker.listen(0, "127.0.0.1");
+  try {
+    await once(worker, "listening");
+    const deadline = performance.now() + 30_000;
+    while (!finished) {
+      assert.ok(performance.now() < deadline, "The composed worker should complete a cycle.");
+      await delay(25);
+    }
+  } finally {
+    await new Promise<void>((resolve, reject) => worker.close((error) => error ? reject(error) : resolve()));
+    await workerDb.close();
+  }
+  assert.deepEqual((await db.query<{ id: string }>("SELECT id FROM neo_demand_reviews")).map((row) => row.id), [live.id]);
+  assert.notEqual(abandoned.id, live.id);
+  await purgeExpiredDemandReviews(db, Date.now() + DEMAND_REVIEW_MS);
+  assert.equal(await count("neo_demand_reviews"), 0);
 });

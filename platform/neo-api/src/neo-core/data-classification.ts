@@ -387,6 +387,14 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     legalHold: "not_applicable",
   },
   {
+    table: "neo_demand_reviews", category: "workspace_metadata",
+    privacySensitiveFields: [...cols("tenant_id route_binding participant_id request_id expected_version action proposal status consent_epoch created_at expires_at")],
+    nonSensitiveFields: [...cols("id")],
+    retention: { kind: "while_active", note: "A proposal can be approved for 15 minutes and its content is cleared once used. Expired rows are deleted in bounded batches by the worker's periodic cleanup and when another review opens. No fixed deletion time is promised, and nothing is deleted while neither runs." },
+    deletion: { method: "participant_erase", note: "eraseParticipantDemandRequests deletes the participant's rows. Deleting the user or request cascades." },
+    legalHold: "not_applicable",
+  },
+  {
     table: "neo_demand_request_sources", category: "workspace_metadata",
     privacySensitiveFields: [...cols("participant_id source_key")],
     nonSensitiveFields: [...cols("request_id")],

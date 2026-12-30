@@ -170,10 +170,20 @@ async function save(tx: AppDatabase, participantId: string, row: Row, action: st
       expires_at = $5, confirmed_at = $6, version = version + 1, updated_at = $7 WHERE id = $1 RETURNING *`,
   [row.id, row.state, JSON.stringify(row.requirements), fingerprint(row.requirements), row.expires_at.toISOString(),
     row.confirmed_at?.toISOString() ?? null, new Date(now).toISOString()]);
+  // Every review was made against an earlier version.
+  await supersedeReviews(tx, participantId, row.id);
   await audit(tx, participantId, saved!, action);
   if (saved!.state === "active") await enqueueMatch(tx, { requestId: row.id, version: saved!.version, after: "" });
   return view(saved!, now);
 }
+
+async function supersedeReviews(tx: AppDatabase, participantId: string, requestId: string | null, status = "superseded") {
+  await tx.execute(`UPDATE neo_demand_reviews SET status = $3, proposal = NULL
+    WHERE participant_id = $1 AND COALESCE(request_id, '') = $2 AND status = 'pending'`, [participantId, requestId ?? "", status]);
+}
+
+/** Alerts need their own decision (#976 phase C), so saving, editing, pausing and resuming leave a request silent. */
+const silent = (requirements: DemandRequirements): DemandRequirements => ({ ...requirements, notify: "none" });
 
 /** Frees the duplicate slot held by requests that have run out. */
 async function retireExpired(tx: AppDatabase, participantId: string, now: number) {
@@ -198,7 +208,7 @@ async function recordSource(tx: AppDatabase, participantId: string, sourceKey: s
 export async function createDemandRequest(db: AppDatabase, participantId: string, input: {
   requirements: unknown; sourceKey: string; expiresAt?: string;
 }, now = Date.now()): Promise<{ request: DemandRequest; duplicate: boolean }> {
-  const requirements = parseDemandRequirements(input.requirements);
+  const requirements = silent(parseDemandRequirements(input.requirements));
   if (!requirements.product) refuse("Say what product is wanted.");
   if (!input.sourceKey || input.sourceKey.length > 200) refuse();
   return await asParticipant(db, participantId, async (tx) => {
@@ -243,7 +253,7 @@ export async function listDemandRequests(db: AppDatabase, participantId: string,
 export async function editDemandRequest(db: AppDatabase, participantId: string, id: string, input: {
   requirements: unknown; expectedVersion: number; expiresAt?: string;
 }, now = Date.now()): Promise<DemandRequest> {
-  const requirements = parseDemandRequirements(input.requirements);
+  const requirements = silent(parseDemandRequirements(input.requirements));
   if (!requirements.product) refuse("Say what product is wanted.");
   return await asParticipant(db, participantId, async (tx) => {
     const row = await owned(tx, participantId, id);
@@ -287,7 +297,163 @@ export async function changeDemandRequest(db: AppDatabase, participantId: string
     }
     if (action === "confirm" && current.missing.length) refuse(`Still needed: ${current.missing.join(", ")}.`);
     const confirmedAt = action === "confirm" ? new Date(now) : row.confirmed_at;
-    return await save(tx, participantId, { ...row, state: to, confirmed_at: confirmedAt }, action, now);
+    // Going live, or changing whether it is live, never carries an earlier alert choice with it (#976 phase C decides those).
+    const requirements = action === "confirm" || action === "pause" || action === "resume" ? silent(row.requirements) : row.requirements;
+    return await save(tx, participantId, { ...row, requirements, state: to, confirmed_at: confirmedAt }, action, now);
+  });
+}
+
+/**
+ * Turns alerts for one request off. It needs no version, so a late request to stop always wins over an older
+ * screen. `sourceKey` is the inbound event: delivering it again changes nothing, even after a newer choice.
+ */
+export async function silenceDemandRequest(db: AppDatabase, participantId: string, id: string, sourceKey: string,
+  now = Date.now()): Promise<DemandRequest> {
+  if (!sourceKey || sourceKey.length > 190) refuse();
+  const key = `silence:${sourceKey}`;
+  return await asParticipant(db, participantId, async (tx) => {
+    const row = await owned(tx, participantId, id);
+    if (await tx.queryOne("SELECT 1 AS seen FROM neo_demand_request_sources WHERE participant_id = $1 AND source_key = $2",
+      [participantId, key])) return view(row, now);
+    await recordSource(tx, participantId, key, id);
+    const current = view(row, now);
+    const open = current.state === "draft" || current.state === "active" || current.state === "paused";
+    if (!open || (row.requirements.notify ?? "none") === "none") return current;
+    return await save(tx, participantId, { ...row, requirements: silent(row.requirements) }, "silenced", now);
+  });
+}
+
+/** A proposal waits this long for its owner. It never outlives the request it changes. */
+export const DEMAND_REVIEW_MS = 15 * 60_000;
+export type DemandReviewAction = "confirm" | "replace" | "incomplete" | "pause" | "resume" | "cancel" | "fulfil";
+export type DemandReview = {
+  id: string; action: DemandReviewAction; requestId?: string; expectedVersion?: number;
+  proposal: Record<string, unknown>; expiresAt: string;
+};
+type ReviewRow = {
+  id: string; participant_id: string; request_id: string | null; expected_version: number | null;
+  action: DemandReviewAction; proposal: Record<string, unknown> | null; status: string; route_binding: string; expires_at: Date;
+};
+
+const reviewView = (row: ReviewRow): DemandReview => ({
+  id: row.id, action: row.action, ...(row.request_id ? { requestId: row.request_id, expectedVersion: row.expected_version! } : {}),
+  proposal: row.proposal!, expiresAt: row.expires_at.toISOString(),
+});
+
+/**
+ * Deletes expired proposals in one bounded batch. The worker's periodic cleanup and every new review call it, so
+ * an abandoned proposal does not wait for its owner to return. Skipping locked rows avoids waiting on anyone.
+ */
+export async function purgeExpiredDemandReviews(db: AppDatabase, now = Date.now()) {
+  await db.execute(`DELETE FROM neo_demand_reviews WHERE id IN
+    (SELECT id FROM neo_demand_reviews WHERE expires_at <= $1 ORDER BY expires_at LIMIT 100 FOR UPDATE SKIP LOCKED)`,
+  [new Date(now).toISOString()]);
+}
+
+/**
+ * Holds a proposal for approval and replaces any earlier one for the same request. `confirm` approves a
+ * draft as stored, `replace` holds new requirements for a saved request, `pause`, `resume`, `cancel` and `fulfil`
+ * hold a change of state,
+ * and `incomplete` keeps a want that cannot be saved yet. None of them changes a request.
+ */
+export async function openDemandReview(db: AppDatabase, participantId: string, input: {
+  tenantId: string; routeBinding: string;
+} & ({ action: "confirm" | "pause" | "resume" | "cancel" | "fulfil"; requestId: string; expectedVersion: number }
+  | { action: "replace"; requestId: string; expectedVersion: number; requirements: unknown }
+  | { action: "incomplete"; requirements: unknown; unsupported: string[]; requestId?: string; expectedVersion?: number }),
+now = Date.now()): Promise<DemandReview> {
+  return await asParticipant(db, participantId, async (tx) => {
+    let requestId: string | null = null;
+    let version: number | null = null;
+    let row: Row | undefined;
+    if (input.requestId !== undefined) {
+      row = await owned(tx, participantId, input.requestId);
+      const { state } = view(row, now);
+      const allowed: DemandState[] = input.action === "replace" || input.action === "incomplete"
+        ? ["draft", "active", "paused"] : TRANSITIONS[input.action].from;
+      if (!allowed.includes(state)) throw new DemandRequestError("conflict", `A ${state} request cannot be reviewed.`);
+      if (row.version !== input.expectedVersion) throw new DemandRequestError("conflict", "The request has changed. Read it again.");
+      requestId = row.id;
+      version = row.version;
+    }
+    let proposal: Record<string, unknown>;
+    if (input.action === "incomplete") {
+      if (!input.unsupported.length || input.unsupported.length > 10) refuse();
+      proposal = { requirements: silent(parseDemandRequirements(input.requirements)), unsupported: input.unsupported.map(words) };
+    } else {
+      proposal = input.action === "replace" ? silent(parseDemandRequirements(input.requirements)) : row!.requirements;
+      if (!(proposal as DemandRequirements).product) refuse("Say what product is wanted.");
+    }
+    await purgeExpiredDemandReviews(tx, now);
+    await supersedeReviews(tx, participantId, requestId);
+    const inserted = await tx.queryOne<ReviewRow>(`INSERT INTO neo_demand_reviews
+        (id, tenant_id, route_binding, participant_id, request_id, expected_version, action, proposal, status, created_at, expires_at)
+      VALUES ($1, $2, $3, $4, $5, $6, $7, $8::jsonb, 'pending', $9, $10) RETURNING *`,
+    [randomUUID(), input.tenantId, input.routeBinding, participantId, requestId, version, input.action, JSON.stringify(proposal),
+      new Date(now).toISOString(), new Date(now + DEMAND_REVIEW_MS).toISOString()]);
+    return reviewView(inserted!);
+  });
+}
+
+async function pendingReview(tx: AppDatabase, participantId: string, id: string, routeBinding: string, now: number): Promise<ReviewRow> {
+  const row = await tx.queryOne<ReviewRow>(`SELECT * FROM neo_demand_reviews
+    WHERE id = $1 AND participant_id = $2 AND route_binding = $3 FOR UPDATE`, [id, participantId, routeBinding]);
+  if (!row) throw new DemandRequestError("not_found", "Review not found.");
+  if (row.status !== "pending" || row.expires_at.getTime() <= now) {
+    throw new DemandRequestError("conflict", "That review is no longer open. Read the request again.");
+  }
+  return row;
+}
+
+/** Locks the request a review is about before the review, the order every writer takes them. */
+async function reviewTarget(tx: AppDatabase, participantId: string, id: string): Promise<Row | undefined> {
+  const target = await tx.queryOne<{ request_id: string | null }>(
+    "SELECT request_id FROM neo_demand_reviews WHERE id = $1 AND participant_id = $2", [id, participantId]);
+  if (!target) throw new DemandRequestError("not_found", "Review not found.");
+  return target.request_id ? await owned(tx, participantId, target.request_id) : undefined;
+}
+
+/** Exactly the named proposal while it is still open on this route. It never stands in another one. */
+export async function getDemandReview(db: AppDatabase, participantId: string, id: string, routeBinding: string,
+  now = Date.now()): Promise<DemandReview | undefined> {
+  return await asParticipant(db, participantId, async (tx) => {
+    const row = await tx.queryOne<ReviewRow>(`SELECT * FROM neo_demand_reviews WHERE id = $1 AND participant_id = $2
+      AND route_binding = $3 AND status = 'pending' AND expires_at > $4`,
+    [id, participantId, routeBinding, new Date(now).toISOString()]);
+    return row ? reviewView(row) : undefined;
+  });
+}
+
+/** Applies exactly what was shown, once. The request keeps its expiry. */
+export async function approveDemandReview(db: AppDatabase, participantId: string, id: string, routeBinding: string,
+  now = Date.now()): Promise<DemandRequest> {
+  return await asParticipant(db, participantId, async (tx) => {
+    await reviewTarget(tx, participantId, id);
+    const review = await pendingReview(tx, participantId, id, routeBinding, now);
+    if (review.action === "incomplete") throw new DemandRequestError("conflict", "That proposal cannot be saved yet.");
+    const request = review.action === "replace"
+      ? await editDemandRequest(tx, participantId, review.request_id!,
+        { requirements: review.proposal, expectedVersion: review.expected_version! }, now)
+      : await changeDemandRequest(tx, participantId, review.request_id!, review.action, review.expected_version!, now);
+    await tx.execute("UPDATE neo_demand_reviews SET status = 'consumed', proposal = NULL WHERE id = $1", [id]);
+    return request;
+  });
+}
+
+/**
+ * Drops a proposal. A draft that was only ever this proposal is cancelled with it, so it does not keep an open
+ * slot. A saved request, and the draft behind a declined cancellation, stay as they were.
+ */
+export async function discardDemandReview(db: AppDatabase, participantId: string, id: string, routeBinding: string,
+  now = Date.now()): Promise<{ draftCancelled: boolean }> {
+  return await asParticipant(db, participantId, async (tx) => {
+    const request = await reviewTarget(tx, participantId, id);
+    const review = await pendingReview(tx, participantId, id, routeBinding, now);
+    await tx.execute("UPDATE neo_demand_reviews SET status = 'discarded', proposal = NULL WHERE id = $1", [id]);
+    const draftCancelled = review.action !== "cancel" && request !== undefined && view(request, now).state === "draft"
+      && request.version === review.expected_version;
+    if (draftCancelled) await changeDemandRequest(tx, participantId, request!.id, "cancel", request!.version, now);
+    return { draftCancelled };
   });
 }
 
@@ -321,6 +487,7 @@ export async function lockCurrentDemand(tx: AppDatabase, requestId: string, vers
 }
 
 export async function eraseParticipantDemandRequests(db: AppDatabase, participantId: string): Promise<void> {
+  await db.execute("DELETE FROM neo_demand_reviews WHERE participant_id = $1", [participantId]);
   await db.execute("DELETE FROM neo_demand_requests WHERE participant_id = $1", [participantId]);
 }
 
