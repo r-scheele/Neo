@@ -9,6 +9,7 @@ import { createProduct, createProductVariant } from "../commerce/catalog";
 import { neoBrand } from "./brand";
 import { createAddress, createMerchant, createStore, createUser } from "../commerce/commerce";
 import { openDatabase, runMigrations, type AppDatabase } from "./db";
+import { parseNigerianPriceConstraint } from "../commerce/commerce-language";
 import { createAppServer } from "../entry/dev-server";
 import type { RuntimeEnv } from "./env";
 import { mockPaymentProvider, type PaymentProvider } from "./payments";
@@ -561,7 +562,11 @@ const labConversationPlanner: ConversationPlanner = {
       || sellerProduct
       || input.session?.roleContext === "seller"
     );
-    const buyerDiscovery = /\b(need|want|find|show|black|loafers|shoe|fashion|buy)\b/.test(body)
+    const price = parseNigerianPriceConstraint(body);
+    const pricedProduct = price && price.start > 0 && price.end === body.length
+      && /[a-z]/.test(body.slice(0, price.start))
+      && !/\b(?:pay|paid|payment|transfer|sent|receipt|rent|apartment|flat|house|bedroom|bed|order)\b/.test(body);
+    const buyerDiscovery = pricedProduct || /\b(need|want|find|show|black|loafers|shoe|fashion|buy)\b/.test(body)
       || input.session?.currentIntent === "buyer_discovery";
     const productQuery = buyerDiscovery ? labBuyerProductQuery(input.body) : undefined;
     return {
