@@ -67,6 +67,9 @@ Commerce release's deleted-key updates and in-flight lifecycle inserts.
 | Applicant upload | 45 |
 | Document download | 30 |
 | Session-protected programme creation, editing, reports, review, organiser task review, profile memory and booking routes | 120 |
+| Creator and order claim and verify | 10 per address and operation |
+| Homes signed-in reads and writes | 120 reads and 60 writes per participant |
+| Seller writes outside existing programme rules | 60 per verified seller |
 
 The new review, definition, document download and upload buckets use a keyed
 digest of the verified session user ID when a session applies. Requests without
@@ -81,6 +84,20 @@ from the right while each hop matches a configured range. With no setting Neo
 trusts only loopback and warns that anonymous traffic can share a proxy bucket.
 Existing Neo Core-only `TRUSTED_PROXY_HOPS` continues for private proxy peers
 when CIDRs are unset.
+
+When deployment cannot resolve a client address, creator and order claims use a
+shared limit of 600 per minute per operation. Homes sign-out remains available
+during a quota refusal or counter outage. The
+[actor limit tests](../../platform/neo-api/test/rate-limit-actors.test.ts) check
+these limits and the `Retry-After` response with synthetic providers on PostgreSQL.
+
+The WhatsApp paid-work guard can record 10 AI turns or 5 speech jobs per
+participant per minute, with one cooldown notice. Retries reuse the inbox
+decision. The cooldown notice sends fixed text back to the participant through
+the verified inbound route. The outbound inventory tracks its queue and send
+calls. The queue assigns the notice its trace and removes it on erasure along
+with the decision. Commerce AI and speech callers still need to invoke the guard
+before paid work.
 
 Staging and production require an `AUTH_SESSION_SECRET` of at least 32 characters.
 

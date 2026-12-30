@@ -118,6 +118,10 @@ const HTTP_ROUTES = [
   "/health", "/ready", "/health/queues", "/health/providers", "/admin/operations/queues",
   "/webhooks/whatsapp", "/webhooks/whatsapp/flows", "/webhooks/paystack", "/webhooks/flutterwave", "/webhooks/kwik",
   "/webhooks/sendbox", "/webhooks/payout", "/invalid-path", "/workspace/operations/trace",
+  "/creator/claim", "/creator/verify", "/orders/:ref/claim", "/orders/:ref/verify",
+  "/seller/claim", "/seller/verify", "/admin/claim", "/admin/verify",
+  "/seller", "/seller/catalogue", "/seller/orders", "/seller/customers", "/seller/handoff",
+  "/seller/payouts", "/seller/payout-verification", "/seller/payout-account",
 ] as const;
 const PROVIDERS = ["whatsapp", "meta", "paystack", "paystack-payout", "payout", "flutterwave", "kwik", "sendbox"] as const;
 const PROVIDER_OPERATIONS = ["webhook.receive", "webhook.verify", "webhook.ingest", "flow.client_error", "flow.endpoint"] as const;
