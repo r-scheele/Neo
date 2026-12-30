@@ -27,8 +27,8 @@ and migrations are recorded by file name, so either merge order applies both).
 
 | Object | Purpose |
 | --- | --- |
-| `neo_demand_requests` | id, participant (FK `users`, cascade), source key, want fingerprint, state, requirements JSONB, version, expiry, timestamps. |
-| Unique `(participant_id, source_key)` | A redelivered event creates nothing. |
+| `neo_demand_requests` | id, participant (FK `users`, cascade), want fingerprint, state, requirements JSONB, version, expiry, timestamps. |
+| `neo_demand_request_sources`, key `(participant_id, source_key)`, FK to the request with cascade | Every create event, deduplicated ones included. Delivered again, it creates nothing, even after a cancel or edit. |
 | Unique `(participant_id, fingerprint)` where open | One open request per want. |
 | Index on `id` where `state = 'active'` | Paging for matching. |
 
