@@ -10,7 +10,7 @@ import { homesNativeMediaAllowed } from "./homes-native-media";
 import { homesPropertyDetail } from "./homes-renter-journey";
 import { formatNaira, homesCostBreakdown, rentalBudgetLimits, type HomesCostFee } from "./homes-costs";
 import type { AppDatabase } from "../shared/db";
-import { enqueueOutboxCommand, enqueueOutboxCommands, DeferredCommandError, type OutboxCommand } from "../shared/durable-queue";
+import { enqueueOutboxCommand, enqueueOutboxCommands, DeferredCommandError, HomesMatchAlertNotSentError, type OutboxCommand } from "../shared/durable-queue";
 import type { UploadStorage } from "../shared/uploads";
 import {
   claimDomainConfirmation,
@@ -185,11 +185,15 @@ async function recordMatches(db: AppDatabase, matched: MatchedPair[], input: Mat
     const ready = group && unsaved ? await lockGroup(transaction, matched) : matched;
     const busy = matched[ready.length]?.listing.id;
     if (!ready.length) return { eligible: [], queuedAlerts: 0, busy };
-    const people = await transaction.query<{ id: string; canonical_phone: string }>(`SELECT p.id, p.canonical_phone FROM homes_listings l, homes_participants p WHERE l.id = $1 AND p.tenant_id = $2 AND p.id = ANY($3::text[]) ORDER BY p.id FOR KEY SHARE OF ${unsaved && !group ? "l, p" : "p"}`,
+    const people = await transaction.query<{ id: string; canonical_phone: string }>(`SELECT p.id, p.canonical_phone FROM homes_listings l, homes_participants p WHERE l.id = $1 AND p.tenant_id = $2 AND p.id = ANY($3::text[]) AND p.erased_at IS NULL ORDER BY p.id FOR KEY SHARE OF ${unsaved && !group ? "l, p" : "p"}`,
       // A new match points at its lister too. Waiting for them here, not in the insert, keeps the search free for an alert being sent.
       [ready[0]!.listing.id, input.tenantId, [...new Set([...ready.map(({ search }) => search.participant_id), ...(unsaved && !group ? [ready[0]!.listing.owner_participant_id] : [])])]]);
-    const entries = entriesOf(ready, unsaved ? await saveMatches(transaction, ready, saved, now) : saved);
-    return { eligible: entries.map(({ match }) => match), queuedAlerts: await queueMatchAlerts(transaction, entries, new Map(people.map((row) => [row.id, row.canonical_phone])), input, now), busy };
+    const phones = new Map(people.map((row) => [row.id, row.canonical_phone]));
+    // Searches were read before this lock. Someone erased meanwhile is left out: their search here still holds the old conversation identity.
+    const present = ready.filter(({ search }) => phones.has(search.participant_id));
+    if (!present.length) return { eligible: [], queuedAlerts: 0, busy };
+    const entries = entriesOf(present, unsaved ? await saveMatches(transaction, present, saved, now) : saved);
+    return { eligible: entries.map(({ match }) => match), queuedAlerts: await queueMatchAlerts(transaction, entries, phones, input, now), busy };
   });
 }
 
@@ -338,6 +342,25 @@ export async function queueHomesMatchMediaNotifications(db: AppDatabase, input: 
   return commands;
 }
 
+/**
+ * What the queue entry o of alert a says about its sends. The alert itself can say "failed" while staff send it again, or "suppressed"
+ * because its search was switched off after the send. "taken": WhatsApp has the alert, or may have it and only a receipt or staff can tell.
+ * "sending": an attempt has started and its worker has not stored the outcome yet. A completed entry whose reference is not Neo's own
+ * "homes-alert:" has WhatsApp's message id, so it was sent.
+ */
+const MATCH_ALERT_SEND = `CASE WHEN o.status = 'reconciling' OR o.response_json::jsonb #>> '{receipt,status}' IN ('sent','delivered','read')
+    OR (o.status = 'completed' AND o.provider_reference NOT LIKE 'homes-alert:%') THEN 'taken'
+  WHEN o.status IN ('pending','retry','processing') AND o.response_json::jsonb ->> 'homesMatchAlertSend' = 'started' THEN 'sending' END`;
+/** WhatsApp turned the last try down for now, as with its rate limit. Until the next try a receipt may still come. */
+const MATCH_ALERT_WAITS = "(o.status = 'retry' AND o.error_type = 'ProviderResponseError')";
+
+/** Records once that WhatsApp took the alert, also after an earlier attempt failed. An alert suppressed in the meantime stays suppressed. Needs an open transaction. */
+export async function recordHomesMatchAlertDelivered(db: AppDatabase, command: OutboxCommand<HomesMatchAlertCommandPayload>, providerReference: string): Promise<void> {
+  const now = new Date().toISOString();
+  const recorded = await db.execute("UPDATE homes_match_alerts SET status = 'delivered', provider_reference_hash = $1, delivered_at = $2, updated_at = $2, error_code = NULL WHERE id = $3 AND tenant_id = $4 AND status IN ('pending', 'failed')", [sha256(providerReference), now, command.payload.alertId, command.tenantId]);
+  if (recorded.changes) await connectionEvent(db, { tenantId: command.tenantId, subjectType: "alert", subjectId: command.payload.alertId, actorId: "homes-worker", eventType: "match_alert_delivered", sourceEventId: command.id, traceId: command.traceId, metadata: { delivered: true }, now });
+}
+
 export async function dispatchHomesMatchAlert(db: AppDatabase, command: OutboxCommand<HomesMatchAlertCommandPayload>, send: (match: HomesMatch, listing: MatchAlertListing, fees: HomesCostFee[]) => ReturnType<WhatsAppProvider["sendMessage"]>, options?: { urgencyAccessEnabled?: boolean }): Promise<{ providerReference: string; response?: unknown }> {
 const recipient = await db.queryOne<{ recipient_participant_id: string }>("SELECT recipient_participant_id FROM homes_match_alerts WHERE id=$1 AND tenant_id=$2", [command.payload.alertId, command.tenantId]);
 if (!recipient) throw new Error("Homes match alert is not available in this tenant.");
@@ -353,16 +376,18 @@ if (alert.status === "suppressed") return { providerReference: `homes-alert:${co
 if (alert.status === "delivered") return { providerReference: `homes-alert:${command.payload.alertId}:delivered` };
 const staffOwned = await db.queryOne("SELECT t.id FROM homes_operations_tasks t JOIN homes_match_alerts a ON a.recipient_participant_id=t.participant_id AND a.tenant_id=t.tenant_id WHERE a.id=$1 AND t.kind='support' AND t.status='claimed'", [command.payload.alertId]);
 if (staffOwned) { await db.execute("UPDATE homes_match_alerts SET status='suppressed',error_code='staff_owned',updated_at=$1 WHERE id=$2", [new Date().toISOString(),command.payload.alertId]); return { providerReference: `homes-alert:${command.payload.alertId}:staff-owned` }; }
-const duplicate = current && await db.queryOne(`SELECT a.id FROM homes_match_alerts a JOIN homes_matches m ON m.id=a.match_id AND m.tenant_id=a.tenant_id
+const other = current && await db.queryOne<{ taken: boolean; next_try: string | null }>(`SELECT a.status IN ('delivered','reconciling') OR ${MATCH_ALERT_SEND} IS NOT DISTINCT FROM 'taken' AS taken,
+    CASE WHEN ${MATCH_ALERT_WAITS} THEN o.next_attempt_at END AS next_try
+  FROM homes_match_alerts a JOIN homes_matches m ON m.id=a.match_id AND m.tenant_id=a.tenant_id
   LEFT JOIN outbox_commands o ON o.id=a.outbox_command_id
   WHERE a.tenant_id=$1 AND a.recipient_participant_id=$2 AND m.listing_id=$3 AND m.listing_version=$4 AND a.id<>$5
-    AND (a.status IN ('delivered','reconciling') OR (a.status='pending' AND o.status='reconciling')) LIMIT 1`, [command.tenantId, alert.recipient_participant_id, current.listingId, current.listingVersion, command.payload.alertId]);
+    AND (a.status IN ('delivered','reconciling') OR ${MATCH_ALERT_SEND} IS NOT NULL OR ${MATCH_ALERT_WAITS}) ORDER BY 1 DESC LIMIT 1`, [command.tenantId, alert.recipient_participant_id, current.listingId, current.listingVersion, command.payload.alertId]);
 const recipientPhone = await db.queryOne<{ canonical_phone: string }>("SELECT canonical_phone FROM homes_participants WHERE id=$1 AND tenant_id=$2", [alert.recipient_participant_id, command.tenantId]);
 const preference = await db.queryOne<{ enabled: boolean }>("SELECT enabled FROM homes_mobile_notification_preferences WHERE tenant_id=$1 AND participant_id=$2 AND kind='match_alert'", [command.tenantId, alert.recipient_participant_id]);
 now = new Date().toISOString();
 const eligible = listingState && searchState && await matchDecision(db, listingState, await matchCostFees(db, command.tenantId!, listingState.id), searchState, now);
 if (!current || current.tenantId !== command.tenantId || current.eligibilityDigest !== alert.eligibility_digest
-  || alert.match_id !== current.id || alert.outbox_command_id !== command.id || duplicate || alert.recipient_participant_id !== current.seekerParticipantId
+  || alert.match_id !== current.id || alert.outbox_command_id !== command.id || other?.taken || alert.recipient_participant_id !== current.seekerParticipantId
   || recipientPhone?.canonical_phone !== command.payload.toPhoneNumber || preference?.enabled === false
   || alert.route_id !== command.payload.routeId || command.payload.channelAddress.routeId !== alert.route_id
   || !searchState || searchState.participant_id !== current.seekerParticipantId || !searchState.notification_consent || searchState.status !== 'active'
@@ -372,6 +397,9 @@ if (!current || current.tenantId !== command.tenantId || current.eligibilityDige
     await db.execute("UPDATE homes_match_alerts SET status = 'suppressed', error_code = 'ineligible_before_delivery', updated_at = $1 WHERE id = $2", [now, command.payload.alertId]);
     return { providerReference: `homes-alert:${command.payload.alertId}:suppressed` };
   }
+// The other alert may still turn out to be refused, and then this one is the person's only alert.
+if (other?.next_try && other.next_try > now) throw new DeferredCommandError(other.next_try, "Another alert about this home waits for its next try.");
+if (other) throw new HomesMatchAlertNotSentError("Another alert about this home is being sent to the same person.");
 const plan = homesUrgencyAccessRolloutEnabled(options?.urgencyAccessEnabled)
     ? await homesAccessAlertDeliveryPlan(db, { tenantId: command.tenantId ?? current.tenantId, participantId: current.seekerParticipantId, listedAt: command.createdAt, now })
     : undefined;
@@ -382,9 +410,7 @@ const listing = await db.queryOne<MatchAlertListing>(
   );
 if (!listing) throw new Error("Homes match listing is unavailable before delivery.");
 const delivery = await send(current, listing, await matchCostFees(db, current.tenantId, current.listingId));
-const deliveredAt = new Date().toISOString();
-await db.execute("UPDATE homes_match_alerts SET status = 'delivered', provider_reference_hash = $1, delivered_at = $2, updated_at = $3 WHERE id = $4 AND status = 'pending'", [sha256(delivery.providerMessageId), deliveredAt, deliveredAt, command.payload.alertId]);
-await connectionEvent(db, { tenantId: command.tenantId ?? current.tenantId, subjectType: "alert", subjectId: command.payload.alertId, actorId: "homes-worker", eventType: "match_alert_delivered", sourceEventId: command.id, traceId: command.traceId, metadata: { delivered: true }, now: deliveredAt });
+await recordHomesMatchAlertDelivered(db, command, delivery.providerMessageId);
 return { providerReference: delivery.providerMessageId, response: delivery.rawPayload };
 }));
 }
@@ -790,7 +816,8 @@ async function alertsDue(db: AppDatabase, entries: MatchedEntry[]): Promise<(Mat
   const homeOf = (participantId: string, listingId: string, listingVersion: number) => `${participantId}:${listingId}:${listingVersion}`;
   // As in settledMatches, the alert lookup stays out of the joins, so the plan does not depend on fresh statistics.
   const alerted = new Set((await db.query<{ seeker_participant_id: string; listing_id: string; listing_version: number; alerted: boolean }>(`SELECT m.seeker_participant_id, m.listing_id, m.listing_version,
-      EXISTS (SELECT 1 FROM homes_match_alerts a WHERE a.tenant_id=m.tenant_id AND a.match_id=m.id AND a.recipient_participant_id=m.seeker_participant_id AND a.status IN ('pending','reconciling','delivered')) AS alerted
+      EXISTS (SELECT 1 FROM homes_match_alerts a WHERE a.tenant_id=m.tenant_id AND a.match_id=m.id AND a.recipient_participant_id=m.seeker_participant_id
+        AND (a.status IN ('pending','reconciling','delivered') OR EXISTS (SELECT 1 FROM outbox_commands o WHERE o.id=a.outbox_command_id AND ${MATCH_ALERT_SEND} IS NOT NULL))) AS alerted
     FROM homes_matches m WHERE m.tenant_id=$1 AND m.seeker_participant_id=ANY($2::text[]) AND m.listing_id=ANY($3::text[]) AND m.listing_version=ANY($4::int[])`,
   [tenantId, people, [...new Set(entries.map(({ match }) => match.listingId))], [...new Set(entries.map(({ match }) => match.listingVersion))]]))
     .filter((row) => row.alerted).map((row) => homeOf(row.seeker_participant_id, row.listing_id, row.listing_version)));

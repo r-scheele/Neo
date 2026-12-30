@@ -27,7 +27,7 @@ import { deliverHomesDomainNotification } from "../../../../whatsapp/neo-homes/s
 import { type HomesDomainNotificationCommandPayload } from "../homes/homes-matching";
 import { completeMerchantNinVerification, type NinVerificationProvider } from "./nin-verification";
 import type { UploadStorage } from "./uploads";
-import { AmbiguousProviderError, DeferredCommandError, ProviderResponseError, TransientProviderError, enqueueOutboxCommand, getOutboxCommand, inboxEventPrivacyErased, isAmbiguousProviderFailure, isRetryablePostgresError, receiveInboxEvent, resolveOutboxReconciliation, type DeliveryMode, type InboxEvent, type OutboxCommand } from "./durable-queue";
+import { AmbiguousProviderError, DeferredCommandError, homesMatchAlertSend, HomesMatchAlertNotSentError, isHomesMatchAlert, ProviderResponseError, TransientProviderError, enqueueOutboxCommand, getOutboxCommand, inboxEventPrivacyErased, isAmbiguousProviderFailure, isRetryablePostgresError, receiveInboxEvent, resolveOutboxReconciliation, type DeliveryMode, type InboxEvent, type OutboxCommand } from "./durable-queue";
 import { deliverPaymentInitializationCommand, recoverPaymentInitializationCommand, type PaymentInitializeCommandPayload, type PaymentProvider, type PaymentProviderInitiation, type PaymentWebhookEvent } from "./payments";
 import { deliverPaymentRefundCommand, processPaymentAdjustmentInboxEvent, type PaymentRefundCommandPayload } from "../commerce/payment-adjustments";
 import type { PaymentAdjustmentWebhookEvent, PaymentProviderEvent } from "./payments";
@@ -46,7 +46,8 @@ import { createPlatformCompositionRoot, defineDomainModule, executePlatformTurn 
 import type { ChannelRoute, ChannelRouteDirectory } from "./platform/channel-routing";
 import { ingestWhatsAppWebhook, ensureWhatsAppShipmentMilestone, processWhatsAppPaymentEvent } from "../../../../whatsapp/neo-commerce/src/commerce-conversation";
 import { isMetaWhatsAppNonMessageWebhook, metaWhatsAppChannelAddress, metaWhatsAppEnvelopeAddresses, metaWhatsAppStatusReceipts, redactSensitiveIdentityEvent, type MetaWhatsAppStatusReceipt, StagingWhatsAppDispatchError } from "./whatsapp-provider";
-import { databaseUnavailable } from "../homes/homes-matching";
+import { databaseUnavailable, recordHomesMatchAlertDelivered, type HomesMatchAlertCommandPayload } from "../homes/homes-matching";
+import { homesMatchAlertReceiptKey, homesMatchAlertRefused, homesMatchAlertTaken, receiveHomesMatchAlertReceipts, settleHomesMatchAlert, startHomesMatchAlertSend } from "../homes/homes-match-alert-delivery";
 import { type CatalogueAiProvider, type ConversationPlanner } from "./commerce-conversation-contracts";
 import type { WebLookupProvider } from "./conversation-web-lookup";
 import { type WhatsAppInboundWebhookEvent, type WhatsAppOutboundMessage, type WhatsAppOutboundDelivery, type WhatsAppProvider } from "./whatsapp-contracts";
@@ -294,32 +295,40 @@ async function settleHomesMatchAlertQuotaDenial(db: AppDatabase, command: Outbox
   return { providerReference: `homes-alert:${alertId}:suppressed` };
 }
 
-async function requireHomesMatchAlertAllowance(db: AppDatabase, command: OutboxCommand): Promise<void> {
+/** Counts the message and stores, in the same transaction, that it is about to be sent. */
+async function requireHomesMatchAlertAllowance(db: AppDatabase, command: OutboxCommand, receiptKey: string): Promise<void> {
   let quotaDenied = false;
   try {
     await db.transaction(async tx => {
       // Check the stored decision in case this worker claimed before another worker saved it.
       const row = await tx.queryOne<{ response_json: string | null }>(
         `SELECT response_json FROM outbox_commands
-         WHERE id=$1 AND tenant_id=$2 AND domain='homes' AND command_type='domain_notification' AND status='processing' FOR UPDATE`,
-        [command.id, command.tenantId],
+         WHERE id=$1 AND tenant_id=$2 AND domain='homes' AND command_type='domain_notification' AND status='processing'
+           AND lease_owner=$3 AND lease_expires_at=$4 FOR UPDATE`,
+        // A worker that stood still can find that another one has taken over. Only one of them may send.
+        [command.id, command.tenantId, command.leaseOwner, command.leaseExpiresAt],
       );
       if (!row) throw new Error("Homes match alert command is not processing in this tenant.");
       if (row.response_json === HOMES_MATCH_QUOTA_SETTLEMENT_JSON) {
         quotaDenied = true;
         return;
       }
+      const earlier = homesMatchAlertSend({ ...command, response: row.response_json === null ? undefined : JSON.parse(row.response_json) as unknown });
+      // The receipt of an earlier attempt arrived after this one was claimed.
+      if (homesMatchAlertTaken(earlier)) throw new AmbiguousProviderError("WhatsApp already took this match alert.");
       try {
         await requireWhatsAppMessageAllowance(tx, command);
       } catch (error) {
         if (!(error instanceof NeoBillingEntitlementError)) throw error;
         quotaDenied = true;
         await tx.execute("UPDATE outbox_commands SET response_json=$1 WHERE id=$2", [HOMES_MATCH_QUOTA_SETTLEMENT_JSON, command.id]);
+        return;
       }
+      await tx.execute("UPDATE outbox_commands SET response_json=$1 WHERE id=$2", [JSON.stringify(startHomesMatchAlertSend(earlier, receiptKey)), command.id]);
     });
   } catch (error) {
     if (!isRetryablePostgresError(error) && !databaseUnavailable(error)) throw error;
-    if (!quotaDenied) throw new TransientProviderError("Homes match alert allowance needs a retry.");
+    if (!quotaDenied) throw new HomesMatchAlertNotSentError("Homes match alert allowance needs a retry.");
     // The marker write rolled back. Still settle the known denial through the alert path.
   }
   if (quotaDenied) throw new HomesMatchAlertQuotaDenied();
@@ -492,8 +501,10 @@ export async function receiveWhatsAppCallback(db: AppDatabase, input: WhatsAppCa
     const notificationStatus = await receiveVerifiedNotificationStatuses(
       db, receipts, input.channelRoutes, input.environment, input.now ?? new Date().toISOString(), input.rawBody,
     ).catch(() => { throw new WebhookReceiptError(503, "WhatsApp notification receipts could not be recorded."); });
+    const alertStatus = await receiveHomesMatchAlertReceipts(db, receipts)
+      .catch(() => { throw new WebhookReceiptError(503, "WhatsApp match alert receipts could not be recorded."); });
     if (isMetaWhatsAppNonMessageWebhook(input.rawBody)) {
-      if (statusEvent || applicationStatus || (notificationStatus && input.receiveApplicationStatuses)) return statusEvent;
+      if (statusEvent || applicationStatus || ((notificationStatus || alertStatus) && input.receiveApplicationStatuses)) return statusEvent;
       return await receiveIgnoredWhatsAppDelivery(db, input, "non_message_waba_update");
     }
   }
@@ -992,38 +1003,58 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         if (matchAlert && typed.response === HOMES_MATCH_QUOTA_SETTLEMENT) {
           return await settleHomesMatchAlertQuotaDenial(db, typed, matchAlert.alertId);
         }
+        // An earlier attempt may have sent this alert. WhatsApp's receipt settles it; another send could be the second one.
+        const earlier = matchAlert && homesMatchAlertSend(typed);
+        if (matchAlert && earlier && (earlier.homesMatchAlertSend === "started" || homesMatchAlertTaken(earlier))) {
+          const alert = await db.queryOne<{ status: string }>("SELECT status FROM homes_match_alerts WHERE id=$1 AND tenant_id=$2", [matchAlert.alertId, typed.tenantId])
+            .catch(() => { throw new TransientProviderError("Homes match alert state could not be read."); });
+          if (alert?.status === "delivered") return { providerReference: `homes-alert:${matchAlert.alertId}:delivered` };
+          throw new AmbiguousProviderError("Homes match alert outcome requires verification.");
+        }
         if (!dependencies.homesEnabled || !dependencies.homesMatchingEnabled) return;
         const provider = whatsappProviderForRoute(dependencies, payload.routeId);
+        const receiptKey = homesMatchAlertReceiptKey(typed.id);
         // Commit quota usage or denial outside the delivery transaction, even if it rolls back.
         const requireAllowance = AsyncLocalStorage.bind(() => matchAlert
-          ? requireHomesMatchAlertAllowance(db, typed)
+          ? requireHomesMatchAlertAllowance(db, typed, receiptKey)
           : requireWhatsAppMessageAllowance(db, typed));
         // A lost connection can replace the error of the delivery, so what happened is kept here.
         let denied = false;
         let sending = false;
-        let sent: string | undefined;
+        let sent: WhatsAppOutboundDelivery | undefined;
         try {
           return await deliverHomesDomainNotification(db, typed, {
             ...provider,
             async sendMessage(message) {
+              const tracked = matchAlert ? { ...message, commandContext: { ...message.commandContext!, statusCallbackData: receiptKey } } : message;
+              // What stops a match alert before it leaves must do so before the attempt is stored.
+              const send = matchAlert && provider.prepareMessageSend ? await provider.prepareMessageSend(tracked) : () => provider.sendMessage(tracked);
               await requireAllowance().catch((error) => { denied = error instanceof HomesMatchAlertQuotaDenied; throw error; });
               sending = true;
-              const delivery = await provider.sendMessage(message);
-              sent = delivery.providerMessageId;
-              return delivery;
+              return sent = await send();
             },
           }, dependencies.uploadStorage, { baseUrl: dependencies.appUrl ?? "", secret: dependencies.identityHashSecret ?? "" }, { urgencyAccessEnabled: dependencies.homesUrgencyAccessEnabled });
         } catch (error) {
           if (denied && matchAlert) {
             return await settleHomesMatchAlertQuotaDenial(db, typed, matchAlert.alertId);
           }
-          // Only an answer of the provider says that nothing was sent. After anything else another try could send the alert twice.
-          if (matchAlert && sending && !(error instanceof ProviderResponseError || error instanceof TransientProviderError || error instanceof StagingWhatsAppDispatchError)) {
-            throw new AmbiguousProviderError("Homes match alert outcome requires verification.", sent);
+          if (matchAlert && sent) {
+            // WhatsApp has the alert and only the database failed after that, so only the record is made again.
+            const { providerMessageId, rawPayload } = sent;
+            await db.transaction((tx) => recordHomesMatchAlertDelivered(tx, typed as OutboxCommand<HomesMatchAlertCommandPayload>, providerMessageId))
+              .catch(() => { throw new AmbiguousProviderError("Homes match alert was sent but not recorded.", providerMessageId); });
+            return { providerReference: providerMessageId, response: rawPayload };
+          }
+          if (matchAlert && sending) {
+            // The provider says itself that the alert did not go out.
+            if (error instanceof TransientProviderError) throw new HomesMatchAlertNotSentError(error.message);
+            if (error instanceof StagingWhatsAppDispatchError) throw new ProviderResponseError(error.message, undefined);
+            // After anything but a refusal another try could send the alert twice.
+            if (!homesMatchAlertRefused(error)) throw new AmbiguousProviderError("Homes match alert outcome requires verification.");
           }
           // Nothing was sent yet, so a deadlock or a lost database costs a retry, not the alert and every later one of its search.
           if (matchAlert && !sending && (isRetryablePostgresError(error) || databaseUnavailable(error))) {
-            throw new TransientProviderError(`Homes match alert was not sent: database error ${(error as { code?: string }).code ?? "without a code"}.`);
+            throw new HomesMatchAlertNotSentError(`Homes match alert was not sent: database error ${(error as { code?: string }).code ?? "without a code"}.`);
           }
           throw error;
         }
@@ -1053,6 +1084,8 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
     },
     async afterOutboxFailure(command: OutboxCommand, error: unknown) {
       await recordNotificationQueueFailure(db, command, command.updatedAt);
+      // The receipt can be faster than the answer.
+      if (command.status === "reconciling" && isHomesMatchAlert(command)) await settleHomesMatchAlert(db, command.id);
       if (command.commandType === "payout_transfer") await closeCancelledPayoutCommand(db, command.id);
       if (command.commandType === "whatsapp_send") {
         await enqueueWhatsAppFlowFailureFallback(db, command as OutboxCommand<WhatsAppSendCommandPayload>, error);

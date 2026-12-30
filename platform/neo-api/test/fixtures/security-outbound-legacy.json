@@ -131,6 +131,8 @@
     "calls": [
       "createOutboxWhatsAppProvider.sendMessage enqueueOutboxCommand",
       "createRoutedWhatsAppProvider.sendMessage sendMessage",
+      "createRuntimeWorkerHandlers.domain_notification.sendMessage prepareMessageSend",
+      "createRuntimeWorkerHandlers.domain_notification.sendMessage prepareMessageSend",
       "createRuntimeWorkerHandlers.domain_notification.sendMessage sendMessage",
       "createRuntimeWorkerHandlers.whatsapp_message sendMessage",
       "deliverWhatsAppOutboxCommand sendMessage",
