@@ -247,6 +247,13 @@ either release books a second courier. This release itself always uses the queue
 - **The direct check** is `direct-bookings.sql`. Run it once before the pause to see how much there is to
   look up. A line with `DANGER` cannot wait: a worker can send it at any time, so begin the pause. Only
   the run in step 5 counts, after all sessions are gone.
+- **A WhatsApp confirmation can be tried again without the seller.** When a stop or a lost answer cut it
+  off, its message can still be in the inbox, and a worker of either release may book with it while its
+  price is valid. The line then starts with `DANGER`, also when `queued_bookings` is empty. Do everything
+  else that the line says too. A line without this warning may have reached the courier too: a message
+  whose price is over or whose attempts ran out books nothing by itself, but may have asked before. An older
+  release with `direct` that still runs can ask again after a time-out, so look at the courier for two
+  bookings of one `order_number`.
 - Look for each line at the courier by its `order_number`, the reference of a direct booking. A booking
   under one of the `queued_references` belongs to the table below. Neo cannot know which orders were
   asked, so lines that nobody booked are in the list too. Write down the result, and close each line:

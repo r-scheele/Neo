@@ -532,6 +532,56 @@ test("the direct check names an order whose direct booking got no answer, also w
   assert.deepEqual([(await stateOf(normal)).command, await line(normal)], ["completed", []]);
 });
 
+test("the direct check warns of a WhatsApp confirmation that a worker may try again, and hides no other step", async () => {
+  const owner = "+2348022222222", stranger = "+2348044444444";
+  let courier!: LogisticsProvider;
+  const runtime = () => createRuntimeWorkerHandlers(db, { whatsappProvider: mockWhatsAppProvider, paymentProvider: mockPaymentProvider, logisticsProvider: courier, whatsappDeliveryMode: "outbox", paymentDeliveryMode: "outbox", logisticsDeliveryMode: "outbox", automatedCommerceWritesEnabled: false,
+    conversationPlanner: { ...mockConversationPlanner, plan: async (input) => ({ ...await mockConversationPlanner.plan(input), intent: "seller_orders", roleContext: "seller" }) } });
+  const send = async (body: string, phone = owner, tenantId?: string) => {
+    const eventId = randomUUID(), payload = mockWhatsAppProvider.parseInboundWebhook(JSON.stringify({ eventId, providerMessageId: eventId, fromPhoneNumber: phone, messageType: body.includes(":") ? "interactive" : "text", body }));
+    return (await receiveInboxEvent(db, { provider: "mock", eventType: "whatsapp_message", providerEventId: eventId, tenantId, conversationKey: tenantId ? `${tenantId}-route:${phone}` : phone, payload })).event.id;
+  };
+  const isOver = async (id: string) => ["completed", "dead_letter"].includes((await db.queryOne<{ status: string }>("SELECT status FROM inbox_events WHERE id = $1", [id]))!.status);
+  const read = async (id: string) => { for (let turn = 0; turn < 20 && !await isOver(id); turn++) await runDurableWorkerOnce(db, runtime(), { workerId: randomUUID() }); assert.ok(await isOver(id)); };
+  const bookings = async ({ orderId }: Sale) => (await db.query("SELECT command.id FROM outbox_commands command JOIN shipment_quotes quote ON quote.id = command.aggregate_id WHERE command.command_type = 'logistics_book' AND quote.order_id = $1", [orderId])).length;
+  const message = async (id: string, status: string) => { await db.execute("UPDATE inbox_events SET status = $2, next_attempt_at = created_at, lease_expires_at = created_at WHERE id = $1", [id, status]); };
+  const expire = async ({ orderId }: Sale) => { await db.execute("UPDATE shipment_quotes SET expires_at = created_at WHERE order_id = $1", [orderId]); };
+  const replace = async (sale: Sale) => { await expire(sale); await sellerDoes("request_dispatch", sale.orderId, sale.courier()); };
+  const unclearBooking = async (sale: Sale) => { await sellerDoes("confirm_dispatch", sale.orderId, sale.courier()); await db.execute("UPDATE outbox_commands SET status = 'reconciling', reconciliation_status = 'pending', attempts = 1 WHERE idempotency_key = $1", [`logistics_book:${sale.quoteId}`]); };
+  const withoutIds = async () => { await db.execute("UPDATE chat_sessions SET metadata_json = (metadata_json::jsonb #- '{sellerOrders,dispatchConfirmation,orderId}' #- '{sellerOrders,dispatchConfirmation,quoteId}')::text WHERE phone_number = $1", [owner]); };
+  const seller = "The seller can book this order", unclearStep = "Look for order_number and queued_references at the courier. Close this line before anything starts and before replay-outbox.";
+  /** What happened to the message or the order, whether the check warns, what else it says, and whether the worker books with the message afterwards. */
+  const cases: { name: string; before?: (sale: Sale) => Promise<unknown>; then?: (sale: Sale, id: string) => Promise<unknown>; from?: string; tenant?: string; warns: boolean; also: string; books: boolean }[] = [
+    { name: "new", warns: true, also: seller, books: true },
+    { name: "tried before", then: async (_, id) => await message(id, "retry"), warns: true, also: seller, books: true },
+    { name: "cut off by a stop", then: async (_, id) => await message(id, "processing"), warns: true, also: seller, books: true },
+    { name: "an earlier price has an unclear booking", before: async (sale) => { await unclearBooking(sale); await replace(sale); }, warns: true, also: unclearStep, books: true },
+    { name: "its own price has an unclear booking", then: unclearBooking, warns: false, also: unclearStep, books: false },
+    { name: "the price is over", then: expire, warns: false, also: seller, books: false },
+    { name: "the price was replaced", then: replace, warns: false, also: seller, books: false },
+    { name: "out of attempts", then: async (_, id) => await message(id, "dead_letter"), warns: false, also: seller, books: false },
+    { name: "the same button from another number", from: stranger, warns: false, also: seller, books: false },
+    { name: "the same button and number on the route of another tenant", tenant: "other-tenant", warns: false, also: seller, books: false },
+    { name: "no order and price in the chat", then: withoutIds, warns: false, also: seller, books: false },
+  ];
+  for (const { name, before: prepare, then, from, tenant, warns, also, books } of cases) {
+    const sale = await readyOrder(), other = await readyOrder(), warning = "DANGER: a WhatsApp confirmation in the inbox may book this order without the seller. ";
+    courier = sale.courier();
+    await prepare?.(sale);
+    const { orderNumber } = await getOrder(db, sale.orderId), otherNumber = (await getOrder(db, other.orderId)).orderNumber;
+    for (const text of ["orders", orderNumber, "Confirm dispatch"]) await read(await send(text));
+    const { token } = (await db.queryOne<{ token: string }>("SELECT metadata_json::jsonb #>> '{sellerOrders,dispatchConfirmation,token}' AS token FROM chat_sessions WHERE phone_number = $1", [owner]))!;
+    const id = await send(`confirm_dispatch:${token}`, from, tenant);
+    await then?.(sale, id);
+    const rows = await staffQuery("direct-bookings"), step = (number: string) => rows.find((row) => row.order_number === number)!.next_step!, mine = step(orderNumber);
+    const earlier = await bookings(sale);
+    await read(id);
+    const isMarked = rows.map((row) => row.next_step!.startsWith("DANGER"));
+    assert.deepEqual({ warns: mine.startsWith(warning), also: mine.replace(warning, "").slice(0, also.length), books: await bookings(sale) > earlier, other: step(otherNumber).slice(0, seller.length), isDangerFirst: isMarked.lastIndexOf(true) < (isMarked.indexOf(false) + 1 || 1e9) },
+      { warns, also, books, other: seller, isDangerFirst: true }, name);
+  }
+});
+
 /** A connection that waits once for `run`, in front of the first call of `method` whose first argument fits. Its transactions do the same. */
 function stopped(on: AppDatabase, method: "withAdvisoryLock" | "queryOne" | "execute", fits: RegExp, run: () => Promise<unknown>): AppDatabase {
   let isOver = false;
