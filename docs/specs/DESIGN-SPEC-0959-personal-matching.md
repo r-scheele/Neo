@@ -115,7 +115,7 @@ A pair passes only if every stated requirement is shown true by a web fact.
 | Storage | Request has none, or numbers are equal | Item lacks it: no |
 | Size | Request has none, or keys are equal | Item lacks it: no |
 | Condition | `any`, or equal | n/a |
-| Location | `anywhere`; or same normalised area | Another area is no, including `within_radius`, because no distance is known |
+| Location | `anywhere`; or `this_area` with the same normalised area | `within_radius` never passes, even in the same area, because no distance is verified. `this_area` with another area: no |
 | Price | `withinPriceCeiling`; `null` means no limit | Accepting offers never rescues a price over the ceiling |
 | Availability | `lockCurrentPersonalItem` returns it, quantity at least 1 | No |
 
@@ -229,7 +229,7 @@ Owner: `test/neo-item-matching.test.ts`, private PostgreSQL 17, mocks only, with
 1. Request first: a used iPhone 13 128GB at Tanke below ₦370,000, then a ₦350,000 web-supplied published item, gives one pair and one intent.
 2. Item first: the same facts in reverse order give the same result.
 3. A request and a publication committing concurrently, repeated many times, always give exactly one pair.
-4. Own item, wrong or unknown storage or size, another area with a radius, `below` at the exact ceiling, and "13 Pro" give nothing.
+4. Own item, wrong or unknown storage or size, another area for `this_area`, `within_radius` in the same or another area, `below` at the exact ceiling, and "13 Pro" give nothing.
 5. Redelivered jobs, a worker restarted between pages and two workers on one pair give one intent.
 6. 450 candidates page as 200, 200, 50 with no repeat or omission, in both directions.
 7. Sold, repriced, withdrawn, expired, declined, cancelled, edited, STOP or opt-in withdrawn before dispatch: the mock adapter is never called.

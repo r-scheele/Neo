@@ -44,6 +44,10 @@ partial indexes in design section 3.4. `neo_match_key` uses `lower(normalize(val
 `[^[:alnum:]]+` to one space. SQL is the only implementation: the evaluator receives computed keys, so two
 normalisers cannot disagree. Recheck that 197 is free before each integration.
 
+**Location.** `anywhere` passes. `this_area` passes only for the same normalised area. `within_radius` is
+always ineligible in this phase, even for the same area, because no distance is verified. No coordinates are
+read or stored. Scenario 4 covers both areas.
+
 Pairs cascade from the request and the listing, which erasure already deletes (#955's identity step and
 #956's trigger). Erasure anonymises the `users` row, so the `participant_id` cascade alone is not enough.
 Classify every column in `src/neo-core/data-classification.ts`.
