@@ -33,7 +33,11 @@ function validDefinition(definition: TemplateDefinition) {
     && isInteger(definition.version, 1, 2_147_483_647) && isPurpose(definition.purpose)
     && definition.category === notificationCategory(definition.purpose)
     && Array.isArray(definition.eventTypes) && definition.eventTypes.length > 0
-    && definition.eventTypes.every((event) => event === "task_progress" || event === "task_action_required")
+    && (definition.purpose === "item_match_alerts"
+      ? definition.eventTypes.length === 1 && definition.eventTypes[0] === "item_match"
+        && definition.variables?.length === 1 && definition.variables[0]?.field === "count"
+        && definition.variables[0].sensitivity === "public" && definition.quickReplies?.length === 0
+      : definition.eventTypes.every((event) => event === "task_progress" || event === "task_action_required"))
     && new Set(definition.eventTypes).size === definition.eventTypes.length
     && Array.isArray(definition.variables) && definition.variables.length <= 10
     && definition.variables.every((variable) => hasOnlyKeys(variable, ["field", "maxLength", "sensitivity"])
