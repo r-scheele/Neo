@@ -166,6 +166,10 @@ const identityHandler = defineHandler({
         + (SELECT COUNT(*) FROM platform_pending_confirmations WHERE domain = 'web-handoff' AND actor_id = $1)
         + (SELECT COUNT(*) FROM commerce_web_challenges WHERE user_id = $1)
         + (SELECT COUNT(*) FROM commerce_web_sessions WHERE user_id = $1)
+        + (SELECT COUNT(*) FROM personal_web_submissions WHERE user_id = $1)
+        + (SELECT COUNT(*) FROM personal_web_decisions WHERE user_id = $1)
+        + (SELECT COUNT(*) FROM personal_review_grants WHERE user_id = $1)
+        + (SELECT COUNT(*) FROM personal_web_reviews WHERE reviewer_user_id = $1)
         + (SELECT COUNT(*) FROM homes_participants WHERE user_id = $1) AS count`,
       [subject.userId, subject.requestId, deletedSubjectReference(subject), subject.phoneNumber],
     );
@@ -186,6 +190,10 @@ const identityHandler = defineHandler({
     await db.execute("DELETE FROM platform_pending_confirmations WHERE domain = 'web-handoff' AND actor_id = $1", [subject.userId]);
     await db.execute("DELETE FROM commerce_web_challenges WHERE user_id = $1", [subject.userId]);
     await db.execute("DELETE FROM commerce_web_sessions WHERE user_id = $1", [subject.userId]);
+    await db.execute("DELETE FROM personal_web_submissions WHERE user_id = $1", [subject.userId]);
+    await db.execute("DELETE FROM personal_web_decisions WHERE user_id = $1", [subject.userId]);
+    await db.execute("DELETE FROM personal_review_grants WHERE user_id = $1", [subject.userId]);
+    await db.execute("UPDATE personal_web_reviews SET reviewer_user_id = NULL, reason = NULL WHERE reviewer_user_id = $1", [subject.userId]);
     await db.execute("DELETE FROM buyer_order_auth_challenges WHERE user_id = $1", [subject.userId]);
     await db.execute("DELETE FROM buyer_order_sessions WHERE user_id = $1", [subject.userId]);
     await db.execute("DELETE FROM seller_auth_challenges WHERE user_id = $1", [subject.userId]);
@@ -255,6 +263,10 @@ const identityHandler = defineHandler({
         + (SELECT COUNT(*) FROM platform_pending_confirmations WHERE domain = 'web-handoff' AND actor_id = $1)
         + (SELECT COUNT(*) FROM commerce_web_challenges WHERE user_id = $1)
         + (SELECT COUNT(*) FROM commerce_web_sessions WHERE user_id = $1)
+        + (SELECT COUNT(*) FROM personal_web_submissions WHERE user_id = $1)
+        + (SELECT COUNT(*) FROM personal_web_decisions WHERE user_id = $1)
+        + (SELECT COUNT(*) FROM personal_review_grants WHERE user_id = $1)
+        + (SELECT COUNT(*) FROM personal_web_reviews WHERE reviewer_user_id = $1)
         + (SELECT COUNT(*) FROM homes_participants WHERE user_id = $1) AS count`,
       [subject.userId, subject.requestId, deletedSubjectReference(subject), subject.phoneNumber],
     );
@@ -349,7 +361,8 @@ const uploadHandler = defineHandler({
   operation: "delete",
   async inventory(db, subject) {
     const rows = await db.query<{ id: string; storage_key: string }>(
-      "SELECT id, storage_key FROM private_uploads WHERE owner_user_id = $1 ORDER BY created_at, id",
+      `SELECT id, storage_key FROM private_uploads WHERE owner_user_id = $1
+       UNION ALL SELECT id, storage_key FROM personal_web_upload_intents WHERE user_id = $1 ORDER BY id`,
       [subject.userId],
     );
     return rows.map((row) => ({
@@ -368,9 +381,18 @@ const uploadHandler = defineHandler({
       await uploadStorage.remove(row.storage_key);
       await db.execute("DELETE FROM private_uploads WHERE id = $1", [row.id]);
     }
+    // Objects from personal photo uploads that never committed. FOR UPDATE waits for one in progress.
+    const unclaimed = await db.query<{ id: string; storage_key: string }>(
+      "SELECT id, storage_key FROM personal_web_upload_intents WHERE user_id = $1 ORDER BY id FOR UPDATE", [subject.userId],
+    );
+    for (const row of unclaimed) {
+      await uploadStorage.remove(row.storage_key);
+      await db.execute("DELETE FROM personal_web_upload_intents WHERE id = $1", [row.id]);
+    }
   },
   async postcondition(db, { subject }) {
-    const row = await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM private_uploads WHERE owner_user_id = $1", [subject.userId]);
+    const row = await db.queryOne<{ count: number }>(`SELECT (SELECT COUNT(*) FROM private_uploads WHERE owner_user_id = $1)
+      + (SELECT COUNT(*) FROM personal_web_upload_intents WHERE user_id = $1) AS count`, [subject.userId]);
     return outcomeForCount(row?.count);
   },
 });

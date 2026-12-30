@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { after, before, beforeEach, test } from "node:test";
 import { createUser } from "../src/commerce/commerce";
 import { declineMatch, itemMatchingQueue, readCurrentMatch } from "../src/commerce/item-matching";
+import { isApprovedPublication, PUBLICATION_POLICY, publicationDigest } from "../src/commerce/publication-approval";
 import { listItemCandidates, confirmPersonalItem, personalItemSubmissionDigest, reviewPersonalItem, savePersonalItemDraft,
   type PersonalItemFacts } from "../src/commerce/personal-items";
 import { listDemandCandidates, changeDemandRequest, createDemandRequest, editDemandRequest, type DemandRequirements } from "../src/neo-core/demand-requests";
@@ -12,6 +13,7 @@ import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant } from "..
 import { createDomainQueueDirectory, dispatchDomainOutbox } from "../src/shared/platform/domain-queue";
 import { confirmationWebHandoffStore } from "../src/shared/platform/web-handoff-store";
 import { issueScopedWebHandoff } from "../src/shared/presentation/web-handoff";
+import { approvePersonalItem } from "./personal-approval-fixture";
 import { createPrivacyDeletionRequest, reviewPrivacyRequest } from "../src/shared/privacy";
 
 const schema = "neo_test_" + randomUUID().replaceAll("-", "");
@@ -46,6 +48,7 @@ async function request(requirements = want, user = buyer) {
 
 async function publish(fields = facts, draft?: { reference: string; version: number }, action: "publish" | "price" = "publish") {
   const item = draft ?? await savePersonalItemDraft(peer, seller, { name: "Private chat" });
+  await approvePersonalItem(peer, item.reference, fields);
   const receipt = await issueScopedWebHandoff({
     store: confirmationWebHandoffStore(peer, seller.tenantId),
     claims: { route: "web.personal_item", purpose: "commerce.personal_item." + action, actorId: owner,
@@ -112,6 +115,29 @@ test("missing, refused and revoked approvals fail closed, even with a link", asy
   assert.equal(await readCurrentMatch(db, buyer, pair.id), undefined);
   assert.equal(await readCurrentMatch(db, buyer, pair.id, async () => false), undefined);
   assert.equal(await readCurrentMatch(db, owner, pair.id, approve), undefined);
+});
+
+test("the live staff approval gates matching and reads; withdrawn, expired and held approvals do not pass", async () => {
+  const live = itemMatchingQueue(isApprovedPublication);
+  await request();
+  await publish();
+  await peer.transaction(async tx => {
+    await tx.queryOne("SELECT id FROM personal_web_reviews FOR UPDATE");
+    const job = await tick(db, live);
+    assert.equal(job?.status, "retry", job?.errorMessage ?? "unexpected job status");
+  });
+  await db.execute("UPDATE outbox_commands SET status='pending', next_attempt_at='1970-01-01T00:00:00.000Z'");
+  await run(2, live);
+  const [pair] = await matches();
+  assert.ok(await readCurrentMatch(db, buyer, pair.id, isApprovedPublication));
+  for (const change of ["approved_until=now()-interval '1 second'", "decision='revoked', approved_until=now()+interval '1 day'"]) {
+    await db.execute(`UPDATE personal_web_reviews SET ${change}`);
+    assert.equal(await readCurrentMatch(db, buyer, pair.id, isApprovedPublication), undefined);
+  }
+  await db.execute("DELETE FROM neo_item_matches");
+  await db.execute("UPDATE outbox_commands SET status='pending', next_attempt_at='1970-01-01T00:00:00.000Z'");
+  await run(2, live);
+  assert.equal((await matches()).length, 0);
 });
 
 test("a held seller retries, succeeds after release, or dead-letters at six and replays", async t => {
@@ -277,6 +303,16 @@ test("stale jobs and reads, price edits, resume and a buyer-wide decline", async
   assert.equal(await tick(), undefined);
 });
 
+// One statement per table: the same rows approvePersonalItem writes, for the seeded listings.
+async function approveSeeded() {
+  await db.execute(`INSERT INTO personal_web_submissions(id,tenant_id,user_id,creation_key,input_digest,reference,draft_until)
+    SELECT 's-'||reference,'neo',participant_id,reference,'fixture',reference,now()+interval '1 day' FROM neo_personal_items`);
+  await db.execute(`INSERT INTO personal_web_reviews(id,submission_id,revision,digest,media_ids,policy_version,decision,
+      publication_version,decided_at,approved_until)
+    SELECT 'v-'||reference,'s-'||reference,1,$1,'[]'::jsonb,$2,'approved',version,now(),now()+interval '1 day'
+    FROM neo_personal_items`, [publicationDigest(facts), PUBLICATION_POLICY]);
+}
+
 // Seed directly to exercise the real pages without creating 900 unrelated outbox jobs.
 test("450 candidates in either direction survive worker restarts in pages of 200, 200, 50", async () => {
   for (const byItem of [true, false]) {
@@ -290,6 +326,7 @@ test("450 candidates in either direction survive worker restarts in pages of 200
       await db.execute(`INSERT INTO neo_personal_items(reference,participant_id,state,facts,expires_at,web_facts)
         SELECT 'i-'||n,$1,'published','{}',now()+interval '1 day',$2::jsonb FROM generate_series(1,450) n`,
       [owner, JSON.stringify(facts)]);
+      await approveSeeded();
       await request();
     }
     for (const total of [200, 400, 450]) {

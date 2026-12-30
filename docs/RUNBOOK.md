@@ -86,6 +86,34 @@ DELETE FROM commerce_web_challenges;
 
 To switch it off, stop supplying the composition. Keep the two tables and their privacy handling.
 
+## Personal item review (local and test only)
+
+The `/sell` item pages and `/admin/personal-items` use the same composition as `/sell` sign-in. To add photos, it also passes `images: { processor: createPersonalImageProcessor(), storage }`. A reviewer needs a local super admin session and a grant:
+
+```sql
+INSERT INTO personal_review_grants (tenant_id, user_id, granted_until) VALUES ('neo', '<staff user id>', now() + interval '1 day');
+UPDATE personal_review_grants SET revoked_at = now() WHERE user_id = '<staff user id>';
+```
+
+After pulling this change run `npm ci` once: it installs the `sharp` binaries for your platform. If `require("sharp")` then reports a missing libvips library, the optional download failed; run `npm ci` again. Until it loads, photo uploads are refused and nothing is stored.
+
+```bash
+cd platform/neo-api
+npm run db:test:ensure
+APP_ENV=test MOCK_WHATSAPP_PROVIDER=true MOCK_AI_PROVIDER=true MOCK_PAYMENT_PROVIDER=true \
+  node --import tsx --test --test-concurrency=1 test/personal-web-review.test.ts test/personal-image-processor.test.ts test/personal-items.test.ts
+```
+
+Failed photo uploads are cleared by the running dev server. To see any that are still waiting:
+
+```sql
+SELECT id, attempts, not_before FROM personal_web_upload_intents ORDER BY not_before;
+```
+
+A rising `attempts` means storage is refusing removal. Fix storage and leave the rows: a later pass retries them.
+
+To switch it off, stop supplying the composition. Keep the tables, the approval check and privacy handling: removing the check would expose unapproved items.
+
 ## Sandbox payment callback (local only)
 
 The sandbox provider signs callbacks with `HOMES_ACCESS_SANDBOX_SECRET` over the

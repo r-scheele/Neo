@@ -15,14 +15,18 @@ import type { RuntimeEnv } from "../shared/env";
 import type { ChannelRoute } from "../shared/platform/channel-routing";
 import { maskNeoWebCsrf } from "./neo-web-csrf";
 import { neoProgrammeFormProof, readNeoProgrammeForm } from "./neo-programme-session";
+import {
+  ownerHome, ownerItemResponse, staffReviewResponse, type PageRequest, type PageResponse, type PersonalImages,
+} from "./personal-item-pages";
 
 // Private owner sign-in at /sell. It exists only where a local or test composition supplies a
-// mock delivery adapter. A forwarded address carries no item, owner or session.
+// mock delivery adapter. A forwarded sign-in address carries no item, owner or session.
 
-export type OwnerSessionComposition = { delivery: OwnerChallengeDelivery; routes: readonly ChannelRoute[] };
+/** Without `images` there is no decoder, so no photo can be added. */
+export type OwnerSessionComposition = { delivery: OwnerChallengeDelivery; routes: readonly ChannelRoute[]; images?: PersonalImages };
 
-type Request = { body: string; contentType?: string; cookie?: string; origin?: string; fetchSite?: string };
-type Response = { status: number; contentType: string; body: string; headers: Record<string, string> };
+type Request = PageRequest;
+type Response = PageResponse;
 type Shell = (title: string, body: string) => string;
 
 const SESSION_COOKIE = "neo_owner_session";
@@ -39,11 +43,16 @@ export async function ownerSessionResponse(db: AppDatabase, env: RuntimeEnv, ori
   path: string, composition: OwnerSessionComposition, request: Request, shell: Shell): Promise<Response | undefined> {
   const secret = env.AUTH_SESSION_SECRET;
   if ((env.APP_ENV !== "local" && env.APP_ENV !== "test") || !env.MOCK_WHATSAPP_PROVIDER || !secret) return undefined;
-  if (!(method === "GET" ? ["/sell"] : ["/sell/start", "/sell/verify", "/sell/signout"]).includes(path)) return undefined;
+  const items = path === "/sell/items" || path.startsWith("/sell/items/");
+  const staff = path === "/admin/personal-items" || path.startsWith("/admin/personal-items/");
+  if (!items && !staff && !(method === "GET" ? ["/sell"] : ["/sell/start", "/sell/verify", "/sell/signout"]).includes(path)) return undefined;
   const route = await resolveOwnerRoute(db, composition.routes, env.APP_ENV);
   if (!route) return undefined;
 
+  const shared = { method, path, secret, origin, images: composition.images, request, shell };
+  if (staff) return staffReviewResponse(db, shared);
   const token = cookie(request.cookie, SESSION_COOKIE);
+  if (items) return ownerItemResponse(db, { ...shared, route, token });
   const existingNonce = cookie(request.cookie, NONCE_COOKIE);
   const nonce = existingNonce ?? randomBytes(32).toString("base64url");
   const formProof = (...purpose: string[]) => neoProgrammeFormProof(secret, ["commerce-owner", ...purpose]);
@@ -72,11 +81,9 @@ export async function ownerSessionResponse(db: AppDatabase, env: RuntimeEnv, ori
   if (method === "GET") {
     const signedIn = await withCommerceOwner(db, { route, token }, async (_tx, owner) => owner.canonicalPhone);
     if (!signedIn) return phonePage();
-    return page(200, "Signed in", `
-      <h1>You are signed in</h1>
-      <p class="lede">Signed in with the number ending ${signedIn.value.slice(-4)}. Adding an item here is not available yet.</p>
-      </div><div><form class="checkout-form" method="post" action="/sell/signout">${csrf("signout", token!)}
-      <button class="primary submit" type="submit">Sign out</button></form>`);
+    const signOut = `<form class="checkout-form" method="post" action="/sell/signout">${csrf("signout", token!)}
+      <button class="primary submit" type="submit">Sign out</button></form>`;
+    return await ownerHome(db, { route, token: token!, secret, ending: signedIn.value.slice(-4), signOut, shell }) ?? phonePage();
   }
 
   const refused = () => page(403, "Page expired", `<h1>This page expired</h1><p class="lede"><a href="/sell">Start again</a></p>`);

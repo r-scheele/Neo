@@ -1,8 +1,9 @@
 # Personal item matching (#959, Phase A)
 
-The worker can store private matches. The application has no #975 approval reader connected yet.
-Jobs therefore complete without creating matches. Only local tests supply approval. A web submission
-or public link alone is insufficient. This phase creates no notification, sends no message and exposes
+The worker can store private matches. The server gives the queue #975's `isApprovedPublication`, so
+only a listing with a current staff approval of that exact version can match. A web submission or
+public link alone is insufficient. No application entry can publish a listing yet, so matches exist
+only in local tests. Jobs that completed before the approval reader was connected are not replayed. This phase creates no notification, sends no message and exposes
 no buyer information to sellers.
 
 ## When a pair qualifies

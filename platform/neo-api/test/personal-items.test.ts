@@ -11,6 +11,7 @@ import { confirmationWebHandoffStore } from "../src/shared/platform/web-handoff-
 import { issueScopedWebHandoff } from "../src/shared/presentation/web-handoff";
 import { personalItemSubmissionDigest, lockCurrentPersonalItem, confirmPersonalItem, getPublicPersonalItem, readPersonalItem, reviewPersonalItem, savePersonalItemDraft,
   type PersonalItemFacts } from "../src/commerce/personal-items";
+import { approvePersonalItem } from "./personal-approval-fixture";
 
 const actor = (phone: string) => canonicalEntryFromVerifiedRoute({ tenantId: "neo", domain: "commerce", routeId: "shop" }, phone)!;
 const alice = actor("+2348011112222");
@@ -34,6 +35,8 @@ async function setup(t: test.TestContext) {
 async function webSubmission(db: AppDatabase, reference: string, fields: PersonalItemFacts, action = "publish") {
   const viewer = (await resolveCanonicalParticipant(db, alice))!;
   const current = await readPersonalItem(db, alice, reference);
+  // Staff approval of these facts is covered by personal-web-review.test.ts.
+  await approvePersonalItem(db, reference, fields);
   const receipt = await issueScopedWebHandoff({
     store: confirmationWebHandoffStore(db, alice.tenantId),
     claims: {
@@ -82,7 +85,7 @@ test("private draft survives reconnect, requires all facts and only the canonica
   assert.deepEqual(full.missing, []);
   await assert.rejects(savePersonalItemDraft(db, alice, facts, draft), /Stale/);
   const old = await publishReview(db, ref, { ...facts, quantity: 2 });
-  await savePersonalItemDraft(db, alice, { quantity: 2 }, full);
+  await savePersonalItemDraft(db, alice, { quantity: 2 }, full, "web");
   await assert.rejects(confirmPersonalItem(db, alice, ref, old.review.token), /Stale/);
   const { review } = await publishReview(db, ref, { ...facts, quantity: 2 });
   assert.equal(await getPublicPersonalItem(db, ref), undefined);
@@ -223,7 +226,10 @@ test("replaced, expired and suspended reviews cannot execute, even after reactiv
   await db.execute("UPDATE users SET identity_state='active' WHERE id=$1", [user.userId]);
   await assert.rejects(confirmPersonalItem(db, alice, reference, pending.review.token), /Stale/);
   assert.equal(await getPublicPersonalItem(db, reference, live.version), undefined);
-  assert.equal((await getPublicPersonalItem(db, reference))?.batteryHealthPercent, 0);
+  // The item stays paused until a fresh staff review and a confirmed resume.
+  assert.equal(await getPublicPersonalItem(db, reference), undefined);
+  assert.equal((await readPersonalItem(db, alice, reference)).state, "paused");
+  await assert.rejects(reviewPersonalItem(db, alice, reference, "resume"), /approval/);
 });
 
 test("publication rolls back atomically, races once and serializes final matching with withdrawal", async t => {
