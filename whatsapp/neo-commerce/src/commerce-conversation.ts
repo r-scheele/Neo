@@ -1,3 +1,4 @@
+import { jobMatchesReply, jobRequest, latestJobReportReply } from "./job-report-presentation";
 import { createOpenAiAssistant, type AssistantTool, type AssistantTurnInput, type AssistantTurnResult, type AssistantTurnRunner }from "../../../platform/neo-api/src/shared/assistant-turn";
 import { assertStagingCommerceWrite, stagingCommerceWriteRefusal } from "../../../platform/neo-api/src/commerce/staging-writes";
 import { neoBrand } from "../../../platform/neo-api/src/shared/brand";
@@ -854,7 +855,13 @@ export async function ingestWhatsAppWebhook(
     && event.messageType === "text";
   // With assistant tools on, the model reads the chat and answers ordinary turns, messages the planner failed on, and
   // shopping requests Neo's catalogue cannot serve: no product named, nothing listed, or another shop asked for.
-  const assistantTurn = input.assistantToolsEnabled && conversationPlanner.assist && openTurn && !event.forwarded
+  const jobTurn = openTurn && !event.forwarded && event.channelRoute?.domain === "commerce"
+    && jobRequest(event.body ?? "");
+  // The buyer may append any question or description after naming the seller.
+  const sellerContact = openTurn && !event.forwarded
+    && /^(?:(?:please|can you|could you|abeg|help me) )*(?:contact|message|ask|call) (?:the |this |that )?(?:seller|vendor)\b/i.test(event.body?.trim().replace(/\s+/g, " ") ?? "");
+  const directReply = jobTurn || sellerContact;
+  const assistantTurn = !directReply && input.assistantToolsEnabled && conversationPlanner.assist && openTurn && !event.forwarded
     && (!existingUserIdentity || existingUserIdentity.identity_state === "active")
     && plan.action === "none" && plan.selectionIndex === 0 && !asksAboutWebAccess(event.body ?? "")
     && (!commerceEnabled || leavesWorkflowsAlone(existingSession, event.body, now))
@@ -891,7 +898,7 @@ export async function ingestWhatsAppWebhook(
       })
     : undefined;
   const answeredTurn = assistantTurn ?? photoTurn;
-  const webLookupCandidate = !answeredTurn && (!commerceEnabled || plan.intent === "unknown") && openTurn
+  const webLookupCandidate = !directReply && !answeredTurn && (!commerceEnabled || plan.intent === "unknown") && openTurn
     ? detectWebLookupRequest({
         body: event.body,
         commerceEnabled,
@@ -940,7 +947,7 @@ export async function ingestWhatsAppWebhook(
   // A question about Neo or a polite closing is answered as conversation: never a task, a clarification or a menu.
   // Like the greeting, the model writes it before the transaction, and a deterministic reply stands in when it cannot.
   // Explicit task commands that bind to real work are settled inside the transaction, where their handlers decide.
-  const conversationalTurn = preparedWebLookupReply
+  const conversationalTurn = directReply || preparedWebLookupReply
     ? undefined
     : conversationalReplyKind({
         body: event.body,
@@ -962,13 +969,17 @@ export async function ingestWhatsAppWebhook(
   const conversationHistory = conversationalTurn?.kind === "chat" && existingSession
     ? await readConversationHistory(db, existingSession.id, event.fromPhoneNumber, now).catch(() => undefined)
     : undefined;
-  const preparedConversationalReply = conversationalTurn
+  const preparedConversationalReply: PreparedConversationalReply | undefined = directReply
+    ? { kind: "chat", knownHelpPhrase: false, source: "fallback",
+        body: sellerContact ? "I haven’t contacted anyone. I can’t message a seller on your behalf here."
+          : "I can’t start a new job search, apply for you or schedule updates here. You can ask “Show my job matches” or “Show my job reports”." }
+    : conversationalTurn
     ? await prepareConversationalReply(conversationPlanner, { kind: conversationalTurn.kind, body: event.body ?? "", capabilities: chatCapabilities, history: conversationHistory, ...(conversationalTurn.alongsideTask ? { alongsideTask: true } : {}) }, conversationalTurn.knownHelpPhrase)
     : undefined;
   // A question asked alongside a shopping request keeps the request: it is searched, then the question is answered.
   if (preparedConversationalReply && !preparedConversationalReply.knownHelpPhrase && !preparedConversationalReply.alongsideTask) {
     // Conversation asks for no tool, state change or goal, whatever the planner proposed alongside it.
-    plan = { ...plan, requiredTools: [], proposedStateChanges: [], semanticDelta: undefined };
+    plan = { ...plan, ...(directReply ? { intent: "unknown" as const } : {}), requiredTools: [], proposedStateChanges: [], semanticDelta: undefined };
     decisionTrace = createConversationDecisionTrace(plan, event.body, decisionTrace.id);
     route = routeFromConversationPlan(plan);
   }
@@ -1619,7 +1630,7 @@ export async function ingestWhatsAppWebhook(
                   : isPrivacyRequest
                     ? "privacy_request"
                     : commerceEnabled ? route.intent : "unknown";
-    const user = await findOrCreateWhatsAppUser(db, event.fromPhoneNumber, !commerceEnabled || isWebLookupTurn ? "assistant" : isBuyerDiscovery || buyerOrderHistoryRequested || buyerReorderRequested || Boolean(savedIntentChoice) || Boolean(notificationControl) ? "buyer" : isSellerPayouts || isSellerOrders || isSellerCustomers || sellerAttentionRequested ? "seller" : route.roleContext, event.channelRoute);
+    const user = await findOrCreateWhatsAppUser(db, event.fromPhoneNumber, !commerceEnabled || isWebLookupTurn || directReply ? "assistant" : isBuyerDiscovery || buyerOrderHistoryRequested || buyerReorderRequested || Boolean(savedIntentChoice) || Boolean(notificationControl) ? "buyer" : isSellerPayouts || isSellerOrders || isSellerCustomers || sellerAttentionRequested ? "seller" : route.roleContext, event.channelRoute);
     let roleContext =
       isSellerRegistration || isProductCreation || isSellerPayouts || isSellerOrders || isSellerCustomers || sellerAttentionRequested ? "seller" : isBuyerDiscovery || buyerOrderHistoryRequested || buyerReorderRequested ? "buyer" : route.roleContext === "unknown" ? roleContextForUser(user) : route.roleContext;
     let currentIntent: ChatIntent = parsedIntent;
@@ -2385,7 +2396,16 @@ export async function ingestWhatsAppWebhook(
       state = session.state;
       nextMetadata = metadata;
       commerceState = previousCommerceState;
-      outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, textInputPrompt(conversationalReply.body), now);
+      let reply = conversationalReply.body;
+      if ((jobTurn === "reports" || jobTurn === "matches") && event.channelRoute) {
+        const context = await isCanonicalParticipantTenant(transaction, event.channelRoute.tenantId)
+          && canonicalEntryFromVerifiedRoute(event.channelRoute, event.fromPhoneNumber);
+        const participant = context && await resolveCanonicalParticipant(transaction, context);
+        reply = participant && participant.userId === user.id
+          ? await (jobTurn === "matches" ? jobMatchesReply : latestJobReportReply)(transaction, user.id)
+          : "I couldn’t verify access to your job information here.";
+      }
+      outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, textInputPrompt(reply), now);
       conversationalReplySent = true;
     } else if (!commerceEnabled) {
       currentIntent = "unknown";
