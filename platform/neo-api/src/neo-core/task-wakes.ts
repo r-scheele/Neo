@@ -124,7 +124,7 @@ export function getNeoTaskWake(db: AppDatabase, actor: NeoTaskActor, taskId: str
     return { ...receipt, paused: state!.paused, deadlinePassed, deadlineAt, taskState: task.state,
       nextDueAt: state!.paused || deadlinePassed ? undefined : receipt.nextDueAt,
       lastOutcome: await lastOutcome(tx, rule) };
-  });
+  }, { read: true });
 }
 
 /** Wiring belongs to a trusted ingress adapter. Its verifier must derive every field from authenticated server evidence. */

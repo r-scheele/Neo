@@ -337,7 +337,7 @@ export function withNeoTaskWakeScope<T>(
     task: TaskRow; ancestors: TaskEpoch[]; canWake: boolean;
     transition: (requestId: string, action: AdapterAction, now: string) => ReturnType<typeof applyTaskTransition>;
   }) => Promise<T>,
-  options: { skipLocked?: boolean; cascade?: boolean; allowWorkspaceExpiry?: boolean } = {},
+  options: { read?: boolean; skipLocked?: boolean; cascade?: boolean; allowWorkspaceExpiry?: boolean } = {},
 ) {
   const allowWorkspaceExpiry = !actor && options.allowWorkspaceExpiry === true;
   const locked = async (transaction: AppDatabase, owner: Owner) => {
@@ -372,7 +372,7 @@ export function withNeoTaskWakeScope<T>(
       },
     });
   };
-  return actor ? withOwner(db, actor, true, locked) : withStoredTaskOwner(db, taskId, allowWorkspaceExpiry, locked);
+  return actor ? withOwner(db, actor, !options.read, locked) : withStoredTaskOwner(db, taskId, allowWorkspaceExpiry, locked);
 }
 
 async function withStoredTaskOwner<T>(

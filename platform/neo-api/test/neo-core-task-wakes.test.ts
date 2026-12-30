@@ -530,6 +530,21 @@ test("workspace receipt arbitration requires current authority while hard expiry
         assert.equal(await db.queryOne("SELECT id FROM neo_task_evidence WHERE task_id = $1 AND kind = 'signal'", [target.id]), undefined);
       }
     }
+
+    // A read-only member reads a wake as they read its task, and cannot save one.
+    const viewer = await createUser(db, { phoneNumber: "+2348019700005", roles: ["merchant_owner"] });
+    await db.execute(
+      `INSERT INTO neo_workspace_members (id, workspace_id, user_id, role_id, status, joined_at, updated_at)
+       SELECT 'workspace-wake-viewer', $1, $2, id, 'active', $3, $3 FROM neo_workspace_roles WHERE workspace_id = $1 AND key = 'reviewer'`,
+      [workspace.id, viewer.id, start],
+    );
+    await db.execute("INSERT INTO neo_workspace_member_scopes VALUES ('workspace-wake-viewer', 'workspace', $1)", [workspace.id]);
+    const viewerActor = { ...owner, actorUserId: viewer.id };
+    const watched = await task(db, { owner: leadActor });
+    const rule = { taskId: watched.id, expectedTaskVersion: watched.version, expectedRevision: 0, rule: registration("viewer") };
+    await saveNeoTaskWake(db, leadActor, rule, start);
+    assert.equal((await getNeoTaskWake(db, viewerActor, watched.id, start))?.status, "active");
+    await assert.rejects(saveNeoTaskWake(db, viewerActor, rule, start), /Access denied/);
   });
 });
 
