@@ -1,12 +1,13 @@
 import { eraseParticipantNotifications } from "./notifications/store";
 import { eraseLinkedHomesParticipant, HOMES_ERASURE_HOLD_DAYS, HOMES_STAFF_AUDIT_ENTITY_TYPES } from "../homes/homes-privacy";
 import { randomUUID } from "node:crypto";
+import { eraseParticipantDemandRequests } from "../neo-core/demand-requests";
 import { eraseParticipantProfileMemory, hasParticipantProfileMemory } from "../neo-core/profile-memory";
 import { erasePersonalNeoTasks, hasPersonalNeoTasks, neoTaskPrivacyReference, stopPersonalNeoTasks } from "../neo-core/task-privacy";
 
 import { type AuditActor, insertAuditLogAsync } from "./audit";
 import type { AppDatabase } from "./db";
-import { canonicalParticipantPhoneKeyOf, isCanonicalHomesPhone, withCanonicalParticipantLock } from "./identity";
+import { canonicalParticipantPhoneKeyOf, homesErasurePhoneKey, withCanonicalParticipantLock } from "./identity";
 import { createPlatformLifecycleRecorder } from "./platform/domain-observability";
 import { fulfilRetentionPrivacyDeletion } from "./saved-intents";
 import type { UploadStorage } from "./uploads";
@@ -160,6 +161,10 @@ const identityHandler = defineHandler({
         + (SELECT COUNT(*) FROM neo_notification_windows WHERE participant_id = $1)
         + (SELECT COUNT(*) FROM neo_notification_ingress WHERE phone = $4)
         + (SELECT COUNT(*) FROM neo_job_daily_reports WHERE participant_id = $1)
+        + (SELECT COUNT(*) FROM neo_demand_requests WHERE participant_id = $1)
+        + (SELECT COUNT(*) FROM platform_pending_confirmations WHERE domain = 'web-handoff' AND actor_id = $1)
+        + (SELECT COUNT(*) FROM commerce_web_challenges WHERE user_id = $1)
+        + (SELECT COUNT(*) FROM commerce_web_sessions WHERE user_id = $1)
         + (SELECT COUNT(*) FROM homes_participants WHERE user_id = $1) AS count`,
       [subject.userId, subject.requestId, deletedSubjectReference(subject), subject.phoneNumber],
     );
@@ -176,6 +181,10 @@ const identityHandler = defineHandler({
     );
     await eraseParticipantNotifications(db, subject.userId, now);
     await db.execute("DELETE FROM neo_job_daily_reports WHERE participant_id = $1", [subject.userId]);
+    await eraseParticipantDemandRequests(db, subject.userId);
+    await db.execute("DELETE FROM platform_pending_confirmations WHERE domain = 'web-handoff' AND actor_id = $1", [subject.userId]);
+    await db.execute("DELETE FROM commerce_web_challenges WHERE user_id = $1", [subject.userId]);
+    await db.execute("DELETE FROM commerce_web_sessions WHERE user_id = $1", [subject.userId]);
     await db.execute("DELETE FROM buyer_order_auth_challenges WHERE user_id = $1", [subject.userId]);
     await db.execute("DELETE FROM buyer_order_sessions WHERE user_id = $1", [subject.userId]);
     await db.execute("DELETE FROM seller_auth_challenges WHERE user_id = $1", [subject.userId]);
@@ -200,7 +209,7 @@ const identityHandler = defineHandler({
           OR ((position($4 in COALESCE(before_snapshot, '')) > 0
             OR position($4 in COALESCE(after_snapshot, '')) > 0) AND NOT ${HOMES_HELD_AUDIT_ROWS})`,
       [subject.userId, subject.requestId, deletedSubjectReference(subject), subject.phoneNumber, HOMES_STAFF_AUDIT_ENTITY_TYPES,
-        isCanonicalHomesPhone(subject.phoneNumber) ? subject.phoneNumber.slice(-10) : null],
+        canonicalParticipantPhoneKeyOf(subject.phoneNumber) ? homesErasurePhoneKey(subject.phoneNumber) : null],
     );
     await db.execute(
       `UPDATE users
@@ -240,6 +249,10 @@ const identityHandler = defineHandler({
         + (SELECT COUNT(*) FROM neo_notification_windows WHERE participant_id = $1)
         + (SELECT COUNT(*) FROM neo_notification_ingress WHERE phone = $4)
         + (SELECT COUNT(*) FROM neo_job_daily_reports WHERE participant_id = $1)
+        + (SELECT COUNT(*) FROM neo_demand_requests WHERE participant_id = $1)
+        + (SELECT COUNT(*) FROM platform_pending_confirmations WHERE domain = 'web-handoff' AND actor_id = $1)
+        + (SELECT COUNT(*) FROM commerce_web_challenges WHERE user_id = $1)
+        + (SELECT COUNT(*) FROM commerce_web_sessions WHERE user_id = $1)
         + (SELECT COUNT(*) FROM homes_participants WHERE user_id = $1) AS count`,
       [subject.userId, subject.requestId, deletedSubjectReference(subject), subject.phoneNumber],
     );

@@ -24,6 +24,7 @@ import { closeNeoProgrammeFromScheduledAction } from "../neo-core/programme-runt
 import { createNeoCoreTelemetry, operationErrorMetadata, readWorkspaceOperationTrace, type NeoCoreHttpOperation } from "../neo-core/operation-telemetry";
 import { buildNeoScheduledOutboxHandler } from "../neo-core/scheduled-actions";
 import { sweepNeoWorkflowDeadlines } from "../neo-core/workflow-engine";
+import { itemMatchingQueue } from "../commerce/item-matching";
 import { getNeoCampaignMockAdapter, neoApplicationMessagingQueue, receiveVerifiedNeoWhatsAppMessageStatuses, type NeoApplicationMessageAdapter } from "../neo-core/application-messaging";
 import { sweepNeoCommunicationCampaigns } from "../neo-core/communication-campaigns";
 import { configuredDocumentScanner } from "./neo-document-scanner";
@@ -48,7 +49,7 @@ import { createHomesMobileRouter } from "../homes/homes-mobile-router";
 import { HOMES_MOBILE_DEFAULT_ROUTE_ID, HOMES_MOBILE_DEFAULT_TENANT_ID } from "../homes/homes-mobile-auth";
 import { homesMobileDistanceRewardHandler } from "../homes/homes-mobile-distance-reward";
 import { createHomesRewardSandboxPaymentProvider } from "../homes/homes-mover-payments";
-import { apiUrl, applicationUrl, docsUrl, effectiveLogisticsDeliveryMode, effectivePaymentDeliveryMode, EnvError, isFullyMocked, isProductionEnv, isRemoteDeployedEnv, publicSiteUrl, readEnv, validateEnvironmentIsolation, type RuntimeEnv } from "../shared/env";
+import { apiUrl, applicationUrl, docsUrl, effectiveLogisticsDeliveryMode, effectivePaymentDeliveryMode, EnvError, isFullyMocked, isProductionEnv, isRemoteDeployedEnv, neoParentSiteUrl, publicSiteUrl, readEnv, validateEnvironmentIsolation, type RuntimeEnv } from "../shared/env";
 import { createIdentityProviderFromEnv, type IdentityProvider } from "../shared/identity";
 import { createNinVerificationProviderFromEnv, stageMerchantNinFlowSubmission, type NinVerificationProvider } from "../shared/nin-verification";
 import { createObservability, httpTelemetryRoute, type Observability, type ProviderEventInput } from "../shared/observability";
@@ -97,6 +98,7 @@ import { lifecycleEvent, recordPlatformLifecycleEvent } from "../shared/platform
 import { configuredWhatsAppCertificationTarget, resolveWhatsAppRouteAccessToken, whatsappNumberRouteCertificationTarget, whatsappNumberRouteHealth, whatsappRouteDirectoryFromEnv } from "../shared/whatsapp-routing";
 import { databaseTargetSha256 } from "../shared/release-qualification";
 import { channelRoutesById, type ChannelRouteDirectory } from "../shared/platform/channel-routing";
+import { declaredCommerceFlows } from "../shared/published-commerce-flows";
 import { isExecutionTraceId, REQUEST_ID_HEADER, requestCorrelationId } from "../shared/request-correlation";
 import { createQueueTelemetryWriter, queueOperationsHealth, readQueueTrace } from "../shared/queue-observability";
 import { adminSessionContext } from "../commerce/admin-auth";
@@ -147,7 +149,7 @@ export async function guardDurableWorkerPass(pass: () => Promise<void>, log?: (m
   }
 }
 
-export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; inspectNeoDocument?: NeoDocumentInspection; neoApplicationVerification?: NeoApplicationVerificationReaders; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; webLookupProvider?: WebLookupProvider; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; neoCampaignMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; neoApplicationMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void; neoApplicationMessageAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter> }) {
+export function createAppServer(input: { db: AppDatabase; ownerSession?: import("./owner-publication").OwnerSessionComposition; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; inspectNeoDocument?: NeoDocumentInspection; neoApplicationVerification?: NeoApplicationVerificationReaders; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; webLookupProvider?: WebLookupProvider; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; neoCampaignMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; neoApplicationMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void; neoApplicationMessageAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter> }) {
   const env = input.env ?? readEnv();
   if (input.env?.APP_ENV === "staging") {
     const violations = validateEnvironmentIsolation(env);
@@ -351,9 +353,10 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
   let lastNotificationSweep = 0;
   const workerHandlers = createRuntimeWorkerHandlers(db, {
     domainQueueRegistrations: [
+      itemMatchingQueue(),
       ...(notificationsEnabled ? [notificationQueue(notifications)] : []),
       neoApplicationMessagingQueue(applicationQueueAdapters, isNeoProgrammeMessageSourceEligible, campaignAdapters, staging ? {
-        recipients: new Set(env.STAGING_ALLOWED_RECIPIENT_PHONES),
+        recipients: env.STAGING_OPEN_ACCESS_ENABLED ? undefined : new Set(env.STAGING_ALLOWED_RECIPIENT_PHONES),
         async certifyRoute(tx, routeId) {
           const target = whatsappCertificationTargetsByRouteId.get(routeId);
           if (!target) throw new Error("Staging application messaging requires a configured WhatsApp route.");
@@ -378,6 +381,7 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     buyerCheckoutFlowEnabled: env.WHATSAPP_BUYER_CHECKOUT_FLOW_ENABLED,
     sellerCatalogImportEnabled: env.SELLER_CATALOG_IMPORT_ENABLED,
     verificationFlowId: env.META_WHATSAPP_VERIFICATION_FLOW_ID,
+    publishedFlows: declaredCommerceFlows(env, whatsappRoutesById.values()),
     identityHashSecret: env.AUTH_SESSION_SECRET,
     ninVerificationProvider,
     uploadStorage,
@@ -389,14 +393,12 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
     automatedCommerceWritesEnabled: env.AUTOMATED_COMMERCE_WRITES_ENABLED ?? !isRemoteDeployedEnv(env),
     commerceEnabled: env.COMMERCE_WHATSAPP_ENABLED ?? true,
     webLookupEnabled: env.WEB_LOOKUP_ENABLED ?? false,
-    // Staging first: production stays off with web lookup until #694 is signed off.
-    assistantToolsEnabled: Boolean(env.ASSISTANT_TOOLS_ENABLED) && !isProductionEnv(env),
-    // Production stays off until the data-handling and cost sign-off in #694.
+    // Both stay off unless switched on. The owner approved production on 2026-12-26, ahead of the #694 review.
+    assistantToolsEnabled: env.ASSISTANT_TOOLS_ENABLED ?? false,
     webLookupProvider: !env.WEB_LOOKUP_ENABLED ? undefined : input.webLookupProvider
-      ?? (isProductionEnv(env) ? undefined
-        // A self-hosted SearXNG costs nothing per search, so it wins over the paid service when both are set.
-        : env.SEARXNG_URL ? createSearxngSearchProvider(input.db, { baseUrl: env.SEARXNG_URL, dailySearchesPerPerson: env.WEB_SEARCH_DAILY_LIMIT_PER_PERSON })
-          : env.FIRECRAWL_API_KEY ? createFirecrawlSearchProvider(input.db, { apiKey: env.FIRECRAWL_API_KEY, dailySearchesPerPerson: env.WEB_SEARCH_DAILY_LIMIT_PER_PERSON }) : undefined),
+      // A self-hosted SearXNG costs nothing per search, so it wins over the paid service when both are set.
+      ?? (env.SEARXNG_URL ? createSearxngSearchProvider(input.db, { baseUrl: env.SEARXNG_URL, dailySearchesPerPerson: env.WEB_SEARCH_DAILY_LIMIT_PER_PERSON })
+        : env.FIRECRAWL_API_KEY ? createFirecrawlSearchProvider(input.db, { apiKey: env.FIRECRAWL_API_KEY, dailySearchesPerPerson: env.WEB_SEARCH_DAILY_LIMIT_PER_PERSON }) : undefined),
     assistantDialoguePolicyEnabled: env.ASSISTANT_DIALOGUE_POLICY_ENABLED ?? true,
     assistantGroundedResponseEnabled: env.ASSISTANT_GROUNDED_RESPONSE_ENABLED ?? false,
     retentionSellerAttentionEnabled: env.RETENTION_SELLER_ATTENTION_ENABLED ?? false,
@@ -725,8 +727,9 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
           return;
         }
 
-        if (matchesDistinctOrigin(hostname, applicationUrl(env), publicUrl)) {
-          send(302, "text/plain; charset=utf-8", "Open Neo at its public site.\n", { Location: publicUrl });
+        const homeUrl = neoParentSiteUrl(env);
+        if (matchesDistinctOrigin(hostname, applicationUrl(env), homeUrl)) {
+          send(302, "text/plain; charset=utf-8", "Open Neo at its public site.\n", { Location: homeUrl });
           return;
         }
       }
@@ -1077,6 +1080,9 @@ export function createAppServer(input: { db: AppDatabase; env?: RuntimeEnv; obse
         resolveNeoSession,
         acceptLanguage: headerValue(request.headers["accept-language"]),
         contentType,
+        ownerSession: input.ownerSession,
+        origin: headerValue(request.headers.origin),
+        fetchSite: headerValue(request.headers["sec-fetch-site"]),
         programmeSandboxPayments,
         linkNeoSubmission: neoRequest?.linkSubmission,
         selectInsightHighlights,

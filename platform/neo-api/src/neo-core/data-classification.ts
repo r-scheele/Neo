@@ -92,6 +92,30 @@ const fields = (list: string) => [...cols(list)];
 
 export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[] = [
   {
+    table: "neo_item_matches", category: "workspace_metadata",
+    privacySensitiveFields: fields("participant_id request_id reference reasons declined_at"),
+    nonSensitiveFields: fields("id request_version item_version rule_version created_at updated_at"),
+    retention: { kind: "while_active", note: "Keep match history and declines while both records exist." },
+    deletion: { method: "participant_erase", note: "Deleting either participant's request or listing cascades to its matches." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_personal_items", category: "workspace_metadata",
+    privacySensitiveFields: fields("reference participant_id facts web_facts review"),
+    nonSensitiveFields: fields("version state expires_at review_until"),
+    retention: { kind: "while_active", note: "Keep the owner's listing until participant erasure." },
+    deletion: { method: "participant_erase", note: "Delete on owner erasure or deletion." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_personal_item_versions", category: "audit",
+    privacySensitiveFields: fields("reference facts"),
+    nonSensitiveFields: fields("version state expires_at recorded_at"),
+    retention: { kind: "while_active", note: "Keep revision history with the listing." },
+    deletion: { method: "participant_erase", note: "Cascade with the erased listing." },
+    legalHold: "not_applicable",
+  },
+  {
     table: "neo_notification_attempts", category: "audit",
     privacySensitiveFields: fields("id delivery_id claim provider_reference"),
     nonSensitiveFields: fields("provider account_id address_id environment mode state estimated_minor currency observed_minor started_at updated_at"),
@@ -352,6 +376,22 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     nonSensitiveFields: [],
     retention: { kind: "while_active", note: "Applied and dismissed opportunities prevent repeats." },
     deletion: { method: "participant_erase", note: "The users erasure trigger deletes the participant's rows." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_demand_requests", category: "workspace_metadata",
+    privacySensitiveFields: [...cols("participant_id fingerprint state requirements version expires_at confirmed_at created_at updated_at")],
+    nonSensitiveFields: [...cols("id")],
+    retention: { kind: "while_active", note: "Private product requests last, finished ones included, until the participant is erased." },
+    deletion: { method: "participant_erase", note: "eraseParticipantDemandRequests deletes the participant's rows. Deleting the user cascades." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "neo_demand_request_sources", category: "workspace_metadata",
+    privacySensitiveFields: [...cols("participant_id source_key")],
+    nonSensitiveFields: [...cols("request_id")],
+    retention: { kind: "while_active", note: "Event keys last as long as the request they created or matched." },
+    deletion: { method: "participant_erase", note: "Cascades with the erased request." },
     legalHold: "not_applicable",
   },
   {
@@ -972,6 +1012,24 @@ export const PLATFORM_IDENTITY_DATA_CLASSIFICATION: readonly NeoCoreTableClassif
     deletion: { method: "revoke_and_expire", note: "Deleting the Homes or admin session cascades. Homes participant erasure deletes the participant's rows in the erasure transaction; revocation sets revoked_at and clears credential_hash, so the derived credential stops verifying." },
     legalHold: "supported",
     participantErasure: { structured: cols("id tenant_id route_id participant_id user_id homes_session_id admin_session_id verifier_hash credential_hash expires_at approved_at redeemed_at revoked_at") },
+  },
+  {
+    table: "commerce_web_challenges",
+    category: "identity",
+    privacySensitiveFields: ["user_id", "phone_proof", "code_proof"],
+    nonSensitiveFields: ["id", "tenant_id", "route_id", "purpose", "attempts", "expires_at", "consumed_at", "created_at"],
+    retention: { kind: "days_after_expiry", days: 1, note: "A 10 minute web sign-in code. purgeExpiredCanonicalIdentityProofs deletes it 1 day after expires_at (hourly worker sweep). The number and code are stored only as keyed proofs; a number with no account has a row with no user." },
+    deletion: { method: "participant_erase", note: "Canonical account erasure deletes the user's rows in the erasure transaction, and a changed number or account state deletes them by trigger. A row with no user names nobody and expires." },
+    legalHold: "not_applicable",
+  },
+  {
+    table: "commerce_web_sessions",
+    category: "identity",
+    privacySensitiveFields: ["user_id", "canonical_phone", "token_digest"],
+    nonSensitiveFields: ["id", "tenant_id", "route_id", "purpose", "expires_at", "revoked_at", "created_at"],
+    retention: { kind: "days_after_expiry", days: 7, note: "A 12 hour owner web session. purgeExpiredCanonicalIdentityProofs deletes it 7 days after expires_at (hourly worker sweep). The token is stored only as a digest." },
+    deletion: { method: "participant_erase", note: "Canonical account erasure deletes the user's rows. Sign-out, a new sign-in in the same browser and a changed number or account state set revoked_at." },
+    legalHold: "not_applicable",
   },
   {
     table: "homes_privacy_erasure_holds",

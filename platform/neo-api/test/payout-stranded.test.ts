@@ -702,6 +702,125 @@ test("the scan reports a processing payout with no active attempt until staff re
   await assertMoney(payout, { payout: "paid", attempts: ["cancelled", "paid"], commands: ["cancelled", "completed"], sent: 1 });
 });
 
+/** What staff see about one queued payout: the operations page, and the case that a blocking scan opens. */
+async function reportedWait(payout: Payout) {
+  const cookie = adminSessionCookie(await verifyAdminAuthChallenge(db, (await createAdminAuthChallenge(db, (await getUser(db, payout.adminId)).phoneNumber)).token), SECRET);
+  const page = String((await webResponseForRequest(db, webEnv(), "GET", "/admin/payout-execution", undefined, { cookie }))?.body);
+  await runOperationsConvergenceScan(db, { idempotencyKey: crypto.randomUUID(), ownerAdminId: payout.adminId, mode: "blocking" });
+  const commandId = (await payoutTransferAttemptsForPayout(db, payout.id))[0]!.outboxCommandId;
+  const found = (await operationsConvergenceCases(db)).find((item) => item.detector === "aged_command" && item.sourceId === commandId);
+  return {
+    onPage: /<section class="seller-panel" style="animation: none"><h2>Payouts still waiting to be sent<\/h2>[\s\S]*?<\/section>/.exec(page)?.[0].includes(payout.id) ?? false,
+    scanCase: found?.status,
+    blocks: await count("SELECT COUNT(*) AS count FROM operations_effect_blocks WHERE status = 'active' AND scope_id = $1", payout.id),
+  };
+}
+const minutesAgo = (minutes: number) => new Date(Date.now() - minutes * 60_000).toISOString();
+
+test("a payout that keeps waiting for a lock is reported to staff after 15 minutes, and is still sent once", async () => {
+  const ready = await executablePayout();
+  await queue(ready);
+  await other.transaction(async () => {
+    await lockOwnerDebt(other, { ownerType: "merchant", ownerId: ready.ownerId, currency: "NGN" });
+    for (const [age, expected] of [[14, { onPage: false, scanCase: undefined, blocks: 0 }], [16, { onPage: true, scanCase: "open", blocks: 0 }]] as const) {
+      await db.execute("UPDATE payout_transfer_attempts SET created_at = $1 WHERE payout_id = $2", [minutesAgo(age), ready.id]);
+      await assertBackInQueue(ready, (await deliver(ready, { at: afterRetryDelay() })).outbox);
+      assert.deepEqual(await reportedWait(ready), expected);
+    }
+  });
+  await deliver(ready, { at: afterRetryDelay() });
+  await assertMoney(ready, { payout: "paid", attempts: ["paid"], commands: ["completed"], sent: 1 });
+  assert.deepEqual(await reportedWait(ready), { onPage: false, scanCase: "resolved", blocks: 0 });
+});
+
+test("a payout left queued because the worker stopped is still blocked by the scan", async () => {
+  const ready = await executablePayout();
+  await queue(ready);
+  await db.execute("UPDATE payout_transfer_attempts SET created_at = $1 WHERE payout_id = $2", [minutesAgo(16), ready.id]);
+  await db.execute("UPDATE outbox_commands SET updated_at = $1 WHERE aggregate_id = $2", [minutesAgo(16), ready.id]);
+  assert.deepEqual(await reportedWait(ready), { onPage: true, scanCase: "open", blocks: 1 });
+});
+
+test("the scan keeps a case open for each of more than 500 waiting payouts when a stopped worker resumes", async () => {
+  // Earlier cases leave unrelated blocks whose updates would count against this scan's statement budget.
+  const isolatedDb = openDatabase(postgresUrl, { schema: `neo_payout_scan_${crypto.randomUUID().replaceAll("-", "")}`, dropSchemaOnClose: true });
+  try {
+    await runMigrations(isolatedDb);
+    const count = async (sql: string) => Number((await isolatedDb.queryOne<{ count: number }>(sql))!.count);
+    const ready = await executablePayout("merchant", isolatedDb);
+    await queue(ready);
+    const commandId = (await payoutTransferAttemptsForPayout(isolatedDb, ready.id))[0]!.outboxCommandId!;
+    const copies = 504;
+    const copy = async (table: string, where: string, id: string, changes: string) => await isolatedDb.execute(
+      `INSERT INTO ${table} SELECT (jsonb_populate_record(source, jsonb_build_object('id', 'late-' || n, ${changes}))).*
+     FROM ${table} source, generate_series(1, ${copies}) n WHERE source.${where} = $1`, [id]);
+    await copy("payouts", "id", ready.id, "'recipient_id', 'late-' || n, 'order_id', NULL");
+    await copy("outbox_commands", "id", commandId, "'idempotency_key', 'late-' || n, 'aggregate_id', 'late-' || n");
+    // The last ones queued were tried first, so the two age orders disagree about which 500 are the oldest.
+    await copy("payout_transfer_attempts", "payout_id", ready.id, `'idempotency_key', 'late-' || n, 'owner_id', 'late-' || n, 'payout_id', 'late-' || n, 'outbox_command_id', 'late-' || n,
+      'created_at', to_char(now() AT TIME ZONE 'UTC' - interval '2 hours' + n * interval '1 second', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')`);
+    await isolatedDb.execute(`UPDATE outbox_commands SET updated_at = to_char(now() AT TIME ZONE 'UTC' - interval '1 hour' - ordering.n * interval '1 second', 'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"')
+      FROM generate_series(1, ${copies}) ordering(n) WHERE id = 'late-' || ordering.n`);
+    const statements = { count: 0 };
+    const scan = async (mode: "shadow" | "blocking") => {
+      const result = await runOperationsConvergenceScan(counted(isolatedDb, statements), { idempotencyKey: crypto.randomUUID(), ownerAdminId: ready.adminId, mode });
+      return { closed: result.resolvedCount, open: (await operationsConvergenceCases(isolatedDb)).filter((item) => item.sourceId.startsWith("late-") && item.status !== "resolved").length };
+    };
+    assert.equal((await scan("shadow")).open, copies);
+    await isolatedDb.execute("UPDATE outbox_commands SET updated_at = $1 WHERE id LIKE 'late-%'", [now()]);
+    assert.deepEqual(await scan("blocking"), { closed: 0, open: copies });
+    assert.equal(await count("SELECT COUNT(*) AS count FROM operations_effect_blocks WHERE status = 'active' AND scope_id LIKE 'late-%'"), 0);
+    await isolatedDb.execute("UPDATE operations_convergence_cases SET status = 'acknowledged', acknowledged_at = last_seen_at WHERE source_id LIKE 'late-%'");
+    await isolatedDb.execute("UPDATE payout_transfer_attempts SET status = 'cancelled' WHERE id LIKE 'late-%'");
+    await isolatedDb.execute("UPDATE payouts SET status = 'held' WHERE id LIKE 'late-%'");
+    assert.deepEqual(await scan("blocking"), { closed: copies, open: 0 });
+    await isolatedDb.execute("UPDATE payout_transfer_attempts SET status = 'queued' WHERE id LIKE 'late-%'");
+    await isolatedDb.execute("UPDATE payouts SET status = 'processing' WHERE id LIKE 'late-%'");
+    assert.deepEqual(await scan("blocking"), { closed: 0, open: copies });
+    assert.equal(await count("SELECT COUNT(*) AS count FROM operations_convergence_cases WHERE source_id LIKE 'late-%' AND status = 'open' AND acknowledged_at IS NULL AND resolved_at IS NULL"), copies);
+    assert.ok(statements.count < copies / 2, `four scans must not write case by case, but ran ${statements.count} statements`);
+    // The history keeps one entry for each payout and scan.
+    assert.deepEqual(await isolatedDb.query(`SELECT event.event_type, COUNT(*)::integer AS entries, COUNT(DISTINCT stored.source_id)::integer AS payouts
+      FROM operations_convergence_case_events event JOIN operations_convergence_cases stored ON stored.id = event.case_id
+      WHERE stored.source_id LIKE 'late-%' GROUP BY 1 ORDER BY 1`),
+    ["observed", "opened", "reopened", "resolved"].map((event_type) => ({ event_type, entries: copies, payouts: copies })));
+  } finally {
+    await isolatedDb.close();
+  }
+});
+
+test("a blocking scan records and closes waiting payouts before it changes a block", async () => {
+  const pair: Array<{ payout: Payout; commandId: string }> = [];
+  for (const payout of [await executablePayout(), await executablePayout()]) {
+    pair.push({ payout, commandId: (await queue(payout), (await payoutTransferAttemptsForPayout(db, payout.id))[0]!.outboxCommandId!) });
+    await db.execute("UPDATE payout_transfer_attempts SET created_at = $1 WHERE payout_id = $2", [minutesAgo(16), payout.id]);
+  }
+  // Cases are otherwise written in command order, so the stopped one would come first.
+  const [stopped, waiting] = pair.sort((left, right) => left.commandId.localeCompare(right.commandId));
+  await db.execute("UPDATE outbox_commands SET updated_at = $1 WHERE id = $2", [minutesAgo(16), stopped!.commandId]);
+  /** One blocking scan. Returns the waiting payout's case as it was when the scan first changed a block. */
+  const caseBeforeBlocks = async (change: RegExp) => {
+    let stored: { status: string; occurrence_count: number } | undefined;
+    await runOperationsConvergenceScan(beforeExecute(db, change, async () => {
+      stored = await db.queryOne("SELECT status, occurrence_count FROM operations_convergence_cases WHERE source_id = $1", [waiting!.commandId]);
+    }), { idempotencyKey: crypto.randomUUID(), ownerAdminId: stopped!.payout.adminId, mode: "blocking" });
+    return stored;
+  };
+  const blocked = async () => (await db.query<{ scope_id: string }>("SELECT scope_id FROM operations_effect_blocks WHERE status = 'active' AND scope_id IN ($1, $2)", pair.map((item) => item.payout.id))).map((row) => row.scope_id);
+  assert.deepEqual(await caseBeforeBlocks(/INTO operations_effect_blocks/), { status: "open", occurrence_count: 1 });
+  assert.deepEqual(await blocked(), [stopped!.payout.id]);
+  await db.execute("UPDATE outbox_commands SET updated_at = $1 WHERE id = $2", [now(), stopped!.commandId]);
+  assert.deepEqual(await caseBeforeBlocks(/UPDATE operations_effect_blocks/), { status: "open", occurrence_count: 2 });
+  assert.deepEqual(await blocked(), []);
+  // The waiting payout is sent while the other one stops again.
+  await db.execute("UPDATE outbox_commands SET next_attempt_at = $1 WHERE id = $2", [new Date(Date.now() + 3_600_000).toISOString(), stopped!.commandId]);
+  await deliver(waiting!.payout);
+  assert.equal(waiting!.payout.calls.length, 1);
+  await db.execute("UPDATE outbox_commands SET updated_at = $1 WHERE id = $2", [minutesAgo(16), stopped!.commandId]);
+  assert.deepEqual(await caseBeforeBlocks(/INTO operations_effect_blocks/), { status: "resolved", occurrence_count: 2 });
+  assert.deepEqual(await blocked(), [stopped!.payout.id]);
+});
+
 // ---- Upgrade ----
 
 test("migration 184 corrects populated rows, can run twice and leaves everything uncertain alone", async () => {
@@ -1949,6 +2068,18 @@ function intercept(target: AppDatabase, statement: RegExp, action: () => Promise
     query: async (sql, params) => { await reached(sql); return await target.query(sql, params); },
     queryOne: async (sql, params) => { await reached(sql); return await target.queryOne(sql, params); },
     execute: async (sql, params) => { await reached(sql); return await target.execute(sql, params); },
+    transaction: (work, options) => target.transaction(() => work(wrapped), options),
+    withAdvisoryLock: (key, work) => target.withAdvisoryLock(key, work),
+    close: () => target.close(),
+  };
+  return wrapped;
+}
+function counted(target: AppDatabase, statements: { count: number }): AppDatabase {
+  const wrapped: AppDatabase = {
+    dialect: target.dialect,
+    query: async (sql, params) => { statements.count += 1; return await target.query(sql, params); },
+    queryOne: async (sql, params) => { statements.count += 1; return await target.queryOne(sql, params); },
+    execute: async (sql, params) => { statements.count += 1; return await target.execute(sql, params); },
     transaction: (work, options) => target.transaction(() => work(wrapped), options),
     withAdvisoryLock: (key, work) => target.withAdvisoryLock(key, work),
     close: () => target.close(),

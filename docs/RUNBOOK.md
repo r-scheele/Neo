@@ -64,6 +64,28 @@ The mock WhatsApp provider returns the verification code in the challenge
 response, and the sign-in screen fills it automatically. Use a canonical number
 that exists in the database; the local demo participant is `0800 000 0071`.
 
+## Personal item owner sign-in (`/sell`, local and test only)
+
+`npm run dev` does not serve `/sell`: it supplies no delivery adapter. A composition must pass `ownerSession: { delivery, routes }` to `createAppServer`, with a mock `delivery.deliver` and one enabled Commerce WhatsApp route. See [Selling one personal item](handbook/05-commerce-workflows.md#selling-one-personal-item) for the other conditions and the refusals.
+
+Check it against the test database (set `NEO_TEST_POSTGRES_URL` for a different one):
+
+```bash
+cd platform/neo-api
+npm run db:test:ensure
+APP_ENV=test MOCK_WHATSAPP_PROVIDER=true MOCK_AI_PROVIDER=true MOCK_PAYMENT_PROVIDER=true \
+  node --import tsx --test test/owner-session.test.ts
+```
+
+To clean up, sign out on the page. To end every owner session and pending code in a local database:
+
+```sql
+UPDATE commerce_web_sessions SET revoked_at = now() WHERE revoked_at IS NULL;
+DELETE FROM commerce_web_challenges;
+```
+
+To switch it off, stop supplying the composition. Keep the two tables and their privacy handling.
+
 ## Sandbox payment callback (local only)
 
 The sandbox provider signs callbacks with `HOMES_ACCESS_SANDBOX_SECRET` over the
@@ -92,6 +114,11 @@ Then refresh the checkout screen in the app and tap Activate.
 - For the sharded CI command locally, start the test database first and run
   `npm run test:postgres:sharded` in `platform/neo-api`. Set `NEO_TEST_POSTGRES_WORKERS`
   to 1–4 (local default 2). Each worker creates and drops its own test database.
+  The runner also migrates one template database (`neo_test_tpl_*`). When a test calls `runMigrations`
+  on an untouched `openTestDatabase()`, it gets a copy of that template instead of running every
+  migration again. Plain `node --test` has no template and migrates each time.
+  CI splits the files across four machines with `NEO_TEST_POSTGRES_SHARD` (`1/4` to `4/4`).
+  The check named `PostgreSQL tests` passes only when all four parts pass.
   The full suite includes the WhatsApp Lab tests, which require exclusive use of their fixed ports and databases.
   For parallel runs, PostgreSQL needs `max_locks_per_transaction` of at least 256 per worker.
   `db:start` creates its container with the CI value and `synchronous_commit=off`, so a crash can lose the last

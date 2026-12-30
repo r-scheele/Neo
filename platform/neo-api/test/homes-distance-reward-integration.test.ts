@@ -39,7 +39,7 @@ for (const mockPayments of [true, false]) test(mockPayments
   let checkouts=0;
   context.mock.method(globalThis,"fetch",async(input:Parameters<typeof fetch>[0],init?:RequestInit)=>{
     if(String(input).startsWith("https://api.paystack.co/transaction/initialize")){
-      checkouts++;const body=JSON.parse(String(init?.body));
+      checkouts++;const body=JSON.parse(await new Response(init?.body).text());
       return Response.json({status:true,data:{reference:body.reference,authorization_url:"https://checkout.paystack.com/offline-integration-fixture"}});
     }
     return fetchOriginal(input,init);

@@ -57,6 +57,27 @@ test("WhatsApp Lab runs the signed buyer checkout path and keeps confirmation/pa
   const resultAction = ((results.interactive?.sections as Array<{ rows: Array<{ id: string }> }>)[0]?.rows[0]?.id);
   assert.ok(resultAction);
 
+  const buyerState = () => lab.db.queryOne(
+    `SELECT users.roles_json, chat_sessions.role_context, (SELECT count(*) FROM merchants) AS merchants,
+       (SELECT count(*) FROM stores) AS stores FROM chat_sessions JOIN users ON users.id = chat_sessions.user_id
+       WHERE users.phone_number = $1`, ["+2348090000102"],
+  );
+  const beforeSale = await buyerState();
+  assert.equal(beforeSale?.role_context, "buyer");
+  const sale = await post("/api/messages", { phoneNumber: "+2348090000102", text: "I want to start selling" });
+  assert.equal(sale.response.status, 200);
+  state = await snapshot();
+  assert.match(state.outbound.at(-1)?.body ?? "", /haven’t opened a shop.*prepare privately/);
+  for (const text of ["Actually ₦215,000", "Publish", "Cancel"]) {
+    const response = await post("/api/messages", { phoneNumber: "+2348090000102", text });
+    assert.equal(response.response.status, 200);
+    state = await snapshot();
+    assert.match(state.outbound.at(-1)?.body ?? "", /Nothing was listed/);
+    assert.doesNotMatch(state.outbound.at(-1)?.body ?? "", /215,000|https?:/);
+  }
+  assert.deepEqual(await lab.db.query("SELECT reference FROM neo_personal_items"), []);
+  assert.deepEqual(await buyerState(), beforeSale);
+
   const countBeforeInvalidReply = state.inbound.length;
   const invalidReply = await post("/api/interactions", { outboundId: results.id, actionId: "not-a-choice" });
   assert.equal(invalidReply.response.status, 500);
@@ -170,7 +191,8 @@ test("WhatsApp Lab refuses a Flow mutation without the required current form dat
   await post("/api/messages", { phoneNumber: "+2348090000102", text: "I need black loafers size 42" });
   const state = await (await fetch(`${lab.url}/api/snapshot`)).json() as { outbound: Array<{ id: string; interactive?: Record<string, unknown> }> };
   const result = state.outbound.at(-1)!;
-  await post("/api/interactions", { outboundId: result.id, actionId: "1" });
+  const resultAction = (result.interactive?.sections as Array<{ rows: Array<{ id: string }> }>)[0]!.rows[0]!.id;
+  await post("/api/interactions", { outboundId: result.id, actionId: resultAction });
   const afterSelection = await (await fetch(`${lab.url}/api/snapshot`)).json() as { outbound: Array<{ id: string; interactive?: Record<string, unknown> }> };
   const opened = await post("/api/flows/open", { outboundId: afterSelection.outbound.at(-1)!.id });
   const { flowId } = await opened.json() as { flowId: string };
@@ -507,7 +529,7 @@ test("WhatsApp Lab retains actually delivered Homes photos and videos after link
   const wireMessages: any[] = [];
   globalThis.fetch = (async (url, init) => {
     if (String(url).startsWith("https://graph.facebook.com/")) {
-      wireMessages.push(JSON.parse(String(init?.body)));
+      wireMessages.push(JSON.parse(await new Response(init?.body).text()));
       return new Response(JSON.stringify({ messages: [{ id: "wamid.local-media-parity" }] }), { status: 200, headers: { "content-type": "application/json" } });
     }
     return originalFetch(url, init);

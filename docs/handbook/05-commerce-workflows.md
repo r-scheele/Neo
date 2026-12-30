@@ -4,6 +4,30 @@ Conversation helps a person move through a workflow. Domain services decide whet
 
 This chapter explains the main commerce lifecycles and why their boundaries exist.
 
+## Personal items
+
+In WhatsApp, send “I want to start selling” for private guidance. An uncaptioned photo outside an active task prompts Buy or Sell. For voice notes, type the request instead. Receipts, returns and existing merchant uploads stay in their own workflows. Cancel closes the personal prompt and leaves shopping choices available. The session keeps only the prompt type for this step. Ordinary chat history still applies. No listing, photo transfer or website link is created. Check this in WhatsApp Lab by sending Publish and Cancel, then selecting a result from the earlier search.
+
+The backend service in `platform/neo-api/src/commerce/personal-items.ts` uses the verified participant's user ID. It requires no shop or financial onboarding. No customer channel or alert sender is connected by this change.
+
+1. Use `savePersonalItemDraft` to save supplied facts privately. Pass the previous reference and version to update a draft. `readPersonalItem` returns the owner's draft and missing fields.
+2. Publication and price changes require complete, separately collected web facts and a one-use server receipt. The trusted web publisher must bind the submission digest, owner, listing, version and action. Never copy chat data or attachments into that form. The tests mock the publisher. No live publisher is connected.
+3. Use `reviewPersonalItem` and show the proposed terms before calling `confirmPersonalItem` with the owner's token. A review lasts 15 minutes. A new review or draft edit invalidates the previous one.
+4. Publish once. The owner can change the price, pause, resume, withdraw or mark the whole item sold. Each change creates a new version. Resuming preserves the original deadline. Expired, sold and withdrawn items cannot reopen.
+
+Use `getPublicPersonalItem` for a current card. It excludes the owner ID, description, upload IDs and review data. Only eligible product images included in the confirmed listing receive version-specific references. Those references do not grant file access.
+
+Real matching must stay off until #975 can verify current staff approval for the exact published version. A web receipt alone does not establish approval. For matching and dispatch, follow #959 in one short transaction on every attempt.
+
+1. Take the buyer's canonical participant advisory lock with `withNotificationParticipant` before any row lock.
+2. Call `lockCurrentDemand` to lock the buyer's user row and check the current request.
+3. Call `lockCurrentPersonalItem(tx, reference, expectedVersion, excludeParticipantId)` with the buyer's canonical user ID. Lock the listing owner, item and eligible media in that order with `NOWAIT`.
+4. Call #975's `isApprovedPublication(tx, reference, version)` in the same transaction. Suppress the match if any check is missing, stale or denied. Recheck consent and eligibility. Lock the pair and notification rows last.
+
+On PostgreSQL error `55P03`, roll back and retry the whole transaction. Suspension invalidates previous reviews and versions. A pending deletion request immediately hides the item, even before erasure starts or if final deletion is blocked.
+
+Check with `node --import tsx --test test/personal-items.test.ts` from `platform/neo-api` using a private local `NEO_TEST_POSTGRES_URL` and mock providers.
+
 ## Catalogue and inventory
 
 ### Problem
@@ -21,6 +45,10 @@ Inventory uses an append-only ledger. Reservations, releases, dispatches, return
 ### Why append-only inventory
 
 If a quantity is simply overwritten, Neo cannot explain why stock changed or compensate safely after cancellation. A ledger preserves cause and actor.
+
+### Changes that arrive together
+
+A seller edit, a checkout, a cancellation and a payment can reach the same stock or order at the same moment. Each one locks the row before it reads the value it will change, and always in this order: payment, order, product, then its variants. Orders with several items lock their stock in one fixed order. A writer that skips the lock can undo another writer's change; one that locks in another order makes deadlocks likely. The fixed order makes them rare, not impossible: Postgres then rolls one writer back completely and nothing is half saved.
 
 ### Publication boundary
 
@@ -42,7 +70,9 @@ Adding an image, saving a form, or typing “publish” outside the current conf
 
 ### Existing-shop import
 
-Seller entry can offer `Connect shop` or `Start fresh`. The connection path deliberately crosses from WhatsApp into the protected seller workspace because authorization, catalog selection, conflict review, and hundreds of product rows are persistent multi-record work.
+WhatsApp uses existing shop permissions. A sale request or old signup button grants no merchant role and creates no merchant or store. In the mock WhatsApp Lab, search for black loafers, send “I want to start selling”, then select from the original list. Check that the buyer stays a buyer and the existing owner can still use `View orders`.
+
+An existing owner can use `Connect shop`. The connection path deliberately crosses from WhatsApp into the protected seller workspace because authorization, catalog selection, conflict review, and hundreds of product rows are persistent multi-record work.
 
 ```mermaid
 flowchart LR
@@ -63,9 +93,45 @@ A forwarded seller text/photo is only draft input. A structured referred product
 
 ### Continuous merchant-system connections
 
-A continuous merchant-system connection is different from the one-time Meta import above. Fisco, and a future Bumpa adapter, keep authority over their products, variants, inventory, orders, customers, and payment state. Neo stores only bounded projections, external-ID mappings, cursors, freshness, pending confirmations, idempotency mappings, and redacted evidence.
+A continuous merchant-system connection is different from the one-time Meta import above. No live adapter exists and no partner integration is planned. Under this contract a connected system keeps authority over its products, variants, inventory, orders, customers, and payment state. Neo stores only bounded projections, external-ID mappings, cursors, freshness, pending confirmations, idempotency mappings, and redacted evidence.
 
 The existing registered seller catalogue, attention, and order reads can receive provider-grounded facts without adding provider-specific conversation tools. Discovery reads synchronized current projections through the normal catalogue search. A projected provider variant is rejected by Neo's native order authority; provider price, stock, customer, connection, and variant must instead be re-read through the exact provider action before confirmation. See [Merchant-system connectors](../MERCHANT_SYSTEM_CONNECTORS.md).
+
+## Selling one personal item
+
+Only the first part of this exists: a person without a shop can sign in as themselves on the web. Nothing can be listed, reviewed, published or sold through it, and no WhatsApp entry offers it.
+
+`/sell` is served only when all of these hold, and is otherwise the ordinary not-found page:
+
+- `APP_ENV` is `local` or `test`, `MOCK_WHATSAPP_PROVIDER` is on and `AUTH_SESSION_SECRET` is set;
+- the composition supplies an owner-session delivery adapter and channel routes, with exactly one enabled Commerce WhatsApp route for that environment;
+- that route's tenant belongs to the canonical participant set.
+
+The ordinary dev server supplies no composition, so `/sell` is absent there, in staging and in production. There is no real code delivery.
+
+The person enters a WhatsApp number, then a 6-digit code. Signing in uses the existing Neo account and creates no account, shop, seller role or Homes participant. `src/commerce/owner-session.ts` owns the rules:
+
+| Case | Result |
+| --- | --- |
+| Number with no eligible account (unknown, suspended, with an open deletion request or erased) | The same code page and limits as an eligible number. No code is delivered. |
+| Second code within 60 seconds, or a sixth within 15 minutes | Refused; try again later. |
+| Wrong, old, used or expired code (10 minutes), a sixth attempt, or a deletion request filed after the code was sent | One common "that code did not work" answer. |
+| Cross-site, unsigned, repeated, unknown or oversized form fields | Refused before anything changes. |
+
+A session lasts 12 hours, in a cookie limited to `/sell`. It ends on sign-out, on a new sign-in in the same browser, when the account's phone number or state changes and when the account is erased. It is also refused while a deletion request is open. It grants nothing in Homes or the seller pages, and their sessions grant nothing here.
+
+Erasure deletes both the codes and the sessions (migration 198). The identity purge removes expired codes after one day and expired sessions after seven.
+
+### Before real code delivery
+
+Mock delivery is not evidence that `/sell` is safe to open to real numbers. Each of these is unmet and needs its own review first:
+
+| Gate | What is missing |
+| --- | --- |
+| Response timing | An eligible number waits for delivery and others do not, so timing can reveal an account. Delivery must be queued outside the request, with comparable timing for both. |
+| Throttling | Limits are per number only. Add limits per source and in total, to bound message cost and the rows a flood across many numbers creates. |
+| Sibling-domain cookies | Another host under the same parent domain can plant a cookie with these names. Bind or prefix the cookies (`__Host-` requires `Path=/`) or control every sibling host, and test a planted nonce and session. |
+| Failure visibility | A failed delivery is silently discarded. Record it without the number or code, alert on it and define retries, while keeping the page answer unchanged. |
 
 ## Discovery and offer selection
 
@@ -285,7 +351,7 @@ A payout requires:
 
 Neo commits a marker immediately before it calls the provider. If delivery stops after that point, Neo checks the original transfer through a signed callback, provider lookup, or audited operations resolution. A restart, expired worker lease, or provider lookup that finds no transfer cannot send it again, even with the same transfer key. A new attempt is allowed only when every earlier attempt provably stopped before the provider call.
 
-Before recording the marker, Neo locks the seller’s or creator’s debt balance and repeats the payout checks. Outstanding debt stops the transfer. A new seller hold, operations block or failed books check is saved either before the last check, which stops the transfer, or after the marker. Once Neo records the marker, a later hold cannot stop that transfer. Servers from before this change can still save a seller hold between the last check and the marker, so stop them first. If a lock that these checks need is not free, nothing is sent and Neo tries the same transfer again after about five seconds.
+Before recording the marker, Neo locks the seller’s or creator’s debt balance and repeats the payout checks. Outstanding debt stops the transfer. A new seller hold, operations block or failed books check is saved either before the last check, which stops the transfer, or after the marker. Once Neo records the marker, a later hold cannot stop that transfer. Servers from before this change can still save a seller hold between the last check and the marker, so stop them first. If a lock that these checks need is not free, nothing is sent and Neo tries the same transfer again after about five seconds, for as long as the lock is held. After 15 minutes the payout operations page lists the payout as still waiting, and the operations scan opens a case that stays open until the payout leaves the queue. Neither stops the payout or sends an alert.
 
 When a later sale repays a debt, only the remainder can be released. If overlapping updates leave the recorded debt too low, Neo raises it only when the payment records support the amount and the original sale has no money left. An unexplained shortage blocks payouts for review.
 
