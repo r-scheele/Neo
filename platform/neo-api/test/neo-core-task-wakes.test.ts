@@ -496,6 +496,24 @@ test("a wait timeout due before a parent deadline is not delivered after it", as
   });
 });
 
+test("a wait timeout handled after the task's own deadline expires the task instead", async () => {
+  await withDb(async (db) => {
+    const queued = await task(db, { root: true, deadlineAt: deadline, wait: "vendor" });
+    const timeout = { ...registration("vendor-own-queued"), deadlineAt: monday } as unknown as ReturnType<typeof registration>;
+    await save(db, queued, timeout);
+    assert.equal((await sweepNeoTaskWakes(db, monday)).queued, 1);
+    assert.deepEqual((await worker(db, late)).outbox?.response, { outcome: "fenced" });
+
+    const unswept = await task(db, { root: true, deadlineAt: deadline, wait: "vendor" });
+    await save(db, unswept, { ...timeout, sourceId: "vendor-own-unswept" });
+    assert.equal((await sweepNeoTaskWakes(db, late)).queued, 2);
+    for (const response of [await worker(db, late), await worker(db, late)]) {
+      assert.deepEqual(response.outbox?.response, { outcome: "expired" });
+    }
+    for (const target of [queued, unswept]) assert.equal((await getNeoTask(db, actor, target.id)).state, "expired");
+  });
+});
+
 test("an abandoned deadline or dead-lettered occurrence cannot block another child, and erasure scrubs queued work", async () => {
   await withDb(async (db) => {
     const root = await task(db, { root: true });

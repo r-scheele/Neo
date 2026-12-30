@@ -238,7 +238,7 @@ async function advanceRule(tx: AppDatabase, scope: Scope, rule: RuleRow, now: st
     const signal = await readySignal(tx, rule, now);
     const waitKey = `wait:${rule.revision}`;
     if (signal) return queueOccurrence(tx, scope, rule, { kind: "event", due: signal, key: waitKey, missed: 0 }, now);
-    if (nextDueAt <= now && (!deadline || nextDueAt < deadline) && rule.wait_version !== null
+    if (nextDueAt <= now && (!deadline || (deadline > now && nextDueAt < deadline)) && rule.wait_version !== null
       && (task.state === "waiting_signal" && task.state_version === rule.wait_version || task.state === "running" && rule.restore_wait)
       && await predecessorsAvailable(tx, task.id, now)) {
       const prior = await tx.queryOne<{ count: number }>(
@@ -339,6 +339,7 @@ export async function sweepNeoTaskWakes(db: AppDatabase, at = new Date().toISOSt
                   (rule.next_due_at <= $1 AND rule.wait_version IS NOT NULL
                    AND ((task.state = 'waiting_signal' AND task.state_version = rule.wait_version)
                      OR (task.state = 'running' AND rule.restore_wait))
+                   AND (task.deadline_at IS NULL OR task.deadline_at > $1)
                    AND neo_task_predecessors_available(task, $1))))
               OR (rule.rule->>'kind' <> 'event' AND task.state IN ('running', 'waiting_timer')
                    AND rule.next_due_at <= $1 AND (task.deadline_at IS NULL OR task.deadline_at > $1)
@@ -421,7 +422,7 @@ async function executeWake(tx: AppDatabase, scope: Scope, rule: RuleRow, wake: O
   if (!scope.canWake) return "fenced";
   if (wake.kind === "event" && rule.rule.kind === "event") {
     const event = await readySignal(tx, rule, now);
-    const timeout = rule.rule.deadlineAt <= now && (!deadline || rule.rule.deadlineAt < deadline)
+    const timeout = rule.rule.deadlineAt <= now && (!deadline || (deadline > now && rule.rule.deadlineAt < deadline))
       && await predecessorsAvailable(tx, task.id, now);
     if ((!event && !timeout) || task.state === "paused") {
       if (deadline && deadline <= now) return "fenced";
