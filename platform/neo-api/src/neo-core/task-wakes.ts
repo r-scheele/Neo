@@ -240,7 +240,7 @@ async function advanceRule(tx: AppDatabase, scope: Scope, rule: RuleRow, now: st
     if (signal) return queueOccurrence(tx, scope, rule, { kind: "event", due: signal, key: waitKey, missed: 0 }, now);
     if (nextDueAt <= now && (!deadline || nextDueAt < deadline) && rule.wait_version !== null
       && (task.state === "waiting_signal" && task.state_version === rule.wait_version || task.state === "running" && rule.restore_wait)
-      && await predecessorsAvailable(tx, task.id, nextDueAt)) {
+      && await predecessorsAvailable(tx, task.id, now)) {
       const prior = await tx.queryOne<{ count: number }>(
         `SELECT count(*)::int AS count FROM neo_task_wake_occurrences
          WHERE rule_id = $1 AND revision = $2 AND kind = 'event' AND status = 'fenced'`, [rule.id, rule.revision],
@@ -339,7 +339,7 @@ export async function sweepNeoTaskWakes(db: AppDatabase, at = new Date().toISOSt
                   (rule.next_due_at <= $1 AND rule.wait_version IS NOT NULL
                    AND ((task.state = 'waiting_signal' AND task.state_version = rule.wait_version)
                      OR (task.state = 'running' AND rule.restore_wait))
-                   AND neo_task_predecessors_available(task, rule.next_due_at))))
+                   AND neo_task_predecessors_available(task, $1))))
               OR (rule.rule->>'kind' <> 'event' AND task.state IN ('running', 'waiting_timer')
                    AND rule.next_due_at <= $1 AND (task.deadline_at IS NULL OR task.deadline_at > $1)
                    AND neo_task_predecessors_available(task, $1))
@@ -422,9 +422,12 @@ async function executeWake(tx: AppDatabase, scope: Scope, rule: RuleRow, wake: O
   if (wake.kind === "event" && rule.rule.kind === "event") {
     const event = await readySignal(tx, rule, now);
     const timeout = rule.rule.deadlineAt <= now && (!deadline || rule.rule.deadlineAt < deadline)
-      && await predecessorsAvailable(tx, task.id, rule.rule.deadlineAt);
+      && await predecessorsAvailable(tx, task.id, now);
     if ((!event && !timeout) || task.state === "paused") {
       if (deadline && deadline <= now) return "fenced";
+      // An ancestor's deadline never reopens, so a claim waiting on it is refused, not retried.
+      if (await tx.queryOne("SELECT id FROM neo_tasks WHERE id = ANY($1::text[]) AND deadline_at <= $2 LIMIT 1",
+        [ancestors.map(({ id }) => id), now])) return "fenced";
       throw new DeferredCommandError(new Date(Date.parse(now) + 30_000).toISOString());
     }
     let waitVersion = rule.wait_version;

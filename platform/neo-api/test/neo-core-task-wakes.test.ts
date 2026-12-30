@@ -477,6 +477,25 @@ test("a child cannot run or take a late signal past a parent deadline the sweep 
   });
 });
 
+test("a wait timeout due before a parent deadline is not delivered after it", async () => {
+  await withDb(async (db) => {
+    const root = await task(db, { root: true, deadlineAt: deadline });
+    const queued = await task(db, { parentId: root.id, wait: "vendor" });
+    const timeout = { ...registration("vendor-queued"), deadlineAt: monday } as unknown as ReturnType<typeof registration>;
+    await save(db, queued, timeout);
+    assert.equal((await sweepNeoTaskWakes(db, monday)).queued, 1);
+    assert.deepEqual((await worker(db, late)).outbox?.response, { outcome: "fenced" });
+
+    const unswept = await task(db, { parentId: root.id, wait: "vendor" });
+    await save(db, unswept, { ...timeout, sourceId: "vendor-unswept" });
+    assert.equal((await sweepNeoTaskWakes(db, late)).queued, 0);
+    for (const target of [queued, unswept]) {
+      const current = await getNeoTask(db, actor, target.id);
+      assert.deepEqual([current.state, current.version], ["waiting_signal", target.version]);
+    }
+  });
+});
+
 test("an abandoned deadline or dead-lettered occurrence cannot block another child, and erasure scrubs queued work", async () => {
   await withDb(async (db) => {
     const root = await task(db, { root: true });
