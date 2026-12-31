@@ -169,3 +169,13 @@ test("activity shows a mapped saved rental once, only for the verified conversat
   await insertFixtureUser(db, "replacement", ADA);
   assert.doesNotMatch(await ask(tenant, "replacement"), /Karsana/);
 });
+
+test("only direct, enabled activity navigation accepts a tap or a typed label", () => {
+  const tap = { ...event, messageType: "interactive" as const, body: "activity:times" };
+  assert.ok(activityIntent(tap, true));
+  assert.ok(activityIntent({ ...event, body: "Reminder times" }, true));
+  assert.equal(activityIntent(tap, false), false);
+  assert.equal(activityIntent({ ...tap, forwarded: true }, true), false);
+  assert.equal(activityIntent({ ...event, body: tap.body }, true), false);
+  assert.equal(activityIntent({ ...tap, body: "activity:unknown" }, true), false);
+});

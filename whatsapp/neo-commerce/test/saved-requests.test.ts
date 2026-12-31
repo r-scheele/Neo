@@ -341,10 +341,16 @@ test("“track the price” offers a private request, writes nothing until asked
   const owner = await person();
   const offer = offered();
   const shown = await track(owner, { offer, previousBody: SEARCH, alertsAvailable: true });
-  assert.match(shown!.replyText, /^I can’t track prices or send a price alert\./);
+  assert.match(shown!.replyText, /^I can’t watch the price of one particular item, on Neo or at another shop\./);
+  assert.match(shown!.replyText, /turn on match alerts.*name or model is “black sneakers”.*comes down into your budget/s);
   assert.match(shown!.replyText, /black sneakers, below ₦20,000/);
   assert.match(shown!.replyText, /Nothing is saved yet/);
-  assert.doesNotMatch(shown!.replyText, /will (?:message|alert|notify|tell)|Jumia|alerts? (?:are )?on/i);
+  assert.doesNotMatch(shown!.replyText, /will (?:message|alert|notify|tell)|Jumia|alerts? (?:are )?on\b/i);
+  const closed = await track(owner, { offer, previousBody: SEARCH, alertsAvailable: false });
+  assert.match(closed!.replyText, /^I can’t track prices or send a price alert\./);
+  assert.match(closed!.replyText, /does not watch any item’s price\. Match alerts are not open yet, so I will not message you/);
+  assert.doesNotMatch(closed!.replyText, /turn on match alerts|comes down/);
+  assert.equal(await written(), 0);
   assert.deepEqual(shown!.controls, [{ id: `saved-request:offer:${offer.id}`, title: "Save request" }]);
   assert.equal(shown!.prompt, undefined);
   assert.equal(await written(), 0);

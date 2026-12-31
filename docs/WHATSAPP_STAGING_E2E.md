@@ -361,6 +361,13 @@ and keeps the draft. Other notification permissions stay unchanged. With multipl
 location-qualified stop, nothing changes. Say “Show me everything I’m tracking” to review the searches.
 Without a mapping neither request can change a search.
 
+Tap **Nearby areas** or type it after rental results. The reply asks which area to preview
+and repeats the saved criteria. Reply immediately on the same route within 15 minutes with
+“Try the area [name] instead”. A bare name, “Try Gwarinpa instead” and “What about Gwarinpa?”
+require a current published listing in that area in the same catalogue. Check that the preview keeps
+the bedrooms, yearly budget and preferences. Ask for updates again to verify the original area.
+No distance is inferred, no search is replaced and no alert is enabled.
+
 Leave both `STAGING_REMINDER_ZERO_CHARGE` and `STAGING_REMINDER_BUDGET_APPROVAL` empty to keep reminder delivery off. Only after confirming zero cost for
 the account and permitted use, record the exact `routeId`, `accountId`, `phoneNumberId`, `verifiedAt` and
 `expiresAt` as a JSON object. Use UTC timestamps with seconds or milliseconds ending in Z, at most seven days apart. The enabled primary

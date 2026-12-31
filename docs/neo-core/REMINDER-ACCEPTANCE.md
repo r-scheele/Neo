@@ -15,7 +15,8 @@ Mock provider acceptance does not establish staging access or handset delivery.
 ## What can you do?
 
 Run `node --import tsx --test --test-name-pattern="signed help shows" test/open-staging-customers.test.ts` with the same local setup.
-Ask “What can you do?” on a number with private turns enabled. Help includes shopping, selling and
+Ask “What can you do?”, “Help” and “Menu” on a number with private turns enabled. All three keep
+the same shopping, returns, support and data deletion options and include
 reminder management, with a warning about WhatsApp delivery. Personal listings require the owner
 sign-in route. Apartment search appears only with a matching Homes mapping on staging.
 Disabling private turns keeps the existing Commerce help.
@@ -37,3 +38,17 @@ search saved through that conversation. Ask “Show me everything I’m tracking
 customer sees Karsana once and that a draft says “saved search, no active alerts”. When more than
 one search exists, “Stop monitoring the apartment” must leave both searches and notification
 consent unchanged. Check that Neo explains why it could not pause a single search.
+
+## Checking activity without changing it
+
+With private turns enabled, send “My activity”. Only sections with records offer buttons.
+Tap **Reminder times**, **Home search details** or **Request budgets**, then **Back to activity**.
+You can also type these labels. Long summaries include the labels in text.
+Each view reads the sender’s current records again. Opening a view leaves pending confirmations in place.
+After private turns are disabled, old buttons return an out-of-date message and leave the current draft alone.
+
+Run the signed local check from the same directory with the same database setup.
+
+```sh
+node --import tsx --test --test-name-pattern='activity buttons' test/open-staging-customers.test.ts
+```

@@ -77,13 +77,12 @@ const supply = (text: string) => isHomesSupplyIntent(text)
 const begins = (text: string) => !cancel.test(text) && isHousing(text) && (isHomesDemandIntent(text) || watch.test(text) || rentalBrief.test(text));
 const stale = { body: "That option is no longer current. Send your home search again." };
 
-// “One” belongs to the immediately preceding rental request, never an older search after a topic switch.
-async function afterRental(db: AppDatabase, input: Intent) {
+async function previousTurn(db: AppDatabase, input: Intent) {
   const id = input.inboundEventId ?? input.context?.inboundEventId;
   if (!id || !input.userId || !input.now) return;
-  const previous = await db.queryOne<{ body: string | null; event_id: string }>(
-    `SELECT p.payload_json::jsonb->>'eventId' AS event_id, CASE WHEN p.status='completed' AND p.completed_at>=u.created_at AND p.created_at>=$6
-        AND p.privacy_erased_at IS NULL AND p.payload_json::jsonb->>'messageType'='text'
+  return db.queryOne<{ body: string | null; event_id: string; message_type: string; created_at: string }>(
+    `SELECT p.created_at, p.payload_json::jsonb->>'messageType' AS message_type, p.payload_json::jsonb->>'eventId' AS event_id, CASE WHEN p.status='completed' AND p.completed_at>=u.created_at AND p.created_at>=$6
+        AND p.privacy_erased_at IS NULL
         AND p.payload_json::jsonb->'channelRoute'=e.payload_json::jsonb->'channelRoute'
         THEN p.payload_json::jsonb->>'body' END AS body
      FROM inbox_events e JOIN users u ON u.id=$2 AND u.phone_number=$3 AND u.identity_state='active'
@@ -94,13 +93,19 @@ async function afterRental(db: AppDatabase, input: Intent) {
        AND canonical_participant_phone_key(e.payload_json::jsonb->>'fromPhoneNumber')=$3
      ORDER BY p.occurred_at DESC,p.receipt_order DESC LIMIT 1`,
     [id, input.userId, input.phone, input.tenantId, input.routeId, new Date(Date.parse(input.now) - 15 * 60000).toISOString()]);
-  const text = previous?.body?.trim();
+}
+
+// “One” belongs to the immediately preceding rental request, never an older search after a topic switch.
+async function afterRental(db: AppDatabase, input: Intent) {
+  const previous = await previousTurn(db, input);
+  if (previous?.message_type !== "text") return;
+  const text = previous.body?.trim();
   if (text && !supply(text) && (begins(text) || (detailsAnswer(text) && /\d/.test(text)))) return previous?.event_id;
 }
 
 async function current(db: AppDatabase, input: Intent) {
-  const rows = await db.query<{ id: string; participant_id: string; step: Step; user_id: string }>(
-    `SELECT s.id,s.participant_id,s.commerce_watch_step AS step,u.id AS user_id
+  const rows = await db.query<{ id: string; participant_id: string; step: Step; user_id: string; version: number; updated_at: string }>(
+    `SELECT s.id,s.version,s.updated_at,s.participant_id,s.commerce_watch_step AS step,u.id AS user_id
      FROM users u JOIN homes_participants p ON p.canonical_phone=u.phone_number
      JOIN homes_search_subscriptions s ON s.participant_id=p.id AND s.tenant_id=p.tenant_id
      WHERE u.identity_state='active' AND u.phone_number=$1 AND s.tenant_id=$2 AND s.source_route_id=$3
@@ -108,6 +113,28 @@ async function current(db: AppDatabase, input: Intent) {
        AND (s.expires_at IS NULL OR s.expires_at>$5) ORDER BY s.updated_at DESC LIMIT 2`,
     [input.phone, input.homesBrowseTenantId, input.routeId, propertyWatchIdentity(input, input.userId!), input.now ?? new Date().toISOString()]);
   return rows[0] && { ...rows[0], ambiguous: rows.length > 1 };
+}
+
+async function nearbyAnswer(db: AppDatabase, input: Intent, saved?: Awaited<ReturnType<typeof current>>) {
+  if (!input.homesBrowseTenantId || !input.userId || input.choiceId) return;
+  const text = input.text?.trim() ?? "";
+  if (text.length > 90) return;
+  const request = /^(?:try (.+) instead|what about (.+?))[?.!]?$/i.exec(text);
+  const candidate = request?.[1] ?? request?.[2] ?? text;
+  const area = request ? candidate.replace(/^the area /i, "") : candidate;
+  if (!/^[\p{L}][\p{L}’'-]*(?: [\p{L}][\p{L}’'-]*){0,2}$/u.test(area) || area.length > 60
+      || /\b(?:my|the|me|it|stop|cancel|orders?|delivery|payments?|refunds?|reminders?|rent|buy|sell|price|budget|alerts?|search|watch|products?|items?|today|tomorrow)\b/i.test(area)) return;
+  const prior = await previousTurn(db, input);
+  if (!prior?.body || !(prior.message_type === "interactive" && prior.body.startsWith("pw:")
+    || prior.message_type === "text" && /^nearby areas$/i.test(prior.body.trim()))) return;
+  const row = saved ?? await current(db, input);
+  if (!row || row.ambiguous || row.step !== "results" || row.updated_at > prior.created_at) return;
+  if (prior.message_type === "interactive" && !buttons(row, "results").some(b => b.title === "Nearby areas" && b.id === prior.body)) return;
+  // Unless the sender explicitly says “the area”, require a public catalogue match.
+  if (candidate === area && !await db.queryOne(`SELECT 1 FROM homes_listings WHERE tenant_id=$1 AND status='published'
+      AND published_at IS NOT NULL AND (expires_at IS NULL OR expires_at>$2)
+      AND lower(trim(split_part(area_label, ',', 1)))=lower($3) LIMIT 1`, [input.homesBrowseTenantId, input.now, area])) return;
+  return area;
 }
 
 function follows(step: Step, text: string) {
@@ -131,6 +158,7 @@ export async function propertyWatchIntent(db: AppDatabase, input: Intent): Promi
   if (findOne.test(text)) return !!await afterRental(db, input);
   if (supply(text) && isHousing(text)) return false;
   if (begins(text) || catalogue.test(text)) return true;
+  if (await nearbyAnswer(db, input)) return true;
   if (!input.homesBrowseTenantId || !text || ![watch, cancel, updates, pause, resume, editRent, rentAnswer, /^(rent|buy|short stay|edit search|nearby areas|flexible|confirm watch|allow alerts|cancel watch|\d{4}-\d{2}-\d{2})$|\b(?:bedroom|flat|apartment|rent|budget)\b/i].some(r => r.test(text))) return false;
   const userId = input.userId ?? (await db.queryOne<{id:string}>("SELECT id FROM users WHERE phone_number=$1 AND identity_state='active'", [input.phone]))?.id;
   if (userId && (kindAnswer.test(text) || isHousing(text)) && !cancel.test(text) && !updates.test(text)) {
@@ -237,6 +265,13 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
       subscriptionId: row.id, conversationIdentity: propertyWatchIdentity(input, input.userId) });
     if (!saved.maxRentMinorUnits) return { body: status };
     return { body: status + "\n" + await browse(db, saved, input.now) };
+  }
+  const nearby = row?.step === "results" && await nearbyAnswer(db, owner, row);
+  if (nearby) {
+    const saved = await getHomesSearchOwned(db, { tenantId, actorId: input.userId, participantId: row.participant_id,
+      subscriptionId: row.id, conversationIdentity: propertyWatchIdentity(input, input.userId) });
+    const preview = await browse(db, { ...saved, areaLabel: nearby, referenceLatitude: undefined, referenceLongitude: undefined }, input.now);
+    return { body: preview + " Your saved search is still in " + saved.areaLabel + "." };
   }
   const expiresAt = new Date(Date.parse(input.now) + 15 * 60000).toISOString();
   const permission = input.deliveryAvailable && input.registerWatch
@@ -436,7 +471,11 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
   }
   if (row?.step === "results" && watch.test(text) && !newSearch)
     return step("move", "When would you like to move in? Send YYYY-MM-DD or choose Flexible.");
-  if (/^(rent|edit search|nearby areas)$/i.test(text)) return step("details", "Send the area, number of bedrooms and yearly rent limit together.");
+  if (/^nearby areas$/i.test(text)) {
+    return { body: "Which nearby area should I check? Your saved search is for a " + summary(search)
+      + " Reply “Try the area [name] instead”. I’ll only preview matches." };
+  }
+  if (/^(rent|edit search)$/i.test(text)) return step("details", "Send the area, number of bedrooms and yearly rent limit together.");
   const c = criteria;
   if (!c.areaLabel && !c.maxRentMinorUnits && !c.unresolvedBudgetMinorUnits)
     return step("details", "Send the area, apartment type and yearly rent limit together.");

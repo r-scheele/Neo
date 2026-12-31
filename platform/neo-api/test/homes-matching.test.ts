@@ -2421,6 +2421,29 @@ test("Commerce property watch keeps the rental criteria, verifies consent and ne
     }
     assert.match((await turn("Stop looking for an apartment in Wuse."))!.body, /nothing changed.*cancel property watch/i);
     assert.deepEqual(await savedRows(), saved);
+    const nearbyButton = disabled!.choices![1];
+    const nearbyPrompt = await turn("", nearbyButton.id, false);
+    assert.match(nearbyPrompt!.body, /which nearby area.*Karsana.*3,000,000.*estate/is);
+    const completePrevious = () => db.execute("UPDATE inbox_events SET status='completed', completed_at=$1 WHERE provider_event_id=$2",
+      [scope.now, route.routeId + ":property-" + count]);
+    await completePrevious();
+    const areaText = "What about the area Gwarinpa?";
+    const areaEvent = await inbound(areaText);
+    const areaProbe = { ...scope, text: areaText, inboundEventId: areaEvent.context.inboundEventId };
+    assert.equal(await propertyWatchIntent(db, areaProbe), true);
+    assert.equal(await propertyWatchIntent(db, { ...areaProbe, routeId: "other" }), false);
+    assert.equal(await propertyWatchIntent(db, { ...areaProbe, homesBrowseTenantId: "elsewhere" }), false);
+    assert.equal(await propertyWatchIntent(db, { ...areaProbe, now: "2026-08-03T11:16:00.000Z" }), false);
+    for (const text of ["STOP", "What about my order?", "What about delivery?", "Cancel", "Show my reminders", "Try sneakers instead",
+      "Try Black Sneakers instead", "What about Champions League?", "What about Gwarinpa?", "What about tomorrow?", "What about iPhone?", "Gwarinpa"])
+      assert.equal(await propertyWatchIntent(db, { ...areaProbe, text }), false, text);
+    assert.equal(await propertyWatchIntent(db, { ...areaProbe, text: "try the area gwarinpa instead" }), true);
+    const preview = await propertyWatch(db, { ...scope, ...areaEvent, text: areaText });
+    assert.match(preview!.body, /one-bedroom apartment in Gwarinpa.*3,000,000.*estate.*Karsana/is);
+    assert.deepEqual(await savedRows(), saved);
+    await completePrevious();
+    const unrelated = await inbound(areaText);
+    assert.equal(await propertyWatchIntent(db, { ...areaProbe, inboundEventId: unrelated.context.inboundEventId }), false);
     const followLast = async () => {
       await db.execute("UPDATE inbox_events SET status='completed', completed_at=$1 WHERE provider_event_id=$2", [scope.now, route.routeId + ":property-" + count]);
       const text = "Please let me know when you find one.";

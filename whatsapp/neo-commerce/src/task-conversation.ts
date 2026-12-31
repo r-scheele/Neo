@@ -62,7 +62,7 @@ function display(at: string, now: string, zone: string) {
   const clock = new Intl.DateTimeFormat("en-GB", { timeZone: zone, timeStyle: "short" }).format(new Date(at));
   return (day === localDay(now, zone) ? "Today" : day) + " at " + clock + " (" + zone + ")";
 }
-function describe(r: Reminder, now: string, zone: string) {
+export function describe(r: Reminder, now: string, zone: string) {
   const state = r.state === "sent" ? "accepted by provider, delivery unconfirmed"
     : r.state === "unconfirmed" ? "delivery unconfirmed"
     : r.state === "unable" ? "could not send" : r.state === "scheduled" ? "saved" : r.state;

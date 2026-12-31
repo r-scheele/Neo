@@ -1,3 +1,6 @@
+import { formatNaira } from "../../../platform/neo-api/src/homes/homes-costs";
+import { describe as describeReminder } from "./task-conversation";
+import type { PrivateReply } from "./private-presentation";
 import { listReminders } from "../../../platform/neo-api/src/neo-core/reminders";
 import { getPublicPersonalItem, eligibleOwner } from "../../../platform/neo-api/src/commerce/personal-items";
 import { propertyWatchIdentity } from "./property-watch";
@@ -9,8 +12,22 @@ import type { WhatsAppInboundWebhookEvent } from "../../../platform/neo-api/src/
 // Whole messages only, so a sentence that merely mentions activity stays with its own workflow.
 const INTENT = /^(?:what are you (?:(?:currently )?doing|working on|tracking|monitoring) for me|what are you monitoring|show me everything i['’]m tracking|(?:show )?my activity)[\s?.!]*$/i;
 
-export function activityIntent(event: WhatsAppInboundWebhookEvent): boolean {
-  return event.messageType === "text" && !event.forwarded && INTENT.test(event.body?.trim() ?? "");
+// Static read-only destinations. A tap carries no participant, record or mutation authority.
+const times = { id: "activity:times", title: "Reminder times" };
+const searches = { id: "activity:homes", title: "Home search details" };
+const budgets = { id: "activity:budgets", title: "Request budgets" };
+const back = { id: "activity:back", title: "Back to activity" };
+
+function destination(event: WhatsAppInboundWebhookEvent) {
+  if (event.forwarded) return;
+  const body = event.body?.trim();
+  return [times, searches, budgets, back].find(choice => event.messageType === "interactive"
+    ? body === choice.id : event.messageType === "text" && body?.toLowerCase() === choice.title.toLowerCase());
+}
+
+export function activityIntent(event: WhatsAppInboundWebhookEvent, navigation = false): boolean {
+  return (event.messageType === "text" && !event.forwarded && INTENT.test(event.body?.trim() ?? ""))
+    || (navigation && Boolean(destination(event)));
 }
 
 const unavailable = "I can’t show your activity here. Nothing was changed.";
@@ -26,15 +43,20 @@ function section(title: string, lines: string[]): string | undefined {
 }
 
 /** Read-only. Every line comes from a stored record the sender owns or takes part in. */
-export async function activityReply(tx: AppDatabase, event: WhatsAppInboundWebhookEvent, userId: string, now: string, remindersEnabled = false, homesBrowseTenantId?: string): Promise<string> {
+export async function activityReply(...args: Parameters<typeof activityView>): Promise<string> {
+  return (await activityView(...args)).body;
+}
+
+export async function activityView(tx: AppDatabase, event: WhatsAppInboundWebhookEvent, userId: string, now: string, remindersEnabled = false, homesBrowseTenantId?: string): Promise<PrivateReply> {
+  const selected = destination(event);
   const route = event.channelRoute;
-  if (!activityIntent(event) || !route?.enabled || route.domain !== "commerce" || route.channel !== "whatsapp") return unavailable;
+  if (!activityIntent(event, remindersEnabled) || !route?.enabled || route.domain !== "commerce" || route.channel !== "whatsapp") return { body: unavailable };
   const context = canonicalEntryFromVerifiedRoute(route, event.fromPhoneNumber, event.eventId);
   if (!context || !await tx.queryOne(`SELECT 1 FROM users u WHERE u.id=$1 AND u.phone_number=$2 AND ${eligibleOwner}`,
-    [userId, canonicalParticipantPhoneKeyOf(event.fromPhoneNumber)]) || (await resolveCanonicalParticipant(tx, context))?.userId !== userId) return unavailable;
+    [userId, canonicalParticipantPhoneKeyOf(event.fromPhoneNumber)]) || (await resolveCanonicalParticipant(tx, context))?.userId !== userId) return { body: unavailable };
 
   const requests = (await listDemandRequests(tx, userId, Date.parse(now))).flatMap(request => {
-    const { product, variant, storageGb, size, notify } = request.requirements;
+    const { product, variant, storageGb, size, notify, priceCeiling } = request.requirements;
     const status = request.state === "draft" ? "waiting for your confirmation"
       : request.state === "paused" ? "paused"
       : request.state !== "active" ? undefined
@@ -42,7 +64,10 @@ export async function activityReply(tx: AppDatabase, event: WhatsAppInboundWebho
       : notify === "daily_digest" ? "saved, you chose a daily summary"
       : "saved, alerts off";
     const what = [product, variant, storageGb && `${storageGb}GB`, size && `size ${size}`].filter(Boolean).join(" ");
-    return status ? [`${clean(what, "Unnamed item")}: ${status}`] : [];
+    const budget = selected !== budgets ? "" : priceCeiling
+      ? ` · ${priceCeiling.boundary === "below" ? "below" : "at most"} ${formatNaira(priceCeiling.amountMinor)}`
+      : priceCeiling === null ? " · no price limit" : " · price not set";
+    return status ? [`${clean(what, "Unnamed item")}: ${status}${budget}`] : [];
   });
 
   const listings: string[] = [];
@@ -59,8 +84,8 @@ export async function activityReply(tx: AppDatabase, event: WhatsAppInboundWebho
   const homesSearches: string[] = [];
   const homesListings: string[] = [];
   // A Commerce rental draft can precede the Homes account link. Only its bound conversation may see it.
-  for (const search of await tx.query<{ apartment_type: string | null; area_label: string | null; status: string; watch: boolean }>(
-    `SELECT s.apartment_type, s.area_label, s.status, s.commerce_watch_step IS NOT NULL AS watch
+  for (const search of await tx.query<{ apartment_type: string | null; area_label: string | null; status: string; watch: boolean; max_rent_minor_units: string | null; max_rent_period: string | null; fee_treatment: string | null }>(
+    `SELECT s.apartment_type, s.area_label, s.status, s.max_rent_minor_units, s.max_rent_period, s.fee_treatment, s.commerce_watch_step IS NOT NULL AS watch
      FROM homes_search_subscriptions s JOIN homes_participants p ON p.id=s.participant_id AND p.tenant_id=s.tenant_id
      WHERE (s.expires_at IS NULL OR s.expires_at>$2)
        AND ((s.commerce_watch_step IS NULL AND p.user_id=$1 AND s.status NOT IN ('expired','deleted'))
@@ -71,7 +96,10 @@ export async function activityReply(tx: AppDatabase, event: WhatsAppInboundWebho
     [userId, now, homesBrowseTenantId ?? null, route.routeId, propertyWatchIdentity(route, userId),
       canonicalParticipantPhoneKeyOf(event.fromPhoneNumber)])) {
     const status = search.status !== "draft" ? search.status : search.watch ? "saved search, no active alerts" : "not finished";
-    homesSearches.push(`${clean([search.apartment_type, search.area_label].filter(Boolean).join(", "), "Home search")}: ${status}`);
+    const limit = selected === searches && search.max_rent_minor_units && search.max_rent_period
+      ? ` · ${search.max_rent_period} limit ${formatNaira(Number(search.max_rent_minor_units))}${search.fee_treatment === "rent_only" ? " (rent only)" : ""}`
+      : "";
+    homesSearches.push(`${clean([search.apartment_type, search.area_label].filter(Boolean).join(", "), "Home search")}: ${status}${limit}`);
   }
   const homes = await tx.queryOne<{ id: string; tenant_id: string }>(
     "SELECT id, tenant_id FROM homes_participants WHERE user_id=$1", [userId]);
@@ -108,9 +136,20 @@ export async function activityReply(tx: AppDatabase, event: WhatsAppInboundWebho
   const reminders = remindersEnabled && ["local", "test", "staging"].includes(route.environment)
     ? (await listReminders(tx, { context, routeId: route.routeId, now }))
       .filter(r => r.state !== "done" && r.state !== "cancelled")
-      .map(r => clean(r.text, "Reminder") + " · " + (r.state === "sent" || r.state === "unconfirmed" ? "delivery unconfirmed"
+      .map(r => selected === times ? describeReminder({ ...r, text: clean(r.text, "Reminder") }, now, r.zone)
+        : clean(r.text, "Reminder") + " · " + (r.state === "sent" || r.state === "unconfirmed" ? "delivery unconfirmed"
         : r.state === "scheduled" ? (r.lastSend === "unconfirmed" ? "saved, last delivery unconfirmed" : "saved") : r.state))
     : [];
+  const categories = [
+    { choice: times, lines: reminders },
+    { choice: searches, lines: homesSearches },
+    { choice: budgets, lines: requests },
+  ];
+  const detail = categories.find(category => category.choice === selected);
+  if (detail) return {
+    body: section(detail.choice.title, detail.lines) ?? "There’s nothing in this section right now.",
+    choices: [back],
+  };
   const sections = [
     section("Reminders", reminders),
     section("Saved requests", requests),
@@ -119,7 +158,8 @@ export async function activityReply(tx: AppDatabase, event: WhatsAppInboundWebho
     section("Your home listings", homesListings),
     conversations.length ? `Offer conversations: ${conversations.join(", ")}.` : undefined,
   ].filter(Boolean);
-  return sections.length
+  const body = sections.length
     ? ["Here’s what I have for you right now.", ...sections, notCovered].join("\n\n")
     : `I don’t see an active saved request, personal listing, home search, home listing or offer conversation for you. ${notCovered}`;
+  return { body, choices: remindersEnabled ? categories.filter(c => c.lines.length).map(c => c.choice) : [] };
 }
