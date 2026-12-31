@@ -23,7 +23,9 @@ import {
 // mock delivery adapter. A forwarded sign-in address carries no item, owner or session.
 
 /** Without `images` there is no decoder, so no photo can be added. */
-export type OwnerSessionComposition = { delivery: OwnerChallengeDelivery; routes: readonly ChannelRoute[]; images?: PersonalImages };
+export type OwnerSessionComposition = { delivery: OwnerChallengeDelivery; routes: readonly ChannelRoute[]; images?: PersonalImages;
+  /** Set once a public item page serves approved versions; it shows the sold-status choice. */
+  links?: boolean };
 
 type Request = PageRequest;
 type Response = PageResponse;
@@ -52,7 +54,7 @@ export async function ownerSessionResponse(db: AppDatabase, env: RuntimeEnv, ori
   const shared = { method, path, secret, origin, images: composition.images, request, shell };
   if (staff) return staffReviewResponse(db, shared);
   const token = cookie(request.cookie, SESSION_COOKIE);
-  if (items) return ownerItemResponse(db, { ...shared, route, token });
+  if (items) return ownerItemResponse(db, { ...shared, route, token, links: composition.links });
   const existingNonce = cookie(request.cookie, NONCE_COOKIE);
   const nonce = existingNonce ?? randomBytes(32).toString("base64url");
   const formProof = (...purpose: string[]) => neoProgrammeFormProof(secret, ["commerce-owner", ...purpose]);
