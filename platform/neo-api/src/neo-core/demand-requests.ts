@@ -316,6 +316,9 @@ export async function silenceDemandRequest(db: AppDatabase, participantId: strin
     if (await tx.queryOne("SELECT 1 AS seen FROM neo_demand_request_sources WHERE participant_id = $1 AND source_key = $2",
       [participantId, key])) return view(row, now);
     await recordSource(tx, participantId, key, id);
+    // A disclosure still on screen must not turn alerts back on after this.
+    await tx.execute(`UPDATE neo_demand_reviews SET status = 'superseded', proposal = NULL
+      WHERE participant_id = $1 AND request_id = $2 AND action = 'alerts' AND status = 'pending'`, [participantId, id]);
     const current = view(row, now);
     const open = current.state === "draft" || current.state === "active" || current.state === "paused";
     if (!open || (row.requirements.notify ?? "none") === "none") return current;
@@ -344,13 +347,18 @@ export async function applyDemandAlertReview(db: AppDatabase, participantId: str
   });
 }
 
+/** Every alert disclosure waiting for a tap stops working. Requests and consent are untouched. */
+export async function closeDemandAlertReviews(db: AppDatabase, participantId: string): Promise<void> {
+  await db.execute(`UPDATE neo_demand_reviews SET status = 'superseded', proposal = NULL
+    WHERE participant_id = $1 AND action = 'alerts' AND status = 'pending'`, [participantId]);
+}
+
 /**
  * STOP and every other withdrawal of match alerts: each request goes silent and a choice still waiting for
  * approval is dropped. Consent given again later restores neither. The caller holds the participant lock.
  */
 export async function withdrawDemandAlerts(db: AppDatabase, participantId: string): Promise<void> {
-  await db.execute(`UPDATE neo_demand_reviews SET status = 'superseded', proposal = NULL
-    WHERE participant_id = $1 AND action = 'alerts' AND status = 'pending'`, [participantId]);
+  await closeDemandAlertReviews(db, participantId);
   const silenced = await db.query<Row>(`UPDATE neo_demand_requests
       SET requirements = jsonb_set(requirements, '{notify}', '"none"'), updated_at = now()
     WHERE participant_id = $1 AND requirements->>'notify' IN ('each_match', 'daily_digest') RETURNING *`, [participantId]);

@@ -293,3 +293,17 @@ A shared WABA requires the exact `STAGING_ACKNOWLEDGED_SHARED_WABA_ID`. The stag
 Keep `STAGING_SAVED_REQUESTS_ENABLED` off until the staging isolation checks above pass. To test private saves, set it to true only in staging with `STAGING_OPEN_ACCESS_ENABLED=false`. Put the approved buyer in both `CLOSED_BETA_PHONE_NUMBERS` and `STAGING_ALLOWED_RECIPIENT_PHONES`. Startup rejects disjoint lists. The worker checks the sender against both lists on each enabled staging Commerce route. A beta invitation alone does not qualify.
 
 Use a signed search that has no results. Confirm the private request and check it survives a worker restart. Repeat with a fixture outside either list and verify no request was stored. Saving alone grants no notification permission. Turn the switch off and restart to stop new saves without removing existing requests.
+
+### Private item match alerts
+
+Saving a request does not turn on alerts. Keep open access unchanged outside this test. The restricted worker needs private saves and personal items enabled, open access off, and a buyer on both lists above. It also needs an explicit cost decision for one Commerce number. The normal startup path supplies no such decision, so these switches alone cannot start sends.
+
+Use mocks to check a confirmed alert against an approved listing. Only a current public listing link may leave the worker. Verify STOP and link withdrawal before dispatch, a wrong recipient receipt, a repeated receipt, and an unrelated queued notification. A missing certified route, current approved marketing template, known NGN price or spending permission must prevent delivery. A held alert may stay in history. Do not assume it will be retried.
+
+To stop this path, remove the route cost decision and restart the workers. Keep existing requests, consent records and delivery history.
+
+No spending policy for these alerts was supplied. Keep the cost decision absent. The general operating budget returns `unlimited` when no limit applies, and a soft threshold only warns. Neither authorizes a paid alert. A rate estimates the price and delivery receipts update accounting. Neither reserves funds.
+
+Before enabling sends, obtain approval for the staging Commerce route and testers, the paying participant or workspace, the Meta WhatsApp marketing category for item matches, a hard amount in NGN minor units, its UTC day or month period, effective time, expiry or revocation rules, and who can revoke permission. Require a current verified rate and provider certification. Bind the listing link to the same served site and route as private offers. Keep the generic dispatch switch off.
+
+A real budget integration needs an atomic reservation for the delivery and attempt before sending, with settlement or release on the outcome and reconciliation for uncertain receipts. The availability check runs before an attempt exists and must never reserve money. Until those controls and approvals exist, leave the worker off. Revocation before the final check blocks the send. It cannot recall a request already handed to the provider.

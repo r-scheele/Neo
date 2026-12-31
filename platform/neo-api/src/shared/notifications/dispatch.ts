@@ -383,7 +383,7 @@ async function prepareAttempt(
     intents: allowed, now: at, route, preferences, consent: grant?.granted === true,
     identityValid, taskRelevant: taskRelevant && (!task?.deadline || task.deadline.getTime() > Date.parse(at)),
     entitled: true, superseded: false, duplicate: false,
-    purposePausedUntil: grant?.pausedUntil, taskPausedUntil: taskPause?.pausedUntil, taskPaused: task?.state === "paused",
+    purposePausedUntil: grant?.pausedUntil, purposeWeekendsOnly: grant?.weekendsOnly, taskPausedUntil: taskPause?.pausedUntil, taskPaused: task?.state === "paused",
     lastInboundAt: window?.last.toISOString(), sentToday: count, providerEligible: routeValid && Boolean(adapter),
     budgetAvailable, templates, report, maxTemplateAgeMs: runtime.maxTemplateAgeMs ?? NOTIFICATION_TEMPLATE_MAX_AGE_MS,
   });

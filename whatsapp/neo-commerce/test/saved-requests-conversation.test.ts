@@ -170,7 +170,7 @@ test("the handler keeps limits on refinements and drops them on a new product wi
   assert.match(text(changed), /laptop/i);
   assert.doesNotMatch(text(changed), /50,000|under|at most/i);
   const home = await send("I need a 2 bedroom apartment in Tanke", { from });
-  assert.match(text(home), /Neo Homes/);
+  assert.match(text(home), /home search/i);
   assert.deepEqual(planned, []);
   assert.deepEqual(await rows(), []);
   const appliance = await send("Find home appliances", { from, product: "home appliances" });
@@ -204,10 +204,21 @@ test("a new product after this gets a fresh request without the previous budget"
 test("explicit housing saves stay outside shopping while flats can still be shoes", async () => {
   const from = "+2348097600045";
   for (const body of ["Save a request for an apartment in Tanke", "Save request: apartment, Tanke only, under ₦500k"]) {
-    assert.match(text(await send(body, { from })), /Neo Homes/);
+    assert.equal(text(await send(body, { from })), "I can’t check rentals around Tanke here yet. I haven’t saved this home search.");
   }
   assert.deepEqual(planned, []);
   assert.deepEqual(await rows(), []);
   await send("Save this request for flats, Tanke only, under ₦20k", { from });
   assert.deepEqual(await states(), ["draft"]);
+});
+
+test("the Tanke sentence works through the signed webhook, and alerts are not promised", async () => {
+  const asked = await send("I’m looking for a fairly used iPhone 13, 128GB, under ₦370k around Tanke, Ilorin. Let me know when you find one.");
+  assert.match(text(asked), /iPhone 13, 128GB, used, below ₦370,000/);
+  const done = await tap(await send("Tanke only"), "Confirm");
+  assert.match(text(done), /^Saved privately/);
+  assert.match(text(done), /not open yet/);
+  assert.match(text(await send("Pause my alerts.")), /not on/);
+  assert.match(text(await send("Show me what you're monitoring.")), /Status: active/);
+  assert.deepEqual(planned, []);
 });

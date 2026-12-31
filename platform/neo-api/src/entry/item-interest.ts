@@ -1,4 +1,5 @@
-import { randomBytes } from "node:crypto";
+import { normalizeNigerianWhatsAppPhone } from "../shared/phone";
+import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
   interestInbox, interestSafety, itemDecision, readInterestListing, readItemInterest, verifyItemContact,
   type InterestChoice, type InterestLink, type MockContactVerifier,
@@ -18,6 +19,9 @@ import type { PageRequest, PageResponse } from "./personal-item-pages";
 export type InterestSite = Pick<OwnerSessionComposition, "delivery" | "routes"> & {
   links?: Omit<InterestLink, "alias">;
   mock?: MockContactVerifier;
+  staging?: { allows(phone: string): boolean };
+  /** Local and test only: serves the test delivery pages at /interest/delivery. */
+  testDelivery?: boolean;
 };
 
 const headers = { "Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer", "X-Robots-Tag": "noindex, nofollow" };
@@ -50,10 +54,19 @@ function cookie(name: string, value: string, seconds: number) {
   return `${name}=${value}; HttpOnly; Secure; SameSite=Lax; Path=/interest; Max-Age=${seconds}`;
 }
 
+export function interestServes(env: RuntimeEnv, site: InterestSite): boolean {
+  if (!env.AUTH_SESSION_SECRET?.trim()) return false;
+  if (env.APP_ENV === "local" || env.APP_ENV === "test") return env.MOCK_WHATSAPP_PROVIDER && !site.staging;
+  if (env.APP_ENV !== "staging" || env.STAGING_PERSONAL_ITEMS_ENABLED !== true || env.STAGING_OPEN_ACCESS_ENABLED
+    || env.MOCK_WHATSAPP_PROVIDER !== false || !site.staging || site.mock || !URL.canParse(env.APP_URL)) return false;
+  const url = new URL(env.APP_URL);
+  return url.protocol === "https:" && !url.username && !url.password;
+}
+
 export async function interestResponse(db: AppDatabase, env: RuntimeEnv, method: string | undefined, query: URLSearchParams,
   site: InterestSite, request: PageRequest, shell: (title: string, body: string) => string, origin: string, findAnother?: true): Promise<PageResponse | undefined> {
   const secret = env.AUTH_SESSION_SECRET;
-  if (!secret || !env.MOCK_WHATSAPP_PROVIDER || !["test", "local"].includes(env.APP_ENV)) return;
+  if (!secret || !interestServes(env, site) || (site.staging && new URL(env.APP_URL).origin !== origin)) return;
   const route = await resolveOwnerRoute(db, site.routes, env.APP_ENV);
   if (!route) return;
   function read(name: string) {
@@ -79,6 +92,13 @@ export async function interestResponse(db: AppDatabase, env: RuntimeEnv, method:
     addEventListener("pageshow",e=>{if(e.persisted)location.replace("/interest")})</script>`),
   });
   const deny = () => page("Unavailable", inbox, 404);
+  // A staging allowlist can shrink after a challenge or a session was issued.
+  if (site.staging && token) {
+    const signed = await db.queryOne<{ canonical_phone: string }>(
+      "SELECT canonical_phone FROM item_interest_sessions WHERE tenant_id=$1 AND route_id=$2 AND token_digest=$3 AND revoked_at IS NULL AND expires_at>clock_timestamp()",
+      [route.tenantId, route.routeId, createHash("sha256").update(token).digest("hex")]);
+    if (signed && !site.staging.allows(signed.canonical_phone)) return deny();
+  }
   const redirect = (location: string, setCookie?: string): PageResponse => ({
     status: 303, body: "", contentType: "text/plain; charset=utf-8",
     headers: { ...headers, Location: location, ...(setCookie && { "Set-Cookie": setCookie }) },
@@ -167,17 +187,33 @@ export async function interestResponse(db: AppDatabase, env: RuntimeEnv, method:
     if ("error" in login) return deny();
     if (state.action === "start") {
       if (!exact("phone")) return deny();
+      let allowed = true;
+      if (site.staging) {
+        let phone: string;
+        try { phone = normalizeNigerianWhatsAppPhone(fields.get("phone")!); } catch { return deny(); }
+        allowed = site.staging.allows(phone);
+      }
+      let challengeId: string | undefined;
       try {
-        const issued = await issueInterestChallenge(db, { route, secret, delivery: site.delivery, phoneNumber: fields.get("phone")! });
-        return page("Enter your code", `<p>If this number has a Neo account, its code lasts 10 minutes.</p><section>
-          ${form({ action: "verify", challenge: issued.challengeId, target: state.target, findAnother: state.findAnother }, "Sign in",
-            '<label>6-digit code<input name="code" required inputmode="numeric" pattern="[0-9]{6}"></label>')}</section>`);
+        if (allowed) ({ challengeId } = await issueInterestChallenge(db, { route, secret, delivery: site.delivery, phoneNumber: fields.get("phone")! }));
       } catch (error) {
         if (!(error instanceof OwnerSessionError)) throw error;
-        return page("Check your number", `<p>Check the number or wait a few minutes and try again.</p>${inbox}`, 400);
+        if (!site.staging || error.code !== "challenge_rate_limited") {
+          return page("Check your number", `<p>Check the number or wait a few minutes and try again.</p>${inbox}`, 400);
+        }
       }
+      // Give unlisted and rate-limited numbers the same form without issuing another code.
+      return page("Enter your code", `<p>If this number has a Neo account, its code lasts 10 minutes.</p><section>
+        ${form({ action: "verify", challenge: challengeId ?? randomUUID(), target: state.target, findAnother: state.findAnother }, "Sign in",
+          '<label>6-digit code<input name="code" required inputmode="numeric" pattern="[0-9]{6}"></label>')}</section>`);
     }
     if (!exact("code")) return deny();
+    if (site.staging) {
+      const user = await db.queryOne<{ phone_number: string }>(
+        `SELECT u.phone_number FROM item_interest_challenges c JOIN users u ON u.id=c.user_id
+         WHERE c.id=$1 AND c.tenant_id=$2 AND c.route_id=$3`, [state.challenge, route.tenantId, route.routeId]);
+      if (!user || !site.staging.allows(user.phone_number)) return deny();
+    }
     const signed = await verifyInterestChallenge(db, { route, secret, challengeId: state.challenge, code: fields.get("code")!, previousToken: token });
     if (!signed) return deny();
     const next = state.findAnother ? "/find-another" : state.target ? `?alias=${state.target.alias}&version=${state.target.version}` : "";

@@ -1,7 +1,7 @@
 import type { ChannelRoute } from "../platform/channel-routing";
 import type { JobReportCopy } from "./job-report";
 import { notificationCategory, type NotificationIntent } from "./contract";
-import { isNotificationWindowOpen, notificationDay, quietUntil } from "./time";
+import { isNotificationWindowOpen, notificationDay, quietUntil, weekendHold } from "./time";
 import { selectNotificationTemplate, type NotificationTemplate, type NotificationTemplateSelection } from "./templates";
 
 export type DeliveryEligibility =
@@ -52,7 +52,7 @@ export function decideNotificationDelivery(input: {
   intents: readonly (NotificationIntent & { timezone: string })[]; now: string;
   route?: ChannelRoute; preferences: NotificationPreferences; consent: boolean; identityValid: boolean;
   taskRelevant: boolean; entitled: boolean; superseded: boolean; duplicate: boolean;
-  purposePausedUntil?: string; taskPausedUntil?: string; taskPaused?: boolean; lastInboundAt?: string; sentToday: number;
+  purposePausedUntil?: string; purposeWeekendsOnly?: boolean; taskPausedUntil?: string; taskPaused?: boolean; lastInboundAt?: string; sentToday: number;
   providerEligible: boolean; budgetAvailable: boolean; templates: readonly NotificationTemplate[]; maxTemplateAgeMs: number; report?: JobReportCopy;
 }): NotificationDecision {
   const { now, route, preferences, intents } = input;
@@ -77,6 +77,8 @@ export function decideNotificationDelivery(input: {
   if (input.taskPaused && !intents.some((intent) => intent.aboutPause)) {
     return defer(new Date(Date.parse(now) + TASK_PAUSE_RECHECK_MS).toISOString(), "task_paused");
   }
+  const weekend = input.purposeWeekendsOnly ? weekendHold(now) : undefined;
+  if (weekend) return defer(weekend, "weekends_only");
   const timezone = preferences.timezone ?? first.timezone;
   const quiet = quietUntil(now, timezone, preferences.quietFrom, preferences.quietTo);
   if (quiet) return defer(quiet, "quiet_hours");

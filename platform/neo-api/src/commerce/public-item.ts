@@ -2,12 +2,15 @@ import type { AppDatabase } from "../shared/db";
 import { eligibleOwner, getPublicPersonalItem, type PublicPersonalItem } from "./personal-items";
 import { PUBLICATION_POLICY } from "./publication-approval";
 
-export type PublicItemSite = { tenantId: string; origin: string };
-export function localItemSite(site: PublicItemSite) {
+/** `deployed` is set only by the staging composition. */
+export type PublicItemSite = { tenantId: string; origin: string; deployed?: true };
+/** A site that may serve item links: loopback for local work, or the deployed HTTPS origin. */
+export function servedItemSite(site: PublicItemSite) {
   if (!site.tenantId.trim() || !URL.canParse(site.origin)) return false;
   const url = new URL(site.origin);
-  return url.origin === site.origin && ["http:", "https:"].includes(url.protocol)
-    && ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
+  const loopback = ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname);
+  return url.origin === site.origin && (site.deployed ? url.protocol === "https:" && !loopback
+    : ["http:", "https:"].includes(url.protocol) && loopback);
 }
 
 // Candidate only. Never use this read to authorise an action.
@@ -37,7 +40,7 @@ async function lockedLink(tx: AppDatabase, tenantId: string, reference: string, 
 
 // The matcher and the owner page already hold the owner and item locks.
 export async function approvedItemLink(tx: AppDatabase, site: PublicItemSite, reference: string, version: number) {
-  if (!localItemSite(site)) return;
+  if (!servedItemSite(site)) return;
   const item = await getPublicPersonalItem(tx, reference, version);
   if (!item) return;
   const link = await lockedLink(tx, site.tenantId, reference, version);
@@ -45,7 +48,7 @@ export async function approvedItemLink(tx: AppDatabase, site: PublicItemSite, re
 }
 
 export function publicItemLink(site: PublicItemSite) {
-  if (!localItemSite(site)) return undefined;
+  if (!servedItemSite(site)) return undefined;
   return async (tx: AppDatabase, reference: string, version: number) =>
     (await approvedItemLink(tx, site, reference, version))?.url;
 }

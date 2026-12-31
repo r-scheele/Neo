@@ -14,6 +14,8 @@ import type { WhatsAppOutboundMessage } from "../../../platform/neo-api/src/shar
  * already name their record (order numbers, confirmation tokens) and static navigation are left as they are.
  */
 const BOUND_REPLIES: ReadonlyArray<readonly [RegExp, CapabilityEffect]> = [
+  [/^delivery:status:/, "read"],
+  [/^delivery:cancel:/, "consequential"],
   [/^saved-request:(?:page|pick):/, "read"],
   [/^saved-request:/, "consequential"],
   [/^\d{1,2}$/, "read"],

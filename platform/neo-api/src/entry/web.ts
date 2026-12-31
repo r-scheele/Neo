@@ -1,5 +1,6 @@
 import { FIND_ANOTHER, findAnotherResponse } from "./find-another";
 import { publicItemResponse } from "./public-item";
+import { stagingPersonalItemsOn } from "./staging-personal-items";
 import type { PublicItemSite } from "../commerce/public-item";
 import { neoProviderRegistryResponse } from "./neo-provider-registry";
 import { approveHomesStaffHandoff, HomesStaffAuthorizationError } from "../homes/homes-staff-authorization";
@@ -20,7 +21,8 @@ import { neoApplicationEditingResponse } from "./neo-application-editing";
 import { neoProgrammePageResponse, type NeoProgrammePageExport } from "./neo-programme-pages";
 import { resolveNeoProgrammeSession, type NeoProgrammeSessionResolver } from "./neo-programme-session";
 import { neoProgrammeReviewResponse } from "./neo-programme-reviews";
-import { interestResponse, type InterestSite } from "./item-interest";
+import { interestResponse, interestServes, type InterestSite } from "./item-interest";
+import { DELIVERY_PATH, deliveryResponse } from "./personal-delivery";
 import { ownerSessionResponse, type OwnerSessionComposition } from "./owner-publication";
 import { isNeoPublicRegistrationPath, neoPublicRegistrationResponse } from "./neo-public-registration";
 import type { NeoDocumentInspection } from "../neo-core/document-collection";
@@ -480,15 +482,15 @@ export async function webResponseForRequest(
 ): Promise<WebResponse | undefined> {
   const url = new URL(requestUrl ?? "/", applicationUrl(env));
   if (url.pathname.startsWith("/i/") || (request?.publicItems && url.pathname === FIND_ANOTHER)) {
-    if (!request?.publicItems || !["local", "test"].includes(env.APP_ENV)) return undefined;
-    const interest = env.MOCK_WHATSAPP_PROVIDER && env.AUTH_SESSION_SECRET?.trim()
+    if (!request?.publicItems || !(request.publicItems.deployed ? stagingPersonalItemsOn(env) : ["local", "test"].includes(env.APP_ENV))) return undefined;
+    const interest = request.itemInterest && interestServes(env, request.itemInterest)
       && request.publicItems.origin === new URL(applicationUrl(env)).origin ? request.itemInterest : undefined;
     if (url.pathname === FIND_ANOTHER) {
       if (!interest || url.search || (method !== "GET" && method !== "POST")) return undefined;
       return findAnotherResponse(db, env, request.publicItems, interest, method, {
         body: bodyText(rawBody), contentType: request.contentType, cookie: request.cookie,
         origin: request.origin, fetchSite: request.fetchSite,
-      }, pageShell);
+      }, personalShell);
     }
     return publicItemResponse(db, request.publicItems, method ?? "", url.pathname, interest, env.APP_ENV);
   }
@@ -517,17 +519,23 @@ export async function webResponseForRequest(
     });
   }
   const textBody = bodyText(rawBody);
+  if (request?.itemInterest && url.pathname === DELIVERY_PATH && interestServes(env, request.itemInterest)) {
+    const response = await deliveryResponse(db, env, method, url.searchParams, request.itemInterest, {
+      body: textBody, contentType: request.contentType, cookie: request.cookie, origin: request.origin, fetchSite: request.fetchSite,
+    }, personalShell, new URL(applicationUrl(env)).origin);
+    if (response) return response;
+  }
   if (request?.itemInterest && url.pathname === "/interest") {
     const response = await interestResponse(db, env, method, url.searchParams, request.itemInterest, {
       body: textBody, contentType: request.contentType, cookie: request.cookie, origin: request.origin, fetchSite: request.fetchSite,
-    }, pageShell, new URL(applicationUrl(env)).origin);
+    }, personalShell, new URL(applicationUrl(env)).origin);
     if (response) return response;
   }
   if (request?.ownerSession && /^\/(sell|admin\/personal-items)(\/|$)/.test(url.pathname)) {
     const owner = await ownerSessionResponse(db, env, new URL(applicationUrl(env)).origin, method, url.pathname, request.ownerSession, {
       body: textBody, contentType: request.contentType, cookie: request.cookie, origin: request.origin, fetchSite: request.fetchSite,
       formProof: request.formProof, withPhoto: request.withPhoto,
-    }, pageShell, request.publicItems);
+    }, personalShell, request.publicItems);
     if (owner) return owner;
   }
   const brandHosts = neoBrandHostnames(env);
@@ -6031,8 +6039,13 @@ function sitemapXml(env: RuntimeEnv, hostname: string | undefined, hosts: NeoBra
   return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">${paths.map((path) => `<url><loc>${escapeHtml(new URL(path, `${origin}/`).toString())}</loc></url>`).join("")}</urlset>\n`;
 }
 
-function pageShell(title: string, body: string): string {
-  const brand = neoBrand("commerce");
+/** Personal selling and buying: Neo is the only customer-facing name. */
+function personalShell(title: string, body: string): string {
+  return pageShell(title, body, "neo");
+}
+
+function pageShell(title: string, body: string, brandId: "commerce" | "neo" = "commerce"): string {
+  const brand = neoBrand(brandId);
   const webProductLabel = brand.name.replace(/^Neo\s*/, "");
   const description = `${brand.name}: ${title}`;
   return `<!doctype html>
@@ -6190,7 +6203,7 @@ function pageShell(title: string, body: string): string {
   </style>
 </head>
 <body class="neo-web neo-app-shell">
-<header class="site-brand"><a class="neo-web-lockup" href="/" aria-label="Neo home"><span class="neo-mark"><img src="/assets/brand/neo/neo-mark.png" alt=""></span><span>Neo <small>${escapeHtml(webProductLabel)}</small></span></a></header>
+<header class="site-brand"><a class="neo-web-lockup" href="/" aria-label="Neo home"><span class="neo-mark"><img src="/assets/brand/neo/neo-mark.png" alt=""></span><span>Neo${webProductLabel ? ` <small>${escapeHtml(webProductLabel)}</small>` : ""}</span></a></header>
 ${body}
 <footer class="site-footer"><span>Neo Commerce Labs Ltd</span><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/data-deletion">Delete my data</a></footer>
 </body>

@@ -15,7 +15,7 @@ production or staging WhatsApp entry, and no web entry, calls it.
 | `condition` | `new`, `used`, `refurbished` or `any`. |
 | `location` | `area` with `flexibility`: `this_area`, `within_radius` (with `radiusKm`, 1 to 500) or `anywhere`. |
 | `priceCeiling` | `amountMinor` in NGN with `boundary` `below` (strictly less) or `at_most` (equal allowed). `null` means no limit. |
-| `notify` | Saved as `none`. `each_match` and `daily_digest` are set only by an approved alert choice (below), which no chat or web page offers yet. |
+| `notify` | Saved as `none`. `each_match` and `daily_digest` are set only by an approved alert choice (below), offered in chat only where `alertsAvailable` is true. |
 | `expiresAt` | 30 days by default, at most 180. |
 
 Absent means not asked yet. `product` is needed to save; `condition`, `location` and `priceCeiling` (which may be
@@ -61,10 +61,11 @@ Content is cleared when a review stops being open. `purgeExpiredDemandReviews` d
 each time: the worker runs it in its 30-second cleanup pass and every new review runs it too. No fixed deletion
 time is promised, and nothing is deleted while neither runs. Account erasure deletes all of them.
 
-## Turning alerts on (backend only)
+## Turning alerts on
 
-`neo-core/demand-alerts.ts` is the only way to turn alerts on. Nothing calls it at runtime yet: no chat or web
-page offers the choice, and no public item link exists, so callers must report the link as unavailable.
+`neo-core/demand-alerts.ts` is the only way to turn alerts on. The chat handler calls it, but only where its caller
+passes `alertsAvailable`. No server composition does yet: match dispatch is not wired and public item pages answer
+only locally, so customers are told alerts are not open.
 
 1. `openDemandAlertReview` holds the frequency for one active request as a 15-minute review (action `alerts`,
    migration 208), bound to the route and the request version.
@@ -76,7 +77,7 @@ Both apply any waiting STOP first, under the participant lock, and answer withou
 | --- | --- |
 | `unavailable` | No working public item link. |
 | `opted_out` | All notifications or promotions are off. Saving or resuming never clears this. |
-| `consent_required` | The separate item match alert consent is missing. The module never records it. |
+| `consent_required` | The separate item match alert consent is missing. The module records it only for `grantConsent`, the buyer’s tap on a disclosure. |
 | `overlap` | An older saved search may already alert for this. |
 | `send_in_progress` | An older alert is queued or its outcome is unknown. Wait for its delivery receipt; never resend it. |
 
@@ -135,11 +136,43 @@ search is not restored.
 
 ## Chat handler (local Lab only)
 
-`whatsapp/neo-commerce/src/saved-requests.ts` answers these turns without a model, provider or alert:
+`whatsapp/neo-commerce/src/saved-requests.ts` answers these turns without a model or provider. It sends no alert itself:
 
 - `Save request: iPhone 13, 128GB, used, within 5km of Tanke, under ₦370,000`
 - `my requests`, `cancel my request`, `stop request alerts`
 - a tap on its own buttons, and a typed reply to an open prompt
+- the sentences under “What a buyer can say”
+
+### What a buyer can say
+
+| Buyer says | What happens |
+| --- | --- |
+| “I’m looking for a fairly used iPhone 13, 128GB, under ₦370k around Tanke, Ilorin. Let me know when you find one.” (also “I need/want …”, “find me …” with “notify/alert/tell me”) | A draft under review: product, storage, used, below ₦370,000. “Around …” is quoted back and the buyer picks the area rule. A plain search without the ask is left to discovery. A condition written after the ask stops the sentence matching. |
+| “Tell me when you find one.” | Saves the search on screen, or asks what to look for. |
+| “Let me know immediately.” / “Send me a daily summary.” | Shows the disclosure for the one active request (a list if there are several). |
+| “Pause my alerts.” / “Resume my alerts.” | Holds or releases all item alerts. Resume never grants consent. |
+| “Don’t message me after 8pm.” | Sets the quiet-hours start for all Neo notifications (evening times only). |
+| “Only notify me on weekends.” / “Notify me any day.” | Stores or clears a weekends-only limit on item alerts. It turns nothing on. |
+| “Show me what you’re monitoring.” / “Stop looking for this.” | Lists the requests / asks to confirm cancelling. |
+| “Change my budget to ₦400k.” | Shows the change (at most) for confirmation; alerts go off and are chosen again. With several requests, a list carries the amount: the buyer picks one, then confirms. A choice for a request that has since changed or closed does nothing. |
+
+Asks about jobs, scholarships, refunds, help, or the status of an order, payment or delivery are never read as an item. A tap that cannot turn the alert on records no consent. While an older saved search already alerts for the same thing, the tap records no consent.
+
+**Weekends only.** Stored per participant and purpose (`neo_notification_permissions.weekends_only`, migration 211)
+and checked when a delivery is about to be sent, so a weekday match, immediate or daily summary, waits until Saturday
+00:00 Africa/Lagos and then still obeys quiet hours and the daily cap. A held alert whose listing expires first, or
+that stops matching, is not sent. Pause, STOP and consent withdrawal apply as before; the limit itself survives them.
+Chat never says alerts are on while they are paused, and never promises delivery.
+
+`buyerWant(text)` is the exported pure reading of such a sentence. It never sets a location.
+
+### Alert choice in chat
+
+With `alertsAvailable`, a confirmed request offers **Tell me at once** and **Daily summary**. Either shows what will
+be sent and how to stop it, held as a 15-minute review. Only **Turn on alerts** records consent and turns the request
+on. STOP, stop item alerts, stop promotions, “stop request alerts”, the “Alerts off” button and “pause my alerts” close that review, so its button then does nothing. While alerts are paused, chat says so wherever it shows a chosen alert and never says they are on. An opted-out buyer
+is told to send “start alerts” and gets no button. Without `alertsAvailable` the reply says alerts are not open and
+nothing is offered. A match already listed when the alert is turned on arrives in the daily summary.
 
 ### Save request after a search that finds nothing
 
@@ -163,7 +196,7 @@ To check it in the Lab, send `Find me an iPhone 13, 128GB, below ₦370k around 
 Buttons are Neo's bound, expiring controls. A button id that is typed, quoted, forwarded, tapped from another chat,
 route or person, changed, or older than the latest offer does nothing, and a typed button word is not a tap.
 Confirm, pause, resume, cancel and "Mark found" name the request and wait for Confirm: a typed or tapped cancel
-changes nothing until then. A forwarded tap is refused even for a current button. STOP needs no review and stays in
+changes nothing until then. A forwarded tap is refused even for a current button. The router answers STOP; it needs no review and stays in
 force whatever is confirmed afterwards.
 
 A prompt is tied to the one review it was shown with. While it is open, typed text answers it and does not reach a
@@ -172,7 +205,7 @@ own meaning. A condition that cannot be saved withdraws the confirmation until t
 proposal is discarded. If the review has closed, the reply says so and no other review is used instead.
 
 A list shows nine requests and "More", so all 20 can be opened or cancelled. An alert choice saved before alerts
-were held back is shown as it is, with "Alerts off" for that request only (the title is deliberately not a STOP phrase). Chat never turns an alert on.
+were held back is shown as it is, with "Alerts off" for that request only (the title is deliberately not a STOP phrase). Chat turns an alert on only as described above.
 Sending the same want again while it is still unsaved updates its details for review.
 
 Details are separated by commas or semicolons. Amounts need `₦`, `NGN`, `naira`, `k` or `m`. "Under" and "below"
@@ -186,6 +219,8 @@ message is not handled.
 
 To try it: start the Lab (see the runbook), send the `Save request:` line above as the buyer, tap Confirm, then send
 `my requests`.
+
+To check the alert flow without a server: `test/neo-demand-notifications.test.ts`, “chat alone takes the Tanke sentence to one alert”.
 
 A request is not messaging consent. `notify` records a preference; sending still needs the consent held by
 [notifications](../specs/DESIGN-SPEC-0515-notification-delivery.md), which #515 owns.

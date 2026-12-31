@@ -86,6 +86,25 @@ DELETE FROM commerce_web_challenges;
 
 To switch it off, stop supplying the composition. Keep the two tables and their privacy handling.
 
+## Personal item pages on staging
+
+`/sell`, `/admin/personal-items`, `/i/{alias}` and `/interest` are off on staging by default. To turn them on, set all of:
+
+- `STAGING_PERSONAL_ITEMS_ENABLED=true`
+- `STAGING_OWNER_AUTH_TEMPLATE=<name>:<language>`, a Meta-approved template in the **authentication** category with a copy-code button. Codes are never sent as free text.
+- `STAGING_OPEN_ACCESS_ENABLED=false`
+- `APP_URL` as the public HTTPS staging origin
+- testers in `STAGING_ALLOWED_RECIPIENT_PHONES`
+- exactly one enabled Commerce WhatsApp route for staging with a real (not mock) provider
+
+The number must be certified, or each tester must also pass the closed-beta rules with `CLOSED_BETA_PROVIDER_WRITES_ENABLED=true`. If the route, template or provider is missing, the pages stay off. Photos need certified, non-mock upload storage. Without it, items are text only.
+
+Owner and staff pages answer only on the `APP_URL` host; any other host gets "Not found" and nothing is stored. A number outside the allow list is never sent a message and no sign-in code is created for it. It sees the same code form as a listed number, including when a listed number asks again too soon. Removing a number ends its access on the next request. A sign-in code is sent once and is not queued: if sending fails, `staging.owner_code_delivery_failed` is logged and the tester asks for a new code.
+
+Staff approval has no supported way to create a review grant on staging yet, so submitted items stay private there until that is added.
+
+Rollback: set `STAGING_PERSONAL_ITEMS_ENABLED=false` (or unset it) and restart. Keep the tables and privacy handling. Check sign-in restrictions and the outbound sender inventory with `node --import tsx --test test/staging-personal-items.test.ts test/security-outbound-inventory.test.ts`.
+
 ## Personal item links (local and test only)
 
 Apply migration 205. Pass `publicItems: { tenantId: "neo", origin: "http://127.0.0.1:5968" }` to the local test server, replacing the origin with the actual loopback origin. No environment setting turns it on. After owner confirmation, the stable path is `/i/{alias}` and the exact path is `/i/{alias}/v/{version}`. Never substitute a private reference. The optional matcher resolver is `publicItemLink(site)` under the caller's existing locks. Leave it unset without the page. No alert delivery is enabled here.
@@ -159,7 +178,56 @@ Then refresh the checkout screen in the app and tap Activate.
 Migration `203_personal_delivery_quotes.sql` adds four private tables and is additive. No route, worker or
 environment setting enables the feature. Check it with `NEO_TEST_POSTGRES_URL=<private database>
 node --test --import tsx test/personal-delivery.test.ts` from `platform/neo-api`. To roll back, stop calling the
-service; keep the tables and the erasure step.
+service; keep the tables and the erasure step. An unfinished review is replaced by the same person's next review,
+so it cannot block another delivery.
+
+## Personal delivery test booking, cancellation and tracking
+
+Migration `210_personal_delivery_bookings.sql` adds the attempt and event tables and lets a delivery decision be a
+booking approval. The code is `src/commerce/personal-delivery-booking.ts`. Only an injected sandbox courier can be
+called: `src/commerce/personal-delivery-sandbox.ts`, an in-process test courier that sends nothing. It is used
+only where `InterestSite.testDelivery` is set, in `local` or `test` with `MOCK_WHATSAPP_PROVIDER`. No shipped
+composition sets it yet, and no environment setting turns it on. Staging and production never serve it.
+
+### Trying a test delivery
+
+1. Two people agree a price through `/interest`. The item must allow delivery (`delivery` or `either`). A
+   connection agreed without an offer has no price: the page refuses it, and the listed price is never assumed. That
+   conversation cannot be reopened with an offer for the same listing version.
+2. Each signs in at `/interest` and opens `/interest/delivery?conversation=<id>`.
+3. Either sets the parcel, collection window (entered and shown in Nigeria time) and payer. The item price is the agreed one, one unit.
+4. Each saves their own address. Only the other person's area is shown to them.
+5. Both review and confirm the details, then **Get test prices**.
+6. The payer approves a price, then the other person approves it.
+7. The owner presses **Book test delivery** and confirms. Either person can cancel before collection.
+
+While the pages are composed, the worker pass runs every 30 seconds: it finishes unresolved bookings and removes
+arrangements left alone for 24 hours. Every form names the arrangement it was shown for, and typed details also its
+version, so a replayed or old page changes nothing newer. Only opening the page starts an arrangement: a form posted
+after **Stop arranging delivery** is refused and creates none. The test courier's answers are fixed: ₦1,500 plus ₦500 per started kilogram.
+
+The payer chooses a quote, both people approve it, and the owner confirms **Book test delivery** separately.
+`runDeliveryBooking` then books once. States and what to do:
+
+| State | Meaning | Next |
+| --- | --- | --- |
+| `pending` | Confirmed, courier not called | Run it. A sale, withdrawal, expired price or operations block ends it as `not_booked`. |
+| `started`, `unknown` | The courier may hold it | Run it again: it only asks by the same reference. It never books again. The unit stays counted. |
+| `booked` | Courier accepted | Signed events move tracking forward only. |
+| `cancel_requested` | Asked, not confirmed | Run it again to ask the courier. |
+| `cancelled`, `not_booked` | Proven | The unit is free for a new reviewed attempt. |
+
+`unresolvedDeliveryBookings` lists what needs running. To stop new test bookings, supply no courier; keep the tables,
+status, cancellation and erasure steps. To close the pages, leave `testDelivery` unset. Return legs, proof files,
+courier events over HTTP and an outbox command are not built.
+
+In chat, `whatsapp/neo-commerce/src/item-delivery-turn.ts` reports a booking and records a cancellation request from a
+tapped control. Given a `deliveryUrl`, "Can you deliver it to me?" answers a buyer who has one agreed
+conversation with that private page; without it, chat says it can't arrange delivery. Passing `deliveryUrl` and
+calling the turn belong to the conversation router, which does not do either in this change.
+
+Check with `NEO_TEST_POSTGRES_URL=<private database> node --test --import tsx test/personal-delivery-booking.test.ts
+test/item-delivery-turn.test.ts test/personal-delivery-http.test.ts` from `platform/neo-api`.
 
 ## Database facts
 
@@ -204,14 +272,14 @@ rows in `neo_demand_reviews` should disappear while a worker runs; `Demand revie
 means they are not. To roll
 back, stop passing `savedRequestsEnabled` in the Lab; keep the tables, erasure step and classification entries.
 
-Match alerts for saved requests are not offered anywhere yet. If `requirements.notify` is not `none` after a
+Match alerts for saved requests are not offered by any running server yet: chat offers them only when `alertsAvailable` is passed, and no composition passes it. Do not pass it until the item matching queue has alert options, dispatch checks `itemMatchRelevance` and a public item link works. If `requirements.notify` is not `none` after a
 buyer sent STOP, treat it as a defect. A saved search alert cancelled with `reasonCode` `no_longer_wanted` was
 withdrawn after it was queued; do not requeue it. Checkout reminders are handled as before. A saved search alert with an unknown result is `reconciling`
 and only WhatsApp's signed `delivered`, `read` or `failed` receipt settles it (`sent` is not enough): `queue-ops reconcile-succeeded` and `reconcile-failed`
 refuse it, and `replay-outbox` returns it to `reconciling` without sending. After a failed receipt it is a
 `dead_letter`, and `replay-outbox` then makes one new attempt. A dead letter from before this change is brought
 back to `reconciling` with `replay-outbox`; it has no receipt token and stays there.
-Rules: [turning alerts on](neo-core/PRIVATE-DEMAND-REQUESTS.md#turning-alerts-on-backend-only).
+Rules: [turning alerts on](neo-core/PRIVATE-DEMAND-REQUESTS.md#turning-alerts-on).
 
 ## Canonical participant cutover (migrations 172 and 173)
 
@@ -281,7 +349,7 @@ crash before settlement keeps the estimate charged against the budget. If a
 provider reports usage above the reserved bounds, Neo records that usage,
 discards the model result, and uses the resulting balance for future checks.
 
-### Local private item interest service (#960)
+### Private item interest service (#960)
 
 Apply migrations 201 and 202 together before using the service. Use an isolated PostgreSQL 17
 test database and mock sign-in and contact verification only. From platform/neo-api, set
@@ -294,8 +362,18 @@ most 15 minutes. Run `purgeItemInterests(db)` to remove expired proofs, close st
 and purge closed exchanges and resolved reports after 30 days. Held reports are excluded.
 Repeat the transaction after a failed sweep. No automatic worker is connected.
 
-The optional `createAppServer` input `itemInterest` serves only the exact path `/interest` in
-local or test with mocked WhatsApp, one Commerce route, a session secret and mock code delivery.
+The optional `createAppServer` input `itemInterest` serves the exact path `/interest`.
+Local and test use mocked WhatsApp, one Commerce route, a session secret and mock code delivery.
+Staging requires HTTPS, STAGING_PERSONAL_ITEMS_ENABLED, restricted access, a session secret,
+a dedicated sign-in delivery adapter and a staging recipient check. Check the allowlist when
+starting, verifying and using a session. Never supply a mock contact verifier on staging.
+Production is excluded. Only supply the WhatsApp handler with the origin, route and tenant
+of a configured interest site. An application URL alone is insufficient.
+The staging server derives both WhatsApp links from the same approved site and single Commerce
+route. The private page requires the configured host. Unlisted and rate-limited numbers see the
+same code form without a new message. “How much be the last price?” opens offer guidance only.
+With an isolated test database, run `node --test --import tsx test/staging-personal-items.test.ts`
+to check signed WhatsApp entry, private review and acceptance with captured delivery.
 For a new proposal pass #968's lookupPublicReference and resolvePublicItem in `links` and open
 `/interest?alias=<public alias>&version=<version>`. Without the callbacks no new approach opens.
 The separate `mock` verifier is required for contact verification and disclosure. Leave these

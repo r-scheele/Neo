@@ -11,15 +11,29 @@ saved only on confirmation (a search that finds nothing offers **Save request**)
 are confirmed first. Only a tap on Neo's current button acts. It grants no alert consent. It is not
 available on staging or production. See [private product requests](../neo-core/PRIVATE-DEMAND-REQUESTS.md).
 
-Match alerts for a saved request are a separate, per-request choice with their own consent. The backend rules
-exist, but no page or chat offers them yet. STOP silences every request, and consenting again restores none.
+A buyer can say it in one sentence, such as “I’m looking for a used iPhone 13 under ₦370k around Tanke. Let me
+know when you find one.”, and can pause, change the budget, set quiet hours, limit alerts to weekends or stop looking in the same plain words.
+
+Match alerts for a saved request are a separate, per-request choice with their own consent, given by tapping **Turn on
+alerts** after reading what will be sent. No running server offers them yet, so the chat says alerts are not open.
+STOP silences every request, and consenting again restores none.
 For older saved search alerts the final send claim is the cutoff: a STOP saved after it cannot recall that one
 attempt, but nothing is sent again, and an unknown result is settled only by WhatsApp's signed delivery receipt, and otherwise stays unknown.
-See [turning alerts on](../neo-core/PRIVATE-DEMAND-REQUESTS.md#turning-alerts-on-backend-only).
+See [turning alerts on](../neo-core/PRIVATE-DEMAND-REQUESTS.md#turning-alerts-on).
 
 ## Personal items
 
-In WhatsApp, send “I want to start selling” for private guidance. An uncaptioned photo outside an active task prompts Buy or Sell. For voice notes, type the request instead. Receipts, returns and existing merchant uploads stay in their own workflows. Cancel closes the personal prompt and leaves shopping choices available. The session keeps only the prompt type for this step. Ordinary chat history still applies. No listing, photo transfer or website link is created. Check this in WhatsApp Lab by sending Publish and Cancel, then selecting a result from the earlier search.
+In WhatsApp, send “I want to start selling” for private guidance. An uncaptioned photo outside an active task prompts Buy or Sell. For voice notes, type the request instead. Receipts, returns and existing merchant uploads stay in their own workflows. Cancel closes the personal prompt and leaves shopping choices available. The session keeps only the prompt type for this step. Ordinary chat history still applies. No listing or photo transfer is created. A configured owner site can supply a plain sign-in link. Check this in WhatsApp Lab by sending Publish and Cancel, then selecting a result from the earlier search.
+
+For an existing shop owner, “abeg i wan sell product now now” starts a product draft and asks for the name. Without a shop, the same message offers a private listing and opens no shop.
+
+“Help me sell my iPhone 13 for 350k around Tanke”, “Show my listings” and “I’ve sold the phone” open the separate owner sign-in when available. Select the item there and review any change. Commands such as “pause it” and “edit this item” open personal controls only on an enabled private Commerce WhatsApp route with a matching owner sign-in. Otherwise they stay in the usual conversation. “I no want again” asks which task to cancel. STOP turns off proactive notifications. If a signed STOP arrives after a newer message, the reply confirms notifications are off only once the opt-out has been applied. Other late messages still cannot change commerce records.
+
+With private saves, a matching route and public links configured, try “Find me a fairly used iPhone 13, 128GB, under 370k around Tanke.” Neo checks up to two pages of twelve candidates and shows one eligible listing with its price and versioned public link. If more candidates remain, Neo says the check was partial. A search never authorizes alerts. “Tell me when you find one” opens a private review. “Can the owner accept 330k?” directs the buyer to the private offer page when available. The owner receives nothing from this message alone.
+
+“Can you deliver it to me?” can open a separate delivery page only on a configured local or test site that matches the private conversation site. The chat never books a courier. “Test delivery status” shows a test booking when available. Only the current booking’s Cancel test delivery button can request cancellation.
+
+“Find me a self-contained apartment around Tanke” checks only the configured public rental catalogue in the same chat. “Save request: apartment, Tanke only, under ₦500k” keeps Tanke as the neighbourhood. Without a catalogue Neo names the area and says it cannot check. With a catalogue, include the rent period to filter by price. Neither path saves a home search or shares contact details. Run `node --import tsx --test test/personal-whatsapp-entry.test.ts` from `platform/neo-api` with a private test database and mock providers.
 
 The backend service in `platform/neo-api/src/commerce/personal-items.ts` uses the verified participant's user ID. It requires no shop or financial onboarding. No customer channel or alert sender is connected by this change.
 
@@ -335,12 +349,13 @@ Courier booking happens after the relevant confirmation and through the provider
 
 Address-change and rescheduling requests in post-purchase support are human-reviewed support subjects. They do not directly mutate a live courier booking.
 
-## Delivery between two people (test only, no route yet)
+## Delivery between two people (test only)
 
 `platform/neo-api/src/commerce/personal-delivery.ts` lets the buyer and owner of a personal item agree delivery
-terms and compare test prices (ENG-PLAN-0967, Phase A). It has no web form or chat route yet, nothing is booked,
-paid or sent, and no real courier can be reached: couriers and the #960 conversation reader are passed in by the
-caller, and without them every action is refused.
+terms, compare test prices and run a test booking (ENG-PLAN-0967). The private pages are at
+`/interest/delivery?conversation=<id>`, behind the `/interest` sign-in, in local and test compositions that set
+`testDelivery`; no shipped composition sets it yet. The only courier is an in-process test one: nothing is booked,
+paid or sent. The chat router does not offer the page yet.
 
 - The owner writes the pickup and the buyer writes the destination. Each sees their own details and only the other
   person's area. Addresses go to the test couriers and are not copied into receipts, audit rows or messages.
@@ -351,7 +366,16 @@ caller, and without them every action is refused.
   within 10 seconds is left out and not retried. With no price the two people arrange delivery themselves.
 - `checkDeliveryQuote` is the read-only check for saved requests (#976). It fails closed.
 - Closing, a changed listing or conversation, account erasure and `purgeAbandonedDeliveries` (24 hours) remove the
-  private details. No worker runs the purge yet.
+  private details. The worker runs the purge only where the test pages are composed.
+- A test booking needs the payer's choice, both people's approval of that exact price and the owner's separate
+  confirmation (`personal-delivery-booking.ts`). One unit can be in only one live booking across all buyers.
+- A repeated press or restart does not book twice. A lost reply stays unknown and counted until the courier answers
+  for the same reference. A sale or withdrawal before dispatch books nothing.
+- Either person can cancel before collection. A request is shown as unconfirmed until the courier accepts it.
+  Tracking accepts signed events once and forwards only. Neither marks the item sold or moves money.
+- The item price is the one agreed in the conversation, for one unit. With no agreed amount there is no delivery;
+  the listed price is not assumed. A pickup-only item cannot be delivered. An old page changes nothing newer.
+- Chat never takes an address or books. Return legs, proof files and an outbox command are not built.
 
 ## Seller fulfilment
 
@@ -471,14 +495,21 @@ Retention capabilities remain Commerce features behind independent flags.
 
 Next: [Reliability, safety, and operations](06-reliability-safety-operations.md).
 
-### Private item proposals (#960, local and test only)
+### Private item proposals (#960)
+
+With a configured private site, send “Can the owner accept 330k?” with the versioned Neo
+listing link or tap **Ask to connect** on the listing. Enter and confirm the price privately.
+Without the link Neo asks for the listing. “My offers” opens the private inbox. Sign in,
+choose the conversation, then use **Counteroffer**, **Agree to discuss** or **Decline**.
+“Withdraw permission” and “Block buyer” guide you to the corresponding private controls.
+A WhatsApp message alone never changes a proposal or grants permission.
 
 A signed-in buyer can ask to connect or propose a price on an approved item that allows offers.
 The private inbox checks up to 20 conversations at a time. Follow its next cursor even on an
 empty page, since newer items can become unavailable. Only the signed-in parties can page through
 their conversations. A failed confirmation leaves the existing review in place.
 The owner may agree to discuss, decline or counter. Agreement creates no order or payment.
-Each party enters a separate contact and verifies it with a test adapter. Both must review
+Only in local tests can each party verify a separate contact with a test adapter. Both must review
 and approve the same pair of verified contacts before either can see the other’s detail.
 Changing a contact or revoking permission removes both approvals. Someone may keep a detail
 already seen. Blocking closes exchanges between the two people and suppresses their matches.
@@ -488,4 +519,25 @@ In the local test site, open /interest and sign in separately from /sell. Choose
 to reply, verify a contact or review sharing. Confirm each decision on its review page. Reopen
 the conversation to see a mutually approved contact. An old conversation link still lets its
 participants report, block or revoke after a sale, without showing the item or contact.
-No public entry point or notification sender is enabled.
+Staging sign-in is restricted to approved test participants. Contact sharing is unavailable there.
+
+## "What are you currently doing for me?"
+
+`activityReply` in `whatsapp/neo-commerce/src/activity-turn.ts` answers this from stored records.
+The read-only reply is available on enabled Commerce WhatsApp routes in local, test and staging when private saved requests are enabled for this sender. Asking about activity preserves an unfinished personal sale or saved request, so the next answer still belongs to that task.
+
+Accepted messages, as the whole message, in any case: "what are you (currently) doing for me",
+"what are you working on / tracking / monitoring for me", "my activity" and "show my activity".
+Forwarded and non-text messages are ignored.
+
+| Section | What is listed |
+| --- | --- |
+| Saved requests | Open requests: waiting for confirmation, paused, or saved with the alert choice on record. An alert choice is not proof that an alert was sent. |
+| Your personal listings | Draft, paused and published items. A published item counts as live only if the public reader shows it. |
+| Home searches and home listings | Unfinished, active or paused searches and draft, in review or published homes. Both disappear at their expiry time, even if the stored status has not changed. |
+| Offer conversations | Counts only: waiting for your reply, waiting for the other person, agreed to discuss. Blocked and unavailable ones are left out. |
+
+Each section names at most five records and says how many more there are. The reply says that it
+does not cover orders, shop stock or support cases. The sender must be the active canonical
+participant on an enabled Commerce WhatsApp route. To check it, run
+`node --import tsx --test test/activity-turn.test.ts test/personal-whatsapp-entry.test.ts` from `platform/neo-api` with a test database.

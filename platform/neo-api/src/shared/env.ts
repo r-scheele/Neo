@@ -113,6 +113,10 @@ export type RuntimeEnv = {
   STAGING_ALLOWED_RECIPIENT_PHONES?: string[];
   STAGING_OPEN_ACCESS_ENABLED?: boolean;
   STAGING_SAVED_REQUESTS_ENABLED?: boolean;
+  /** Owner sign-in, review and item pages on staging. */
+  STAGING_PERSONAL_ITEMS_ENABLED?: boolean;
+  /** An approved WhatsApp authentication template, as name:language. */
+  STAGING_OWNER_AUTH_TEMPLATE?: string;
   STAGING_ACKNOWLEDGED_SHARED_WABA_ID?: string;
   PRODUCTION_FORBIDDEN_WABA_IDS?: string[];
   PRODUCTION_FORBIDDEN_PHONE_NUMBER_IDS?: string[];
@@ -199,6 +203,7 @@ const OPTIONAL_STRING_FIELDS = [
   "HOMES_ACCESS_SANDBOX_SECRET",
   "HOMES_INSPECTION_SANDBOX_SECRET",
   "STAGING_ACKNOWLEDGED_SHARED_WABA_ID",
+  "STAGING_OWNER_AUTH_TEMPLATE",
   "NEO_DOCUMENT_SCANNER_PATH",
   "NEO_PUBLIC_REGISTRATION_COPY",
   "UPLOAD_PROVIDER",
@@ -352,6 +357,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     issues,
   );
   const stagingOpenAccessEnabled = readBoolean(source.STAGING_OPEN_ACCESS_ENABLED, false, "STAGING_OPEN_ACCESS_ENABLED", issues);
+  const stagingPersonalItemsEnabled = readBoolean(source.STAGING_PERSONAL_ITEMS_ENABLED, false, "STAGING_PERSONAL_ITEMS_ENABLED", issues);
   const commerceOpenBetaEnabled = readBoolean(source.COMMERCE_OPEN_BETA_ENABLED, false, "COMMERCE_OPEN_BETA_ENABLED", issues);
   const closedBetaPhoneNumbers = readClosedBetaPhoneNumbers(source.CLOSED_BETA_PHONE_NUMBERS, issues);
   const closedBetaSandboxLogisticsEnabled = readBoolean(source.CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED, false, "CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED", issues);
@@ -446,6 +452,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     CLOSED_BETA_PROVIDER_WRITES_ENABLED: closedBetaProviderWritesEnabled,
     STAGING_OPEN_ACCESS_ENABLED: stagingOpenAccessEnabled,
     STAGING_SAVED_REQUESTS_ENABLED: readBoolean(source.STAGING_SAVED_REQUESTS_ENABLED, false, "STAGING_SAVED_REQUESTS_ENABLED", issues),
+    STAGING_PERSONAL_ITEMS_ENABLED: stagingPersonalItemsEnabled,
     COMMERCE_OPEN_BETA_ENABLED: commerceOpenBetaEnabled,
     CLOSED_BETA_PHONE_NUMBERS: closedBetaPhoneNumbers,
     CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED: closedBetaSandboxLogisticsEnabled,
@@ -742,7 +749,9 @@ export function hasStagingEnvironmentMarkers(source: EnvSource): boolean {
     || source.STAGING_ALLOWED_RECIPIENT_PHONES?.trim()
     || source.STAGING_ACKNOWLEDGED_SHARED_WABA_ID?.trim()
     || source.STAGING_SAVED_REQUESTS_ENABLED?.trim().toLowerCase() === "true"
-    || source.STAGING_OPEN_ACCESS_ENABLED?.trim().toLowerCase() === "true") return true;
+    || source.STAGING_OPEN_ACCESS_ENABLED?.trim().toLowerCase() === "true"
+    || source.STAGING_PERSONAL_ITEMS_ENABLED?.trim().toLowerCase() === "true"
+    || source.STAGING_OWNER_AUTH_TEMPLATE?.trim()) return true;
   try {
     const routes: unknown = JSON.parse(source.WHATSAPP_NUMBER_ROUTES ?? "null");
     return Array.isArray(routes) && routes.some((route) => route?.environment === "staging");
@@ -758,6 +767,8 @@ export function validateEnvironmentIsolation(env: RuntimeEnv): string[] {
     if (env.STAGING_ACKNOWLEDGED_SHARED_WABA_ID) issues.add("STAGING_ACKNOWLEDGED_SHARED_WABA_ID");
     if (env.STAGING_SAVED_REQUESTS_ENABLED) issues.add("STAGING_SAVED_REQUESTS_ENABLED");
     if (env.STAGING_OPEN_ACCESS_ENABLED) issues.add("STAGING_OPEN_ACCESS_ENABLED");
+    if (env.STAGING_PERSONAL_ITEMS_ENABLED) issues.add("STAGING_PERSONAL_ITEMS_ENABLED");
+    if (env.STAGING_OWNER_AUTH_TEMPLATE) issues.add("STAGING_OWNER_AUTH_TEMPLATE");
     if (isProductionEnv(env)) {
       for (const field of BOOLEAN_FIELDS) if (env[field]) issues.add(field);
       if (env.HOMES_ACCESS_SANDBOX_SECRET) issues.add("HOMES_ACCESS_SANDBOX_SECRET");
@@ -781,6 +792,11 @@ export function validateEnvironmentIsolation(env: RuntimeEnv): string[] {
     issues.add("STAGING_ALLOWED_RECIPIENT_PHONES");
   }
   if ((env.AUTH_SESSION_SECRET?.length ?? 0) < 32) issues.add("AUTH_SESSION_SECRET");
+  // Personal item pages are for listed testers only, and a sign-in code goes only by an authentication template.
+  if (env.STAGING_PERSONAL_ITEMS_ENABLED) {
+    if (env.STAGING_OPEN_ACCESS_ENABLED) issues.add("STAGING_OPEN_ACCESS_ENABLED");
+    if (!/^[a-z0-9_]{1,512}:[a-z]{2,3}(_[A-Z]{2})?$/.test(env.STAGING_OWNER_AUTH_TEMPLATE ?? "")) issues.add("STAGING_OWNER_AUTH_TEMPLATE");
+  }
   if (!env.PRODUCTION_FORBIDDEN_HOSTS?.length) issues.add("PRODUCTION_FORBIDDEN_HOSTS");
   if (!env.PRODUCTION_FORBIDDEN_DB_HOSTS?.length) issues.add("PRODUCTION_FORBIDDEN_DB_HOSTS");
   const forbiddenHosts = new Set(env.PRODUCTION_FORBIDDEN_HOSTS?.map(normalizedIsolationHost));

@@ -1,6 +1,6 @@
 import type { AppDatabase } from "../shared/db";
 import {
-  getNotificationPermission, getNotificationPreferences, syncNotificationInbox, withNotificationParticipant,
+  getNotificationPermission, getNotificationPreferences, setNotificationPurposeConsent, syncNotificationInbox, withNotificationParticipant,
 } from "../shared/notifications/preferences";
 import { listBuyerSavedIntents, removeBuyerSavedIntent } from "../shared/saved-intents";
 import {
@@ -10,7 +10,7 @@ import {
 
 /**
  * Turning match alerts on for one private request (#976 phase C). The caller resolves the participant and the
- * route on the server. Nothing here sends a message or records messaging consent.
+ * route on the server. Nothing here sends a message. Consent is recorded only for `grantConsent`, the buyer's own tap.
  */
 
 export type LegacyAlert = { id: string; label: string };
@@ -56,11 +56,13 @@ async function sendInProgress(db: AppDatabase, savedIntentId: string) {
 }
 
 async function blocked(tx: AppDatabase, participantId: string, requestId: string, replaceSavedIntentId: string | undefined,
-  available: boolean): Promise<DemandAlertBlock | { replaces?: LegacyAlert }> {
+  available: boolean, consenting = false): Promise<DemandAlertBlock | { replaces?: LegacyAlert }> {
   if (!available) return { status: "unavailable" };
   const preferences = await getNotificationPreferences(tx, participantId);
   if (preferences.optedOut || preferences.marketingOptedOut) return { status: "opted_out" };
-  if (!(await getNotificationPermission(tx, participantId, "purpose", "item_match_alerts"))?.granted) return { status: "consent_required" };
+  if (!consenting && !(await getNotificationPermission(tx, participantId, "purpose", "item_match_alerts"))?.granted) {
+    return { status: "consent_required" };
+  }
   const overlap = await legacyAlertOverlap(tx, participantId, requestId);
   if (!overlap.length) {
     if (replaceSavedIntentId) throw new DemandRequestError("conflict", "That saved search has changed. Read it again.");
@@ -102,13 +104,24 @@ export async function openDemandAlertReview(db: AppDatabase, participantId: stri
 
 /** Rechecks everything, then turns the alert on and removes the named older search in one transaction. */
 export async function approveDemandAlert(db: AppDatabase, participantId: string, reviewId: string, routeBinding: string,
-  options: { available: boolean }, now = Date.now()): Promise<DemandAlertBlock | { status: "on"; request: DemandRequest; removed?: LegacyAlert }> {
+  options: { available: boolean; grantConsent?: boolean }, now = Date.now()): Promise<DemandAlertBlock | { status: "on"; request: DemandRequest; removed?: LegacyAlert }> {
   return await withAppliedChoices(db, participantId, async (tx) => {
     const review = await getDemandReview(tx, participantId, reviewId, routeBinding, now);
     if (review?.action !== "alerts") throw new DemandRequestError("conflict", "That review is no longer open. Read the request again.");
     const { replaceSavedIntentId } = review.proposal as DemandAlertChoice;
-    const check = await blocked(tx, participantId, review.requestId!, replaceSavedIntentId, options.available);
+    // The tap on a disclosure is the consent. The review is only read while still open, so a STOP that closed it
+    // leaves consent off. Consent is written last: the caller keeps its transaction after a refusal, so anything
+    // that can stop the alert is checked first.
+    const consenting = Boolean(options.grantConsent);
+    if (consenting) {
+      const request = await getDemandRequest(tx, participantId, review.requestId!, now);
+      if (request.state !== "active" || request.version !== review.expectedVersion) {
+        throw new DemandRequestError("conflict", "That review is no longer open. Read the request again.");
+      }
+    }
+    const check = await blocked(tx, participantId, review.requestId!, replaceSavedIntentId, options.available, consenting);
     if ("status" in check) return check;
+    if (consenting) await setNotificationPurposeConsent(tx, participantId, "item_match_alerts", true);
     const { request } = await applyDemandAlertReview(tx, participantId, reviewId, routeBinding, now);
     if (check.replaces) await removeBuyerSavedIntent(tx, participantId, check.replaces.id);
     return { status: "on", request, ...(check.replaces ? { removed: check.replaces } : {}) };

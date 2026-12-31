@@ -1,7 +1,7 @@
 import type { AppDatabase } from "../shared/db";
 import { buyerRoute, FIND_ANOTHER } from "./find-another";
 import type { InterestSite } from "./item-interest";
-import { localItemSite, readPublicItem, type PublicItemSite } from "../commerce/public-item";
+import { servedItemSite, readPublicItem, type PublicItemSite } from "../commerce/public-item";
 import { escapeHtml } from "./neo-programme-pages";
 import type { WebResponse } from "./web";
 
@@ -54,7 +54,7 @@ const unavailable = () => page(404, "<h1>Listing unavailable</h1>");
 
 export async function publicItemResponse(db: AppDatabase, site: PublicItemSite, method: string, path: string,
   interest: InterestSite | undefined, environment: string): Promise<WebResponse> {
-  if (method !== "GET" || !localItemSite(site)) return unavailable();
+  if (method !== "GET" || !servedItemSite(site)) return unavailable();
   if (path === "/i/item.css") return { status: 200, contentType: "text/css", headers, body: css };
   if (path === "/i/item.js") return { status: 200, contentType: "text/javascript", headers, body: script };
   const route = /^\/i\/([a-f0-9]{32})(?:\/v\/([1-9]\d{0,9}))?$/.exec(path);

@@ -1,3 +1,6 @@
+import { itemInterestIntent, itemInterestReply } from "../../../whatsapp/neo-commerce/src/item-interest-turn";
+import { alertRoute } from "./neo-demand-receipt-fixture";
+import type { WhatsAppInboundWebhookEvent } from "../src/shared/whatsapp-contracts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
@@ -154,8 +157,16 @@ test("two people review a price and independently approve, reveal and revoke con
   const detail = owner.url();
   assert.equal((await fetch(detail)).status, 404);
   await capture(owner, "reply");
-  await click(owner, "Agree to discuss");
+  await owner.getByLabel("Offer in naira").fill("330000");
+  await click(owner, "Counteroffer");
+  await owner.getByText("Proposed price · ₦330,000.00").waitFor();
+  await capture(owner, "counter");
   await click(owner, "Confirm");
+  await buyer.goto(detail);
+  await click(buyer, "Agree to discuss");
+  await buyer.getByText("Proposed price · ₦330,000.00").waitFor();
+  await click(buyer, "Confirm");
+  assert.deepEqual(await db.query("SELECT * FROM item_contact_permissions"), []);
   for (const page of [buyer, owner]) {
     await page.goto(detail);
     await page.getByText("Verify a contact", { exact: true }).click();
@@ -232,4 +243,78 @@ test("only the fixed signed Find another handoff changes the inbox return", asyn
     assert.equal(verified.status, 303);
     assert.equal(verified.headers.get("location"), findAnother ? "/interest/find-another" : "/interest");
   }
+});
+
+test("WhatsApp opens only the bound private review, with no offer or permission in chat", async t => {
+  const { db, base } = await setup(t);
+  const route = { ...alertRoute, routeId: "shop" };
+  const site = { origin: base, tenantId: "neo", routeId: "shop" };
+  const event: WhatsAppInboundWebhookEvent = {
+    eventId: randomUUID(), providerMessageId: randomUUID(), fromPhoneNumber: buyerPhone, messageType: "text",
+    rawPayload: {}, channelRoute: route, body: "Can the owner accept 330k?",
+  };
+  const reply = (change: Partial<WhatsAppInboundWebhookEvent>, actor = "buyer", target = site) =>
+    db.transaction(tx => itemInterestReply(tx, { ...event, ...change }, actor, new Date().toISOString(), target));
+  for (const body of ["How much be the last price?", "my offers", "ask to connect", "make an offer", "counteroffer 340k", "decline offer",
+    "withdraw permission", "block buyer", "block owner", "share contact details", "report this listing", event.body]) {
+    assert.ok(itemInterestIntent({ ...event, body }), String(body));
+    const response = await reply({ body });
+    assert.doesNotMatch(response, /330|340|234800|token|conversation=/);
+    assert.match(response, /private|listing/i);
+  }
+  for (const body of ["yes", "stop", "decline", "block", "accept job offer", "find a flat", "offer delivery"]) {
+    assert.equal(itemInterestIntent({ ...event, body }), false, body);
+  }
+  const listed = await reply({ body: event.body + " " + base + "/i/" + alias + "/v/1" });
+  assert.ok(listed.includes(base + path));
+  assert.match(await (await fetch(base + path)).text(), /Sign in to connect/);
+  const owner = await reply({ body: "counteroffer 340k", fromPhoneNumber: ownerPhone }, "owner");
+  assert.ok(owner.includes(base + "/interest"));
+  for (const denied of [await reply({}, "owner"), await reply({ forwarded: true }), await reply({ channelRoute: undefined }),
+    await reply({ channelRoute: { ...route, enabled: false } }), await reply({}, "buyer", { ...site, tenantId: "wrong" }),
+    await reply({}, "buyer", { ...site, origin: "https://bad.invalid/path" }),
+    await itemInterestReply(db, event, "buyer", new Date().toISOString())]) assert.doesNotMatch(denied, /https?:/);
+  assert.deepEqual(await db.query("SELECT * FROM item_interests"), []);
+  assert.deepEqual(await db.query("SELECT * FROM item_contact_permissions"), []);
+});
+
+test("staging private review checks the recipient at start, verification and every session use", async t => {
+  const { db, env, codes, itemInterest } = await setup(t);
+  const origin = "https://staging.example.invalid";
+  const staging = { ...env, APP_URL: origin, APP_ENV: "staging" as const, STAGING_PERSONAL_ITEMS_ENABLED: true,
+    MOCK_WHATSAPP_PROVIDER: false, STAGING_OPEN_ACCESS_ENABLED: false };
+  let allowed = true;
+  const site: InterestSite = { ...itemInterest, mock: undefined, staging: { allows: phone => allowed && phone === buyerPhone },
+    routes: itemInterest.routes.map(route => ({ ...route, environment: "staging" })) };
+  const get = (config = staging, configSite = site, cookie = "") => interestResponse(db, config, "GET",
+    new URLSearchParams(), configSite, { body: "", cookie }, (_, html) => html, origin);
+  for (const config of [{ ...staging, STAGING_PERSONAL_ITEMS_ENABLED: false }, { ...staging, STAGING_OPEN_ACCESS_ENABLED: true },
+    { ...staging, MOCK_WHATSAPP_PROVIDER: true }, { ...staging, APP_URL: "http://staging.example.invalid" }]) assert.equal(await get(config), undefined);
+  assert.equal(await get(staging, { ...site, mock: itemInterest.mock }), undefined);
+  assert.equal(await get(staging, { ...site, staging: undefined }), undefined);
+  const entry = (await get())!;
+  assert.equal(entry.status, 200);
+  const cookie = entry.headers["Set-Cookie"].split(";")[0];
+  const post = (html: string, field: string, value: string) => {
+    const fields = new URLSearchParams([...html.matchAll(/name="(state|csrf)" value="([^"]+)"/g)].map(m => [m[1], m[2]]));
+    fields.set(field, value);
+    return interestResponse(db, staging, "POST", new URLSearchParams(), site,
+      { body: fields.toString(), cookie, origin, contentType: "application/x-www-form-urlencoded" }, (_, body) => body, origin);
+  };
+  assert.equal((await post(String(entry.body), "phone", ownerPhone))?.status, 200);
+  assert.equal(codes.size, 0);
+  const challenge = (await post(String(entry.body), "phone", buyerPhone))!;
+  assert.equal((await post(String(entry.body), "phone", buyerPhone))?.status, 200);
+  assert.equal(codes.size, 1);
+  const verify = () => post(String(challenge.body), "code", codes.get(buyerPhone)!);
+  allowed = false;
+  assert.equal((await verify())?.status, 404);
+  assert.deepEqual(await db.query("SELECT id FROM item_interest_sessions"), []);
+  allowed = true;
+  const signed = (await verify())!;
+  assert.equal(signed.status, 303);
+  const session = signed.headers["Set-Cookie"].split(";")[0];
+  assert.match(String((await get(staging, site, session))?.body), /Your conversations/);
+  allowed = false;
+  assert.equal((await get(staging, site, session))?.status, 404);
 });

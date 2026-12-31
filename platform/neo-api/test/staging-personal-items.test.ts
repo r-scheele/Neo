@@ -1,0 +1,402 @@
+import { createHmac, randomUUID } from "node:crypto";
+import { createMetaWhatsAppProviderFromEnv } from "../src/shared/whatsapp-provider";
+import { approvePersonalItem } from "./personal-approval-fixture";
+import assert from "node:assert/strict";
+import { request } from "node:http";
+import type { Server } from "node:http";
+import test from "node:test";
+
+import { createOrResumeHomesListingDraft } from "../src/homes/homes-listings";
+import { HOMES_MOBILE_DEFAULT_TENANT_ID } from "../src/homes/homes-mobile-auth";
+import { createAppServer } from "../src/entry/dev-server";
+import { openTestDatabase, runMigrations } from "../src/shared/db";
+import { hasAppliedNotificationStop } from "../src/shared/notifications/preferences";
+import { readEnv } from "../src/shared/env";
+import type { WhatsAppOutboundMessage, WhatsAppProvider } from "../src/shared/whatsapp-contracts";
+import { insertFixtureUser } from "./canonical-participant-fixture";
+
+const TESTER = "+2348000000001";
+const OUTSIDER = "+2348000000002";
+const TEMPLATE = "neo_owner_auth_v1:en_US";
+
+const source = {
+  ...Object.fromEntries(["PAYMENT", "LOGISTICS", "AI", "IDENTITY", "NIN", "UPLOAD"].map((name) => [`MOCK_${name}_PROVIDER`, "true"])),
+  APP_ENV: "staging",
+  APP_URL: "https://stage.example.test",
+  DATABASE_URL: "postgresql://localhost:5549/staging_fixture",
+  AUTH_SESSION_SECRET: "synthetic-session-secret-for-testing",
+  PROVIDER_CERTIFICATION_ENVIRONMENT: "staging-test",
+  PRODUCTION_FORBIDDEN_DB_HOSTS: "db.production.example.test",
+  PRODUCTION_FORBIDDEN_HOSTS: "production.example.test",
+  PRODUCTION_FORBIDDEN_STORAGE_BUCKETS: "production-fixtures",
+  PRODUCTION_FORBIDDEN_WABA_IDS: "10001",
+  PRODUCTION_FORBIDDEN_PHONE_NUMBER_IDS: "20001",
+  STAGING_ALLOWED_RECIPIENT_PHONES: TESTER,
+  // Allow-listed testers may be messaged before the number has its provider certification.
+  CLOSED_BETA_PROVIDER_WRITES_ENABLED: "true",
+  AUTOMATED_COMMERCE_WRITES_ENABLED: "true",
+  PAYSTACK_SECRET_KEY: "sk_test_synthetic_fixture",
+  CLOSED_BETA_PHONE_NUMBERS: TESTER,
+  MOCK_WHATSAPP_PROVIDER: "false",
+  META_APP_SECRET: "synthetic-app-secret",
+  META_WHATSAPP_WEBHOOK_VERIFY_TOKEN: "synthetic-verify-token",
+  META_CREDENTIAL_VERSION: "meta-staging-fixture",
+  META_WHATSAPP_ACCESS_TOKEN: "synthetic-access-token",
+  META_WHATSAPP_PHONE_NUMBER_ID: "30001",
+  META_WHATSAPP_BUSINESS_ACCOUNT_ID: "40001",
+  STAGING_PERSONAL_ITEMS_ENABLED: "true",
+  STAGING_OWNER_AUTH_TEMPLATE: TEMPLATE,
+};
+
+test("the staging switch is off unless set, strict and refused elsewhere", () => {
+  const off = readEnv({ ...source, STAGING_PERSONAL_ITEMS_ENABLED: undefined, STAGING_OWNER_AUTH_TEMPLATE: undefined });
+  assert.equal(off.STAGING_PERSONAL_ITEMS_ENABLED, false);
+  assert.equal(readEnv(source).STAGING_PERSONAL_ITEMS_ENABLED, true);
+  for (const [field, change] of [
+    ["STAGING_OPEN_ACCESS_ENABLED", { STAGING_OPEN_ACCESS_ENABLED: "true" }],
+    ["STAGING_OWNER_AUTH_TEMPLATE", { STAGING_OWNER_AUTH_TEMPLATE: "" }],
+    ["STAGING_OWNER_AUTH_TEMPLATE", { STAGING_OWNER_AUTH_TEMPLATE: "Not A Template" }],
+  ] as const) assert.throws(() => readEnv({ ...source, ...change }), new RegExp(field), field);
+  for (const APP_ENV of ["local", "test", "production"]) {
+    for (const marker of [{ STAGING_PERSONAL_ITEMS_ENABLED: "true" }, { STAGING_OWNER_AUTH_TEMPLATE: TEMPLATE }]) {
+      assert.throws(() => readEnv({ DATABASE_URL: source.DATABASE_URL, APP_ENV, ...marker }), /APP_ENV.*staging|STAGING_/);
+    }
+  }
+});
+
+async function world(t: test.TestContext, change: Record<string, string> = {}) {
+  const db = openTestDatabase();
+  let active: Server | undefined;
+  t.after(async () => {
+    if (active) {
+      active.closeAllConnections();
+      await new Promise<void>(resolve => active!.close(() => resolve()));
+    }
+    await db.close();
+  });
+  await runMigrations(db);
+  await insertFixtureUser(db, "tester", TESTER);
+  await insertFixtureUser(db, "outsider", OUTSIDER);
+  const sent = new Array<WhatsAppOutboundMessage>();
+  const env = readEnv({ ...source, ...change });
+  const { verifyWebhookSignature, parseInboundWebhook, parseInboundWebhookBatch } = createMetaWhatsAppProviderFromEnv(env);
+  const provider: WhatsAppProvider = {
+    verifyWebhookSignature, parseInboundWebhook, parseInboundWebhookBatch,
+    name: "meta",
+    sendMessage: async (message: WhatsAppOutboundMessage) => { sent.push(message); return { providerMessageId: `wamid.${sent.length}`, status: "accepted" } as never; },
+  } as unknown as WhatsAppProvider;
+  const server: Server = createAppServer({ db, env, whatsappProvider: provider, workerEnabled: () => change.STAGING_SAVED_REQUESTS_ENABLED === "true" });
+  active = server;
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = (server.address() as { port: number }).port;
+  // A TLS proxy forwards plain HTTP with the public host, as on the deployed server.
+  const browser = (host = "stage.example.test", jar = new Map<string, string>()) => {
+    const send = (path: string, body?: Record<string, string>) => new Promise<{ status: number; body: string; cookies: string[] }>((resolve, reject) => {
+      const data = body && new URLSearchParams(body).toString();
+      const outgoing = request({ host: "127.0.0.1", port, path, method: data ? "POST" : "GET", headers: {
+        host, cookie: [...jar].map(([k, v]) => `${k}=${v}`).join("; "),
+        ...(data ? { origin: "https://stage.example.test", "content-type": "application/x-www-form-urlencoded", "content-length": Buffer.byteLength(data) } : {}),
+      } }, (response) => {
+        const chunks: Buffer[] = [];
+        response.on("data", (chunk) => chunks.push(chunk));
+        response.on("end", () => {
+          const cookies = response.headers["set-cookie"] ?? [];
+          for (const header of cookies) {
+            const [pair] = header.split(";"); const at = pair!.indexOf("=");
+            jar.set(pair!.slice(0, at), pair!.slice(at + 1));
+          }
+          resolve({ status: response.statusCode!, body: Buffer.concat(chunks).toString(), cookies });
+        });
+      });
+      outgoing.on("error", reject);
+      outgoing.end(data);
+    });
+    const post = (page: string, action: string, fields: Record<string, string>) => {
+      const form = [...page.matchAll(/<form[^>]*action="([^"]+)"[^>]*>([\s\S]*?)<\/form>/g)].find((match) => match[1] === action)?.[2];
+      assert.ok(form, `no form for ${action}`);
+      return send(action, { ...Object.fromEntries([...form.matchAll(/type="hidden" name="([^"]+)" value="([^"]*)"/g)].map((m) => [m[1]!, m[2]!])), ...fields });
+    };
+    return { send, post };
+  };
+  return { db, sent, browser, env, port };
+}
+
+/** Personal selling and buying pages use the one customer-facing name. */
+function oneName(body: string) {
+  assert.match(body, /<title>Neo \| /);
+  assert.doesNotMatch(body, /Neo Commerce(?! Labs)|<small>Commerce<\/small>/);
+}
+
+const settled = () => new Promise((resolve) => setTimeout(resolve, 100));
+
+test("an allow-listed tester signs in over the public host with a template code only", async (t) => {
+  const { sent, browser } = await world(t);
+  const page = browser();
+  const start = await page.send("/sell");
+  assert.equal(start.status, 200);
+  oneName(start.body);
+  const code = await page.post(start.body, "/sell/start", { phoneNumber: TESTER });
+  assert.equal(code.status, 200);
+  await settled();
+  assert.equal(sent.length, 1);
+  const message = sent[0]!;
+  assert.deepEqual([message.toPhoneNumber, message.messageType, message.template?.name, message.template?.languageCode, message.body],
+    [TESTER, "template", "neo_owner_auth_v1", "en_US", undefined]);
+  const digits = (message.template!.components![0] as { parameters: { text: string }[] }).parameters[0]!.text;
+  assert.match(digits, /^\d{6}$/);
+  const verified = await page.post(code.body, "/sell/verify", { code: digits });
+  assert.equal(verified.status, 303);
+  assert.ok(verified.cookies.some((value) => /neo_owner_session=.*HttpOnly; Secure; SameSite=Lax/.test(value)));
+  const home = (await page.send("/sell")).body;
+  assert.match(home, /Sign out/);
+  oneName(home);
+});
+
+test("a number outside the allow list gets the same page and no message", async (t) => {
+  const { sent, browser } = await world(t);
+  const page = browser();
+  const code = await page.post((await page.send("/sell")).body, "/sell/start", { phoneNumber: OUTSIDER });
+  assert.equal(code.status, 200);
+  assert.match(code.body, /Enter your code/);
+  await settled();
+  assert.deepEqual(sent, []);
+});
+
+test("removing a tester from the allow list ends access on the next page", async (t) => {
+  const { sent, browser, env } = await world(t);
+  const page = browser();
+  const code = await page.post((await page.send("/sell")).body, "/sell/start", { phoneNumber: TESTER });
+  await settled();
+  await page.post(code.body, "/sell/verify", { code: (sent[0]!.template!.components![0] as { parameters: { text: string }[] }).parameters[0]!.text });
+  env.STAGING_ALLOWED_RECIPIENT_PHONES!.splice(0, 1, "+2348000000009");
+  assert.doesNotMatch((await page.send("/sell")).body, /Sign out/);
+});
+
+test("with the switch off there are no owner or item pages", async (t) => {
+  const { browser } = await world(t, { STAGING_PERSONAL_ITEMS_ENABLED: "false" });
+  const page = browser();
+  assert.doesNotMatch((await page.send("/sell")).body, /Sign in to sell/);
+  assert.doesNotMatch((await page.send(`/i/${"a".repeat(32)}`)).body, /Listing unavailable|Personal listing/);
+  assert.doesNotMatch((await page.send("/interest")).body, /Sign in to connect/);
+});
+
+test("the switch serves item pages", async (t) => {
+  const { browser } = await world(t);
+  const page = browser();
+  const missing = await page.send(`/i/${"a".repeat(32)}`);
+  assert.equal(missing.status, 404);
+  assert.match(missing.body, /unavailable/i);
+});
+
+test("buyer sign-in sends a template to a listed tester and refuses every other number", async (t) => {
+  const { sent, browser } = await world(t);
+  const page = browser();
+  const start = await page.send("/interest");
+  assert.match(start.body, /Sign in to connect/);
+  oneName(start.body);
+  const denied = await page.post(start.body, "/interest", { phone: OUTSIDER });
+  assert.equal(denied.status, 200);
+  assert.match(denied.body, /Enter your code/);
+  await settled();
+  assert.equal(sent.length, 0);
+  assert.equal((await page.post(start.body, "/interest", { phone: TESTER })).status, 200);
+  await settled();
+  assert.deepEqual(sent.map((message) => [message.toPhoneNumber, message.messageType]), [[TESTER, "template"]]);
+});
+
+async function signedText(port: number, text: string, phone = TESTER, timestamp = Math.floor(Date.now() / 1000)) {
+  const body = JSON.stringify({ object: "whatsapp_business_account", entry: [{ id: "40001", changes: [{ field: "messages",
+    value: { messaging_product: "whatsapp", metadata: { phone_number_id: "30001" }, messages: [{ id: "wamid." + randomUUID(),
+      timestamp: String(timestamp), from: phone.slice(1), type: "text", text: { body: text } }] } }] }] });
+  const signature = "sha256=" + createHmac("sha256", source.META_APP_SECRET).update(body).digest("hex");
+  const response = await fetch("http://127.0.0.1:" + port + "/webhooks/whatsapp", {
+    method: "POST", headers: { "Content-Type": "application/json", "x-hub-signature-256": signature }, body,
+  });
+  const receipt = await response.text();
+  assert.equal(response.status, 200, receipt);
+  return (JSON.parse(receipt) as { inboxEventId: string }).inboxEventId;
+}
+
+test("a signed late STOP acknowledges the recorded opt-out without enabling late commerce writes", async t => {
+  const { db, sent, port } = await world(t, { STAGING_SAVED_REQUESTS_ENABLED: "true" });
+  const latest = Math.floor(Date.now() / 1000) - 10;
+  const send = async (text: string, timestamp: number) => {
+    const start = sent.length;
+    const id = await signedText(port, text, TESTER, timestamp);
+    for (let i = 0; i < 100 && sent.length === start; i++) await settled();
+    const reply = sent[start];
+    assert.equal(reply?.toPhoneNumber, TESTER);
+    if (timestamp < latest) {
+      const event = await db.queryOne("SELECT write_eligible FROM inbox_events WHERE id=$1", [id]);
+      assert.equal(event?.write_eligible, 0);
+    }
+    return reply?.body ?? reply?.interactive?.body ?? "";
+  };
+  await send("My requests", latest);
+  const reply = await send("STOP", latest - 1);
+  const preference = await db.queryOne("SELECT opted_out FROM neo_notification_preferences WHERE participant_id='tester'");
+  assert.equal(preference?.opted_out, true);
+  assert.match(reply, /Proactive notifications are off/);
+  assert.doesNotMatch(reply, /confirm again/);
+  // A prior opt-out must not count as proof that a second STOP has been processed.
+  const before = sent.length;
+  await db.withAdvisoryLock(`canonical-participant:${TESTER}`, async () => {
+    const pendingId = await signedText(port, "STOP", TESTER, latest - 2);
+    assert.equal(await hasAppliedNotificationStop(db, "tester", pendingId), false);
+  });
+  for (let i = 0; i < 100 && sent.length === before; i++) await settled();
+  assert.equal(sent.length, before + 1);
+  assert.match(await send("Find me a phone under 350k", latest - 3), /arrived after a newer one/);
+  assert.deepEqual(await db.query("SELECT * FROM neo_demand_requests"), []);
+});
+
+test("staging rental searches show only public Homes results to a tester on both lists", async t => {
+  const { db, sent, port, env } = await world(t, { STAGING_SAVED_REQUESTS_ENABLED: "true" });
+  const now = new Date().toISOString();
+  for (const [tenantId, rent, phoneNumber] of [
+    [HOMES_MOBILE_DEFAULT_TENANT_ID, 45000000, "+2348098000968"],
+    ["unrelated", 55000000, "+2348098000969"],
+  ] as const) {
+    const { listing } = await createOrResumeHomesListingDraft(db, { tenantId, phoneNumber, actorId: phoneNumber,
+      conversationIdentity: "homes:" + tenantId, sourceRouteId: "homes-primary", sourceEventId: tenantId, traceId: tenantId, now });
+    await db.execute(`UPDATE homes_listings SET status='published', apartment_type='Self-contained', area_label='Tanke',
+      rent_minor_units=$1, rent_period='annual', rent_periods_due_upfront=1, fees_confirmed=TRUE, availability_date=$2,
+      published_at=$3, expires_at=$4 WHERE id=$5`, [rent, now.slice(0, 10), now, new Date(Date.now() + 86400000).toISOString(), listing.id]);
+  }
+  const search = "Find me a self-contained apartment around Tanke.";
+  await signedText(port, search);
+  for (let i = 0; i < 100 && !sent.length; i++) await settled();
+  assert.equal(sent[0]?.toPhoneNumber, TESTER);
+  const reply = sent[0]?.body ?? sent[0]?.interactive?.body ?? "";
+  assert.match(reply, /Self-contained, Tanke.*₦450,000/);
+  assert.doesNotMatch(reply, /550,000|234809|homes:|unrelated/);
+
+  for (const list of [env.STAGING_ALLOWED_RECIPIENT_PHONES!, env.CLOSED_BETA_PHONE_NUMBERS!]) {
+    list.splice(0, 1, OUTSIDER);
+    const id = await signedText(port, search);
+    const processed = () => db.queryOne("SELECT id FROM inbox_events WHERE id=$1 AND status='completed'", [id]);
+    for (let i = 0; i < 100 && !await processed(); i++) await settled();
+    assert.ok(await processed(), "the signed search must finish before checking for a leak");
+    const results = await db.query(`SELECT id FROM outbox_commands WHERE canonical_payload_json LIKE '%450,000%'
+      OR canonical_payload_json LIKE '%550,000%'`);
+    assert.equal(results.length, 1, "only the original allowed search can queue a rental result");
+    list.splice(0, 1, TESTER);
+  }
+  assert.deepEqual(await db.query("SELECT id FROM homes_search_subscriptions"), []);
+  assert.deepEqual(await db.query("SELECT * FROM neo_demand_requests"), []);
+});
+
+test("staging WhatsApp leads to the approved item and private offer without contact disclosure", async t => {
+  const { db, sent, browser, port } = await world(t, {
+    STAGING_SAVED_REQUESTS_ENABLED: "true", STAGING_ALLOWED_RECIPIENT_PHONES: TESTER + "," + OUTSIDER,
+    CLOSED_BETA_PHONE_NUMBERS: TESTER + "," + OUTSIDER,
+  });
+  const alias = "c".repeat(32);
+  const facts = { name: "iPhone 13", storageGB: 128, priceKobo: 35000000, quantity: 1, condition: "used", area: "Tanke",
+    faults: [], acceptsOffers: true, fulfilment: "pickup", durationDays: 7 };
+  await db.execute(`INSERT INTO neo_personal_items(reference,participant_id,state,facts,web_facts,expires_at)
+    VALUES ('private-item','outsider','published',$1,$1,clock_timestamp()+interval '1 day')`, [JSON.stringify(facts)]);
+  await approvePersonalItem(db, "private-item", facts, "neo", 1);
+  await db.execute("INSERT INTO personal_item_links(alias,tenant_id,reference) VALUES ($1,'neo','private-item')", [alias]);
+  const inbound = async (text: string, phone = TESTER) => {
+    const start = sent.length;
+    await signedText(port, text, phone);
+    for (let i = 0; i < 100 && sent.length === start; i++) await settled();
+    const reply = sent.slice(start).find(m => m.toPhoneNumber === phone && m.messageType !== "template");
+    assert.ok(reply, "expected a private reply");
+    return reply.body ?? reply.interactive?.body ?? "";
+  };
+  const query = "Find me a fairly used iPhone 13, 128GB, under 370k around Tanke.";
+  const listing = source.APP_URL + "/i/" + alias + "/v/1";
+  const found = await inbound(query);
+  assert.ok(found.includes(listing), found);
+  assert.equal((await browser("wrong.example.test").send("/interest")).status, 404);
+  assert.match((await browser().send(new URL(listing).pathname)).body, /Ask to connect/);
+  assert.match(await inbound("How much be the last price?"), /Make an offer/);
+  const offer = await inbound("Can the owner accept 330k? " + listing);
+  const path = "/interest?alias=" + alias + "&version=1";
+  assert.ok(offer.includes(source.APP_URL + path), offer);
+  assert.doesNotMatch(offer, /330|private-item|234800/);
+  assert.deepEqual(await db.query("SELECT * FROM item_interests"), []);
+  const buyer = browser();
+  const owner = browser();
+  const login = async (page: typeof buyer, phone: string, url: string) => {
+    const code = await page.post((await page.send(url)).body, "/interest", { phone });
+    await settled();
+    const message = sent.find(m => m.toPhoneNumber === phone && m.messageType === "template")!;
+    const digits = (message.template!.components![0] as { parameters: { text: string }[] }).parameters[0]!.text;
+    assert.equal((await page.post(code.body, "/interest", { code: digits })).status, 303);
+  };
+  await login(buyer, TESTER, path);
+  const decide = async (page: typeof buyer, url: string, action: string, fields = {}) => {
+    const forms = (await page.send(url)).body.match(/<form [^>]*>[\s\S]*?<\/form>/g) ?? [];
+    const selected = forms.find(f => f.includes(">" + action + "</button>"));
+    assert.ok(selected, action);
+    const review = await page.post(selected, "/interest", fields);
+    assert.match(review.body, /₦330,000.00/);
+    assert.match((await page.post(review.body, "/interest", {})).body, /Decision saved/);
+  };
+  await decide(buyer, path, "Make an offer", { amount: "330000" });
+  assert.ok((await inbound("My offers", OUTSIDER)).includes(source.APP_URL + "/interest"));
+  await login(owner, OUTSIDER, "/interest");
+  const detail = (await owner.send("/interest")).body.match(/href="(\/interest\?conversation=[a-f0-9-]+)"/)?.[1];
+  assert.ok(detail);
+  await decide(owner, detail, "Agree to discuss");
+  for (const page of [buyer, owner]) {
+    const html = (await page.send(detail)).body;
+    assert.match(html, /Contact sharing is unavailable/);
+    assert.doesNotMatch(html, /234800|Verify a contact|Share contact details/);
+  }
+  assert.deepEqual(await db.query("SELECT * FROM orders"), []);
+});
+
+test("without the tester lane or certification the real send guard sends no code", async (t) => {
+  const refused: Record<string, string>[] = [{ CLOSED_BETA_PROVIDER_WRITES_ENABLED: "false" }, { CLOSED_BETA_PHONE_NUMBERS: "+2348000000009" }];
+  for (const change of refused) {
+    const { sent, browser } = await world(t, change);
+    const page = browser();
+    const code = await page.post((await page.send("/sell")).body, "/sell/start", { phoneNumber: TESTER });
+    assert.match(code.body, /Enter your code/);
+    await settled();
+    assert.equal(sent.length, 0);
+  }
+});
+
+const challenges = async (db: Awaited<ReturnType<typeof world>>["db"]) =>
+  (await db.queryOne<{ n: number }>("SELECT count(*)::int AS n FROM commerce_web_challenges"))!.n;
+
+test("owner and staff pages answer only on the canonical staging host", async (t) => {
+  const { db, sent, browser } = await world(t);
+  const jar = new Map<string, string>();
+  const start = await browser("stage.example.test", jar).send("/sell");
+  const other = browser("other.example.test", jar);
+  for (const response of [await other.send("/sell"), await other.send("/sell/items"), await other.send("/admin/personal-items"),
+    await other.post(start.body, "/sell/start", { phoneNumber: TESTER })]) {
+    assert.deepEqual([response.status, response.body], [404, "Not found."]);
+  }
+  await settled();
+  assert.equal(sent.length, 0);
+  assert.equal(await challenges(db), 0);
+});
+
+test("owner sign-in stores nothing for an unlisted number and answers like a listed one", async (t) => {
+  const { db, sent, browser } = await world(t);
+  const page = browser();
+  const start = await page.send("/sell");
+  const unlisted = await page.post(start.body, "/sell/start", { phoneNumber: OUTSIDER });
+  assert.equal(unlisted.status, 200);
+  assert.equal(await challenges(db), 0);
+  const wrong = await page.post(unlisted.body, "/sell/verify", { code: "000000" });
+  assert.equal(wrong.status, 400);
+  assert.match(wrong.body, /That code did not work/);
+  const listed = await page.post(start.body, "/sell/start", { phoneNumber: TESTER });
+  const repeated = await page.post(start.body, "/sell/start", { phoneNumber: TESTER });
+  const shape = (body: string) => body.replace(/value="[^"]*"/g, "").replace(/nonce="[^"]*"/g, "");
+  for (const response of [listed, repeated]) {
+    assert.equal(response.status, 200);
+    assert.equal(shape(response.body), shape(unlisted.body));
+  }
+  await settled();
+  assert.equal(sent.length, 1);
+  assert.equal(await challenges(db), 1);
+});
