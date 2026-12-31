@@ -329,6 +329,24 @@ Courier booking happens after the relevant confirmation and through the provider
 
 Address-change and rescheduling requests in post-purchase support are human-reviewed support subjects. They do not directly mutate a live courier booking.
 
+## Delivery between two people (test only, no route yet)
+
+`platform/neo-api/src/commerce/personal-delivery.ts` lets the buyer and owner of a personal item agree delivery
+terms and compare test prices (ENG-PLAN-0967, Phase A). It has no web form or chat route yet, nothing is booked,
+paid or sent, and no real courier can be reached: couriers and the #960 conversation reader are passed in by the
+caller, and without them every action is refused.
+
+- The owner writes the pickup and the buyer writes the destination. Each sees their own details and only the other
+  person's area. Addresses go to the test couriers and are not copied into receipts, audit rows or messages.
+- Either person proposes quantity, item total, delivery payer, package and collection window. Both approve the
+  same terms before any courier is asked. Changing a term or an address voids approvals and prices.
+- A price counts only with every charge stated in NGN, a future expiry and a collection window still open. A
+  guaranteed arrival counts only if it is after both now and the first pickup time. A courier that fails or does not answer
+  within 10 seconds is left out and not retried. With no price the two people arrange delivery themselves.
+- `checkDeliveryQuote` is the read-only check for saved requests (#976). It fails closed.
+- Closing, a changed listing or conversation, account erasure and `purgeAbandonedDeliveries` (24 hours) remove the
+  private details. No worker runs the purge yet.
+
 ## Seller fulfilment
 
 Seller order work is intentionally two-stage for consequential transitions.
