@@ -573,6 +573,65 @@ export function metaWhatsAppStatusReceipts(rawBody: string) {
   return receipts;
 }
 
+// Short words only: no digits, so a number or reference can never pass as a pricing value.
+const pricingWord = (value: unknown) => {
+  const word = stringValue(value);
+  return word && /^[A-Za-z_-]{1,40}$/.test(word) ? word : undefined;
+};
+
+/**
+ * What a status receipt says about pricing, limited to known fields. Covers receipts with or without callback
+ * data. `providerReference` is for matching in memory only: it can encode the recipient's number, so store the
+ * hash in `pricing`. Evidence only: it states no amount, cost or permission to send.
+ * Call only on a signature-verified body.
+ */
+export function metaWhatsAppPricingEvidence(rawBody: string) {
+  const evidence: Array<{
+    address: NonNullable<ReturnType<typeof metaChannelAddress>>;
+    providerReference: string;
+    pricing: {
+      providerReferenceSha256: string; status: string; occurredAt?: string;
+      billable?: boolean; pricingModel?: string; category: string; type?: string; subtype?: string;
+    };
+  }> = [];
+  let payload: Record<string, unknown> | undefined;
+  try {
+    payload = recordValue(JSON.parse(rawBody) as unknown);
+  } catch {
+    return evidence;
+  }
+  if (payload?.object !== "whatsapp_business_account") return evidence;
+  for (const entry of arrayValue(payload.entry)) {
+    const account = recordValue(entry);
+    for (const change of arrayValue(account?.changes)) {
+      const value = recordValue(recordValue(change)?.value);
+      const address = metaChannelAddress(account, value);
+      if (!address) continue;
+      for (const item of arrayValue(value?.statuses)) {
+        const status = recordValue(item);
+        const pricing = recordValue(status?.pricing);
+        const category = pricingWord(pricing?.category);
+        const reference = stringValue(status?.id);
+        const state = status?.status;
+        if (!category || !reference || !/^[A-Za-z0-9._:=+-]{1,512}$/.test(reference)
+          || (state !== "sent" && state !== "delivered" && state !== "read" && state !== "failed")) continue;
+        const seconds = stringValue(status?.timestamp);
+        const billable = pricing?.billable;
+        const pricingModel = pricingWord(pricing?.pricing_model);
+        const type = pricingWord(pricing?.type);
+        const subtype = pricingWord(pricing?.subtype);
+        evidence.push({ address, providerReference: reference, pricing: {
+          providerReferenceSha256: createHash("sha256").update(reference).digest("hex"), status: state,
+          ...(seconds && /^\d{1,11}$/.test(seconds) && { occurredAt: new Date(Number(seconds) * 1000).toISOString() }),
+          ...(typeof billable === "boolean" && { billable }),
+          ...(pricingModel && { pricingModel }), category, ...(type && { type }), ...(subtype && { subtype }),
+        } });
+      }
+    }
+  }
+  return evidence;
+}
+
 function metaOccurredAt(message: Record<string, unknown>): string | undefined {
   const timestamp = stringValue(message.timestamp);
   if (!timestamp || !/^\d+$/.test(timestamp)) return undefined;

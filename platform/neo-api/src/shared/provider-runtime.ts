@@ -11,6 +11,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { NEO_REGISTRATION_DOMAIN, NEO_REGISTRATION_EVENTS, registrationAcceptanceReceipts, sanitizeNeoRegistrationInbound } from "../../../../whatsapp/neo-registration/src/registration";
 
 import type { AuditActor } from "./audit";
+import { operationErrorMetadata } from "../neo-core/operation-telemetry";
 import { authorizeClosedBetaInbound, prepareClosedBetaInbound, type ClosedBetaPolicy } from "./closed-beta";
 import { COMMERCE_CONVERSATION_DOMAIN_REGISTRATION } from "../commerce/commerce-conversation-domain";
 import { bindReservedConnection, type AppDatabase } from "./db";
@@ -51,7 +52,7 @@ import {
 import { createPlatformCompositionRoot, defineDomainModule, executePlatformTurn } from "./platform/domain-module";
 import type { ChannelRoute, ChannelRouteDirectory } from "./platform/channel-routing";
 import { type PersonalShoppingOptions, ingestWhatsAppWebhook, ensureWhatsAppShipmentMilestone, processWhatsAppPaymentEvent } from "../../../../whatsapp/neo-commerce/src/commerce-conversation";
-import { isDirectMetaText, isMetaWhatsAppNonMessageWebhook, metaWhatsAppChannelAddress, metaWhatsAppEnvelopeAddresses, metaWhatsAppStatusReceipts, redactSensitiveIdentityEvent, type MetaWhatsAppStatusReceipt } from "./whatsapp-provider";
+import { isDirectMetaText, isMetaWhatsAppNonMessageWebhook, metaWhatsAppChannelAddress, metaWhatsAppEnvelopeAddresses, metaWhatsAppPricingEvidence, metaWhatsAppStatusReceipts, redactSensitiveIdentityEvent, type MetaWhatsAppStatusReceipt } from "./whatsapp-provider";
 import { type CatalogueAiProvider, type ConversationPlanner } from "./commerce-conversation-contracts";
 import type { WebLookupProvider } from "./conversation-web-lookup";
 import { type WhatsAppInboundWebhookEvent, type WhatsAppOutboundMessage, type WhatsAppOutboundDelivery, type WhatsAppProvider } from "./whatsapp-contracts";
@@ -576,6 +577,10 @@ export async function receiveWhatsAppCallback(db: AppDatabase, input: WhatsAppCa
     const retentionStatus = await receiveVerifiedRetentionStatuses(
       db, receipts, input.channelRoutes, input.environment, input.now ?? new Date().toISOString(),
     ).catch(() => { throw new WebhookReceiptError(503, "WhatsApp saved search receipts could not be recorded."); });
+    // Supporting evidence only. Losing it must not fail or repeat the receipt handling above.
+    await receivePricingEvidence(db, input).catch((error) => {
+      console.warn("whatsapp.pricing_evidence.unrecorded", operationErrorMetadata(error));
+    });
     if (isMetaWhatsAppNonMessageWebhook(input.rawBody)) {
       if (statusEvent || applicationStatus || ((notificationStatus || retentionStatus) && input.receiveApplicationStatuses)) return statusEvent;
       return await receiveIgnoredWhatsAppDelivery(db, input, "non_message_waba_update");
@@ -772,6 +777,41 @@ async function receiveRegistrationReceipts(db: AppDatabase, input: {
     first ??= received;
   }
   return first;
+}
+
+/**
+ * Keeps the pricing Meta states on signed receipts, per registered number. Each row is stored completed, so
+ * no worker or domain handler reads it, and it sits apart from the receipt's own row.
+ */
+async function receivePricingEvidence(db: AppDatabase, input: WhatsAppCallbackInput) {
+  if (!input.channelRoutes) return;
+  const byRoute = new Map<ChannelRoute, ReturnType<typeof metaWhatsAppPricingEvidence>[number]["pricing"][]>();
+  for (const { address, pricing } of metaWhatsAppPricingEvidence(input.rawBody)) {
+    let route: ChannelRoute;
+    try {
+      route = resolveInboundRoute(input.channelRoutes, input.provider.name, input.environment, { channelAddress: address });
+    } catch {
+      continue;
+    }
+    if (route.accountId !== address.businessAccountId || route.addressId !== address.phoneNumberId) continue;
+    byRoute.set(route, [...byRoute.get(route) ?? [], pricing]);
+  }
+  for (const [route, receipts] of byRoute) {
+    await receiveInboxEvent(db, {
+      tenantId: route.tenantId,
+      domain: route.domain,
+      eventContractVersion: route.eventContractVersion,
+      provider: input.provider.name,
+      eventType: "whatsapp_status",
+      providerEventId: `pricing:${sha256(input.rawBody)}:${route.routeId}`,
+      conversationKey: `${route.routeId}:pricing`,
+      payload: { kind: "meta_pricing_evidence", routeId: route.routeId, accountId: route.accountId, addressId: route.addressId, receipts },
+      payloadHashSource: input.rawBody,
+      completed: { outcome: "processed", result: { pricingEvidence: receipts.length } },
+      traceId: input.traceId,
+      now: input.now,
+    });
+  }
 }
 
 export { verifiedPrivateHomesRoute };
