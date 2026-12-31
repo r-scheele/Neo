@@ -9,6 +9,9 @@ import { createProduct, createProductVariant } from "../commerce/catalog";
 import { neoBrand } from "./brand";
 import { createAddress, createMerchant, createStore, createUser } from "../commerce/commerce";
 import { openDatabase, runMigrations, type AppDatabase } from "./db";
+import { whatsappRouteDirectoryFromEnv } from "./whatsapp-routing";
+import type { OwnerSessionComposition } from "../entry/owner-publication";
+import { parseNigerianPriceConstraint } from "../commerce/commerce-language";
 import { createAppServer } from "../entry/dev-server";
 import type { RuntimeEnv } from "./env";
 import { mockPaymentProvider, type PaymentProvider } from "./payments";
@@ -161,6 +164,7 @@ export async function startWhatsAppLab(options: {
   appPort?: number;
   port?: number;
   reset?: boolean;
+  ownerSession?: Omit<OwnerSessionComposition, "routes">;
 } = {}): Promise<WhatsAppLab> {
   const databaseUrl = options.databaseUrl ?? process.env.NEO_LAB_DATABASE_URL ?? DEFAULT_LAB_DATABASE_URL;
   const appPort = options.appPort ?? Number(process.env.NEO_LAB_APP_PORT ?? DEFAULT_LAB_APP_PORT);
@@ -201,6 +205,10 @@ export async function startWhatsAppLab(options: {
       paymentProvider: capture.paymentProvider,
       logisticsProvider: capture.logisticsProvider,
       conversationPlanner: labConversationPlanner,
+      savedRequestsEnabled: true,
+      ownerSession: options.ownerSession && {
+        ...options.ownerSession, routes: [...whatsappRouteDirectoryFromEnv(env)!.values()],
+      },
       workerEnabled: () => !resetting,
       onWorkerStateChange: (running) => { runtimeWorkerRunning = running; },
     });
@@ -441,6 +449,7 @@ function createCapture(env: RuntimeEnv, db: AppDatabase) {
     name: "meta",
     verifyWebhookSignature: meta.verifyWebhookSignature,
     parseInboundWebhook: meta.parseInboundWebhook,
+    parseInboundWebhookBatch: meta.parseInboundWebhookBatch,
     async sendMessage(message) {
       if (consumeFailure("provider_timeout")) throw new TransientProviderError("Lab injected provider timeout.");
       if (consumeFailure("queue_retry")) throw new TransientProviderError("Lab injected queue retry.");
@@ -559,7 +568,11 @@ const labConversationPlanner: ConversationPlanner = {
       || sellerProduct
       || input.session?.roleContext === "seller"
     );
-    const buyerDiscovery = /\b(need|want|find|show|black|loafers|shoe|fashion|buy)\b/.test(body)
+    const price = parseNigerianPriceConstraint(body);
+    const pricedProduct = price && price.start > 0 && price.end === body.length
+      && /[a-z]/.test(body.slice(0, price.start))
+      && !/\b(?:pay|paid|payment|transfer|sent|receipt|rent|apartment|flat|house|bedroom|bed|order)\b/.test(body);
+    const buyerDiscovery = pricedProduct || /\b(need|want|find|show|black|loafers|shoe|fashion|buy)\b/.test(body)
       || input.session?.currentIntent === "buyer_discovery";
     const productQuery = buyerDiscovery ? labBuyerProductQuery(input.body) : undefined;
     return {
@@ -620,7 +633,7 @@ class LabController {
       return;
     }
     if (request.method === "GET" && url.pathname === "/") {
-      sendHtml(response, 200, renderLabPage());
+      sendHtml(response, 200, renderLabPage(this.input.appUrl));
       return;
     }
     if (request.method === "GET" && url.pathname === "/api/snapshot") {
@@ -1112,7 +1125,7 @@ async function waitForCapturedOutbound(
   throw new Error("Lab provider delivery did not complete within 5 seconds.");
 }
 
-function renderLabPage(): string {
+function renderLabPage(appUrl: string): string {
   const baseBrand = neoBrand("neo");
   const labBrands = {
     commerce: { name: "Neo Commerce Lab", mark: baseBrand.markPath, color: neoBrand("commerce").themeColor, contrast: "#21130e" },
@@ -1369,7 +1382,18 @@ function renderLabPage(): string {
   function appendMessageMedia(card,src,kind,alt){if(!src)return;if(kind!=='video'){appendMessageImage(card,src,alt);return}const video=document.createElement('video');video.className='message-video';video.src=src;video.controls=true;video.playsInline=true;video.preload='metadata';video.setAttribute('aria-label',alt);card.prepend(video)}
   function openChoices(message){const list=$('#list-content');list.replaceChildren();$('#list-title').textContent=message.interactive.buttonText;message.interactive.sections.forEach(section=>{appendText(list,'h3',section.title);section.rows.forEach(row=>{const button=document.createElement('button');appendText(button,'strong',row.title);appendText(button,'small',row.description);button.onclick=async()=>{await action(message.id,row.id);$('#list-modal').classList.add('hidden')};list.append(button)})});$('#list-modal').classList.remove('hidden')}
   function catalogueProduct(retailerId){return (state.snapshot?.catalogueProducts||[]).find(product=>product.retailerId===retailerId)}
-  function renderMessage(message,target){const card=document.createElement('div');card.className='message outbound'+((message.messageType==='image'||message.messageType==='video')&&message.interactive?.type==='button'?' media-replies':'');appendText(card,'div',message.body);if(message.mediaPreviewUrl||message.mediaUrl)appendMessageMedia(card,message.mediaPreviewUrl||message.mediaUrl,message.messageType,message.messageType==='video'?'Video sent by Neo':'Image sent by Neo');const i=message.interactive;if(i?.type==='flow'){const b=document.createElement('button');b.textContent=i.buttonText||'Open Flow';b.onclick=()=>openFlow(message.id);card.append(b)}else if(i?.type==='list'){const b=document.createElement('button');b.textContent=i.buttonText;b.onclick=()=>openChoices(message);card.append(b)}else if(i?.type==='cta_url'){const a=document.createElement('a');a.href=i.url;a.textContent=i.buttonText;a.target='_blank';card.append(a)}else if(i?.type==='product'||i?.type==='product_list'){const entries=i.type==='product'?[i.productRetailerId]:i.sections.flatMap(s=>s.productRetailerIds);const products=entries.map(catalogueProduct);const firstProduct=products.find(Boolean);appendMessageImage(card,products.find(product=>product?.imageUrl)?.imageUrl||'/assets/lab/sample-product.webp',firstProduct?.title||'Product preview');entries.forEach((id,index)=>{const productEntry=products[index];const b=document.createElement('button');b.textContent=productEntry?.title||'View product';b.onclick=()=>product(message.id,i.catalogId,id);card.append(b)})}else controlsFor(message).forEach(control=>{const b=document.createElement('button');b.textContent=control.title;b.onclick=()=>action(message.id,control.id);card.append(b)});appendBubbleMeta(card,message.sentAt,'out');target.append(card)}
+  function appendMessageBody(card,body){
+    const entry=${JSON.stringify(appUrl + "/sell")};
+    const lines=body?.split('\\n');
+    if(!lines?.includes(entry)) return appendText(card,'div',body);
+    for(const line of lines){
+      if(line!==entry){appendText(card,'div',line);continue}
+      const link=document.createElement('a');
+      link.href=entry;link.textContent='Open the selling form';link.target='_blank';link.rel='noopener noreferrer';
+      card.append(link);
+    }
+  }
+  function renderMessage(message,target){const card=document.createElement('div');card.className='message outbound'+((message.messageType==='image'||message.messageType==='video')&&message.interactive?.type==='button'?' media-replies':'');appendMessageBody(card,message.body);if(message.mediaPreviewUrl||message.mediaUrl)appendMessageMedia(card,message.mediaPreviewUrl||message.mediaUrl,message.messageType,message.messageType==='video'?'Video sent by Neo':'Image sent by Neo');const i=message.interactive;if(i?.type==='flow'){const b=document.createElement('button');b.textContent=i.buttonText||'Open Flow';b.onclick=()=>openFlow(message.id);card.append(b)}else if(i?.type==='list'){const b=document.createElement('button');b.textContent=i.buttonText;b.onclick=()=>openChoices(message);card.append(b)}else if(i?.type==='cta_url'){const a=document.createElement('a');a.href=i.url;a.textContent=i.buttonText;a.target='_blank';card.append(a)}else if(i?.type==='product'||i?.type==='product_list'){const entries=i.type==='product'?[i.productRetailerId]:i.sections.flatMap(s=>s.productRetailerIds);const products=entries.map(catalogueProduct);const firstProduct=products.find(Boolean);appendMessageImage(card,products.find(product=>product?.imageUrl)?.imageUrl||'/assets/lab/sample-product.webp',firstProduct?.title||'Product preview');entries.forEach((id,index)=>{const productEntry=products[index];const b=document.createElement('button');b.textContent=productEntry?.title||'View product';b.onclick=()=>product(message.id,i.catalogId,id);card.append(b)})}else controlsFor(message).forEach(control=>{const b=document.createElement('button');b.textContent=control.title;b.onclick=()=>action(message.id,control.id);card.append(b)});appendBubbleMeta(card,message.sentAt,'out');target.append(card)}
   const homesPeople=[{id:'homes-mover',phone:'+2348090000111',title:'Homes mover',placeholder:'Try: I’m moving out'},{id:'homes-seeker',phone:'+2348090000112',title:'Homes seeker',placeholder:'Try: i need a place'},{id:'homes-seeker-b',phone:'+2348090000113',title:'Homes seeker B',placeholder:'Try: looking for a two-bedroom flat'}];
   function ensureLabParticipants(){[['+2348090000102',$('#buyer-messages')],['+2348090000101',$('#seller-messages')]].forEach(([phone,target])=>target.dataset.messagesFor=phone);const grid=$('.grid');homesPeople.forEach(person=>{if($('#'+person.id+'-messages'))return;const card=document.createElement('article');card.className='card conversation-card';card.dataset.conversation=person.id;card.dataset.domain='homes';card.innerHTML='<header class="card-head"><img class="chat-avatar" src="/assets/brand/neo/neo-mark.png" alt=""><div class="chat-title"><h3>Neo</h3><p>Homes · '+person.title+'</p></div><span class="presence">online</span></header><div id="'+person.id+'-messages" class="messages" data-testid="lab-'+person.id+'-messages" data-messages-for="'+person.phone+'"></div><form class="composer" data-phone="'+person.phone+'"><input aria-label="'+person.title+' message" data-testid="lab-'+person.id+'-input" placeholder="'+person.placeholder+'" required><button data-testid="lab-send-'+person.id+'">Send</button></form><section class="utility-panel"><p class="utility-title">Homes location & media</p><div class="utility-grid"><form class="lab-location" data-phone="'+person.phone+'"><label>Latitude<input name="latitude" type="number" step="0.000001" value="9.076500" required></label><label>Longitude<input name="longitude" type="number" step="0.000001" value="7.398600" required></label><label>Safe label<input name="name" value="Gwarinpa, Abuja"></label><button type="submit" data-testid="lab-share-location-'+person.id+'">Share location</button></form><form class="lab-media" data-phone="'+person.phone+'"><label>Attachment<select name="mediaType"><option value="image">Photo</option><option value="video">Walkthrough video</option></select></label><label>Caption<input name="caption" value="interior"></label><button type="submit" data-testid="lab-attach-media-'+person.id+'">Attach media</button></form></div></section>';grid.append(card)});}
   function renderMessages(phone,target){const inbound=(state.conversation||[]).filter(m=>m.fromPhoneNumber===phone);const outbound=(state.snapshot.outbound||[]).filter(m=>m.toPhoneNumber===phone);const messages=[...inbound.map(m=>({...m,direction:'in'})),...outbound.map(m=>({...m,direction:'out'}))].sort((a,b)=>a.sentAt.localeCompare(b.sentAt));const follow=target.scrollHeight-target.scrollTop-target.clientHeight<32;const existing=new Map(Array.from(target.children).map(card=>[card.dataset.messageKey,card]));const keys=new Set(messages.map(m=>m.direction+':'+m.id));for(const [key,card]of existing)if(!keys.has(key))card.remove();let previous=null,added=false;for(const m of messages){const key=m.direction+':'+m.id;let card=existing.get(key);if(!card){if(m.direction==='out'){renderMessage(m,target);card=target.lastElementChild}else{card=document.createElement('div');card.className='message';appendText(card,'div',m.displayBody);appendMessageMedia(card,m.mediaPreviewUrl,m.kind,m.kind==='video'?'Video sent in WhatsApp':'Image sent in WhatsApp');appendBubbleMeta(card,m.sentAt,'in');target.append(card)}card.dataset.messageKey=key;added=true}const next=previous?previous.nextSibling:target.firstChild;if(next!==card)target.insertBefore(card,next);previous=card}if(follow&&added)target.scrollTop=target.scrollHeight}

@@ -4,6 +4,43 @@ Conversation helps a person move through a workflow. Domain services decide whet
 
 This chapter explains the main commerce lifecycles and why their boundaries exist.
 
+## Private saved requests
+
+In the local WhatsApp Lab a buyer can keep a private request for something nobody is selling yet: it is shown back,
+saved only on confirmation (a search that finds nothing offers **Save request**), and can be edited, paused, resumed, marked found or cancelled. Pausing, resuming, marking found and cancelling
+are confirmed first. Only a tap on Neo's current button acts. It grants no alert consent. It is not
+available on staging or production. See [private product requests](../neo-core/PRIVATE-DEMAND-REQUESTS.md).
+
+Match alerts for a saved request are a separate, per-request choice with their own consent. The backend rules
+exist, but no page or chat offers them yet. STOP silences every request, and consenting again restores none.
+For older saved search alerts the final send claim is the cutoff: a STOP saved after it cannot recall that one
+attempt, but nothing is sent again, and an unknown result is settled only by WhatsApp's signed delivery receipt, and otherwise stays unknown.
+See [turning alerts on](../neo-core/PRIVATE-DEMAND-REQUESTS.md#turning-alerts-on-backend-only).
+
+## Personal items
+
+In WhatsApp, send “I want to start selling” for private guidance. An uncaptioned photo outside an active task prompts Buy or Sell. For voice notes, type the request instead. Receipts, returns and existing merchant uploads stay in their own workflows. Cancel closes the personal prompt and leaves shopping choices available. The session keeps only the prompt type for this step. Ordinary chat history still applies. No listing, photo transfer or website link is created. Check this in WhatsApp Lab by sending Publish and Cancel, then selecting a result from the earlier search.
+
+The backend service in `platform/neo-api/src/commerce/personal-items.ts` uses the verified participant's user ID. It requires no shop or financial onboarding. No customer channel or alert sender is connected by this change.
+
+1. Use `savePersonalItemDraft` to save supplied facts privately. Pass the previous reference and version to update a draft. `readPersonalItem` returns the owner's draft and missing fields.
+2. Publication and price changes require complete, separately collected web facts and a one-use server receipt. The trusted web publisher must bind the submission digest, owner, listing, version and action. Never copy chat data or attachments into that form. The tests mock the publisher. No live publisher is connected.
+3. Use `reviewPersonalItem` and show the proposed terms before calling `confirmPersonalItem` with the owner's token. A review lasts 15 minutes. A new review or draft edit invalidates the previous one.
+4. Publish once. The owner can change the price, pause, resume, withdraw or mark the whole item sold. Each change creates a new version. Resuming preserves the original deadline. Expired, sold and withdrawn items cannot reopen.
+
+Use `getPublicPersonalItem` for a current card. It excludes the owner ID, description, upload IDs and review data. Only eligible product images included in the confirmed listing receive version-specific references. Those references do not grant file access.
+
+Matching relies on #975's staff approval of the exact published version; the server's matching queue is given `isApprovedPublication`. A web receipt alone does not establish approval. For matching and dispatch, follow #959 in one short transaction on every attempt.
+
+1. Take the buyer's canonical participant advisory lock with `withNotificationParticipant` before any row lock.
+2. Call `lockCurrentDemand` to lock the buyer's user row and check the current request.
+3. Call `lockCurrentPersonalItem(tx, reference, expectedVersion, excludeParticipantId)` with the buyer's canonical user ID. Lock the listing owner, item and eligible media in that order with `NOWAIT`.
+4. Call #975's `isApprovedPublication(tx, reference, version)` in the same transaction. Suppress the match if any check is missing, stale or denied. Recheck consent and eligibility. Lock the pair and notification rows last.
+
+On PostgreSQL error `55P03`, roll back and retry the whole transaction. Suspension invalidates previous reviews and versions. A pending deletion request immediately hides the item, even before erasure starts or if final deletion is blocked.
+
+Check with `node --import tsx --test test/personal-items.test.ts` from `platform/neo-api` using a private local `NEO_TEST_POSTGRES_URL` and mock providers.
+
 ## Catalogue and inventory
 
 ### Problem
@@ -21,6 +58,10 @@ Inventory uses an append-only ledger. Reservations, releases, dispatches, return
 ### Why append-only inventory
 
 If a quantity is simply overwritten, Neo cannot explain why stock changed or compensate safely after cancellation. A ledger preserves cause and actor.
+
+### Changes that arrive together
+
+A seller edit, a checkout, a cancellation and a payment can reach the same stock or order at the same moment. Each one locks the row before it reads the value it will change, and always in this order: payment, order, product, then its variants. Orders with several items lock their stock in one fixed order. A writer that skips the lock can undo another writer's change; one that locks in another order makes deadlocks likely. The fixed order makes them rare, not impossible: Postgres then rolls one writer back completely and nothing is half saved.
 
 ### Publication boundary
 
@@ -42,7 +83,9 @@ Adding an image, saving a form, or typing “publish” outside the current conf
 
 ### Existing-shop import
 
-Seller entry can offer `Connect shop` or `Start fresh`. The connection path deliberately crosses from WhatsApp into the protected seller workspace because authorization, catalog selection, conflict review, and hundreds of product rows are persistent multi-record work.
+WhatsApp uses existing shop permissions. A sale request or old signup button grants no merchant role and creates no merchant or store. In the mock WhatsApp Lab, search for black loafers, send “I want to start selling”, then select from the original list. Check that the buyer stays a buyer and the existing owner can still use `View orders`.
+
+An existing owner can use `Connect shop`. The connection path deliberately crosses from WhatsApp into the protected seller workspace because authorization, catalog selection, conflict review, and hundreds of product rows are persistent multi-record work.
 
 ```mermaid
 flowchart LR
@@ -63,9 +106,111 @@ A forwarded seller text/photo is only draft input. A structured referred product
 
 ### Continuous merchant-system connections
 
-A continuous merchant-system connection is different from the one-time Meta import above. Fisco, and a future Bumpa adapter, keep authority over their products, variants, inventory, orders, customers, and payment state. Neo stores only bounded projections, external-ID mappings, cursors, freshness, pending confirmations, idempotency mappings, and redacted evidence.
+A continuous merchant-system connection is different from the one-time Meta import above. No live adapter exists and no partner integration is planned. Under this contract a connected system keeps authority over its products, variants, inventory, orders, customers, and payment state. Neo stores only bounded projections, external-ID mappings, cursors, freshness, pending confirmations, idempotency mappings, and redacted evidence.
 
 The existing registered seller catalogue, attention, and order reads can receive provider-grounded facts without adding provider-specific conversation tools. Discovery reads synchronized current projections through the normal catalogue search. A projected provider variant is rejected by Neo's native order authority; provider price, stock, customer, connection, and variant must instead be re-read through the exact provider action before confirmation. See [Merchant-system connectors](../MERCHANT_SYSTEM_CONNECTORS.md).
+
+## Selling one personal item
+
+A person without a shop can sign in on the web, prepare an item and send it for staff review. Staff can approve, reject or withdraw approval. The owner then publishes and manages it on the same pages. Sharing is available only with the local public site configured (see Personal item links in local tests). Chat alone cannot publish an item.
+
+`/sell` is served only when all of these hold, and is otherwise the ordinary not-found page:
+
+- `APP_ENV` is `local` or `test`, `MOCK_WHATSAPP_PROVIDER` is on and `AUTH_SESSION_SECRET` is set;
+- the composition supplies an owner-session delivery adapter and channel routes, with exactly one enabled Commerce WhatsApp route for that environment;
+- that route's tenant belongs to the canonical participant set.
+
+In a loopback WhatsApp Lab test, pass a mock delivery adapter through `startWhatsAppLab({ ownerSession: { delivery } })`. Send “I want to sell my iPhone 13 for ₦350k.” The matching Commerce route offers only the ordinary `/sell` address. Sign in separately and enter the public details again. No chat text, photos, codes or account identifiers travel in the link. Without the adapter the Lab keeps the private preparation prompt. Verify with `test/owner-handoff.test.ts`.
+
+The ordinary dev server supplies no composition, so `/sell` is absent there, in staging and in production. There is no real code delivery.
+
+The person enters a WhatsApp number, then a 6-digit code. Signing in uses the existing Neo account and creates no account, shop, seller role or Homes participant. `src/commerce/owner-session.ts` owns the rules:
+
+| Case | Result |
+| --- | --- |
+| Number with no eligible account (unknown, suspended, with an open deletion request or erased) | The same code page and limits as an eligible number. No code is delivered. |
+| Second code within 60 seconds, or a sixth within 15 minutes | Refused; try again later. |
+| Wrong, old, used or expired code (10 minutes), a sixth attempt, or a deletion request filed after the code was sent | One common "that code did not work" answer. |
+| Cross-site, unsigned, repeated, unknown or oversized form fields | Refused before anything changes. |
+
+A session lasts 12 hours, in a cookie limited to `/sell`. It ends on sign-out, on a new sign-in in the same browser, when the account's phone number or state changes and when the account is erased. It is also refused while a deletion request is open. It grants nothing in Homes or the seller pages, and their sessions grant nothing here.
+
+Erasure deletes both the codes and the sessions (migration 198). The identity purge removes expired codes after one day and expired sessions after seven.
+
+### Preparing and reviewing an item
+
+The signed-in `/sell` page lists the person's web items and adds new ones. The item itself is stored by the personal item service; the web submission only records that this draft came from the web. A web draft cannot be changed from chat, a chat draft cannot be changed from the web, and nothing is copied between them.
+
+| Step | Rule |
+| --- | --- |
+| New item | The form carries a server-issued key. Sending it again returns the same draft; sending it with other details is refused. |
+| Faults | One per step, up to 20. |
+| Private description | Added up to 400 characters at a time, 2000 in all. A repeat is ignored; a gap, a changed repeat or overflow is refused. |
+| Photos | One binary JPEG, PNG or WebP per request, up to 5 MB and 16 million pixels, ten per item. Only where the composition supplies a decoder. |
+| Removing a photo | The photo leaves the draft. Its original and processed copy stay stored until account erasure. An item keeps at most 30 photos in all, removed ones included. |
+| Review | The owner sends the saved content. Without photos they must choose to continue without them. Every saved edit starts a new revision: it drops a pending request and ends any earlier approval, even if the edit is later undone. |
+
+`/admin/personal-items` lists up to 50 waiting reviews, oldest first, and the approvals in force, newest first, 20 to a page. It shows only what buyers would see and leaves out stale, expired or superseded reviews. A reviewer needs an active super admin session and an unexpired, unrevoked row in `personal_review_grants` for the item's tenant. Nothing grants one automatically. Nobody reviews their own item. The reviewer and the owner must both be active with no erasure under way; this is checked for the queue, each photo and each decision, and again under the decision's locks. Every approval, rejection and withdrawal that a staff member makes writes an audit log entry that keeps the earlier reviewer. Suspending an owner revokes approvals automatically: that changes the state of the review and records no staff decision entry. When two staff members review each other's items at the same moment, one is told to retry.
+
+### Publication needs a current approval
+
+`src/commerce/publication-approval.ts` is checked by the item service itself, so a direct service call cannot skip it. Publish, price change and resume need the newest review request to be an unexpired approval of the current revision, under the current policy, of exactly those facts and photos; the check binds it to the new version. An older approval never stands in for a newer request that is pending, rejected, expired or withdrawn, so a resume while a price is unapproved needs that price discarded or a new review. A live version also disappears when any later review is withdrawn. A staff withdrawal also withdraws every other approval and waiting request for that item. Public reads, photo references and `lockCurrentPersonalItem` (matching and dispatch) return nothing without that binding. `isApprovedPublication(tx, reference, version)` answers the same question for a caller already holding the item lock; contention raises `55P03` and the whole transaction must retry.
+
+An approval lasts 90 days. A paused item keeps it, and an unchanged confirmed resume binds it again. Withdrawing approval or its expiry hides the item. Suspending the owner pauses published items and withdraws every approval: coming back needs a new review and a confirmed resume.
+
+The plan asked for the check to be injected into the item service. It is a separate module imported directly instead, so there is no cycle and no caller can supply a weaker check.
+
+### Publishing and managing
+
+Every change is put up first and then confirmed or cancelled. Nothing changes on the first click.
+
+| Action | From | Needs | Result |
+| --- | --- | --- | --- |
+| Review and publish | Draft | A current approval and a draft less than 30 days old | Listed for the chosen number of days; Neo may match it with buyers. |
+| Pause, Resume | Published, paused | Resume needs a current approval | Hidden, or shown again. The expiry date does not move. |
+| Mark as sold, Withdraw | Published, paused | Nothing more | Closed for good. |
+| Change price | Published, paused | Staff approval of the new price, then the owner's confirmation | Until both, buyers keep the old price. **Discard new price** drops the unconfirmed one. |
+
+The confirmation page shows what buyers would see, the approved photos and the expiry date, with **Publish** (or the action's name), **Cancel** and a link back to edit. It lasts 15 minutes. It stops working if the item, its photos, its approval or the proposed price changes. For publish and price changes the server issues the single-use receipt itself, only after approval, tied to the owner, item, version and exact facts.
+
+The answer is stored in `personal_web_decisions` in the same transaction as the change, keyed by a digest of the confirmation token; the token itself is not stored there. Sending the same answer again, also after a restart, returns the stored result and changes nothing. When Publish and Cancel arrive together, one wins and both requests report it. A failed write leaves the item as it was. Cancelling is audited as `personal_item.cancelled`.
+
+A published item hidden by a withdrawn or expired approval shows again only after a new staff approval, a pause and a resume. The page says so.
+
+Only the price of a listed item can change. The proposed price is held in `personal_web_submissions.proposed_price_kobo` (migration 207), classified as sensitive in the data registry until it is published, and erased with the submission. While it waits, the staff queue shows the request with the published price beside it, and keeps the approval behind the published or paused listing so it can still be withdrawn. A paused listing does not resume after that withdrawal, even once the price is discarded, and no earlier approval takes its place.
+
+With a matching local public site, the `links` flag enables an unticked choice at publication to let a shared link say for a limited time that the item sold or expired. It is off by default. This choice is separate from sharing. With a matching local public site and links enabled, the owner can choose **Share** on an approved, published item and then **Copy link**. Each click checks the signed-in owner and current listing again. The copied address contains only the public alias and version. Neo cannot recall copies already shared.
+
+For an approved photo, choose **Prepare card** and check the preview or open **Card details**. **Download card** saves the picture. **Share card** appears on browsers that support file sharing. The card shows the first approved photo, advertised date, price, condition, area, faults and a link to that version. If the photo cannot load or the text will not fit, use **Copy link**. Leaving the page clears the preview. A changed or expired listing cannot be downloaded from an old preview.
+
+### Personal item links in local tests
+
+Confirming an independently approved publication issues a random link. Opening it does not save a request, grant permission or contact anyone. The stable link follows approved price changes and resumes. A link to a particular version shows a change notice instead of a different price. A pause hides the listing. Withdrawal, a withdrawn approval or a deletion request revokes the link.
+
+Only an explicit choice at publication permits a sold or expired notice. That notice shows no item details and lasts at most seven days, subject to continuing approval. Open pages recheck at the earlier cutoff using elapsed time, even if the device clock is wrong. The page shows no contact, chat, raw description or upload reference. On a current listing, **Ask to connect** opens separate buyer sign-in only when the local interest service is configured for this site and tenant. Only the public alias and version travel in the link. Opening it does not contact the owner. Changed, sold and expired pages omit the link. With the same local setup, sold and expired notices offer **Find another**. Buyers sign in separately and enter a new item, condition, area and maximum price in whole naira. Nothing carries over from the listing. **Discard** cancels the draft. **Confirm** saves a private request with alerts off. Repeating a request leaves the original and its alert settings alone. General publication remains off.
+
+### Photos and the decoder
+
+`src/commerce/personal-image-processor.ts` uses `sharp` 0.35.6 (pinned; libvips 8.18.8). It blocks every libvips loader except JPEG, PNG and WebP for the whole process, refuses animated, damaged and oversized images, applies orientation and writes a copy without EXIF, XMP or colour profile. The original upload is kept privately and can never be published.
+
+No application entry builds this decoder: only the test composition does. `sharp` is Apache-2.0, and its prebuilt libvips packages are LGPL-3.0-or-later. Licence and redistribution review, with notices retained, is required before any external delivery or production use.
+
+If `sharp` or its native library cannot load, every photo is refused and nothing is stored; the server still starts and text-only items still work.
+
+Before a photo is written, `personal_web_upload_intents` records its storage key in its own committed transaction. The upload removes the record as it commits. A failed second write or a rollback removes the objects at once. If that removal fails, the dev server retries while photos are composed, with a growing delay; if the process stops, the retry starts after 15 minutes. Account erasure removes anything still recorded. A committed upload is never removed by this cleanup.
+
+Not built: cleanup of abandoned drafts after their 30 days, and a limit on drafts per person.
+
+### Before real code delivery
+
+Mock delivery is not evidence that `/sell` is safe to open to real numbers. Each of these is unmet and needs its own review first:
+
+| Gate | What is missing |
+| --- | --- |
+| Response timing | An eligible number waits for delivery and others do not, so timing can reveal an account. Delivery must be queued outside the request, with comparable timing for both. |
+| Throttling | Limits are per number only. Add limits per source and in total, to bound message cost and the rows a flood across many numbers creates. |
+| Sibling-domain cookies | Another host under the same parent domain can plant a cookie with these names. Bind or prefix the cookies (`__Host-` requires `Path=/`) or control every sibling host, and test a planted nonce and session. |
+| Failure visibility | A failed delivery is silently discarded. Record it without the number or code, alert on it and define retries, while keeping the page answer unchanged. |
 
 ## Discovery and offer selection
 
@@ -190,6 +335,24 @@ Courier booking happens after the relevant confirmation and through the provider
 
 Address-change and rescheduling requests in post-purchase support are human-reviewed support subjects. They do not directly mutate a live courier booking.
 
+## Delivery between two people (test only, no route yet)
+
+`platform/neo-api/src/commerce/personal-delivery.ts` lets the buyer and owner of a personal item agree delivery
+terms and compare test prices (ENG-PLAN-0967, Phase A). It has no web form or chat route yet, nothing is booked,
+paid or sent, and no real courier can be reached: couriers and the #960 conversation reader are passed in by the
+caller, and without them every action is refused.
+
+- The owner writes the pickup and the buyer writes the destination. Each sees their own details and only the other
+  person's area. Addresses go to the test couriers and are not copied into receipts, audit rows or messages.
+- Either person proposes quantity, item total, delivery payer, package and collection window. Both approve the
+  same terms before any courier is asked. Changing a term or an address voids approvals and prices.
+- A price counts only with every charge stated in NGN, a future expiry and a collection window still open. A
+  guaranteed arrival counts only if it is after both now and the first pickup time. A courier that fails or does not answer
+  within 10 seconds is left out and not retried. With no price the two people arrange delivery themselves.
+- `checkDeliveryQuote` is the read-only check for saved requests (#976). It fails closed.
+- Closing, a changed listing or conversation, account erasure and `purgeAbandonedDeliveries` (24 hours) remove the
+  private details. No worker runs the purge yet.
+
 ## Seller fulfilment
 
 Seller order work is intentionally two-stage for consequential transitions.
@@ -285,6 +448,10 @@ A payout requires:
 
 Neo commits a marker immediately before it calls the provider. If delivery stops after that point, Neo checks the original transfer through a signed callback, provider lookup, or audited operations resolution. A restart, expired worker lease, or provider lookup that finds no transfer cannot send it again, even with the same transfer key. A new attempt is allowed only when every earlier attempt provably stopped before the provider call.
 
+Before recording the marker, Neo locks the seller’s or creator’s debt balance and repeats the payout checks. Outstanding debt stops the transfer. A new seller hold, operations block or failed books check is saved either before the last check, which stops the transfer, or after the marker. Once Neo records the marker, a later hold cannot stop that transfer. Servers from before this change can still save a seller hold between the last check and the marker, so stop them first. If a lock that these checks need is not free, nothing is sent and Neo tries the same transfer again after about five seconds, for as long as the lock is held. After 15 minutes the payout operations page lists the payout as still waiting, and the operations scan opens a case that stays open until the payout leaves the queue. Neither stops the payout or sends an alert.
+
+When a later sale repays a debt, only the remainder can be released. If overlapping updates leave the recorded debt too low, Neo raises it only when the payment records support the amount and the original sale has no money left. An unexplained shortage blocks payouts for review.
+
 A confirmed payout remains visible in the owner’s Paid history if a refund or chargeback reverses the underlying payment. The reversal and any money to recover appear separately.
 
 When a check or the kill switch stops a transfer before the marker, an operations admin can allow a new attempt on the payout operations page, with a note. That sends nothing: the payout is checked again and its owner must confirm it again. The operations scan reports any payout that is processing without an active attempt.
@@ -303,3 +470,22 @@ Retention capabilities remain Commerce features behind independent flags.
 - Personalisation cannot override the current explicit request or infer sensitive traits.
 
 Next: [Reliability, safety, and operations](06-reliability-safety-operations.md).
+
+### Private item proposals (#960, local and test only)
+
+A signed-in buyer can ask to connect or propose a price on an approved item that allows offers.
+The private inbox checks up to 20 conversations at a time. Follow its next cursor even on an
+empty page, since newer items can become unavailable. Only the signed-in parties can page through
+their conversations. A failed confirmation leaves the existing review in place.
+The owner may agree to discuss, decline or counter. Agreement creates no order or payment.
+Each party enters a separate contact and verifies it with a test adapter. Both must review
+and approve the same pair of verified contacts before either can see the other’s detail.
+Changing a contact or revoking permission removes both approvals. Someone may keep a detail
+already seen. Blocking closes exchanges between the two people and suppresses their matches.
+Reporting is independent of blocking. Private outcomes do not change stock.
+
+In the local test site, open /interest and sign in separately from /sell. Choose a conversation
+to reply, verify a contact or review sharing. Confirm each decision on its review page. Reopen
+the conversation to see a mutually approved contact. An old conversation link still lets its
+participants report, block or revoke after a sale, without showing the item or contact.
+No public entry point or notification sender is enabled.

@@ -4,6 +4,7 @@ import {
   type ChannelOutcome,
   validateChannelOutcome,
 } from "./channel-outcome";
+import { confirmedChoices } from "./confirmed-features";
 import type { SupportCaseRecord } from "./support";
 
 export const SUPPORT_CHANNEL_ADAPTER_VERSION = "neo-support-channel-adapter-v1" as const;
@@ -92,10 +93,12 @@ function createAdapter(version: SupportChannelAdapter["version"]): SupportChanne
               { id: "Support status", title: "Support status" },
             ]
           : [
-              input.orderNumber
-                ? { id: `Track order ${input.orderNumber}`, title: "Track order" }
-                : { id: "Track order", title: "Track order" },
-              { id: "Shop products", title: "Shop products" },
+              // The requester's own order stays reachable; general features only once confirmed.
+              ...(input.orderNumber ? [{ id: `Track order ${input.orderNumber}`, title: "Track order" }] : []),
+              ...confirmedChoices([
+                ...(input.orderNumber ? [] : [{ feature: "order_tracking" as const, id: "Track order", title: "Track order" }]),
+                { feature: "shopping", id: "Shop products", title: "Shop products" },
+              ]),
               { id: "Support status", title: "Support status" },
             ];
       const outcome = defineChannelOutcome({

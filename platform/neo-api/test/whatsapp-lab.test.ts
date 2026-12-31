@@ -57,6 +57,27 @@ test("WhatsApp Lab runs the signed buyer checkout path and keeps confirmation/pa
   const resultAction = ((results.interactive?.sections as Array<{ rows: Array<{ id: string }> }>)[0]?.rows[0]?.id);
   assert.ok(resultAction);
 
+  const buyerState = () => lab.db.queryOne(
+    `SELECT users.roles_json, chat_sessions.role_context, (SELECT count(*) FROM merchants) AS merchants,
+       (SELECT count(*) FROM stores) AS stores FROM chat_sessions JOIN users ON users.id = chat_sessions.user_id
+       WHERE users.phone_number = $1`, ["+2348090000102"],
+  );
+  const beforeSale = await buyerState();
+  assert.equal(beforeSale?.role_context, "buyer");
+  const sale = await post("/api/messages", { phoneNumber: "+2348090000102", text: "I want to start selling" });
+  assert.equal(sale.response.status, 200);
+  state = await snapshot();
+  assert.match(state.outbound.at(-1)?.body ?? "", /haven’t opened a shop.*prepare privately/);
+  for (const text of ["Actually ₦215,000", "Publish", "Cancel"]) {
+    const response = await post("/api/messages", { phoneNumber: "+2348090000102", text });
+    assert.equal(response.response.status, 200);
+    state = await snapshot();
+    assert.match(state.outbound.at(-1)?.body ?? "", /Nothing was listed/);
+    assert.doesNotMatch(state.outbound.at(-1)?.body ?? "", /215,000|https?:/);
+  }
+  assert.deepEqual(await lab.db.query("SELECT reference FROM neo_personal_items"), []);
+  assert.deepEqual(await buyerState(), beforeSale);
+
   const countBeforeInvalidReply = state.inbound.length;
   const invalidReply = await post("/api/interactions", { outboundId: results.id, actionId: "not-a-choice" });
   assert.equal(invalidReply.response.status, 500);
@@ -170,7 +191,8 @@ test("WhatsApp Lab refuses a Flow mutation without the required current form dat
   await post("/api/messages", { phoneNumber: "+2348090000102", text: "I need black loafers size 42" });
   const state = await (await fetch(`${lab.url}/api/snapshot`)).json() as { outbound: Array<{ id: string; interactive?: Record<string, unknown> }> };
   const result = state.outbound.at(-1)!;
-  await post("/api/interactions", { outboundId: result.id, actionId: "1" });
+  const resultAction = (result.interactive?.sections as Array<{ rows: Array<{ id: string }> }>)[0]!.rows[0]!.id;
+  await post("/api/interactions", { outboundId: result.id, actionId: resultAction });
   const afterSelection = await (await fetch(`${lab.url}/api/snapshot`)).json() as { outbound: Array<{ id: string; interactive?: Record<string, unknown> }> };
   const opened = await post("/api/flows/open", { outboundId: afterSelection.outbound.at(-1)!.id });
   const { flowId } = await opened.json() as { flowId: string };
@@ -470,7 +492,7 @@ test("WhatsApp Lab retains actually delivered Homes photos and videos after link
     await choose(supplier, "Confirm permission");
   }
   for (const value of ["I need a two-bedroom flat around Gwarinpa, nothing pass ₦4m", "Annual rent", "This month", "Notify me"]) await text(renter, value);
-  await choose(renter, "Confirm");
+  await choose(renter, "Activate search");
   await text(renter, "my options");
   const choices = (await snapshot()).outbound.filter(message => message.toPhoneNumber === renter).at(-1)!;
   const row = choices.interactive?.sections?.flatMap(section => section.rows)[0];
@@ -507,7 +529,7 @@ test("WhatsApp Lab retains actually delivered Homes photos and videos after link
   const wireMessages: any[] = [];
   globalThis.fetch = (async (url, init) => {
     if (String(url).startsWith("https://graph.facebook.com/")) {
-      wireMessages.push(JSON.parse(String(init?.body)));
+      wireMessages.push(JSON.parse(await new Response(init?.body).text()));
       return new Response(JSON.stringify({ messages: [{ id: "wamid.local-media-parity" }] }), { status: 200, headers: { "content-type": "application/json" } });
     }
     return originalFetch(url, init);
@@ -555,4 +577,347 @@ test("WhatsApp Lab retains actually delivered Homes photos and videos after link
   assert.equal((await fetch(`${lab.url}/api/captured-media/00000000-0000-4000-8000-000000000000`)).status, 404);
   await lab.reset();
   for (const message of delivered) assert.equal((await fetch(`${lab.url}${message.mediaPreviewUrl}`)).status, 404, "reset purges retained private bytes");
+});
+
+test("WhatsApp Lab replays the engine-rendered Homes move-in offer: buttons, typed equivalent, stale tap, and free text", { timeout: 90_000 }, async (context) => {
+  const lab = await startWhatsAppLab({ databaseUrl: labDatabaseUrl("neo_lab_homes_offer"), appPort: 4322, port: 4323 });
+  context.after(async () => await lab.close());
+
+  const post = async (path: string, body: unknown) => {
+    const response = await fetch(`${lab.url}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    const payload = await response.json().catch(() => ({})) as Record<string, unknown>;
+    return { response, payload };
+  };
+  type Outbound = { id: string; toPhoneNumber: string; messageType: string; body?: string; interactive?: { type: string; buttons?: Array<{ id: string; title: string }>; sections?: Array<{ rows: Array<{ id: string; title: string }> }> } };
+  const snapshot = async () => await (await fetch(`${lab.url}/api/snapshot`)).json() as { inbound: Array<{ fromPhoneNumber: string; kind: string; displayBody: string }>; outbound: Outbound[] };
+  const lastOutbound = async (phone: string) => (await snapshot()).outbound.filter((message) => message.toPhoneNumber === phone).at(-1)!;
+  const text = async (phone: string, value: string) => {
+    const result = await post("/api/messages", { phoneNumber: phone, text: value });
+    assert.equal(result.response.status, 200, JSON.stringify(result.payload));
+  };
+
+  const renter = "+2348090000112";
+
+  // Reach the move-in date step: buttons rendered by the shared presentation engine.
+  await text(renter, "I need a two-bedroom flat around Gwarinpa, nothing pass ₦4m");
+  await text(renter, "Annual rent");
+  const moveIn = await lastOutbound(renter);
+  assert.equal(moveIn.interactive?.type, "button", JSON.stringify(moveIn));
+  assert.deepEqual(moveIn.interactive.buttons!.map((button) => button.title), ["Immediately", "This month", "Just looking"]);
+
+  // A tapped choice resolves and advances with no model work.
+  const thisMonth = moveIn.interactive.buttons!.find((button) => button.title === "This month")!;
+  assert.equal((await post("/api/interactions", { outboundId: moveIn.id, actionId: thisMonth.id })).response.status, 200);
+
+  // A stale tap on the same (now superseded) control id recovers accurately and performs nothing.
+  assert.equal((await post("/api/interactions", { outboundId: moveIn.id, actionId: thisMonth.id })).response.status, 200);
+  const afterStale = await lastOutbound(renter);
+  assert.match(afterStale.body ?? "", /no longer available|expired|not recognised|not belong/i);
+
+  // A typed equivalent (bare number "2") resolves on a fresh seeker draft.
+  const renterB = "+2348090000113";
+  await text(renterB, "I need a studio flat around Wuse, nothing pass ₦2m");
+  await text(renterB, "Monthly rent");
+  const moveInB = await lastOutbound(renterB);
+  assert.equal(moveInB.interactive?.type, "button", JSON.stringify(moveInB));
+  await text(renterB, "2");
+  assert.match((await lastOutbound(renterB)).body ?? "", /match|available|notify/i);
+
+  // Free text falls through to today's behaviour unchanged (no offer-rejection reply).
+  await text(renterB, "forget that");
+  const afterFreeText = await lastOutbound(renterB);
+  assert.doesNotMatch(afterFreeText.body ?? "", /no longer available|expired|not recognised|not belong/i);
+
+  // Transcript captured for the report (synthetic data only).
+  const transcript = await snapshot();
+  console.log("HOMES_OFFER_TRANSCRIPT=" + JSON.stringify({ inbound: transcript.inbound, outbound: transcript.outbound }, null, 2));
+});
+
+test("WhatsApp Lab renders the engine consent offer and a tap consents, with a stale tap safe", { timeout: 90_000 }, async (context) => {
+  const lab = await startWhatsAppLab({ databaseUrl: labDatabaseUrl("neo_lab_homes_consent"), appPort: 4324, port: 4325 });
+  context.after(async () => await lab.close());
+
+  const post = async (path: string, body: unknown) => {
+    const response = await fetch(`${lab.url}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    const payload = await response.json().catch(() => ({})) as Record<string, unknown>;
+    return { response, payload };
+  };
+  type Outbound = { id: string; toPhoneNumber: string; messageType: string; body?: string; interactive?: { type: string; buttons?: Array<{ id: string; title: string }> } };
+  const snapshot = async () => await (await fetch(`${lab.url}/api/snapshot`)).json() as { inbound: Array<{ fromPhoneNumber: string; kind: string; displayBody: string }>; outbound: Outbound[] };
+  const lastOutbound = async (phone: string) => (await snapshot()).outbound.filter((message) => message.toPhoneNumber === phone).at(-1)!;
+  const text = async (phone: string, value: string) => {
+    const result = await post("/api/messages", { phoneNumber: phone, text: value });
+    assert.equal(result.response.status, 200, JSON.stringify(result.payload));
+  };
+
+  const renter = "+2348090000112";
+  await text(renter, "I need a two-bedroom flat around Gwarinpa, nothing pass ₦4m");
+  await text(renter, "Annual rent");
+  await text(renter, "This month");
+
+  const consent = await lastOutbound(renter);
+  assert.deepEqual(consent.interactive?.buttons?.map((button) => button.title), ["Enable match alerts", "No alerts"], JSON.stringify(consent));
+  assert.ok(consent.interactive!.buttons!.every((button) => /^[0-9a-f]{32}\.\d{1,}\.[0-9a-f]{12}$/.test(button.id)), "consent buttons are engine-rendered control ids");
+
+  const accept = consent.interactive!.buttons!.find((button) => button.title === "Enable match alerts")!;
+  assert.equal((await post("/api/interactions", { outboundId: consent.id, actionId: accept.id })).response.status, 200);
+  const review = await lastOutbound(renter);
+  assert.match(review.body ?? "", /Confirm this action|Confirm/i, "consent opens the existing activation review");
+
+  // A stale accept tap on the now-superseded control id must not change anything.
+  assert.equal((await post("/api/interactions", { outboundId: consent.id, actionId: accept.id })).response.status, 200);
+  const afterStale = await lastOutbound(renter);
+  assert.match(afterStale.body ?? "", /no longer available|expired|not recognised|not belong/i);
+
+  const transcript = await snapshot();
+  console.log("HOMES_CONSENT_TRANSCRIPT=" + JSON.stringify({ inbound: transcript.inbound, outbound: transcript.outbound }, null, 2));
+});
+
+test("WhatsApp Lab keeps a private Tanke request through signed messages, taps and a role switch", { timeout: 90_000 }, async (context) => {
+  const lab = await startWhatsAppLab({ databaseUrl: labDatabaseUrl("neo_lab_saved_requests"), appPort: 4326, port: 4327 });
+  context.after(async () => await lab.close());
+
+  const post = async (path: string, body: unknown) => {
+    const response = await fetch(`${lab.url}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    assert.equal(response.status, 200, await response.clone().text());
+  };
+  type Outbound = { id: string; toPhoneNumber: string; body?: string; interactive?: { type: string; buttons?: Array<{ id: string; title: string }>; sections?: Array<{ rows: Array<{ id: string; title: string }> }> } };
+  const buyer = "+2348090000102";
+  const last = async (phone = buyer) => {
+    const snapshot = await (await fetch(`${lab.url}/api/snapshot`)).json() as { outbound: Outbound[] };
+    return snapshot.outbound.filter((message) => message.toPhoneNumber === phone).at(-1)!;
+  };
+  const text = async (value: string, eventId?: string) => await post("/api/messages", { phoneNumber: buyer, text: value, ...(eventId ? { eventId } : {}) });
+  const tap = async (message: Outbound, title: string) => {
+    const choices = message.interactive?.buttons ?? message.interactive?.sections?.flatMap((section) => section.rows) ?? [];
+    const choice = choices.find((item) => item.title === title);
+    assert.ok(choice, `no “${title}” in ${JSON.stringify(message)}`);
+    await post("/api/interactions", { outboundId: message.id, actionId: choice.id });
+  };
+  const requests = async () => await lab.db.query<{ state: string; requirements: { notify: string }; version: number }>(
+    "SELECT state, requirements, version FROM neo_demand_requests");
+
+  await text("Save request: iPhone 13, 128GB, used, within 5km of Tanke, under ₦370,000", "tanke-1");
+  const review = await last();
+  assert.match(review.body ?? "", /not saved yet/);
+  await text("Save request: iPhone 13, 128GB, used, within 5km of Tanke, under ₦370,000", "tanke-1");
+  assert.equal((await requests()).length, 1);
+  assert.equal((await requests())[0]!.state, "draft");
+
+  await tap(review, "Confirm");
+  assert.match((await last()).body ?? "", /^Saved privately\./);
+  await tap(review, "Confirm");
+  assert.deepEqual((await requests()).map((row) => [row.state, row.requirements.notify, row.version]), [["active", "none", 2]]);
+
+  await text("View orders", "tanke-role");
+  await post("/api/messages", { phoneNumber: "+2348090000101", text: "my requests" });
+  assert.match((await last("+2348090000101")).body ?? "", /no open saved requests/);
+
+  await text("my requests");
+  await tap(await last(), "Pause");
+  assert.match((await last()).body ?? "", /^Pause this request\?/);
+  await tap(await last(), "Confirm");
+  assert.match((await last()).body ?? "", /Status: paused\. Alerts: off/);
+  await tap(await last(), "Resume");
+  assert.match((await last()).body ?? "", /^Resume this request\?/);
+  await tap(await last(), "Confirm");
+  assert.match((await last()).body ?? "", /Status: active\. Alerts: off/);
+  await tap(await last(), "Edit");
+  await text("under ₦400,000");
+  await tap(await last(), "Confirm");
+  assert.match((await last()).body ?? "", /below ₦400,000/);
+  await text("my requests");
+  const listed = await last();
+  await text("cancel request");
+  const ending = await last();
+  assert.match(ending.body ?? "", /^Cancel this request\?/);
+  const [row] = await lab.db.query<{ id: string; version: number }>("SELECT id, version FROM neo_demand_requests");
+  await text(`saved-request:cancel:${row!.id}:${row!.version}`);
+  assert.match((await last()).body ?? "", /Use the buttons above/);
+  await tap(listed, "Cancel request");
+  assert.match((await last()).body ?? "", /out of date/);
+  assert.equal((await requests())[0]!.state, "active");
+  await tap(ending, "Confirm");
+  assert.match((await last()).body ?? "", /^Cancelled\./);
+  await tap(ending, "Confirm");
+  assert.equal((await requests())[0]!.state, "cancelled");
+
+  for (const table of ["neo_notification_intents", "neo_notification_permissions", "buyer_saved_intents"]) {
+    assert.equal((await lab.db.queryOne<{ count: number }>(`SELECT count(*)::int AS count FROM ${table}`))!.count, 0, table);
+  }
+
+  // STOP needs no review and wins over a pending control; the opt-out is durable and a later confirmation keeps it.
+  await text("Save request: Galaxy S23, used, anywhere, no limit");
+  await tap(await last(), "Confirm");
+  await text("my requests");
+  await tap(await last(), "Pause");
+  const pending = await last();
+  await text("STOP");
+  const optedOut = async () => (await lab.db.queryOne<{ opted_out: boolean }>(
+    "SELECT preferences.opted_out FROM neo_notification_preferences preferences JOIN users ON users.id = preferences.participant_id WHERE users.phone_number = $1",
+    [buyer]))?.opted_out;
+  assert.equal(await optedOut(), true);
+  await tap(pending, "Confirm");
+  assert.equal(await optedOut(), true);
+  assert.ok((await requests()).every((row) => row.requirements.notify === "none"));
+});
+
+test("WhatsApp Lab offers to keep a search that found nothing, and saves only on confirmation", { timeout: 90_000 }, async (context) => {
+  const lab = await startWhatsAppLab({ databaseUrl: labDatabaseUrl("neo_lab_save_offer"), appPort: 4328, port: 4329 });
+  context.after(async () => await lab.close());
+
+  const post = async (path: string, body: unknown) => {
+    const response = await fetch(`${lab.url}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    assert.equal(response.status, 200, await response.clone().text());
+  };
+  type Choice = { id: string; title: string };
+  type Outbound = { id: string; toPhoneNumber: string; body?: string; interactive?: { buttons?: Choice[]; sections?: Array<{ rows: Choice[] }> } };
+  const buyer = "+2348090000102";
+  const last = async () => {
+    const snapshot = await (await fetch(`${lab.url}/api/snapshot`)).json() as { outbound: Outbound[] };
+    return snapshot.outbound.filter((message) => message.toPhoneNumber === buyer).at(-1)!;
+  };
+  const text = async (value: string) => await post("/api/messages", { phoneNumber: buyer, text: value });
+  const choices = (message: Outbound) => message.interactive?.buttons ?? message.interactive?.sections?.flatMap((section) => section.rows) ?? [];
+  const tap = async (message: Outbound, title: string) => {
+    const choice = choices(message).find((item) => item.title === title);
+    assert.ok(choice, `no “${title}” in ${JSON.stringify(message)}`);
+    await post("/api/interactions", { outboundId: message.id, actionId: choice.id });
+  };
+  const count = async (table: string) => (await lab.db.queryOne<{ count: number }>(`SELECT count(*)::int AS count FROM ${table}`))!.count;
+  const silentTables = async () => {
+    for (const table of ["neo_notification_intents", "neo_notification_permissions", "buyer_saved_intents"]) assert.equal(await count(table), 0, table);
+  };
+
+  await text("Find me an iPhone 13, 128GB, below ₦370k around Tanke.");
+  const older = await last();
+  assert.match(older.body ?? "", /couldn’t find/);
+  assert.ok(choices(older).some((item) => item.title === "Deals"), "the old routes stay");
+  assert.ok(choices(older).some((item) => item.title === "Save request"), JSON.stringify(older));
+  assert.equal(await count("neo_demand_requests"), 0);
+
+  // A newer search retires the earlier button, and typing its title is not a tap.
+  await text("Find me a PlayStation 5 under ₦200,000");
+  const newer = await last();
+  await tap(older, "Save request");
+  assert.equal(await count("neo_demand_requests"), 0);
+  await text("Find me an iPhone 13, 128GB, below ₦370k around Tanke.");
+  const offer = await last();
+  await text("Save request");
+  assert.equal(await count("neo_demand_requests"), 0);
+  await tap(newer, "Save request");
+  assert.equal(await count("neo_demand_requests"), 0);
+
+  await text("Find me an iPhone 13, 128GB, below ₦370k around Tanke.");
+  await tap(await last(), "Save request");
+  const review = await last();
+  assert.match(review.body ?? "", /not saved yet:\niPhone 13, 128GB, below ₦370,000\n/);
+  assert.match(review.body ?? "", /Still needed: condition.*area/);
+  assert.match(review.body ?? "", /You wrote “around Tanke”/);
+  assert.ok(!choices(review).some((item) => item.title === "Confirm"));
+  const rows = async () => await lab.db.query<{ state: string; requirements: Record<string, unknown> }>("SELECT state, requirements FROM neo_demand_requests");
+  assert.deepEqual((await rows()).map((row) => row.state), ["draft"]);
+  assert.equal((await rows())[0]!.requirements.location, undefined);
+
+  await text("used, within 5km of Tanke");
+  await tap(await last(), "Confirm");
+  assert.match((await last()).body ?? "", /^Saved privately\./);
+  const [saved] = await rows();
+  assert.equal(saved!.state, "active");
+  assert.equal(saved!.requirements.notify, "none");
+  assert.deepEqual(saved!.requirements.priceCeiling, { amountMinor: 37_000_000, currency: "NGN", boundary: "below" });
+  await silentTables();
+
+  await tap(offer, "Save request");
+  assert.equal(await count("neo_demand_requests"), 1);
+
+  // The search text loses the comma in ₦200,000; the draft must not lose the thousands.
+  await text("Find me a PlayStation 5 under ₦200,000");
+  await tap(await last(), "Save request");
+  assert.match((await last()).body ?? "", /not saved yet:\nPlayStation 5, below ₦200,000\n/);
+
+  // An inclusive limit stays inclusive, though the search adds its own "under".
+  await tap(await last(), "Discard");
+  await text("Find me a Nintendo Switch, at most ₦400,000");
+  await tap(await last(), "Save request");
+  assert.match((await last()).body ?? "", /not saved yet:\nNintendo Switch, at most ₦400,000\n/);
+  await silentTables();
+});
+
+test("WhatsApp Lab separates home searches, new products and genuine budget refinements", { timeout: 90_000 }, async (context) => {
+  const lab = await startWhatsAppLab({ databaseUrl: labDatabaseUrl("neo_lab_context_0535"), appPort, port });
+  context.after(async () => await lab.close());
+  const post = async (path: string, body: unknown) => {
+    const response = await fetch(`${lab.url}${path}`, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) });
+    assert.equal(response.status, 200, await response.clone().text());
+  };
+  type Outbound = { id: string; toPhoneNumber: string; body?: string; interactive?: { type: string; buttons?: Array<{ id: string; title: string }>; sections?: Array<{ rows: Array<{ id: string; title: string }> }> } };
+  const buyer = "+2348090000102";
+  const last = async (phone = buyer) => {
+    const snapshot = await (await fetch(`${lab.url}/api/snapshot`)).json() as { outbound: Outbound[] };
+    return snapshot.outbound.filter((message) => message.toPhoneNumber === phone).at(-1)!;
+  };
+  const text = async (value: string, eventId?: string) => await post("/api/messages", { phoneNumber: buyer, text: value, ...(eventId ? { eventId } : {}) });
+  const tap = async (message: Outbound, title: string) => {
+    const choices = message.interactive?.buttons ?? message.interactive?.sections?.flatMap((section) => section.rows) ?? [];
+    const choice = choices.find((item) => item.title === title);
+    assert.ok(choice, `no “${title}” in ${JSON.stringify(message)}`);
+    await post("/api/interactions", { outboundId: message.id, actionId: choice.id });
+  };
+  const ask = async (value: string) => {
+    const before = (await last())?.id;
+    await text(value);
+    const result = await last();
+    assert.ok(result && result.id !== before, value);
+    context.diagnostic(JSON.stringify([value, result.body]));
+    return result;
+  };
+  const draft = async (message: Outbound) => {
+    await tap(message, "Save request");
+    const review = await last();
+    const row = await lab.db.queryOne<{ requirements: { product: string; priceCeiling?: unknown; notify: string } }>(
+      "SELECT requirements FROM neo_demand_requests WHERE state='draft'");
+    assert.ok(row);
+    context.diagnostic(JSON.stringify(row.requirements));
+    await tap(review, "Discard");
+    return row.requirements;
+  };
+  const housing = async (value: string) => {
+    const response = await ask(value);
+    assert.match(response.body ?? "", /Neo Homes/);
+    assert.doesNotMatch(response.body ?? "", /stock|₦/);
+    assert.equal(response.interactive, undefined);
+    assert.equal(await lab.db.queryOne("SELECT 1 FROM neo_demand_requests WHERE state='draft'"), undefined);
+  };
+  await housing("Save a request for an apartment in Tanke");
+  await housing("Save request: apartment, Tanke only, under ₦500k");
+  await housing("Find me an apartment in Tanke.");
+  await text("iPhone");
+  await housing("2-bed in Gwarinpa");
+  await post("/api/reset", {});
+  await housing("Find me an apartment in Tanke.");
+  assert.match((await ask("iPhone under 1.2m")).body ?? "", /iPhone under ₦1,200,000/i);
+  await housing("2-bed in Gwarinpa");
+  const consoleSearch = await ask("Find me a PlayStation 5");
+  assert.doesNotMatch(consoleSearch.body ?? "", /₦|under/);
+  assert.deepEqual(await draft(consoleSearch), { product: "PlayStation 5", notify: "none" });
+  assert.match((await ask("iPhone under 1.2m")).body ?? "", /iPhone under ₦1,200,000/i);
+  const unlimited = await ask("Find me a PlayStation 5 at any price");
+  assert.doesNotMatch(unlimited.body ?? "", /widened|under|₦|any price/i);
+  assert.deepEqual(await draft(unlimited), { product: "PlayStation 5", notify: "none", priceCeiling: null });
+  const capped = await ask("Find me a PlayStation 5, at most ₦400,000");
+  assert.match(capped.body ?? "", /at most ₦400,000/);
+  assert.equal(capped.body?.match(/₦/g)?.length, 1);
+  assert.deepEqual((await draft(capped)).priceCeiling, { amountMinor: 40000000, currency: "NGN", boundary: "at_most" });
+  const phone = await ask("Find me an iPhone 13, 128GB, below ₦370k around Tanke.");
+  assert.equal(phone.body?.match(/₦/g)?.length, 1);
+  const storage = await ask("only 256GB");
+  assert.match(storage.body ?? "", /iPhone 13.*256GB.*under ₦370,000/i);
+  assert.doesNotMatch(storage.body ?? "", /128GB/);
+  const refined = await ask("make it under 300k");
+  assert.match(refined.body ?? "", /iPhone 13.*under ₦300,000/i);
+  assert.deepEqual((await draft(refined)).priceCeiling, { amountMinor: 30000000, currency: "NGN", boundary: "below" });
+  for (const table of ["neo_notification_intents", "neo_notification_permissions", "buyer_saved_intents"]) {
+    assert.equal(await lab.db.queryOne(`SELECT 1 FROM ${table}`), undefined);
+  }
 });

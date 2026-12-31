@@ -24,6 +24,24 @@ export interface AppDatabase {
   close(): Promise<void>;
 }
 
+const reservedConnection = new AsyncLocalStorage<number>();
+
+/**
+ * Binds work that must commit while its caller still holds a connection. It runs outside the caller's
+ * transaction, on the one connection kept for this, so it never waits for the shared pool. After `limitMs`
+ * the caller gets a lock timeout (55P03), whatever the work is waiting for, and its connection is closed.
+ */
+export function bindReservedConnection<T>(action: () => Promise<T>, limitMs = 10_000): () => Promise<T> {
+  return AsyncLocalStorage.bind(async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(Object.assign(new Error("Reserved database work exceeded its deadline."), { code: "55P03" })), limitMs);
+    });
+    try { return await Promise.race([reservedConnection.run(performance.now() + limitMs, action), expired]); }
+    finally { clearTimeout(timer); }
+  });
+}
+
 const MIGRATIONS_DIR = resolve(process.cwd(), "db/migrations");
 
 export type OpenDatabaseOptions = {
@@ -53,6 +71,8 @@ export function openMigrationSourceDatabase(databaseUrl: string): AppDatabase {
 }
 
 export async function runMigrations(db: AppDatabase, migrationsDir: string = MIGRATIONS_DIR): Promise<void> {
+  // Under the test runner, an untouched test schema becomes a copy of the already migrated template.
+  if (db instanceof PostgresDatabase && migrationsDir === MIGRATIONS_DIR && await db.adoptTemplate()) return;
   await db.execute("CREATE TABLE IF NOT EXISTS schema_migrations (id TEXT PRIMARY KEY, applied_at TEXT NOT NULL);");
   for (const fileName of readdirSync(migrationsDir).filter((file) => file.endsWith(".sql")).sort()) {
     if (await db.queryOne("SELECT id FROM schema_migrations WHERE id = $1", [fileName])) continue;
@@ -147,8 +167,10 @@ class PostgresDatabase implements AppDatabase {
   readonly #advisory = new AsyncLocalStorage<{ lockId: string; operations: Promise<void> }>();
   readonly #pending = new Map<string, { resolve(value: WorkerResponse): void; reject(error: Error): void }>();
   readonly #ready: Promise<WorkerResponse>;
+  #physicalUrl: string;
 
-  constructor(private readonly databaseUrl: string, private readonly schema?: string, dropSchemaOnClose = Boolean(schema)) {
+  constructor(databaseUrl: string, private readonly schema?: string, dropSchemaOnClose = Boolean(schema)) {
+    this.#physicalUrl = databaseUrl;
     this.#worker = new Worker(new URL("./postgres-worker.ts", import.meta.url), { execArgv: workerExecArgv(process.execArgv) });
     this.#worker.on("message", (response: WorkerResponse & { requestId?: string }) => {
       if (!response.requestId) return;
@@ -161,12 +183,23 @@ class PostgresDatabase implements AppDatabase {
       for (const pending of this.#pending.values()) pending.reject(error instanceof Error ? error : new Error(String(error)));
       this.#pending.clear();
     });
-    this.#ready = this.#async({ operation: "init", databaseUrl, schema, dropSchemaOnClose });
+    this.#ready = this.#async({ operation: "init", databaseUrl, schema, dropSchemaOnClose }).then((response) => {
+      this.#physicalUrl = response.database ?? databaseUrl;
+      return response;
+    });
+  }
+
+  async adoptTemplate(): Promise<boolean> {
+    if (!process.env.NEO_TEST_POSTGRES_TEMPLATE) return false;
+    await this.#ready;
+    const response = await this.#async({ operation: "adopt" });
+    this.#physicalUrl = response.database ?? this.#physicalUrl;
+    return Boolean(response.adopted);
   }
 
   openTelemetryPool(): Pool {
     return new Pool({
-      connectionString: this.databaseUrl,
+      connectionString: this.#physicalUrl,
       ...(this.schema ? { options: `-c search_path=${this.schema}` } : {}),
       max: 1, allowExitOnIdle: true, idleTimeoutMillis: 2_000, connectionTimeoutMillis: 250, statement_timeout: 250, lock_timeout: 100, query_timeout: 500,
     });
@@ -251,7 +284,8 @@ class PostgresDatabase implements AppDatabase {
     const requestId = crypto.randomUUID();
     return new Promise((resolveRequest, rejectRequest) => {
       this.#pending.set(requestId, { resolve: resolveRequest, reject: rejectRequest });
-      this.#worker.postMessage({ ...request, requestId });
+      const deadline = reservedConnection.getStore();
+      this.#worker.postMessage({ ...request, reservedMs: deadline && Math.max(1, deadline - performance.now()), requestId });
     });
   }
 
@@ -261,14 +295,14 @@ class PostgresDatabase implements AppDatabase {
 }
 
 type WorkerRequest = {
-  operation: "init" | "query" | "begin" | "commit" | "rollback" | "lock" | "unlock" | "close";
+  operation: "init" | "adopt" | "query" | "begin" | "commit" | "rollback" | "lock" | "unlock" | "close";
   databaseUrl?: string; schema?: string; sql?: string; params?: unknown[]; transactionId?: string; key?: string; lockId?: string;
   dropSchemaOnClose?: boolean;
   tryLock?: boolean;
 };
 type WorkerResponse = {
-  ok: boolean; rows?: Record<string, unknown>[]; rowCount?: number; transactionId?: string; lockId?: string;
-  error?: { name: string; message: string; code?: string };
+  ok: boolean; database?: string; adopted?: boolean; rows?: Record<string, unknown>[]; rowCount?: number; transactionId?: string; lockId?: string;
+  error?: { name: string; message: string; code?: string; nothingSaved?: boolean };
 };
 
 function sqliteSql(sql: string): string { return sql.replace(/\$(\d+)/g, "?"); }
@@ -291,9 +325,10 @@ function workerExecArgv(args: string[]): string[] {
   }
   return allowed;
 }
-function workerError(response: WorkerResponse): Error & { code?: string } {
-  const error = new Error(response.error?.message ?? "Postgres worker failed.") as Error & { code?: string };
+function workerError(response: WorkerResponse): Error & { code?: string; nothingSaved?: boolean } {
+  const error = new Error(response.error?.message ?? "Postgres worker failed.") as Error & { code?: string; nothingSaved?: boolean };
   error.name = response.error?.name ?? "PostgresError";
   error.code = response.error?.code;
+  if (response.error?.nothingSaved) error.nothingSaved = true;
   return error;
 }
