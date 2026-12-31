@@ -188,11 +188,17 @@ export async function evaluateHomesSearchMatches(db: AppDatabase, input: {
     );
     if (!listings.length) break;
     const fees = await matchCostFeesBatch(db, input.tenantId, listings.map((listing) => listing.id));
+    const fitting: string[] = [];
     for (const listing of listings) {
       if (search.participant_id === listing.owner_participant_id) continue;
-      if (!(await matchDecision(db, listing, fees.get(listing.id) ?? [], search, now)).eligible) continue;
+      if ((await matchDecision(db, listing, fees.get(listing.id) ?? [], search, now)).eligible) fitting.push(listing.id);
+    }
+    const settled = await settledMatches(db, search, fitting);
+    for (const listingId of fitting) {
+      const known = settled.get(listingId);
+      if (known) { eligible.push(known); continue; }
       // The page may be stale by now, so the per-listing path reads the listing again before writing.
-      const evaluated = await evaluateHomesListingMatches(db, { ...input, listingId: listing.id, now });
+      const evaluated = await evaluateHomesListingMatches(db, { ...input, listingId, now });
       eligible.push(...evaluated.eligible);
       queuedAlerts += evaluated.queuedAlerts;
     }
@@ -705,6 +711,24 @@ async function matchCostFeesBatch(db: AppDatabase, tenantId: string, listingIds:
     result.set(fee.listing_id, fees);
   }
   return result;
+}
+
+/**
+ * Matches a refresh can take as they are, by listing: evaluateHomesListingMatches would write nothing for them.
+ * The match belongs to the home and the search as they are now, and the person already has an alert for this
+ * version of the home, also from another search, whose message is queued or sent. Anything else is not returned.
+ */
+async function settledMatches(db: AppDatabase, search: SearchRow, listingIds: string[]): Promise<Map<string, HomesMatch>> {
+  if (!listingIds.length) return new Map();
+  // The alert lookup stays out of the joins: joined to the matches, it took seconds whenever the planner had no fresh statistics.
+  const rows = await db.query<MatchRow & { current: boolean; alerted: boolean }>(`SELECT m.*, m.subscription_id = s.id AND m.subscription_version = s.version AND m.status IN ('eligible','interested','introduced') AS current,
+      EXISTS (SELECT 1 FROM homes_match_alerts a WHERE a.tenant_id = m.tenant_id AND a.match_id = m.id AND a.recipient_participant_id = s.participant_id
+        AND a.status IN ('pending','reconciling','delivered') AND a.outbox_command_id IS NOT NULL) AS alerted
+    FROM homes_search_subscriptions s JOIN homes_matches m ON m.tenant_id = s.tenant_id AND m.seeker_participant_id = s.participant_id AND m.listing_id = ANY($2::text[])
+    JOIN homes_listings l ON l.id = m.listing_id AND l.version = m.listing_version AND l.status = 'published'
+    WHERE s.id = $1 AND s.status = 'active' AND s.notification_consent = TRUE`, [search.id, listingIds]);
+  const alerted = new Set(rows.filter((row) => row.alerted).map((row) => row.listing_id));
+  return new Map(rows.filter((row) => row.current && alerted.has(row.listing_id)).map((row) => [row.listing_id, mapMatch(row)]));
 }
 export async function dispatchHomesListerConsentNotification(db: AppDatabase, command: OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "lister_consent" }>>, send: (match: HomesMatch) => ReturnType<WhatsAppProvider["sendMessage"]>): Promise<{ providerReference: string; response?: unknown }> {
 const match = await currentMatchEligibility(db, command.payload.matchId, command.createdAt, true);
