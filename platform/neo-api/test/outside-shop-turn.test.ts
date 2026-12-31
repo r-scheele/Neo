@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 
-import { outsideShopIntent, outsideShopTurn } from "../../../whatsapp/neo-commerce/src/outside-shop-turn";
+import { outsideShopIntent, outsideShopTurn, isWatchRequest } from "../../../whatsapp/neo-commerce/src/outside-shop-turn";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl } from "../src/shared/db";
 import type { WhatsAppInboundWebhookEvent } from "../src/shared/whatsapp-contracts";
 import { insertFixtureUser } from "./canonical-participant-fixture";
@@ -195,4 +195,76 @@ test("another item ends the search, whatever the wording and whatever Neo answer
     assert.equal(await ask(cart, `s-${userId}`, userId), undefined, `${later} (answered)`);
   }
   assert.equal(await ask(event("Ok so did you go and add two to my cart?")), undefined);
+});
+
+test("a request to track the price after a Jumia search says nothing is tracked, and the search is kept", async t => {
+  const { session, ask } = await fixture(t);
+  const ada = await session("s-ada", "ada", ADA);
+  await ada("Find black sneakers on Jumia under 30k");
+  await ada("I found some. https://www.jumia.com.ng/mens-shoes/", "outbound");
+  const cart = await ask(event("Please add two to my cart"));
+  assert.match(cart!.body, /Quantity you want: 2\./);
+  await ada("Please add two to my cart");
+  await ada(cart!.body, "outbound");
+  for (const body of ["track the price", "Track price", "Please track the price of the black sneakers", "tell me when the price drops",
+    "alert me if it gets cheaper", "watch the price and let me know when it is below 25k", "can you monitor the price?"]) {
+    assert.equal(outsideShopIntent(event(body)), true, body);
+    const reply = await ask(event(body));
+    assert.match(reply?.body ?? "", /^I can’t watch prices on Jumia, so nothing is being tracked and I won’t send a price alert\./, body);
+    assert.match(reply!.body, /Find black sneakers on Jumia under 30k/, body);
+    assert.equal(reply!.choices, undefined, body);
+  }
+  for (const body of ["track my order", "what is the price?", "stop price alerts", "don’t track the price", "track the price in my Neo alerts",
+    "Find black sneakers on Jumia and track the price"]) assert.equal(outsideShopIntent(event(body)), false, body);
+  assert.equal(await ask(event("track the price of the blue shirt")), undefined, "another item is not this search");
+  await ada("track the price");
+  assert.match((await ask(event("add it to my cart")))!.body, /You asked: “Find black sneakers on Jumia under 30k”/);
+});
+
+test("quantity is kept however it is said, and tracking asked with the cart is answered too", async t => {
+  const { session, ask } = await fixture(t);
+  const ada = await session("s-ada", "ada", ADA);
+  await ada("black sneakers on Jumia");
+  for (const body of ["add two to my cart", "add the black sneakers quantity 2 to my cart", "put two pairs in my cart"]) {
+    assert.match((await ask(event(body)))?.body ?? "", /Quantity you want: 2\./, body);
+  }
+  for (const body of ["add two to my cart and track the price", "track the price and add two to my cart"]) {
+    const reply = await ask(event(body));
+    assert.match(reply?.body ?? "", /nothing has been added to any cart\.\n\nI can’t watch prices on Jumia/, body);
+    assert.match(reply!.body, /Quantity you want: 2\./, body);
+  }
+  assert.doesNotMatch((await ask(event("add two to my cart")))!.body, /watch prices/);
+});
+
+test("“track the price” after a plain search says no price watch was set", async t => {
+  const { session, ask } = await fixture(t);
+  const ada = await session("s-ada", "ada", ADA);
+  await ada("Find me black sneakers under ₦20,000.");
+  await ada("I couldn’t find an eligible personal listing for that search. Would you like to save the request?", "outbound");
+  for (const body of ["Track the price for me.", "tell me when the price drops"]) {
+    const reply = await ask(event(body));
+    assert.match(reply?.body ?? "", /^I can’t track the price of a search, so nothing is being tracked and I won’t send a price alert\./, body);
+    assert.match(reply!.body, /black sneakers under ₦20,000/, body);
+    assert.doesNotMatch(reply!.body, /order/i, body);
+  }
+  for (const body of ["track the price of my order", "track the price of the blue shirt", "track the price on Jumia",
+    "message the seller that the price is under 20k", "monitor my competitor prices daily"]) assert.equal(await ask(event(body)), undefined, body);
+  await ada("Show my listings");
+  assert.equal(await ask(event("Track the price for me.")), undefined, "the conversation moved on");
+});
+
+test("a wristwatch search on Jumia is still a search when its price is tracked", async t => {
+  const { session, ask } = await fixture(t);
+  const ada = await session("s-ada", "ada", ADA);
+  await ada("Find a black watch on Jumia");
+  assert.match((await ask(event("track the price")))?.body ?? "", /You asked: “Find a black watch on Jumia”/);
+});
+
+test("explicit order tracking is never a price watch request", () => {
+  for (const body of ["track the price", "Track the price for me.", "tell me when the price drops"]) assert.equal(isWatchRequest(body), true, body);
+  for (const body of ["track my order", "track the price of my order", "Track the price on my last order", "track order price",
+    "track the order and its price", "watch the price of order #12"]) {
+    assert.equal(isWatchRequest(body), false, body);
+    assert.equal(outsideShopIntent(event(body)), false, body);
+  }
 });

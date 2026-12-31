@@ -17,6 +17,7 @@ import {
 } from "../../../platform/neo-api/src/homes/homes-searches";
 
 type Turn = {
+  inboundEventId?: string;
   context?: CanonicalParticipantContext;
   registerWatch?: (tx: AppDatabase, watch: HomesSearchSubscription) => Promise<void>;
   tenantId: string; routeId: string; homesBrowseTenantId?: string; userId: string; eventId: string; now: string;
@@ -28,7 +29,10 @@ type Step = "kind" | "details" | "results" | "move" | "review" | "watching";
 const hash = (...parts: string[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 export const propertyWatchIdentity = (input: Pick<Turn, "tenantId" | "routeId">, userId: string) => "pw:" + hash(input.tenantId, input.routeId, userId);
 const watch = /\b(?:watch out|notify me|let me know|keep looking|alert me)\b/i;
-const cancel = /^(?:stop looking for (?:the |an? )?apartment\b.*|(?:stop|cancel|delete) (?:my |the )?(?:property|apartment) watch)[.!]?$/i;
+const findOne = /^(?:please,? )?let me know when you find one[.!?]?$/i;
+export const stopMonitoring = /^(?:please,? )?stop monitoring (?:the |my )?(?:apartment|flat)(?:,? please)?[.!]?$/i;
+const stopLooking = /^(?:please,? )?stop looking for (?:the |my |an? )?(?:apartment|flat)\b/i;
+const cancel = /^(?:(?:please,? )?stop looking for (?:the |my |an? )?(?:apartment|flat)(?:,? i(?:['’]ve)? found one)?(?:,? please)?|(?:stop|cancel|delete) (?:my |the )?(?:property|apartment) watch)[.!]?$/i;
 const catalogue = /^are there any properties listed on neo(?: yet)?[?.!]*$/i;
 const updates = /^(?:any updates on (?:the |my )?apartment|show (?:my )?property watch)[?.!]?$/i;
 const pause = /^pause (?:my |the )?(?:property|apartment) alerts[.!]?$/i;
@@ -73,19 +77,42 @@ const supply = (text: string) => isHomesSupplyIntent(text)
 const begins = (text: string) => !cancel.test(text) && isHousing(text) && (isHomesDemandIntent(text) || watch.test(text) || rentalBrief.test(text));
 const stale = { body: "That option is no longer current. Send your home search again." };
 
+// “One” belongs to the immediately preceding rental request, never an older search after a topic switch.
+async function afterRental(db: AppDatabase, input: Intent) {
+  const id = input.inboundEventId ?? input.context?.inboundEventId;
+  if (!id || !input.userId || !input.now) return;
+  const previous = await db.queryOne<{ body: string | null; event_id: string }>(
+    `SELECT p.payload_json::jsonb->>'eventId' AS event_id, CASE WHEN p.status='completed' AND p.completed_at>=u.created_at AND p.created_at>=$6
+        AND p.privacy_erased_at IS NULL AND p.payload_json::jsonb->>'messageType'='text'
+        AND p.payload_json::jsonb->'channelRoute'=e.payload_json::jsonb->'channelRoute'
+        THEN p.payload_json::jsonb->>'body' END AS body
+     FROM inbox_events e JOIN users u ON u.id=$2 AND u.phone_number=$3 AND u.identity_state='active'
+     JOIN inbox_events p ON p.conversation_key=e.conversation_key AND p.tenant_id=e.tenant_id AND p.domain=e.domain
+       AND (p.occurred_at,p.receipt_order)<(e.occurred_at,e.receipt_order)
+     WHERE e.id=$1 AND e.domain='commerce' AND e.tenant_id=$4 AND e.privacy_erased_at IS NULL
+       AND e.conversation_key=$5 || ':' || (e.payload_json::jsonb->>'fromPhoneNumber')
+       AND canonical_participant_phone_key(e.payload_json::jsonb->>'fromPhoneNumber')=$3
+     ORDER BY p.occurred_at DESC,p.receipt_order DESC LIMIT 1`,
+    [id, input.userId, input.phone, input.tenantId, input.routeId, new Date(Date.parse(input.now) - 15 * 60000).toISOString()]);
+  const text = previous?.body?.trim();
+  if (text && !supply(text) && (begins(text) || (detailsAnswer(text) && /\d/.test(text)))) return previous?.event_id;
+}
+
 async function current(db: AppDatabase, input: Intent) {
-  return db.queryOne<{ id: string; participant_id: string; step: Step; user_id: string }>(
+  const rows = await db.query<{ id: string; participant_id: string; step: Step; user_id: string }>(
     `SELECT s.id,s.participant_id,s.commerce_watch_step AS step,u.id AS user_id
      FROM users u JOIN homes_participants p ON p.canonical_phone=u.phone_number
      JOIN homes_search_subscriptions s ON s.participant_id=p.id AND s.tenant_id=p.tenant_id
      WHERE u.identity_state='active' AND u.phone_number=$1 AND s.tenant_id=$2 AND s.source_route_id=$3
        AND s.conversation_identity=$4 AND s.status IN ('draft','active','paused') AND s.commerce_watch_step IS NOT NULL
-       AND (s.expires_at IS NULL OR s.expires_at>$5) ORDER BY s.updated_at DESC LIMIT 1`,
+       AND (s.expires_at IS NULL OR s.expires_at>$5) ORDER BY s.updated_at DESC LIMIT 2`,
     [input.phone, input.homesBrowseTenantId, input.routeId, propertyWatchIdentity(input, input.userId!), input.now ?? new Date().toISOString()]);
+  return rows[0] && { ...rows[0], ambiguous: rows.length > 1 };
 }
 
 function follows(step: Step, text: string) {
   if (cancel.test(text) || updates.test(text)) return true;
+  if (pause.test(text) && (step === "move" || step === "review")) return true;
   if (step === "results" || step === "watching") {
     if (pause.test(text) || editRent.test(text) || rentAnswer.test(text)) return true;
   }
@@ -100,6 +127,8 @@ function follows(step: Step, text: string) {
 export async function propertyWatchIntent(db: AppDatabase, input: Intent): Promise<boolean> {
   if (input.choiceId) return input.choiceId.startsWith("pw:");
   const text = input.text?.trim() ?? "";
+  if (stopMonitoring.test(text) || (stopLooking.test(text) && !cancel.test(text))) return true;
+  if (findOne.test(text)) return !!await afterRental(db, input);
   if (supply(text) && isHousing(text)) return false;
   if (begins(text) || catalogue.test(text)) return true;
   if (!input.homesBrowseTenantId || !text || ![watch, cancel, updates, pause, resume, editRent, rentAnswer, /^(rent|buy|short stay|edit search|nearby areas|flexible|confirm watch|allow alerts|cancel watch|\d{4}-\d{2}-\d{2})$|\b(?:bedroom|flat|apartment|rent|budget)\b/i].some(r => r.test(text))) return false;
@@ -177,11 +206,29 @@ const allowButton = (token: string) => ({ title: "Allow alerts", id: "pw:allow:"
 export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply | undefined> {
   let text = input.text?.trim() ?? "";
   const tenantId = input.homesBrowseTenantId;
+  if (stopLooking.test(text) && !cancel.test(text)) return { body: "I can’t safely match that request to a saved search. Nothing changed. Say “Show me everything I’m tracking” to review your searches. If you have one property watch and want to stop it, say “Cancel property watch”." };
+  const stopping = stopMonitoring.test(text);
+  const following = findOne.test(text);
+  if (!tenantId && stopping) return { body: "I can’t check property watches on this number. Nothing was changed." };
   if (!tenantId) return begins(text) || catalogue.test(text) ? { body: "I can’t check rentals on this number yet. Nothing was saved." } : undefined;
   const person = await notificationParticipant(db, input.userId);
   if (!person || (!input.choiceId && supply(text) && isHousing(text))) return;
   text = text.replace(/\b(flat|studio)\s+at\s+(?=\p{L})/iu, "$1 in ");
-  const row = await current(db, { ...input, phone: person.phone });
+  const owner = { ...input, phone: person.phone };
+  const row = await current(db, owner);
+  if (row?.ambiguous) return { body: "You have more than one apartment search. I can’t select one here. Nothing changed. Say “Show me everything I’m tracking” to review them." };
+  if (stopping && !row) return { body: "I couldn’t find an apartment watch on this number. Nothing changed." };
+  if (following) {
+    const previous = await afterRental(db, owner);
+    if (!previous) return;
+    if (row?.step !== "results" || !await db.queryOne(
+      `SELECT 1 FROM homes_search_events h JOIN homes_search_subscriptions s ON s.id=h.subscription_id
+       WHERE h.tenant_id=$1 AND h.subscription_id=$2 AND h.actor_id=$3 AND h.source_event_id=$4
+         AND h.event_type='search_criteria_updated' AND h.subscription_version=s.version`,
+      [tenantId, row.id, input.userId, previous])) {
+      return { body: "Please send the area, apartment type and yearly rent limit together. Nothing changed." };
+    }
+  }
   if (!input.choiceId && catalogue.test(text)) {
     const listings = await findHomesRequestedListings(db, { tenantId, criteria: {}, now: input.now, limit: 1 });
     const status = listings.length ? "Yes, Neo has published rentals." : "I couldn’t verify a published rental on Neo right now.";
@@ -225,7 +272,7 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
     }
   }
   if (!row && input.choiceId) return stale;
-  if (!newSearch && !input.choiceId && (!row || !follows(row.step, text))) return;
+  if (!newSearch && !input.choiceId && !stopping && !following && (!row || !follows(row.step, text))) return;
   const conversationIdentity = propertyWatchIdentity(input, input.userId);
   const event = { tenantId, conversationIdentity, actorId: input.userId, sourceEventId: input.eventId, traceId: input.eventId, now: input.now };
   const created = row ? undefined : await createOrResumeHomesSearchDraft(db, { ...event, phoneNumber: person.phone, sourceRouteId: input.routeId });
@@ -279,8 +326,15 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
     await applyAction("delete_search");
     return { body: "I stopped looking for that apartment. You won’t get more alerts for this watch." };
   }
-  if (pause.test(text)) {
-    if (search.status === "draft") return { body: "Your search is saved. No property alerts are active." };
+  if (stopping || pause.test(text)) {
+    if (search.status === "draft") {
+      const review = { ...rentScope, actionType: "property_watch" as const };
+      const pending = await findOpenDomainConfirmation(db, prompts, review);
+      if (pending) await cancelDomainConfirmation(db, prompts, { ...review, token: pending.token });
+      if (row?.step === "review" || row?.step === "move")
+        await db.execute("UPDATE homes_search_subscriptions SET commerce_watch_step='results' WHERE id=$1", [search.id]);
+      return { body: "Your search is saved. No property alerts are active." };
+    }
     if (search.status === "active") await applyAction("pause_search");
     return { body: "Property alerts are paused. Your search is still saved. " + summary(search) };
   }

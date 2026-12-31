@@ -292,6 +292,15 @@ A shared WABA requires the exact `STAGING_ACKNOWLEDGED_SHARED_WABA_ID`. The stag
 
 Keep `STAGING_PRIVATE_TURNS_ENABLED=false` until isolation is verified. This switch is independent of private shopping saves. Enable it on Neo Test with `STAGING_OPEN_ACCESS_ENABLED=true` and both tester lists empty. Only closed staging needs a common tester on both lists. It grants no notification consent, provider access or spending permission. Verify startup refusal with `node --import tsx --test test/staging-env.test.ts` in the API workspace. To roll back private turns, set `STAGING_PRIVATE_TURNS_ENABLED=false` and unset both `STAGING_PRIVATE_HOMES_ROUTE` and `STAGING_REMINDER_ZERO_CHARGE` before restarting. Leaving either value set prevents startup. Keep public access enabled.
 
+### Check a reminder change from activity
+
+Confirm “Remind me in 30 minutes to drink water.” Ask “Show me everything I’m tracking.”
+Check that the reminder appears in your activity. Send “Change that reminder to five minutes.”
+With one scheduled, one-time reminder, check that Neo shows the revised time for review.
+The original time must stay unchanged until the owner confirms again. Check that the same
+reminder now has the new time, five minutes from the new review. Confirm before the original is due. With two active reminders, expect a choice instead of an edit.
+If WhatsApp delivery is unavailable, the review and saved reply must say so.
+
 ### Private shopping requests on staging
 
 Keep `STAGING_SAVED_REQUESTS_ENABLED` off until the staging isolation checks above pass. Under the [standing direction](RUNBOOK.md#neo-test-is-open-to-everyone-standing-direction), Neo Test enables private saves with open access on and both tester lists empty, once the #1012 build is deployed. A build before #1012 rejects that: it needs open access off and the buyer on both `CLOSED_BETA_PHONE_NUMBERS` and `STAGING_ALLOWED_RECIPIENT_PHONES`.
@@ -329,13 +338,28 @@ Run `node --import tsx --test test/staging-signin-inbound.test.ts` in `platform/
 isolated test database. Include an ordinary message in the same batch and check it still reaches chat.
 
 For private property watches, leave `STAGING_PRIVATE_HOMES_ROUTE` empty until the operator verifies the catalogue.
-Set it only for private turns to a JSON object with exactly `routeId`, `tenantId`, `accountId`, `addressId` and `homesTenantId`.
+On single-number public staging, verify that the isolated database owns the existing `neo-homes` catalogue
+used for Commerce searches. Startup requires `HOMES_ENABLED=false` for this mapping. With public access, private turns and saved requests
+enabled, set `STAGING_PRIVATE_HOMES_ROUTE` to a JSON object with `catalogue` set to `"local"`,
+`tenantId` set to `"neo"`, `homesTenantId` set to `"neo-homes"` and the exact `routeId`, `accountId` and
+`addressId` of the sole Commerce sender. Use the existing default route or one configured Commerce route.
+This permits draft searches and manual checks only. It adds no number, provider permission or automatic alerts.
+Unset the mapping and restart to disable private property writes.
+
+For a separate Homes number, set the same variable to a JSON object with exactly `routeId`, `tenantId`, `accountId`, `addressId` and `homesTenantId`.
 The first four must match the approved Commerce route, tenant, WhatsApp business account and phone number ID and the last must match an enabled staging Homes tenant
 in `WHATSAPP_NUMBER_ROUTES`. An invalid mapping fails startup. Removing the mapping disables private property writes.
 
 A property watch can start or resume only from a stored WhatsApp message matching the verified Commerce sender,
 tenant, route and reply. A later STOP takes precedence even if notifications were restarted. Without approved
 delivery, customers can check saved searches manually. The local simulation sends no messages.
+
+“Let me know when you find one” follows the last rental details, including a guided Rent reply,
+only when that message updated this search version on the same account and route within 15 minutes.
+“Stop monitoring the apartment” pauses a single active watch or cancels a pending watch confirmation
+and keeps the draft. Other notification permissions stay unchanged. With multiple searches or a
+location-qualified stop, nothing changes. Say “Show me everything I’m tracking” to review the searches.
+Without a mapping neither request can change a search.
 
 Leave both `STAGING_REMINDER_ZERO_CHARGE` and `STAGING_REMINDER_BUDGET_APPROVAL` empty to keep reminder delivery off. Only after confirming zero cost for
 the account and permitted use, record the exact `routeId`, `accountId`, `phoneNumberId`, `verifiedAt` and

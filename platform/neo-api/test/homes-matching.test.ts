@@ -2396,6 +2396,51 @@ test("Commerce property watch keeps the rental criteria, verifies consent and ne
     const disabled = await turn(question, undefined, true, false);
     assert.deepEqual(disabled!.choices!.map(c => c.title), ["Edit search", "Nearby areas"]);
     assert.match(disabled!.body, /alerts aren’t available/i);
+    const findOne = "Let me know when you find one.";
+    const stopMonitoring = "Stop monitoring the apartment.";
+    await db.execute("UPDATE inbox_events SET status='completed', completed_at=$1 WHERE provider_event_id=$2", [scope.now, route.routeId + ":property-" + count]);
+    const next = await inbound(findOne);
+    const probe = { ...scope, text: findOne, inboundEventId: next.context.inboundEventId };
+    assert.equal(await propertyWatchIntent(db, probe), true);
+    assert.equal(await propertyWatchIntent(db, { ...probe, homesBrowseTenantId: undefined }), true);
+    assert.equal(await propertyWatchIntent(db, { ...probe, now: "2026-08-03T11:16:00.000Z" }), false);
+    assert.equal(await propertyWatchIntent(db, { ...probe, routeId: "other" }), false);
+    assert.equal(await propertyWatchIntent(db, { ...probe, userId: "other" }), false);
+    assert.match((await propertyWatch(db, { ...scope, ...next, text: findOne }))!.body, /Karsana.*alerts aren’t available/is);
+    await inbound("Find me black sneakers under ₦20,000.");
+    assert.equal(await propertyWatchIntent(db, { ...probe, inboundEventId: (await inbound(findOne)).context.inboundEventId }), false);
+    assert.equal(await propertyWatchIntent(db, { ...scope, text: stopMonitoring }), true);
+    assert.match((await turn(stopMonitoring))!.body, /no property alerts are active/i);
+    assert.equal(await propertyWatchIntent(db, { ...scope, text: "Stop monitoring my order." }), false);
+    const savedRows = () => db.query("SELECT id,status,version,area_label,notification_consent FROM homes_search_subscriptions ORDER BY id");
+    const saved = await savedRows();
+    for (const text of ["Stop monitoring my apartment.", "Please stop monitoring the apartment.", "Stop monitoring the flat.",
+      "Stop monitoring the apartment, please.", "Stop monitoring the apartment please."]) {
+      assert.equal(await propertyWatchIntent(db, { ...scope, text }), true);
+      assert.match((await turn(text))!.body, /no property alerts are active/i);
+    }
+    assert.match((await turn("Stop looking for an apartment in Wuse."))!.body, /nothing changed.*cancel property watch/i);
+    assert.deepEqual(await savedRows(), saved);
+    const followLast = async () => {
+      await db.execute("UPDATE inbox_events SET status='completed', completed_at=$1 WHERE provider_event_id=$2", [scope.now, route.routeId + ":property-" + count]);
+      const text = "Please let me know when you find one.";
+      const receipt = await inbound(text);
+      assert.equal(await propertyWatchIntent(db, { ...scope, text, inboundEventId: receipt.context.inboundEventId }), true);
+      return (await propertyWatch(db, { ...scope, ...receipt, text }))!.body;
+    };
+    await turn("I need an apartment.");
+    assert.doesNotMatch(await followLast(), /Karsana/);
+    await turn("Rent");
+    assert.match((await turn("2 bedroom in Karsana, 3m a year", undefined, false))!.body, /Karsana/);
+    assert.match(await followLast(), /Karsana.*alerts aren’t available/is);
+    await turn("Notify me");
+    const obsolete = await turn("Flexible");
+    assert.equal(obsolete!.choices![0].title, "Allow alerts");
+    await turn(stopMonitoring);
+    await turn("", obsolete!.choices![0].id);
+    await turn("Confirm watch");
+    assert.equal(registrations.length, 0);
+    assert.deepEqual(await db.query("SELECT id FROM homes_search_subscriptions WHERE status='active' OR notification_consent"), []);
     const catalogue = "Are there any properties listed on Neo yet?";
     assert.equal(await propertyWatchIntent(db, { ...scope, text: catalogue }), true);
     assert.match((await turn(catalogue, undefined, false))!.body, /Neo.*Karsana/s);
@@ -2451,6 +2496,9 @@ test("Commerce property watch keeps the rental criteria, verifies consent and ne
     const rows = await db.query<{id:string}>("SELECT id FROM homes_search_subscriptions WHERE status='active' AND notification_consent");
     assert.equal(rows.length, 1);
     assert.deepEqual(registrations, [rows[0].id]);
+    const activeBefore = await savedRows();
+    assert.match((await turn("Stop looking for an apartment in Wuse."))!.body, /nothing changed.*cancel property watch/i);
+    assert.deepEqual(await savedRows(), activeBefore);
     const second = "two-bedroom in Lugbe, 4m, notify me";
     assert.match((await turn(second))!.body, /Lugbe.*4,000,000/s);
     assert.match((await turn("Notify me", undefined, false))!.body, /unavailable|aren’t available/i);
@@ -2523,7 +2571,20 @@ test("Commerce property watch keeps the rental criteria, verifies consent and ne
     assert.doesNotMatch((await turn(updates))!.body, /couldn.t verify/i);
     const pendingMatch = (await evaluate()).eligible[0].id;
     assert.notEqual(pendingMatch, matchId);
-    assert.match((await turn(pause))!.body, /paused/i);
+    await db.execute(`INSERT INTO homes_search_subscriptions
+      SELECT (jsonb_populate_record(NULL::homes_search_subscriptions,
+        to_jsonb(s) || jsonb_build_object('id','second-watch','source_event_id','second-event','area_label','Other area'))).*
+      FROM homes_search_subscriptions s WHERE s.status='active'`);
+    const both = await savedRows();
+    assert.equal(both.length, 2);
+    for (const text of [stopMonitoring, "Cancel property watch.", "Pause property alerts.", "Stop looking for the apartment."]) {
+      assert.match((await turn(text))!.body, /more than one apartment search.*nothing changed/i);
+      assert.deepEqual(await savedRows(), both);
+      assert.equal((await permission())?.granted, true);
+    }
+    await db.execute("DELETE FROM homes_search_subscriptions WHERE id='second-watch'");
+    assert.match((await turn(stopMonitoring))!.body, /paused/i);
+    assert.equal((await permission())?.granted, true);
     assert.match((await turn(pause))!.body, /paused/i);
     assert.equal(await simulatePropertyAlert(db, audience, pendingMatch, now), false);
     await turn("Actually make it ₦4m");
@@ -2572,6 +2633,29 @@ test("Commerce property watch keeps the rental criteria, verifies consent and ne
     assert.equal(await propertyWatchIntent(db, { ...scope, text: edit }), false);
     assert.deepEqual(await db.query("SELECT id FROM homes_search_subscriptions WHERE status='paused'"), []);
     assert.deepEqual(await db.query("SELECT id FROM homes_search_subscriptions WHERE status='active'"), []);
+    await setNotificationPreferences(db, userId, { optedOut: false });
+    await setNotificationPurposeConsent(db, userId, "apartment_match_alerts", true);
+    await turn(question);
+    await turn("Notify me");
+    const confirmationButton = (await turn("Flexible"))!.choices![0];
+    assert.equal(confirmationButton.title, "Confirm watch");
+    await turn(stopMonitoring);
+    await turn("", confirmationButton.id);
+    await turn("Confirm watch");
+    assert.equal((await permission())?.granted, true);
+    assert.deepEqual(await db.query("SELECT id FROM homes_search_subscriptions WHERE status='active'"), []);
+    assert.deepEqual(await db.query("SELECT id FROM platform_pending_confirmations WHERE action_type='property_watch' AND status='awaiting_confirmation' AND actor_id=$1", [userId]), []);
+    for (const text of ["Stop looking for the apartment please.", "Please stop looking for the apartment.",
+      "Stop looking for my apartment.", "Stop looking for the flat."]) {
+      await turn("Notify me");
+      await turn("Flexible");
+      await turn("Confirm watch");
+      assert.equal((await db.query("SELECT id FROM homes_search_subscriptions WHERE status='active'")).length, 1);
+      assert.equal(await propertyWatchIntent(db, { ...scope, text }), true, text);
+      assert.match((await turn(text))!.body, /stopped looking/i, text);
+      assert.deepEqual(await db.query("SELECT id FROM homes_search_subscriptions WHERE status='active'"), []);
+      await turn(question);
+    }
     for (const [index, command] of ([{ kind: "stop_purpose", purpose: "apartment_match_alerts" },
       { kind: "stop_all" }, { kind: "stop_marketing" }, { kind: "stop_all" }] as const).entries()) {
       const otherPhone = "+234810059901" + index;

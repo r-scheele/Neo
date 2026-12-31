@@ -11,3 +11,21 @@ Each case uses a temporary schema, a loopback port and a capture-only WhatsApp p
 The test stops the server, opens a fresh database pool and advances the worker to the saved due time. It checks the queued state before dispatch, then uses the mock reply to exercise Done, Snooze 15 mins and Reschedule. A closed service window, a disabled route and STOP must prevent a send. After a timeout the test advances both clocks by an hour and checks that the single attempt remains unknown and pending reconciliation. The review and save replies should warn when delivery is unavailable.
 
 Mock provider acceptance does not establish staging access or handset delivery.
+
+## Signed follow-ups in the same chat
+
+Run `node --import tsx --test --test-name-pattern="signed private follow-ups" test/open-staging-customers.test.ts`
+against the same private test setup. After viewing activity, “Change that reminder to five minutes.”
+must open a fresh review. The saved time changes only after confirmation.
+In reminder details and activity, “saved” confirms storage. It does not promise a WhatsApp message.
+When delivery is unavailable, the review and confirmation must say so. “Show me everything I’m tracking.”
+must show activity even after “Track my order”. A price request must not open order history or promise
+an alert. “Stop monitoring the apartment.” on a number without a Homes route must report that nothing
+changed. It does not opt the customer out of other messages.
+
+For staging activity, check the same sender with a matching Homes mapping and then with a different
+account or phone number ID. Only the matching route with private turns enabled may show the apartment
+search saved through that conversation. Ask “Show me everything I’m tracking.” Check that the
+customer sees Karsana once and that a draft says “saved search, no active alerts”. When more than
+one search exists, “Stop monitoring the apartment” must leave both searches and notification
+consent unchanged. Check that Neo explains why it could not pause a single search.

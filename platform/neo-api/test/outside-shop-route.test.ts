@@ -81,3 +81,25 @@ test("an old size tap cannot answer a pending buyer selection, even from another
     assert.deepEqual(await snapshot(), before);
   }
 });
+
+test("black sneakers on Jumia: two are remembered and price tracking is declined, not read as order tracking", async () => {
+  const phone = "+2348022299946";
+  await send("Find black sneakers on Jumia under 30k", phone);
+  assert.match((await send("Please add two to my cart", phone))?.body ?? "", /Quantity you want: 2\./);
+  for (const body of ["track the price", "tell me when the price drops"]) {
+    const reply = await send(body, phone);
+    assert.match(reply?.body ?? "", /can’t watch prices on Jumia, so nothing is being tracked/, body);
+  }
+  assert.doesNotMatch((await send("track the price", "+2348022299947"))?.body ?? "", /Jumia/);
+  assert.equal((await db.queryOne<{ count: number }>("SELECT count(*)::int AS count FROM orders"))!.count, 0);
+});
+
+test("track the price after a search with no result is not answered from order history", async () => {
+  const phone = "+2348022299948";
+  await send("Hi Neo.", phone);
+  await send("Let me know when you find one.", phone);
+  await send("Find me black sneakers under ₦20,000.", phone);
+  const reply = (await send("Track the price for me.", phone))?.body ?? "";
+  assert.match(reply, /nothing is being tracked/);
+  assert.doesNotMatch(reply, /orders purchased/);
+});

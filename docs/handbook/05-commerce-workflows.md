@@ -320,6 +320,16 @@ It only reads. A tap from another person or from an older request does nothing. 
 forwarded message and a chat that named no other shop are left to the usual replies. No price or stock watch exists,
 so none is offered.
 
+The quantity is repeated back, whether it was said as “add two”, “quantity 2” or “two pairs”.
+
+Neo also cannot watch a price at another shop. “Track the price” or “tell me when it gets cheaper” after such a search
+is answered with that: nothing is tracked and no alert will be sent, followed by where to check it. Alone, the request
+must open the message, so a new search that mentions tracking still searches; asked together with a cart request, both
+are answered. A request naming another item, order tracking and stopping Neo's own alerts are left to their owners.
+
+The same request straight after a search on Neo that named no shop is answered too: a search is not price-watched, so
+nothing is tracked and no alert will be sent. Price-drop alerts for items saved on Neo are unchanged.
+
 The router registers it through `outsideShopIntent` and `outsideShopTurn`. To check it, send “Find black shoes on
 Jumia” and then “Please add two to my cart” on a test number, or run `test/outside-shop-turn.test.ts`.
 

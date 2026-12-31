@@ -4,7 +4,7 @@ import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createAppServer } from "../src/entry/dev-server";
 import { openTestDatabase, runMigrations } from "../src/shared/db";
-import { readEnv } from "../src/shared/env";
+import { privateHomesRoute, readEnv } from "../src/shared/env";
 import type { WhatsAppOutboundMessage } from "../src/shared/whatsapp-contracts";
 import { createMetaWhatsAppProviderFromEnv } from "../src/shared/whatsapp-provider";
 
@@ -46,14 +46,39 @@ const routes = [
   featureProfileId: "fixture-features", templateProfileId: "fixture-templates", flowProfileId: "fixture-flows",
   evidenceProfileId: "fixture-evidence", enabled: true }));
 
-const mapping = { routeId: "commerce-primary", tenantId: "neo", homesTenantId: "homes-test", accountId: "10002", addressId: "20002" };
-for (const enabled of [true, false]) test("signed international rental search with Homes " + (enabled ? "enabled" : "retired"), async t => {
+const binding = { routeId: "commerce-primary", tenantId: "neo", homesTenantId: "neo-homes", accountId: "10002", addressId: "20002" };
+const localMapping = { ...binding, catalogue: "local" };
+const single = { ...source, STAGING_PRIVATE_TURNS_ENABLED: "true", STAGING_PRIVATE_HOMES_ROUTE: JSON.stringify(localMapping) };
+
+test("local catalogue requires the one approved public Commerce sender", () => {
+  for (const settings of [single, { ...single, WHATSAPP_NUMBER_ROUTES: JSON.stringify([routes[0]]) }]) {
+    assert.deepEqual(privateHomesRoute(readEnv(settings)), { ...binding, provider: "meta" });
+  }
+  for (const invalid of [binding, { ...localMapping, catalogue: "other" }, { ...localMapping, extra: 1 },
+    ...["tenantId", "homesTenantId", "routeId", "accountId", "addressId"].map(key => ({ ...localMapping, [key]: "other" }))]) {
+    assert.throws(() => readEnv({ ...single, STAGING_PRIVATE_HOMES_ROUTE: JSON.stringify(invalid) }), /STAGING_PRIVATE_HOMES_ROUTE/);
+  }
+  for (const override of [{ APP_ENV: "production" }, { HOMES_ENABLED: "true" },
+    ...[{ enabled: false }, { domain: "homes" }, { turnContractVersion: "other" }, { businessAccountId: "other" },
+      { phoneNumberId: "other" }, { environment: "production" }, { routeId: "other" }].map(change =>
+      ({ WHATSAPP_NUMBER_ROUTES: JSON.stringify([{ ...routes[0], ...change }]) })), { STAGING_PRIVATE_TURNS_ENABLED: "false" },
+    { STAGING_OPEN_ACCESS_ENABLED: "false" }, { STAGING_SAVED_REQUESTS_ENABLED: "false" },
+    { WHATSAPP_NUMBER_ROUTES: JSON.stringify([routes[0], { ...routes[1], enabled: false }]) },
+    { WHATSAPP_NUMBER_ROUTES: JSON.stringify([{ ...routes[0], tenantId: "other" }]),
+      STAGING_PRIVATE_HOMES_ROUTE: JSON.stringify({ ...localMapping, tenantId: "other" }) }]) {
+    assert.throws(() => readEnv({ ...single, ...override }), /STAGING_PRIVATE_HOMES_ROUTE/);
+  }
+});
+
+for (const mode of ["enabled", "retired", "local"] as const) test("signed international rental search with Homes " + mode, async t => {
+  const enabled = mode !== "retired";
+  const mapping = mode === "local" ? binding : { ...binding, homesTenantId: "homes-test" };
   const settings = { ...source, STAGING_PRIVATE_TURNS_ENABLED: "true",
     WHATSAPP_NUMBER_ROUTES: JSON.stringify([routes[0], { ...routes[1], tenantId: mapping.homesTenantId, enabled }]),
     WHATSAPP_ROUTE_ACCESS_TOKENS: JSON.stringify({ "homes-fixture": "synthetic-homes-route-token" }) };
   const mapped = { ...settings, STAGING_PRIVATE_HOMES_ROUTE: JSON.stringify(mapping) };
   if (!enabled) assert.throws(() => readEnv(mapped), /STAGING_PRIVATE_HOMES_ROUTE/);
-  const env = readEnv(enabled ? mapped : settings);
+  const env = readEnv(mode === "local" ? single : enabled ? mapped : settings);
   assert.equal(env.STAGING_ALLOWED_RECIPIENT_PHONES?.length ?? 0, 0);
   assert.equal(env.CLOSED_BETA_PHONE_NUMBERS?.length ?? 0, 0);
   const db = openTestDatabase();
@@ -71,7 +96,7 @@ for (const enabled of [true, false]) test("signed international rental search wi
     },
   };
   const server = createAppServer({ db, env, workerEnabled: () => true, whatsappProvider: provider,
-    whatsappProvidersByRouteId: new Map(routes.map(r => [r.routeId, provider])) });
+    whatsappProvidersByRouteId: new Map((mode === "local" ? routes.slice(0, 1) : routes).map(r => [r.routeId, provider])) });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   try {
     const port = (server.address() as { port: number }).port;

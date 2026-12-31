@@ -4,7 +4,8 @@ import type { WhatsAppInboundWebhookEvent } from "../../../platform/neo-api/src/
 
 /**
  * "Add it to my cart" about another shop's item. Neo has no cart at any other shop, so the reply says
- * so, keeps what the person asked for, and hands the last step back to them. Read-only.
+ * so, keeps what the person asked for, and hands the last step back to them. The same goes for watching
+ * a price there: Neo cannot, and says nothing is tracked. Read-only.
  */
 
 export type OutsideShopReply = { body: string; choices?: { id: string; title: string; description?: string }[] };
@@ -13,6 +14,13 @@ const SHOPS: Record<string, string> = { jumia: "Jumia", konga: "Konga", jiji: "J
 const SHOP = new RegExp(`\\b(${Object.keys(SHOPS).join("|")})\\b`, "i");
 // The verb must open a sentence or clause, after politeness only: “what did I add to my cart?” is a question.
 const CART_REQUEST = /(?:^|[.!;,]\s*|\b(?:and|then)\s+)(?:(?:please|pls|plz|abeg|kindly|ok(?:ay)?|yes|oya|now|also|just|can you|could you|would you|will you|help me|great|so|alright|all right|sure|fine|cool|nice|good|then|hi|hello|i want(?: you)? to|i(?:'|’)?d (?:like|love)(?: you)? to|i would (?:like|love)(?: you)? to)[\s,]+)*(?:add|put)\b(?!\s+together\b)[^.?!]{0,60}\b(?:cart|basket)\b/i;
+// Asking to be told about a price later. A search that also mentions one is still a search, so it must open the message.
+const POLITE = String.raw`(?:(?:please|pls|plz|abeg|kindly|ok(?:ay)?|yes|oya|now|also|just|can you|could you|would you|will you|help me|great|so|alright|all right|sure|fine|cool|nice|good|then|hi|hello|i want(?: you)? to|i(?:'|’)?d (?:like|love)(?: you)? to|i would (?:like|love)(?: you)? to)[\s,]+)*`;
+const WATCH = String.raw`(?:(?:track|watch|monitor|follow)\b[^.?!]{0,60}?\bprices?\b|(?:tell|alert|notify|message|ping|let)\b[^.?!]{0,60}?(?:\bprices?\b[^.?!]{0,30}?\b(?:drops?|falls?|reduces?d?|changes?|goe?s? down|is (?:under|below))\b|\b(?:gets?|is|becomes?) cheaper\b|\bgoe?s? on sale\b))`;
+const WATCH_REQUEST = new RegExp(String.raw`^\s*${POLITE}${WATCH}`, "i");
+const ALSO_WATCH = new RegExp(String.raw`(?:[.!;,]\s*|\b(?:and|then|also)\s+)${POLITE}${WATCH}`, "i");
+const WATCH_WORDS = new Set(("track watch monitor follow price prices drop drops fall falls reduce reduces reduced change changes go goes down "
+  + "get gets is become becomes sale tell alert notify message ping let know if when on under below cheaper keep also later").split(" "));
 const QUESTION = /^\s*(?:(?:ok(?:ay)?|so|and|but|please|abeg)[\s,]+)*(?:did|do|does|why|what|how|when|where|who|have|has|had|is|are|was|were)\b/i;
 // “it” or “them” points back at the searched item only when the new word describes it: a colour, size or fit.
 const REFERS_BACK = /\b(?:it|its|them|they|that one|this one|the one|ones)\b/i;
@@ -22,14 +30,16 @@ const CART_OBJECT = /\b(?:add|put)\b([^.?!]{0,60}?)\b(?:to|in|into|inside)\b[^.?
 // Words that name no item, so a message made only of these is still about the current search.
 const FILLER = new Set(("a an the my your this that these those it its them they one ones two three four five six seven eight nine ten pair pairs of for to in on into inside and or "
   + "please pls abeg kindly ok okay yes yeah thanks thank you nice cool great good now also just same add put cart basket size under below less than not more at most max maximum "
-  + "budget is are do does have has any some which what how much price cheapest cheaper available show me i want like can could would help find search look looking get buy need with from "
+  + "quantity qty budget is are do does have has any some which what how much price cheapest cheaper available show me i want like can could would help find search look looking get buy need with from "
   + "jumia konga jiji temu aliexpress amazon shein naira ngn am dey wan make "
   // Delivery and chat words: they name no item.
   + "delivery deliver shipping arrive long take time day today tomorrow send original authentic fake quality warranty return refund pay payment link "
   + "when where why will so then hi hello hmm alright sir ma bro boss dear").split(" "));
 const REFUSAL = /\b(?:don'?t|don’t|do not|never)\b[^.?!]{0,20}\b(?:add|put)\b/i;
 const QUANTITIES = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
-const QUANTITY = new RegExp(`\\b(?:add|put)\\s+(?:the\\s+)?(\\d{1,2}|${QUANTITIES.join("|")})\\b`, "i");
+const NUMBER = `(\\d{1,2}|${QUANTITIES.join("|")})`;
+// “add two”, “quantity 2” or “two pairs”.
+const QUANTITY = new RegExp(`\\b(?:(?:add|put)\\s+(?:the\\s+)?${NUMBER}|(?:quantity|qty)(?:\\s+of)?[\\s:]*${NUMBER}|${NUMBER}\\s+pairs?)\\b`, "i");
 const FOOTWEAR = /\b(?:shoes?|sneakers?|trainers?|boots?|sandals?|loafers?|slippers?|heels?)\b/i;
 const PRICE_LIMIT = /\b(?:under|below|less than|not more than|at most|max(?:imum)?|budget(?: is| of)?)\s*(?:₦|ngn\s*|n)?\d[\d,.]*\s*k?\b/i;
 const SIZE_GIVEN = /\bsize\s*(\d{2}(?:\.5)?)\b/i;
@@ -39,16 +49,25 @@ const ID = "shop:size:";
 const SIZE_PROMPT = /Which size do you wear\? Choose below|^Size [\d.]+ noted\. I can’t add items/;
 const HISTORY_MS = 24 * 60 * 60 * 1000;
 
+// A search typed to Neo itself, naming no shop.
+const PLAIN_SEARCH = /^\s*(?:(?:please|kindly)\s+)?(?:find|search for|i(?:['’]m| am) looking for)\b/i;
+
 type Row = { direction: string; message_type: string; body: string | null; provider_message_id: string };
 
 const isCartRequest = (text: string) => CART_REQUEST.test(text) && !REFUSAL.test(text) && !QUESTION.test(text) && !/\bneo\b/i.test(text);
+
+// An order named outright belongs to order tracking, whatever else the message says.
+const OWN_ORDER = /\b(?:(?:my|the|this|that)\s+(?:\p{L}+\s+)?orders?|track(?:ing)?\s+orders?|order\s*(?:#|number|no\b|status))/iu;
+
+/** A request to be told about a price. The caller still has to leave forwarded messages alone. */
+export const isWatchRequest = (text: string) => WATCH_REQUEST.test(text) && !OWN_ORDER.test(text) && !/\bneo\b/i.test(text);
 
 /** Cheap routing test, no I/O. True does not mean this module will answer. */
 export function outsideShopIntent(event: WhatsAppInboundWebhookEvent): boolean {
   if (event.forwarded) return false;
   const body = event.body ?? "";
   if (event.messageType === "interactive") return body.startsWith(ID);
-  return isCartRequest(body) || TYPED_SIZE.test(body);
+  return isCartRequest(body) || isWatchRequest(body) || TYPED_SIZE.test(body);
 }
 
 const choiceId = (sender: string, requestId: string, size: string) =>
@@ -64,6 +83,9 @@ function otherWords(text: string, topic: string[]): string[] {
   return itemWords(text).filter(word => !known.has(word) && !(shoes && FOOTWEAR.test(word)));
 }
 
+/** Item words in a price request, which its own wording does not count towards. */
+const watchedOtherWords = (text: string, topic: string[]) => otherWords(text, topic).filter(word => !WATCH_WORDS.has(word));
+
 /**
  * Whether a later message may have moved to something else. Unsure counts as moved: a missed cart reply costs
  * little, and quoting the wrong item costs a lot.
@@ -71,7 +93,7 @@ function otherWords(text: string, topic: string[]): string[] {
 function movedOn(text: string, topic: string[]): boolean {
   if (text.startsWith(ID)) return false;
   if (CART_REQUEST.test(text)) return otherWords(CART_OBJECT.exec(text)?.[1] ?? "", topic).length > 0;
-  const other = otherWords(text, topic);
+  const other = isWatchRequest(text) ? watchedOtherWords(text, topic) : otherWords(text, topic);
   if (!other.length) return false;
   return !(REFERS_BACK.test(text) && other.every(word => DESCRIBES.has(word)));
 }
@@ -82,7 +104,9 @@ function movedOn(text: string, topic: string[]): boolean {
  */
 function currentSearch(request: string, before: Row[]): { search: string; rows: Row[] } | undefined {
   const object = CART_OBJECT.exec(request)?.[1] ?? "";
-  const searched = (text: string) => SHOP.test(text) && itemWords(text.replace(CART_OBJECT, " ")).length > 0;
+  // A price request names a search only by an item of its own: “track the price on Jumia” does not.
+  const searched = (text: string) => SHOP.test(text)
+    && (isWatchRequest(text) ? watchedOtherWords(text, []) : itemWords(text.replace(CART_OBJECT, " "))).length > 0;
   let at = -1;
   let search = request;
   if (!searched(request) && !(SHOP.test(request) && itemWords(object).length)) {
@@ -104,13 +128,25 @@ function currentSearch(request: string, before: Row[]): { search: string; rows: 
   while (answered > 0 && later[answered - 1].direction === "outbound") answered--;
   const topic = [search, ...[...later.slice(answered), ...rows.slice(since.length)].map(row => row.body ?? "")];
   const moved = later.some(row => row.direction === "inbound" && (row.message_type === "image" || movedOn(row.body ?? "", topic)));
-  return moved || otherWords(object, topic).length ? undefined : { search, rows };
+  const another = isWatchRequest(request) && !isCartRequest(request)
+    ? watchedOtherWords(request, topic)
+    : otherWords(object, topic);
+  return moved || another.length ? undefined : { search, rows };
 }
 
 const short = (text: string) => {
   const line = text.replace(/\s+/g, " ").trim();
   return line.length > 120 ? `${line.slice(0, 119)}…` : line;
 };
+
+/** “Track the price” straight after a search on Neo: a search is not watched, and saying so sets nothing up. */
+function plainSearchWatch(request: string, before: Row[]): OutsideShopReply | undefined {
+  const search = before.find(row => row.direction === "inbound" && !isWatchRequest(row.body ?? ""))?.body ?? "";
+  if (!PLAIN_SEARCH.test(search) || /\bmy\b/i.test(search) || SHOP.test(search) || SHOP.test(request)
+    || watchedOtherWords(request, [search]).length) return undefined;
+  return { body: ["I can’t track the price of a search, so nothing is being tracked and I won’t send a price alert.",
+    `You asked: “${short(search)}”.`, "Send the search again later to check prices."].join("\n\n") };
+}
 
 /** Only a Jumia address ending ".html" is one item; its category and search pages are lists. */
 function itemPages(shop: string, rows: Row[]): string[] {
@@ -158,17 +194,25 @@ export async function outsideShopTurn(
   if (answering && !chosen) return undefined;
 
   const current = currentSearch(request.text, before);
-  if (!current) return undefined;
+  if (!current) return isWatchRequest(typed) ? plainSearchWatch(typed, before) : undefined;
   const said = current.rows.filter(row => row.direction === "inbound");
   const texts = [request.text, current.search, ...said.map(row => row.body ?? "")];
   const named = current.search;
   const shop = SHOPS[SHOP.exec(named)![1].toLowerCase()];
 
-  const word = QUANTITY.exec(request.text)?.[1]?.toLowerCase();
+  const price = texts.map(text => PRICE_LIMIT.exec(text)?.[0]).find(Boolean);
+  const pages = itemPages(shop, current.rows);
+  const noWatch = `I can’t watch prices on ${shop}, so nothing is being tracked and I won’t send a price alert.`;
+  if (!answering && !isCartRequest(typed)) {
+    const check = pages.length === 1 ? pages[0] : `the item on ${shop}`;
+    return { body: [noWatch, [`You asked: “${short(named)}”.`, price && !named.includes(price) ? `Price limit you gave: ${price}.` : ""].filter(Boolean).join(" "),
+      `To check the price, open ${check} again later.`].join("\n\n") };
+  }
+
+  const word = QUANTITY.exec(request.text)?.slice(1).find(Boolean)?.toLowerCase();
   const quantity = word ? (QUANTITIES.indexOf(word) + 1 || Number(word)) : undefined;
   const set = quantity ? `set the quantity to ${quantity}` : "choose how many";
   const cannot = `I can’t add items to a ${shop} cart, and nothing has been added to any cart.`;
-  const pages = itemPages(shop, current.rows);
   const where = pages.length === 1
     ? `Open this item page: ${pages[0]}`
     : pages.length
@@ -180,10 +224,10 @@ export async function outsideShopTurn(
       "Check that your size is in stock on that page."].join("\n\n") };
   }
 
-  const price = texts.map(text => PRICE_LIMIT.exec(text)?.[0]).find(Boolean);
   const photo = said.some(row => row.message_type === "image");
   const kept = [`You asked: “${short(named)}”.`, photo ? "I also have the photo you sent in this chat." : "",
-    price && !named.includes(price) ? `Price limit you gave: ${price}.` : ""].filter(Boolean).join(" ");
+    price && !named.includes(price) ? `Price limit you gave: ${price}.` : "",
+    quantity ? `Quantity you want: ${quantity}.` : ""].filter(Boolean).join(" ");
   const size = texts.map(text => SIZE_GIVEN.exec(text)?.[1]).find(Boolean);
   // Neo's own reply to a photo is often the only place the item is put into words.
   const footwear = [...texts, ...current.rows.map(row => row.body ?? "")].some(text => FOOTWEAR.test(text));
@@ -193,7 +237,7 @@ export async function outsideShopTurn(
     : `${where}, ${size ? `choose size ${size}` : "choose your size or option"}, ${set} and add it there.`;
 
   return {
-    body: [cannot, kept, next, listSizes ? "" : "Or tell me the size or option you want and I can search for it again."].filter(Boolean).join("\n\n"),
+    body: [cannot, ALSO_WATCH.test(request.text) || WATCH_REQUEST.test(request.text) ? noWatch : "", kept, next, listSizes ? "" : "Or tell me the size or option you want and I can search for it again."].filter(Boolean).join("\n\n"),
     ...(listSizes ? { choices: SIZES.map(value => ({ id: choiceId(event.fromPhoneNumber, request.id, value), title: `Size ${value}` })) } : {}),
   };
 }
