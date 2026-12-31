@@ -462,6 +462,7 @@ export function createAppServer(input: { db: AppDatabase; publicItems?: PublicIt
   const openLane = createWorkerLanes(workerLanes);
   let activeLanes = 0;
   let sweeping = false;
+  let homesMediaCleanupRunning = false;
   let shuttingDown = false;
   let lastHomesMediaCleanup = 0;
   let lastNeoDocumentCleanup = 0;
@@ -484,7 +485,14 @@ export function createAppServer(input: { db: AppDatabase; publicItems?: PublicIt
     try {
       if (Date.now() - lastHomesMediaCleanup >= 30_000) {
         lastHomesMediaCleanup = Date.now();
-        await drainHomesMediaCleanup(db, uploadStorage, 3).catch(() => undefined);
+        // Slow storage must not hold the lane, and with it the next reply. One batch per process.
+        if (!homesMediaCleanupRunning) {
+          homesMediaCleanupRunning = true;
+          void drainHomesMediaCleanup(db, uploadStorage, 3).catch(() => undefined).finally(() => {
+            homesMediaCleanupRunning = false;
+            if (activeLanes === 0) input.onWorkerStateChange?.(false);
+          });
+        }
       }
       if (!shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastNeoDocumentCleanup >= 30_000) {
         lastNeoDocumentCleanup = Date.now();
@@ -555,7 +563,7 @@ export function createAppServer(input: { db: AppDatabase; publicItems?: PublicIt
   const runWorker = async () => {
     if (activeLanes >= workerLanes || shuttingDown || env.PROCESS_ROLE === "web" || input.workerEnabled?.() === false) return;
     activeLanes += 1;
-    if (activeLanes === 1) input.onWorkerStateChange?.(true);
+    if (activeLanes === 1 && !homesMediaCleanupRunning) input.onWorkerStateChange?.(true);
     const lane = openLane();
     try {
       await guardDurableWorkerPass(async () => {
@@ -586,7 +594,7 @@ export function createAppServer(input: { db: AppDatabase; publicItems?: PublicIt
     } finally {
       lane.close();
       activeLanes -= 1;
-      if (activeLanes === 0) input.onWorkerStateChange?.(false);
+      if (activeLanes === 0 && !homesMediaCleanupRunning) input.onWorkerStateChange?.(false);
     }
   };
   const workerInterval = env.PROCESS_ROLE === "web" ? undefined : setInterval(() => void runWorker(), 250);
@@ -1223,7 +1231,7 @@ export function createAppServer(input: { db: AppDatabase; publicItems?: PublicIt
     if (workerInterval) clearInterval(workerInterval);
     if (checkpointInterval) clearInterval(checkpointInterval);
     const closeWhenIdle = () => {
-      if (activeLanes > 0) { setTimeout(closeWhenIdle, 5); return; }
+      if (activeLanes > 0 || homesMediaCleanupRunning) { setTimeout(closeWhenIdle, 5); return; }
       void stopTelemetry().then(() => {
         if (server.listening) originalClose(callback);
         else { server.emit("close"); callback?.(); }
