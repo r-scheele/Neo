@@ -2,6 +2,8 @@ import { createHash, randomUUID } from "node:crypto";
 
 import { insertAuditLogAsync, type AuditActor } from "./audit";
 import type { AppDatabase } from "./db";
+import { ADMIN_STEP_UP_CTA, adminVerifyPath, pendingAdminStepUpChallengeId } from "../commerce/admin-auth";
+import { canonicalParticipantPhoneKeyOf } from "./identity";
 import { apiUrl, isRemoteDeployedEnv, type RuntimeEnv } from "./env";
 import { isClosedBetaPhoneAuthorized, type ClosedBetaPolicy } from "./closed-beta";
 import type { PaymentProvider } from "./payments";
@@ -348,9 +350,58 @@ export function assertProviderCertificationEvidenceTarget(
   }
 }
 
+// Public access covers the customer's own recent conversation, never arbitrary outbound work.
+async function isPublicStagingReply(db: AppDatabase, message: WhatsAppOutboundMessage) {
+  if (message.messageType === "template") return false;
+  const context = message.commandContext;
+  if (!context || !/^[^:]+:whatsapp_response:\d+(:flow_failure_fallback)?$/.test(context.idempotencyKey)) return false;
+  const route = message.channelAddress?.routeId;
+  const conversation = route ? `${route}:${message.toPhoneNumber}` : message.toPhoneNumber;
+  return !!await db.queryOne(
+    `SELECT 1 FROM outbox_commands o JOIN inbox_events i
+       ON i.id = split_part(o.idempotency_key, ':', 1) AND i.tenant_id = o.tenant_id AND i.domain = o.domain
+     WHERE o.id = $1 AND o.idempotency_key = $2 AND o.status = 'processing'
+       AND o.command_type = 'whatsapp_send' AND o.aggregate_type = 'conversation'
+       AND o.aggregate_id = i.conversation_key AND i.conversation_key = $3 AND i.event_type = 'whatsapp_message'
+       AND i.occurred_at::timestamptz > now() - interval '24 hours' AND i.occurred_at::timestamptz <= now()`,
+    [context.commandId, context.idempotencyKey, conversation]);
+}
+
+// A staff sign-in link is queued by the web page, so it is not a reply. It passes only as the queued command of one
+// live challenge, to that admin, inside 24 hours of their own verified message to the same sending number.
+async function isAdminSignInDelivery(db: AppDatabase, message: WhatsAppOutboundMessage, signIn: { origin: string; phoneNumberId: string }) {
+  const context = message.commandContext;
+  const cta = message.interactive;
+  if (!context || message.messageType !== "interactive" || cta?.type !== "cta_url" || message.channelAddress || message.template || message.mediaUrl) return false;
+  if (message.body !== ADMIN_STEP_UP_CTA.body || cta.body !== ADMIN_STEP_UP_CTA.body || cta.buttonText !== ADMIN_STEP_UP_CTA.buttonText) return false;
+  const token = URL.canParse(cta.url) ? new URL(cta.url).searchParams.get("token") : null;
+  if (!token || cta.url !== signIn.origin + adminVerifyPath({ token })) return false;
+  const challengeId = await pendingAdminStepUpChallengeId(db, token, message.toPhoneNumber);
+  if (!challengeId || context.idempotencyKey !== `admin-challenge:${challengeId}:whatsapp_response:0`) return false;
+  if (!await db.queryOne(
+    "SELECT 1 FROM outbox_commands WHERE id = $1 AND idempotency_key = $2 AND status = 'processing' AND command_type = 'whatsapp_send' AND domain = 'commerce'",
+    [context.commandId, context.idempotencyKey])) return false;
+  const phone = canonicalParticipantPhoneKeyOf(message.toPhoneNumber);
+  if (!phone) return false;
+  const inbound = await db.query<{ payload_json: string }>(
+    `SELECT payload_json FROM inbox_events WHERE domain = 'commerce' AND event_type = 'whatsapp_message' AND conversation_key LIKE $1
+       AND occurred_at::timestamptz > now() - interval '24 hours' AND occurred_at::timestamptz <= now()`,
+    ["%" + phone.replace(/\D/g, "")]);
+  return inbound.some(({ payload_json }) => {
+    const event = JSON.parse(payload_json) as { fromPhoneNumber?: string; channelAddress?: { phoneNumberId?: string } };
+    return event.channelAddress?.phoneNumberId === signIn.phoneNumberId
+      && canonicalParticipantPhoneKeyOf(event.fromPhoneNumber ?? "") === phone;
+  });
+}
+
 export function createCertifiedWhatsAppProvider(db: AppDatabase, provider: WhatsAppProvider, gate: ProviderCertificationGate, closedBeta?: ClosedBetaPolicy): WhatsAppProvider {
   const prepareMessageSend = async (message: WhatsAppOutboundMessage) => {
-    if (!await isClosedBetaPhoneAuthorized(db, closedBeta, message.toPhoneNumber)) await assertProviderCertification(db, gate);
+    const authorized = await isClosedBetaPhoneAuthorized(db, closedBeta, message.toPhoneNumber);
+    const open = closedBeta?.openStaging;
+    if (!authorized || (open && !await isPublicStagingReply(db, message)
+        && !(open.adminSignIn && await isAdminSignInDelivery(db, message, open.adminSignIn)))) {
+      await assertProviderCertification(db, gate);
+    }
     return provider.prepareMessageSend ? await provider.prepareMessageSend(message) : () => provider.sendMessage(message);
   };
   return {
@@ -360,7 +411,7 @@ export function createCertifiedWhatsAppProvider(db: AppDatabase, provider: Whats
     parseInboundWebhookBatch: provider.parseInboundWebhookBatch ? (rawBody) => provider.parseInboundWebhookBatch!(rawBody) : undefined,
     downloadMedia: provider.downloadMedia ? (media) => provider.downloadMedia!(media) : undefined,
     uploadMedia: provider.uploadMedia ? async (file) => {
-      if (!file.toPhoneNumber || !await isClosedBetaPhoneAuthorized(db, closedBeta, file.toPhoneNumber)) await assertProviderCertification(db, gate);
+      if (closedBeta?.openStaging || !file.toPhoneNumber || !await isClosedBetaPhoneAuthorized(db, closedBeta, file.toPhoneNumber)) await assertProviderCertification(db, gate);
       return await provider.uploadMedia!(file);
     } : undefined,
     prepareMessageSend,

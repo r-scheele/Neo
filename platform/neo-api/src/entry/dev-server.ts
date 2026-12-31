@@ -255,9 +255,7 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
   const uploadStorage = createCertifiedUploadStorage(db, rawUploadStorage, providerCertificationGate(env, certificationTargets.object_storage), staging ? undefined : betaPolicy);
   const payoutProvider = createCertifiedPayoutProvider(db, observePayoutProvider(rawPayoutProvider), providerCertificationGate(env, certificationTargets.payout));
   const logisticsProvider = createCertifiedLogisticsProvider(db, observeLogisticsProvider(rawLogisticsProvider), providerCertificationGate(env, certificationTargets.logistics), staging ? undefined : betaPolicy);
-  // Staging WhatsApp keeps the closed-beta tester lane so allowlisted testers get replies before
-  // certification. stageProvider still refuses any recipient outside STAGING_ALLOWED_RECIPIENT_PHONES
-  // and any production sender before this runs. Other staging provider effects stay certification-only.
+  // Open staging lifts the recipient restriction. The sender guard still excludes production numbers.
   const whatsappProvider = stageProvider(createCertifiedWhatsAppProvider(db, observeWhatsAppProvider(rawWhatsAppProvider),
     providerCertificationGate(env, certificationTargets.whatsapp), commerceAccessPolicy),
   env.META_WHATSAPP_PHONE_NUMBER_ID);
@@ -861,7 +859,7 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
         const capabilityTruth = await runtimeCapabilityTruth(db, {
           env,
           providerTargets: certificationTargets,
-          closedBetaEnabled: betaPolicy.enabled && !env.COMMERCE_OPEN_BETA_ENABLED,
+          closedBetaEnabled: betaPolicy.enabled && !commerceAccessPolicy.allowAnyPhone,
           scenarioEvidence: input.capabilityScenarioEvidence,
         });
         send(200, "application/json", JSON.stringify({
@@ -873,15 +871,15 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
           providerEnvironment: env.PROVIDER_CERTIFICATION_ENVIRONMENT ?? env.APP_ENV,
           mockProvidersEnabled: isFullyMocked(env),
           closedBeta: {
-            enabled: betaPolicy.enabled,
-            testerCount: await closedBetaTesterCount(db, betaPolicy),
-            linkEnrollment: Boolean(betaPolicy.inviteToken && betaPolicy.whatsappPhoneNumber),
+            enabled: betaPolicy.enabled && !betaPolicy.allowAnyPhone,
+            testerCount: betaPolicy.allowAnyPhone ? 0 : await closedBetaTesterCount(db, betaPolicy),
+            linkEnrollment: !betaPolicy.allowAnyPhone && Boolean(betaPolicy.inviteToken && betaPolicy.whatsappPhoneNumber),
             sandboxLogistics: betaPolicy.sandboxLogisticsEnabled,
             sandboxPayouts: betaPolicy.sandboxPayoutsEnabled,
           },
           publicTesting: {
-            commerce: Boolean(env.COMMERCE_OPEN_BETA_ENABLED),
-            homes: Boolean(env.HOMES_OPEN_BETA_ENABLED),
+            commerce: Boolean(commerceAccessPolicy.allowAnyPhone),
+            homes: Boolean(homesBetaPolicy.allowAnyPhone),
           },
           capabilityTruth: capabilityHealthSnapshot(capabilityTruth),
         }));

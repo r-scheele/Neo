@@ -41,7 +41,7 @@ Staging is a separate system, not a flag on production:
 | App | Separate Coolify application and public HTTPS host, such as `staging-api.withneo.app` |
 | Database | Separate PostgreSQL database containing only staging/test records |
 | Meta | Staging phone-number ID, scoped access token, webhook token, Flow ID and Flow RSA key. Use a separate app and WABA or acknowledge the exact shared WABA. |
-| Recipient | Owner-controlled Meta test recipient allowlisted in both Meta and `CLOSED_BETA_PHONE_NUMBERS`. Before Meta certification is recorded, staging still sends WhatsApp replies to recipients on `STAGING_ALLOWED_RECIPIENT_PHONES` that the route's beta access policy allows (Commerce: `CLOSED_BETA_PHONE_NUMBERS`, enrollments or open beta; Homes: its own beta settings). No other staging provider effect has this tester lane, and the staging allowlist always applies unless `STAGING_OPEN_ACCESS_ENABLED=true`, which opens replies, checkout writes and programme messages to any sender. |
+| Recipient | Neo Test is open to every sender under #1012 ([settings, deploy, checks and rollback](RUNBOOK.md#neo-test-is-open-to-everyone-standing-direction)). The release-gate journey still uses an owner-controlled recipient. For a build before #1012: Owner-controlled Meta test recipient allowlisted in both Meta and `CLOSED_BETA_PHONE_NUMBERS`. Before Meta certification is recorded, staging still sends WhatsApp replies to recipients on `STAGING_ALLOWED_RECIPIENT_PHONES` that the route's beta access policy allows (Commerce: `CLOSED_BETA_PHONE_NUMBERS`, enrollments or open beta; Homes: its own beta settings). No other staging provider effect has this tester lane, and the staging allowlist always applies unless `STAGING_OPEN_ACCESS_ENABLED=true`, which opens replies, checkout writes and programme messages to any sender. |
 | Flow | Candidate asset uploaded to the staging Flow with its endpoint set to the staging `/webhooks/whatsapp/flows` URL |
 | Payments | Test-mode credentials only; real money disabled |
 | Logistics | A certified sandbox endpoint for promotion. Manual logistics can produce diagnostics only. |
@@ -290,13 +290,13 @@ A shared WABA requires the exact `STAGING_ACKNOWLEDGED_SHARED_WABA_ID`. The stag
 
 ### Private shopping requests on staging
 
-Keep `STAGING_SAVED_REQUESTS_ENABLED` off until the staging isolation checks above pass. To test private saves, set it to true only in staging with `STAGING_OPEN_ACCESS_ENABLED=false`. Put the approved buyer in both `CLOSED_BETA_PHONE_NUMBERS` and `STAGING_ALLOWED_RECIPIENT_PHONES`. Startup rejects disjoint lists. The worker checks the sender against both lists on each enabled staging Commerce route. A beta invitation alone does not qualify.
+Keep `STAGING_SAVED_REQUESTS_ENABLED` off until the staging isolation checks above pass. Under the [standing direction](RUNBOOK.md#neo-test-is-open-to-everyone-standing-direction), Neo Test enables private saves with open access on and both tester lists empty, once the #1012 build is deployed. A build before #1012 rejects that: it needs open access off and the buyer on both `CLOSED_BETA_PHONE_NUMBERS` and `STAGING_ALLOWED_RECIPIENT_PHONES`.
 
-Use a signed search that has no results. Confirm the private request and check it survives a worker restart. Repeat with a fixture outside either list and verify no request was stored. Saving alone grants no notification permission. Turn the switch off and restart to stop new saves without removing existing requests.
+Use a signed search from a new sender that has no results. Confirm the private request and check it survives a worker restart. Verify that a different sender cannot read or change it. Saving alone grants no notification permission. Turn the switch off and restart to stop new saves without removing existing requests.
 
 ### Private item match alerts
 
-Saving a request does not turn on alerts. Keep open access unchanged outside this test. The restricted worker needs private saves and personal items enabled, open access off, and a buyer on both lists above. It also needs an explicit cost decision for one Commerce number. The normal startup path supplies no such decision, so these switches alone cannot start sends.
+Saving a request does not turn on alerts, and open access does not authorise paid alerts. On a build before #1012, the restricted worker needs private saves and personal items enabled, open access off, and a buyer on both tester lists; check the deployed build's rule before relying on it. It also needs an explicit cost decision for one Commerce number. The normal startup path supplies no such decision, so these switches alone cannot start sends.
 
 Use mocks to check a confirmed alert against an approved listing. Only a current public listing link may leave the worker. Verify STOP and link withdrawal before dispatch, a wrong recipient receipt, a repeated receipt, and an unrelated queued notification. A missing certified route, current approved marketing template, known NGN price or spending permission must prevent delivery. A held alert may stay in history. Do not assume it will be retried.
 

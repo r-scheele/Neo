@@ -333,7 +333,7 @@ A row only says that two records disagree. It does not say which one is wrong, w
 
 ### Staging environment
 
-Use the [staging template](../platform/neo-api/deploy/coolify/staging.env.example) and set `APP_ENV=staging` explicitly. A staged deployment requires the `staging-` certification label, a maintained list of production targets that staging must refuse, and an E.164 allowlist of approved WhatsApp test recipients. Keep PostgreSQL, private storage, the Meta sender ID and checkout Flow, and payment callback credentials separate. Production still uses `APP_ENV=production`.
+Use the [staging template](../platform/neo-api/deploy/coolify/staging.env.example) and set `APP_ENV=staging` explicitly. A staged deployment requires the `staging-` certification label, a maintained list of production targets that staging must refuse, and `STAGING_OPEN_ACCESS_ENABLED=true` for Neo Test. Anyone can message the staging number without enrolment. Leave both customer phone lists empty. Confirm a new sender can receive a reply and save a request. Owner sign-in and staff review still require authentication. Keep PostgreSQL, private storage, the Meta sender ID and checkout Flow, and payment callback credentials separate. Production still uses `APP_ENV=production`.
 
 When the existing Meta account is shared, `STAGING_ACKNOWLEDGED_SHARED_WABA_ID` must match that account exactly. Always deny the production phone-number ID, and bind inbound and outbound traffic to the staging phone-number ID. Provisioning and Flow or catalogue mutations stay blocked from staging until ownership can be verified under #91.
 

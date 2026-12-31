@@ -4,7 +4,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { afterEach, beforeEach, mock } from "node:test";
 
-import { authorizeClosedBetaInbound, prepareClosedBetaInbound } from "../src/shared/closed-beta";
+import { authorizeClosedBetaInbound, commerceWhatsAppAccessPolicy, homesClosedBetaPolicy, prepareClosedBetaInbound } from "../src/shared/closed-beta";
 import { openDatabase, openTestDatabase, testPostgresDatabaseUrl, runMigrations, type AppDatabase } from "../src/shared/db";
 import { receiveInboxEvent } from "../src/shared/durable-queue";
 import type { PaymentProvider } from "../src/shared/payments";
@@ -305,3 +305,23 @@ async function withDatabase(fn: (db: AppDatabase) => Promise<void>): Promise<voi
     rmSync(directory, { recursive: true, force: true });
   }
 }
+
+test("public staging access does not authorize unrelated templates or uploads", async () => {
+  await withDatabase(async db => {
+    const env = { APP_ENV: "staging", STAGING_OPEN_ACCESS_ENABLED: true, STAGING_PERSONAL_ITEMS_ENABLED: true,
+      STAGING_OWNER_AUTH_TEMPLATE: "owner_auth:en" } as RuntimeEnv;
+    const toPhoneNumber = "+447700900123";
+    for (const policy of [commerceWhatsAppAccessPolicy(env), homesClosedBetaPolicy(env)]) {
+      const provider = createCertifiedWhatsAppProvider(db, {
+        ...mockWhatsAppProvider,
+        uploadMedia() { throw new Error("unexpected upload"); },
+      }, { required: true, target: { ...target, capability: "whatsapp", provider: "meta", adapterVersion: "meta-v1" } }, policy);
+      await assert.rejects(async () => provider.prepareMessageSend!({ toPhoneNumber, messageType: "text", body: "unsolicited" }), /disabled because/);
+      await assert.rejects(async () => provider.prepareMessageSend!({ toPhoneNumber, messageType: "image", mediaUrl: "https://example.test/photo" }), /disabled because/);
+      await assert.rejects(async () => provider.prepareMessageSend!({ toPhoneNumber, messageType: "template",
+        template: { name: "owner_auth", languageCode: "en" } }), /disabled because/);
+      await assert.rejects(async () => provider.uploadMedia!({ toPhoneNumber, data: Buffer.from("test"),
+        contentType: "image/jpeg", fileName: "test.jpg" }), /disabled because/);
+    }
+  });
+});

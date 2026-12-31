@@ -86,7 +86,55 @@ DELETE FROM commerce_web_challenges;
 
 To switch it off, stop supplying the composition. Keep the two tables and their privacy handling.
 
+## Neo Test is open to everyone (standing direction)
+
+Owner decision of 31 December 2026 ([#1012](https://github.com/r-scheele/Neo/issues/1012)): everyone who messages Neo Test (staging) may use customer features, with no invitation, phone enrolment, allow list or staff approval. This replaces the tester limits set for #1009 and #1010. It is for staging only.
+
+Still required: sign-in and account ownership, staff roles and permissions, moderation, consent and STOP, spending limits, provider certification and templates, and separation from production. Real money, real courier bookings and provider writes are not opened by this.
+
+**Staff sign-in at `/admin`.** The step-up link is not a reply, so open access does not cover it. It is sent without provider certification only when all of these hold at the moment of sending: it is the queued message (`WHATSAPP_DELIVERY_MODE=outbox`) of one unused, unexpired sign-in request; the phone is still that active admin's; the button, text and `APP_URL` link are exactly Neo's; and that phone messaged the number in `META_WHATSAPP_PHONE_NUMBER_ID` in the last 24 hours. Otherwise it needs certification like any other message. It creates no role or access. To use it, send Neo Test a message, then request the link at `/admin/claim`. Check with `node --import tsx --test test/open-staging-customers.test.ts`.
+
+Settings, all on the staging app only:
+
+```dotenv
+STAGING_OPEN_ACCESS_ENABLED=true
+STAGING_SAVED_REQUESTS_ENABLED=true
+WHATSAPP_DELIVERY_MODE=outbox
+STAGING_ALLOWED_RECIPIENT_PHONES=
+CLOSED_BETA_PHONE_NUMBERS=
+```
+
+**These need a build that contains the #1012 change.** An earlier build (including `dce30ee43`) refuses to start with an empty `STAGING_ALLOWED_RECIPIENT_PHONES`, or with open access together with saved requests or personal items. Never set them before that build is the one being deployed. Item match alerts are not opened: keep their cost decision absent. `CLOSED_BETA_PROVIDER_WRITES_ENABLED` keeps its own requirements.
+
+### Deploy
+
+1. Record the running commit, release labels and image, and save a protected copy of the staging environment.
+2. Choose the full commit that contains #1012 and has passed CI.
+3. Apply the settings above and set `APPLICATION_RELEASE` and `APPLICATION_COMMIT` to that commit.
+4. Stop the old worker and let it finish its sends, then deploy that commit to the separate staging resource. Do not change any production resource.
+5. Check `https://staging-api.withneo.app/ready` and `/health` (`applicationRelease` must name the chosen commit), then `/health/providers`, `/health/queues`, startup errors and dead letters.
+
+### Real checks after deploy
+
+Use phones that were never on a list, with their owners' agreement and no real customer data. A green health check is not proof of delivery.
+
+1. A new number sends a greeting and receives the reply on the phone.
+2. It saves a search with no results, confirms it, then lists it again after a restart.
+3. Verify that a web request cannot trigger a paid sign-in message. Test selling separately when public owner sign-in lands.
+4. A second new number cannot see or change the first number's requests or items.
+5. A number without a staff role is refused at `/admin`; an item is not public before staff approval.
+6. STOP stops optional messages, and nothing is sent without its consent.
+7. Queues drain with no new dead letters; production's release is unchanged.
+
+Open access in Neo does not lift Meta's own limits. A Meta test sender still delivers only to its registered recipients, and templates and the 24-hour window still apply. Record any check you could not run.
+
+### Rollback
+
+Restore the previous commit, image and labels **together with** the saved environment, because the old build rejects the settings above. Stop the new worker first. To close access while keeping the new build, set the three `STAGING_*_ENABLED` switches above to `false` and restore both phone lists, then restart. Keep database tables, consent records, delivery history and privacy handling; do not reverse migrations.
+
 ## Personal item pages on staging
+
+This first release opens conversations and private saves. The older template-based sign-in below is incompatible with public access. Keep Neo Test open while customer-initiated sign-in is integrated. Do not use the restricted configuration below on Neo Test.
 
 `/sell`, `/admin/personal-items`, `/i/{alias}` and `/interest` are off on staging by default. To turn them on, set all of:
 

@@ -57,6 +57,7 @@ import {
   adminSessionContext,
   adminSessionCookie,
   adminVerifyPath,
+  ADMIN_STEP_UP_CTA,
   createAdminAuthChallenge,
   verifyAdminAuthChallenge,
   type AdminSessionContext,
@@ -4670,7 +4671,7 @@ async function sendAdminStepUpLink(db: AppDatabase, env: RuntimeEnv, phoneNumber
   const link = new URL(verifyPath, applicationUrl(env)).toString();
   await sendWhatsAppMessage(db, {
     toPhoneNumber: phoneNumber,
-    ...whatsAppCta("Your secure Neo admin step-up link is ready.", "Continue securely", link),
+    ...whatsAppCta(ADMIN_STEP_UP_CTA.body, ADMIN_STEP_UP_CTA.buttonText, link),
     provider: notificationWhatsAppProvider(db, env, `admin-challenge:${challengeId}`, phoneNumber, injected),
   });
 }

@@ -13,6 +13,14 @@ One workspace, two products that share one identity and one database.
 
 WhatsApp is source in the backend TypeScript project, not separate runnable packages. Channel code uses platform domain services; canonical domain rules do not import channel rendering or state. Mobile uses authenticated HTTP. `mobile/neo-commerce` is a README-only placeholder excluded from workspaces and builds. Shared infrastructure and compositions remain under `platform/neo-api/src/shared` and `src/entry`. See `docs/SEPARATION.md`.
 
+## Public WhatsApp staging (#953, #1012)
+
+Standing decision, 31 December 2026. Everyone who messages Neo Test can use customer features.
+Keep Neo Test open as saved requests and personal items roll out. Never require a
+tester list, invitation, customer registration or staff grant for ordinary access. Keep ownership
+checks, listing moderation, staff permissions, consent, abuse controls and provider limits. Public
+access grants no spending or broadcast permission. Keep production and real transactions separate.
+
 ## Current local setup
 
 Local email/password accounts from the scaffold are gone. Sign-in is the canonical WhatsApp
