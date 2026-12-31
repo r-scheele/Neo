@@ -150,6 +150,7 @@ search is not restored.
 | “I’m looking for a fairly used iPhone 13, 128GB, under ₦370k around Tanke, Ilorin. Let me know when you find one.” (also “I need/want …”, “find me …” with “notify/alert/tell me”) | A draft under review: product, storage, used, below ₦370,000. “Around …” is quoted back and the buyer picks the area rule. A plain search without the ask is left to discovery. A condition written after the ask stops the sentence matching. |
 | “Tell me when you find one.” | Saves the search on screen, or asks what to look for. |
 | “Let me know immediately.” / “Send me a daily summary.” | Shows the disclosure for the one active request (a list if there are several). |
+| “Track the price for me.” straight after a Neo item search with a price limit | Says Neo cannot track prices or send a price alert, shows the item and limit, and offers “Save request”. Nothing is written until the tap, which opens the usual draft; only Confirm saves it, silent. See below. |
 | “Pause my alerts.” / “Resume my alerts.” | Holds or releases all item alerts. Resume never grants consent. |
 | “Don’t message me after 8pm.” | Sets the quiet-hours start for all Neo notifications (evening times only). |
 | “Only notify me on weekends.” / “Notify me any day.” | Stores or clears a weekends-only limit on item alerts. It turns nothing on. |
@@ -255,3 +256,40 @@ the erasure step and the classification entry for as long as rows can exist.
 
 Check: `npm test` in `platform/neo-api`, or `test/neo-demand-requests.test.ts` and
 `test/privacy-fulfilment.test.ts` alone, plus `whatsapp/neo-commerce/test/saved-requests.test.ts`.
+
+## “Track the price” after a search (#961, #686)
+
+`priceTrackOffer(body, offer, previousBody)` in `saved-requests.ts` offers the existing private request, and only when the
+message is just a price-tracking ask, the customer's previous message in this chat is the offered search itself, and that
+search names a Neo item with a price limit. The limit must be one naira amount in the customer's own words (₦, NGN,
+“naira”, N90,000 or a `k`/`m` amount), and the search that ran must be for the same item with no other limit; nothing is
+filled in from the query. A second amount anywhere in the message, or a minimum price in the search, also means no offer. Another currency, “no price limit”, a bare number, another shop or marketplace (also anything
+“on” or “from” somewhere else, or a web address), a home, an order, conditions that cannot be saved, and anything after
+another topic are not offered. A merchant named only with “at” and not in the known list is not recognised. With no savable search the module does
+not claim the turn; with a search that is no longer the previous message it answers that it cannot track prices and that
+nothing was saved. The caller must pass `previousBody`, and must check that the offer belongs to this customer, route and
+chat and is recent: the module cannot. It never watches a price, anywhere, and adds no consent, message or spend.
+On private WhatsApp turns, the router checks the active sender and session, the route, the immediately
+preceding search and its delivered Save request button. A topic change or expired session prevents reuse.
+On an eligible private route, a forwarded price question gets a refusal without opening orders or offering a save.
+Disabling private turns disables this reply too. While a request awaits details,
+a price question leaves the draft open. Send the missing details to continue to confirmation.
+In an open draft, “Watch, Casio, price under ₦20,000” goes to the details check. If asked to clarify,
+send “used, Tanke only, under ₦20,000” for the existing watch and review it before confirming.
+Run `node --import tsx --test --test-name-pattern="immediately offered|price question during|watch details during" test/open-staging-customers.test.ts` and
+`node --import tsx --test ../../whatsapp/neo-commerce/test/saved-requests.test.ts` from `platform/neo-api`.
+The signed tests stop the app before closing its test database so the worker can finish.
+
+## Prices in another currency
+
+An amount written as dollars, euros, pounds or another currency is not a naira price. The shared price parser
+(`commerce-language.ts`) skips it, so catalogue search and saved requests get no limit from it, and a saved request says
+it cannot save “a price that is not in naira” and saves nothing. Model numbers and names such as “Dollar Tree” are not
+prices.
+
+A new search that states such a price as its limit (“Find me a phone under 20k INR”, “between $300 and $500”, “for $500 or
+less”) gets one reply asking for the amount
+in naira. The currency codes and names come from the price parser, so both lists change together. A model name such as “Pro Max” or a “100 dollar print” is not a limit, and “pounds” with no price word before it
+(“200 pounds or less”) is not taken as money, since it can be a weight. Nothing is searched, saved or looked up, and no model is called. This applies where private saved requests are
+on; a mention of foreign money without a price limit is left to the usual replies. Check with
+`node --import tsx --test test/foreign-price-search.test.ts` from `platform/neo-api`.

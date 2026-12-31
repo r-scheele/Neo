@@ -15,7 +15,7 @@ import { approveDemandAlert } from "../../../platform/neo-api/src/neo-core/deman
 import {
   getNotificationPermission, getNotificationPreferences, setNotificationPause, setNotificationPreferences, setNotificationWeekendsOnly,
 } from "../../../platform/neo-api/src/shared/notifications/preferences";
-import { parseNigerianPriceConstraint } from "../../../platform/neo-api/src/commerce/commerce-language";
+import { hasForeignPrice, parseNigerianPriceConstraint, PRICE_AMOUNT } from "../../../platform/neo-api/src/commerce/commerce-language";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
 
 export type SavedRequestControl = { id: string; title: string };
@@ -53,6 +53,58 @@ const NOT_ITEM = /^(?:to|help|support|my|our|updates?|status|news|order|parcel)\
 // The whole ending must be the ask to be told. Any condition written after it stops the sentence matching.
 const TELL = /[\s.!,;]*(?:\b(?:and|then)\s+)?(?:\b(?:please|pls|abeg)\s+)?\b(?:let\s+me\s+know|notify\s+me|alert\s+me|tell\s+me|message\s+me)(?:\s+(?:immediately|at\s+once|please))?(?:\s+(?:when|once|if|as\s+soon\s+as)\s+(?:you\s+(?:find|see|get|have)(?:\s+(?:one|it|any|some|them))?|(?:one|it|any)\s+(?:is\s+|gets\s+)?(?:listed|available|posted|comes(?:\s+up)?)))?[\s.!?]*$/i;
 
+// “Track the price” and nothing else: an item, a shop, an order or a refusal in the sentence belongs elsewhere.
+const TRACK = /^\s*(?:(?:please|pls|abeg|kindly|ok(?:ay)?|yes|now|also|can you|could you)[\s,]+)*(?:track|watch|monitor|follow)\s+(?:(?:the|this|that|its)\s+)?prices?(?:\s+for\s+me)?(?:[\s,]+please)?\s*[.!?]*$/i;
+// A home, or another seller: a known marketplace, a web address, or anything bought “on” or “from” somewhere but Neo.
+const NOT_NEO_ITEM = /\b(?:jumia|konga|jiji|temu|aliexpress|alibaba|amazon|shein|ebay|walmart|etsy|facebook|instagram|tiktok|marketplace|apartment|flat(?!\s+(?:shoes?|sandals?|screens?))|bedroom|duplex|bungalow|house|rent)\b|[a-z0-9-]\.(?:com|ng|net|co)\b|\b(?:on|from|via)\s+(?!neo\b)\p{L}/iu;
+// Money that is not naira. The shared price parser reads any amount as naira, so these are refused first.
+const FOREIGN_MONEY = /[$£€¥]|\b(?:usd|gbp|eur|ghs|kes|zar|cad|aud|inr|aed|sar|cny|jpy|chf|dollars?|pounds?|euros?|cedis?|shillings?|rands?|bucks?|rupees?|yen|yuan|dirhams?|riyals?|francs?)\b/i;
+// An amount left over after the limit: marked, scaled, grouped or long. “4K TV” is a screen, not money.
+const ANOTHER_AMOUNT = /₦|\bngn\b|\bnaira\b|\bn\d|\d\s?[km]\b(?!\s*(?:tv|uhd|monitor))|\d{1,3}(?:,\d{3})+|\b\d{4,}\b/i;
+const UNLIMITED = /\b(?:at\s+)?(?:any price|no (?:price )?limit|no budget)\b/i;
+
+/** One price in the customer's words, written as naira: ₦, NGN, “naira”, N90,000, or a k or m amount. */
+function nairaCeiling(words: string) {
+  const price = parseNigerianPriceConstraint(words);
+  if (!price || price.maximumPriceNaira === undefined || parseNigerianPriceConstraint(words.slice(price.end))) return false;
+  const written = words.slice(price.start, price.end) + /^\s*(?:naira\b)?/i.exec(words.slice(price.end))![0];
+  // “… ₦20,000, make it ₦15k” states two limits, and which one was meant is not for Neo to choose.
+  if (ANOTHER_AMOUNT.test(words.slice(0, price.start) + " " + words.slice(price.start + written.length))) return false;
+  return /₦|\bngn|\bnaira\b|(?:^|\s)n(?=\s?\d)|\d\s?[km]\b/i.test(written);
+}
+
+const itemTokens = (value = "") => (value.toLowerCase().match(/[a-z0-9]+/g) ?? []).sort().join(" ");
+
+type Offer = { id: string; query: string; words?: string };
+
+/**
+ * The request terms an offered search can be saved with, taken from what the customer typed: a naira limit and the
+ * item. The search that ran must be for that item and carry no other limit, so nothing is filled in from the query.
+ */
+function offeredTerms(offer: Offer | undefined): SearchDetails | undefined {
+  const words = offer?.words;
+  if (!words || NOT_NEO_ITEM.test(words) || NOT_NEO_ITEM.test(offer.query) || FOREIGN_MONEY.test(words) || UNLIMITED.test(words)
+    || !nairaCeiling(words)) return undefined;
+  const typed = readSearch(words);
+  const searched = readSearch(offer.query);
+  const { product, priceCeiling } = typed.requirements;
+  const limit = searched.requirements.priceCeiling;
+  return product && priceCeiling && !typed.unsupported.length && !searched.unsupported.length && !NOT_ITEM.test(product)
+    && itemTokens(product) === itemTokens(searched.requirements.product)
+    && (limit === undefined || limit?.amountMinor === priceCeiling.amountMinor) ? typed : undefined;
+}
+
+/**
+ * Pure: what “track the price” may offer to save. `previousBody` is the customer's message just before this one in
+ * the same chat, and must be the very search that was offered. The caller still checks that the offer is this chat's,
+ * on this route, and recent. Nothing is offered when any of it is missing.
+ */
+export function priceTrackOffer(body: string | undefined, offer: Offer | undefined, previousBody: string | undefined):
+  DemandRequirements | undefined {
+  if (!TRACK.test(body ?? "") || !previousBody || previousBody.trim().slice(0, 500) !== offer?.words) return undefined;
+  return offeredTerms(offer)?.requirements;
+}
+
 /**
  * Pure: what a buyer's sentence asks for. `notify` says they also asked to be told. Location is never assumed:
  * `around` is their own words, and they choose what it means.
@@ -75,19 +127,21 @@ export function savedRequestProduct(body: string): string | undefined {
 }
 
 type Intent = "control" | "save" | "list" | "cancel" | "silence" | "details" | "each" | "daily" | "pause-alerts" | "resume-alerts"
-  | "quiet" | "weekends" | "any-day" | "budget" | "when-found";
+  | "quiet" | "weekends" | "any-day" | "budget" | "when-found" | "track-price" | "foreign-price";
 
 /**
  * Pure: whether this turn belongs to saved requests. `controlId` is only ever a tap the caller resolved from a
  * control Neo sent to this chat. The same id typed, quoted or forwarded is `untrusted` and changes nothing.
  * With an open prompt any other typed text answers it; the caller first keeps commands that belong elsewhere.
  */
-export function savedRequestIntent(input: { body?: string; controlId?: string; forwarded?: boolean; prompt?: string }):
+export function savedRequestIntent(input: { body?: string; controlId?: string; forwarded?: boolean; prompt?: string; offer?: Offer }):
   Intent | "untrusted" | undefined {
   if (input.controlId) return input.forwarded ? "untrusted" : CONTROL.test(input.controlId) || REBUDGET.test(input.controlId) ? "control" : undefined;
   const body = input.body?.trim() ?? "";
   if (body.startsWith("saved-request:")) return "untrusted";
   if (input.forwarded) return undefined;
+  // Without a savable search this is left to the caller's own reply, and never read as a detail of an open prompt.
+  if (TRACK.test(body)) return offeredTerms(input.offer) ? "track-price" : undefined;
   if (SAVE.test(body)) return "save";
   if (LIST.test(body)) return "list";
   if (CANCEL.test(body)) return "cancel";
@@ -102,7 +156,9 @@ export function savedRequestIntent(input: { body?: string; controlId?: string; f
   if (WEEKENDS.test(body)) return "weekends";
   if (ANY_DAY.test(body)) return "any-day";
   if (BUDGET.test(body)) return "budget";
-  if (buyerWant(body)?.notify) return "save";
+  const want = buyerWant(body);
+  if (want?.notify) return "save";
+  if (want?.unsupported.includes(NOT_NAIRA) && PRICE_LIMIT_WORDS.test(body)) return "foreign-price";
   // A typed button word is not a detail and not a tap: it must not act, or withdraw what is being shown.
   if (input.prompt && /^(?:yes|no|ok(?:ay)?|confirm|save|keep|discard|cancel)[.!]*$/i.test(body)) return "untrusted";
   return input.prompt && body ? "details" : undefined;
@@ -130,6 +186,7 @@ export function parseRequestDetails(text: string, first: "product" | "detail"): 
   const unsupported: string[] = [];
   const product = first === "product" ? parts.shift() : undefined;
   if (product) requirements.product = product;
+  if (product && hasForeignPrice(product)) unsupported.push(NOT_NAIRA);
   const set = <K extends keyof DemandRequirements>(key: K, value: DemandRequirements[K], part: string) => {
     if (requirements[key] === undefined) requirements[key] = value; else unsupported.push(part);
   };
@@ -152,6 +209,17 @@ export function parseRequestDetails(text: string, first: "product" | "detail"): 
   return { requirements, unsupported: unsupported.slice(0, 10) };
 }
 
+const NOT_NAIRA = "a price that is not in naira";
+// The amount is offered as a limit to search by, not merely named, as in “a 100 dollar print”: a limit word before it, a
+// range, or “or less” after it. A limit word must touch the amount, so the “Max” of “13 Pro Max case” is not one.
+const LIMIT = String.raw`\b(?:under|below|less than|at most|maximum|max|up to|not more than|budget|price limit)(?:\s+price)?(?:\s+(?:of|is))?(?:\s+(?:about|around|roughly|just))?`;
+const PRICE_LIMIT_WORDS = new RegExp([
+  String.raw`${LIMIT}[\s:]*${PRICE_AMOUNT}`,
+  String.raw`\b(?:between|from)\s+${PRICE_AMOUNT}\s*(?:and|to|-|–)\s*${PRICE_AMOUNT}`,
+  String.raw`[$£€¥₹]\s*\d[\d,.]*[km]?\s*(?:-|–|to)\s*[$£€¥₹]?\s*\d`,
+  String.raw`${PRICE_AMOUNT}\s*(?:or (?:less|below|under|lower)|max\b|maximum\b|at most\b|tops\b|budget\b)`,
+].join("|"), "i");
+
 type SearchDetails = { requirements: DemandRequirements; unsupported: string[]; around?: string };
 
 /**
@@ -163,6 +231,8 @@ export function searchDetails(query: string, words?: string): SearchDetails {
   const searched = readSearch(query);
   if (!words) return searched;
   const typed = readSearch(words);
+  // The searched text may have lost the currency the customer wrote, so its limit is not borrowed then.
+  if (hasForeignPrice(words)) delete searched.requirements.priceCeiling;
   const tokens = (value = ""): string[] => value.toLowerCase().match(/[a-z0-9]+/g) ?? [];
   const named = tokens(words);
   const priceCeiling = typed.requirements.priceCeiling === undefined ? searched.requirements.priceCeiling : typed.requirements.priceCeiling;
@@ -182,13 +252,15 @@ function readSearch(query: string): SearchDetails {
   let text = query.trim().replace(/\s+/g, " ").replace(
     /((?:₦|\bngn|\bn(?=\d)|\b(?:under|below|less than|maximum|max|at most|up to|not more than|budget|between|and|from))\s?\d{1,3})((?: \d{3})+)(?![\w.])/gi,
     (_, head: string, groups: string) => head + groups.replace(/ /g, ""));
-  const unlimited = /\b(?:at\s+)?(?:any price|no (?:price )?limit|no budget)\b/i;
-  if (unlimited.test(text)) {
+  if (UNLIMITED.test(text)) {
     requirements.priceCeiling = null;
-    text = text.replace(unlimited, " ").trim();
+    text = text.replace(UNLIMITED, " ").trim();
   }
   const ceilings: { naira: number; boundary: "below" | "at_most" }[] = [];
-  for (let price = parseNigerianPriceConstraint(text); price; price = parseNigerianPriceConstraint(text)) {
+  // A price in another currency is reported, so that nothing is saved with its digits read as naira.
+  const foreign = hasForeignPrice(query);
+  if (foreign) unsupported.push(NOT_NAIRA);
+  for (let price = foreign ? undefined : parseNigerianPriceConstraint(text); price; price = parseNigerianPriceConstraint(text)) {
     // "Max" is part of many product names, so it is never taken out. That can only make the request narrower.
     const start = price.start + (/^max\b/i.exec(price.matchedText)?.[0].length ?? 0);
     const before = /(?:\b(?:under|below|less than|maximum|at most|up to|not more than))?\W*$/i.exec(text.slice(0, start))![0];
@@ -285,8 +357,22 @@ type Turn = {
   /** True only where a public item link and alert dispatch are both composed. Nothing is offered otherwise. */
   alertsAvailable?: boolean;
   /** The current search that found nothing, and the id of the button shown with it. */
-  offer?: { id: string; query: string; words?: string };
+  offer?: Offer;
+  /** The customer's message just before this one in the same chat. Needed to answer “track the price”. */
+  previousBody?: string;
 };
+
+const NAIRA_ONLY = "I can only search with a price in naira, so nothing was searched or saved. Send it again with the most you want to pay in naira, like “Find me a phone under ₦200,000”.";
+const UNTRACKED = "I can’t track prices or send a price alert. Nothing was saved. Search for the item with the most you want to pay, then ask me again.";
+
+/** Says what cannot be done and offers the existing private request. Writes nothing: the button does that. */
+function trackPrice(turn: Turn): SavedRequestReply {
+  const terms = priceTrackOffer(turn.body, turn.offer, turn.previousBody);
+  if (!terms) return reply(UNTRACKED);
+  return reply(`I can’t track prices or send a price alert.\nI can save a private request for Neo listings:\n${describe(terms)}\n`
+    + "Nothing is saved yet. Tap Save request to check the details; it is saved only when you confirm.",
+  [{ id: `saved-request:offer:${turn.offer!.id}`, title: "Save request" }]);
+}
 
 const STALE = "That option is out of date, so nothing changed. Send “my requests” to see the current ones.";
 
@@ -597,6 +683,8 @@ async function dispatch(tx: AppDatabase, turn: Turn, intent: Intent, now: number
     return await propose(tx, turn, parsed, now);
   }
 
+  if (intent === "track-price") return trackPrice(turn);
+  if (intent === "foreign-price") return reply(NAIRA_ONLY);
   if (intent === "details") return await answer(tx, turn, now);
   if (intent === "when-found") {
     if (!turn.offer) return reply("What should I look for? For example: “I’m looking for an iPhone 13 under ₦370k. Let me know when you find one.”");

@@ -329,6 +329,12 @@ are answered. A request naming another item, order tracking and stopping Neo's o
 
 The same request straight after a search on Neo that named no shop is answered too: a search is not price-watched, so
 nothing is tracked and no alert will be sent. Price-drop alerts for items saved on Neo are unchanged.
+Searches that start with “I need” or “show me” count too. Delivery, shipping and payment prices are not treated as
+item price watches.
+
+Straight after the cart reply, “x2”, “two please” or “make it 2” sets the quantity and keeps a size already chosen.
+“43 please” answers the size question. Model names such as “Poco X6” and phrases such as “black one please” are not
+counts. An item price asked together with its delivery fee is still answered.
 
 The router registers it through `outsideShopIntent` and `outsideShopTurn`. To check it, send “Find black shoes on
 Jumia” and then “Please add two to my cart” on a test number, or run `test/outside-shop-turn.test.ts`.

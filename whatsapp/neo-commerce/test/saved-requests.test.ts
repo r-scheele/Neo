@@ -5,7 +5,8 @@ import { after, before, beforeEach, test } from "node:test";
 import { createUser } from "../../../platform/neo-api/src/commerce/commerce";
 import { changeDemandRequest, createDemandRequest, listDemandRequests } from "../../../platform/neo-api/src/neo-core/demand-requests";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../../../platform/neo-api/src/shared/db";
-import { handleSavedRequestTurn, parseNaira, parseRequestDetails, searchDetails, savedRequestIntent } from "../src/saved-requests";
+import { parseNigerianPriceConstraint } from "../../../platform/neo-api/src/commerce/commerce-language";
+import { handleSavedRequestTurn, parseNaira, parseRequestDetails, priceTrackOffer, searchDetails, savedRequestIntent } from "../src/saved-requests";
 
 const NOW = Date.parse("2026-12-30T12:00:00.000Z");
 const SAVE = "Save request: iPhone 13, 128GB, used, within 5km of Tanke, under ₦370,000";
@@ -302,4 +303,189 @@ test("a search that found nothing keeps every word it cannot store, and a strict
   assert.deepEqual(searchDetails("New Balance shoes").requirements, { product: "New Balance shoes" });
   assert.deepEqual(searchDetails("a phone 8GB 128GB").requirements, { product: "phone 8GB 128GB" });
   assert.deepEqual(searchDetails("a fridge between ₦100k and ₦200k").unsupported, ["a minimum price"]);
+});
+
+const SEARCH = "Find me black sneakers under ₦20,000.";
+const offered = (words = SEARCH) => ({ id: randomUUID(), query: words, words });
+const track = (participantId: string, turn: Record<string, unknown>) => db.transaction(tx => handleSavedRequestTurn(tx, {
+  participantId, tenantId: "neo", routeBinding: "route-a", inboundEventId: randomUUID(), now: NOW, body: "Track the price for me.", ...turn,
+}));
+const written = async () => (await db.queryOne<{ count: number }>(`SELECT ((SELECT count(*) FROM neo_demand_requests)
+  + (SELECT count(*) FROM neo_demand_reviews) + (SELECT count(*) FROM neo_demand_request_sources))::int AS count`))!.count;
+const UNTRACKED = "I can’t track prices or send a price alert. Nothing was saved. Search for the item with the most you want to pay, then ask me again.";
+
+test("only a plain price-tracking ask after that very search with a price limit is eligible", () => {
+  const offer = offered();
+  for (const body of ["Track the price for me.", "track the price", "Please watch the price", "can you monitor this price?", "follow its price for me"]) {
+    assert.equal(savedRequestIntent({ body, offer }), "track-price", body);
+    assert.equal(savedRequestIntent({ body }), undefined, "no offer: " + body);
+    assert.equal(savedRequestIntent({ body, prompt: "review-1" }), undefined, "not a detail: " + body);
+    assert.equal(priceTrackOffer(body, offer, SEARCH)?.priceCeiling?.amountMinor, 2_000_000, body);
+  }
+  for (const body of ["track my order", "track the price of my order", "track the price on Jumia", "track the price of bitcoin",
+    "stop tracking the price", "don’t track the price", "Find shoes and track the price"]) {
+    assert.equal(savedRequestIntent({ body, offer }), undefined, body);
+  }
+  assert.equal(savedRequestIntent({ body: "track the price", offer, forwarded: true }), undefined);
+  assert.equal(priceTrackOffer("track the price", undefined, SEARCH), undefined, "no search");
+  assert.equal(priceTrackOffer("track the price", offer, undefined), undefined, "order of turns unknown");
+  assert.equal(priceTrackOffer("track the price", offer, "Show my listings"), undefined, "another topic came between");
+  for (const words of ["Find me black sneakers.", "Find me black sneakers, no limit", "Find black sneakers on Jumia under 20k",
+    "Find me a one-bedroom apartment in Karsana under ₦3,000,000", "Find me a flat under ₦500,000"]) {
+    assert.equal(priceTrackOffer("track the price", offered(words), words), undefined, words);
+    assert.equal(savedRequestIntent({ body: "track the price", offer: offered(words) }), undefined, words);
+  }
+});
+
+test("“track the price” offers a private request, writes nothing until asked, and saves only on Confirm", async () => {
+  const owner = await person();
+  const offer = offered();
+  const shown = await track(owner, { offer, previousBody: SEARCH, alertsAvailable: true });
+  assert.match(shown!.replyText, /^I can’t track prices or send a price alert\./);
+  assert.match(shown!.replyText, /black sneakers, below ₦20,000/);
+  assert.match(shown!.replyText, /Nothing is saved yet/);
+  assert.doesNotMatch(shown!.replyText, /will (?:message|alert|notify|tell)|Jumia|alerts? (?:are )?on/i);
+  assert.deepEqual(shown!.controls, [{ id: `saved-request:offer:${offer.id}`, title: "Save request" }]);
+  assert.equal(shown!.prompt, undefined);
+  assert.equal(await written(), 0);
+
+  const draft = await db.transaction(tx => handleSavedRequestTurn(tx, { participantId: owner, tenantId: "neo", routeBinding: "route-a",
+    inboundEventId: randomUUID(), now: NOW, controlId: shown!.controls[0]!.id, offer }));
+  assert.match(draft!.replyText, /not saved yet/);
+  assert.match(draft!.replyText, /Still needed: condition.*area/);
+  assert.equal((await listDemandRequests(db, owner, NOW))[0]!.state, "draft");
+  const ready = await send(owner, { body: "used, Tanke only", prompt: draft!.prompt });
+  await press(owner, ready, "Confirm");
+  const [request] = await listDemandRequests(db, owner, NOW);
+  assert.deepEqual([request!.state, request!.requirements.notify, request!.requirements.priceCeiling?.amountMinor], ["active", "none", 2_000_000]);
+  for (const table of ["neo_notification_permissions", "neo_notification_intents", "buyer_saved_intents", "buyer_notification_consents"]) {
+    assert.equal((await db.queryOne<{ count: number }>(`SELECT count(*)::int AS count FROM ${table}`))!.count, 0, table);
+  }
+});
+
+test("without that search, after a topic change or for another person, nothing is offered or written", async () => {
+  const owner = await person();
+  const stranger = await person();
+  const offer = offered();
+  for (const turn of [{ offer }, { offer, previousBody: "Show my listings" }, { offer, previousBody: "I want to sell my iPhone 13" }]) {
+    const reply = await track(owner, turn);
+    assert.deepEqual([reply!.replyText, reply!.controls], [UNTRACKED, []], JSON.stringify(Object.keys(turn)));
+  }
+  // With no savable search the turn is not claimed at all, so the caller's own reply answers it.
+  assert.equal(await track(owner, {}), undefined);
+  assert.equal(await track(owner, { previousBody: SEARCH }), undefined);
+  // Another person's chat holds no such offer, so the owner's button does nothing for them.
+  const stolen = await send(stranger, { controlId: `saved-request:offer:${offer.id}` });
+  assert.match(stolen!.replyText, /moved on, so nothing was saved/);
+  assert.equal(await written(), 0);
+});
+
+test("the offer needs a naira limit and the item as the customer typed them, and matching the search that ran", () => {
+  const terms = (words: string, query = words) => priceTrackOffer("track the price", { id: randomUUID(), query, words }, words);
+  for (const [words, query] of [
+    ["Find me a laptop under 500 USD"], ["Find me a laptop under 500 dollars"], ["Find me a laptop under $500"], ["Find me a phone under £300"],
+    ["Find me a phone under €300"], ["Find me sneakers under 20000"], ["Find me sneakers under ₦20,000, no price limit"],
+    ["Find me black sneakers", "black sneakers under 20000"], ["Find me black sneakers under ₦20k", "red trainers under 30000"],
+    ["Find me black sneakers under ₦20k", "black sneakers under 30000"], ["Find me sneakers under ₦20,000 on eBay"],
+    ["Find me sneakers under ₦20,000 from Alibaba"], ["Find me sneakers under ₦20,000 on shoes.com"], ["Find me sneakers under ₦20,000 on Facebook Marketplace"],
+  ] as const) {
+    assert.equal(terms(words, query ?? words), undefined, `${words} | ${query ?? ""}`);
+    assert.equal(savedRequestIntent({ body: "track the price", offer: { id: randomUUID(), query: query ?? words, words } }), undefined, words);
+  }
+  for (const [words, query, kobo] of [
+    ["Find me black sneakers under ₦20,000.", "black sneakers under 20000", 2_000_000], ["Find me black sneakers under 20k", undefined, 2_000_000],
+    ["Find me a fridge below NGN 150000", undefined, 15_000_000], ["Find me an iPhone 13 at most 350,000 naira", undefined, 35_000_000],
+    ["Find me a generator under N90,000", undefined, 9_000_000],
+  ] as const) assert.equal(terms(words, query ?? words)?.priceCeiling?.amountMinor, kobo, words);
+});
+
+test("tapping the same offer twice keeps one unconfirmed draft", async () => {
+  const owner = await person();
+  const offer = offered();
+  const shown = await track(owner, { offer, previousBody: SEARCH });
+  const tap = () => db.transaction(tx => handleSavedRequestTurn(tx, { participantId: owner, tenantId: "neo", routeBinding: "route-a",
+    inboundEventId: randomUUID(), now: NOW, controlId: shown!.controls[0]!.id, offer }));
+  await tap();
+  await tap();
+  assert.deepEqual((await listDemandRequests(db, owner, NOW)).map(request => request.state), ["draft"]);
+});
+
+test("an amount in another currency is never read or saved as naira", async () => {
+  for (const text of ["laptop under 500 USD", "laptop under 500 dollars", "laptop under 500 US dollars", "laptop under 500 bucks",
+    "laptop budget of 500 euros", "laptop under 300 pounds", "laptop under 500k cedis", "laptop under $500", "laptop under USD 500",
+    "laptop below £300", "laptop under 500 British pounds", "laptop under 500 Indian rupees", "laptop under 500 Ghanaian cedis",
+    "laptop under 500 Kenyan shillings", "laptop under 500 South African rand", "laptop under 500 Hong Kong dollars",
+    "laptop under 500 pounds sterling", "I have 500 USD for a laptop under 500"]) {
+    const found = parseNigerianPriceConstraint(text);
+    if (!text.startsWith("I have")) assert.equal(found, undefined, text);
+    assert.equal(searchDetails(text).requirements.priceCeiling, undefined, text);
+    assert.deepEqual(searchDetails(text).unsupported, ["a price that is not in naira"], text);
+  }
+  // Naira wording and numbers that name a model keep working.
+  for (const [text, naira] of [["laptop under 500k", 500_000], ["laptop under ₦500,000", 500_000], ["iPhone 13 under 350000", 350_000],
+    ["PS5 under 400k", 400_000], ["TV under 250,000 naira", 250_000], ["Pound Puppies under ₦5,000", 5_000], ["10 pounds dumbbell under 20k", 20_000],
+    ["Dollar Tree mug under NGN 3000", 3_000], ["bag under 5000 with dollar print", 5_000], ["shirt under 5000 for a dollar store", 5_000]] as const) {
+    assert.equal(parseNigerianPriceConstraint(text)?.maximumPriceNaira, naira, text);
+    assert.deepEqual(searchDetails(text).unsupported, [], text);
+  }
+
+  const owner = await person();
+  for (const body of ["Save request: I need a laptop under 500 USD", "Save request: I’m looking for a laptop under 500 dollars, used",
+    "Save request: laptop under 500 USD", "Save request: laptop, used, under 500 dollars",
+    "I’m looking for a laptop under 500 USD. Let me know when you find one."]) {
+    const reply = await send(owner, { body });
+    assert.match(reply!.replyText, /can’t save these conditions yet: .*(?:not in naira|500 dollars)/i, body);
+    assert.equal(reply!.controls.some(item => item.title === "Confirm"), false, body);
+  }
+  assert.deepEqual(await listDemandRequests(db, owner, NOW), []);
+  const offer = { id: randomUUID(), query: "laptop under 500 USD", words: "Find me a laptop under 500 USD" };
+  const tapped = await db.transaction(tx => handleSavedRequestTurn(tx, { participantId: owner, tenantId: "neo", routeBinding: "route-a",
+    inboundEventId: randomUUID(), now: NOW, controlId: `saved-request:offer:${offer.id}`, offer }));
+  assert.match(tapped!.replyText, /can’t save these conditions yet: a price that is not in naira/);
+  assert.deepEqual(await listDemandRequests(db, owner, NOW), []);
+});
+
+test("a second amount, another currency or a minimum in the search leaves nothing to offer", () => {
+  const terms = (words: string, query = words) => priceTrackOffer("track the price", { id: randomUUID(), query, words }, words);
+  for (const [words, query] of [
+    ["Find me sneakers under ₦20,000, make it ₦15k"], ["Find me sneakers under ₦20,000 or ₦30,000"], ["Find me sneakers under ₦20,000 or 30000"],
+    ["Find me sneakers under ₦20k actually 15k"], ["Find me a phone under 20k INR"], ["Find me a phone under 20k rupees"],
+    ["Find me a phone under 20k, I have yen"], ["Find me sneakers under ₦20,000", "sneakers between ₦10k and ₦20k"],
+  ] as const) assert.equal(terms(words, query ?? words), undefined, `${words} | ${query ?? ""}`);
+  for (const words of ["Find me a 4K TV under ₦200k", "Find me an iPhone 13 under ₦350,000", "Find me a PS5 under ₦400k"]) {
+    assert.ok(terms(words)?.priceCeiling, words);
+  }
+});
+
+test("a new search with a foreign price limit is answered, and a plain mention of foreign money is left alone", async () => {
+  for (const body of ["Find me a phone under 20k INR", "I need a generator below 300 dollars", "Find me a laptop under $500",
+    "Find me a laptop between $300 and $500", "Find me a phone for $500 or less", "Find me a phone from 300 to 500 dollars",
+    "Find me a laptop $300-$500", "Find me a fridge for 500 US dollars max", "Find me a phone, budget $400"]) {
+    assert.equal(savedRequestIntent({ body }), "foreign-price", body);
+    assert.equal(savedRequestIntent({ body, prompt: "review-1" }), "foreign-price", body);
+    assert.equal(savedRequestIntent({ body, forwarded: true }), undefined, body);
+  }
+  for (const body of ["I need 500 dollars", "I want to sell my phone for 500 dollars", "What is 500 USD in naira?",
+    "Find me a phone under ₦200,000", "Find me black sneakers",
+    "Find me an iPhone 13 Pro Max case with a 100 dollar print", "Find me a max comfort pillow with a 5 dollar print",
+    "Find me a poster of a 100 dollar note"]) assert.notEqual(savedRequestIntent({ body }), "foreign-price", body);
+  const owner = await person();
+  const reply = await send(owner, { body: "Find me a phone under 20k INR" });
+  assert.match(reply!.replyText, /^I can only search with a price in naira, so nothing was searched or saved\./);
+  assert.deepEqual([reply!.controls, reply!.prompt, await written()], [[], undefined, 0]);
+});
+
+test("every currency the price parser knows is answered, before or after the amount and after any limit wording", () => {
+  const answered = (body: string) => assert.equal(savedRequestIntent({ body }), "foreign-price", body);
+  for (const code of ["USD", "GBP", "EUR", "INR", "GHS", "KES", "ZAR", "CAD", "AUD", "AED", "SAR", "CNY", "JPY", "CHF"]) {
+    answered(`Find me a phone under ${code} 500`);
+    answered(`Find me a phone under 500 ${code}`);
+    answered(`Find me a phone between ${code} 300 and ${code} 500`);
+    answered(`Find me a phone for ${code} 500 or less`);
+  }
+  for (const limit of ["under", "below", "less than", "at most", "max", "maximum", "up to", "not more than", "maximum price of",
+    "max price", "price limit of", "a budget of", "budget is about", "under around"]) answered(`Find me a phone with ${limit} $500`);
+  for (const amount of ["US$500", "£500", "€500", "₹500", "500 British pounds", "500 rupees"]) answered(`Find me a phone under ${amount}`);
+  for (const body of ["Find me an iPhone 13 Pro Max case with a 100 dollar print", "Find me a Pro Max with a USD 100 note design",
+    "Find me a phone under ₦200,000"]) assert.notEqual(savedRequestIntent({ body }), "foreign-price", body);
 });
