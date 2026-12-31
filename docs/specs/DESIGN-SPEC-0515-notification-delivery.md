@@ -100,14 +100,27 @@ never reached the transport has no line.
 | Attempt state | Line |
 | --- | --- |
 | `accepted`, `unknown` | Pending. No amount. |
-| `delivered`, `read` | One message priced from the versioned rate record. No rate leaves it `missing`. |
+| `delivered`, `read`, Meta says charged | One message priced from the versioned rate record, past any free allowance. No rate leaves it `missing`. |
+| `delivered`, `read`, Meta says free | Not charged: zero. |
+| `delivered`, `read`, nothing stated, template | Priced as charged. |
+| `delivered`, `read`, nothing stated, service | Pending. No amount, and any budget held for the send stays held. |
+| `delivered`, `read`, pricing unclear | Pending, budget held. |
 | `rejected`, `failed` | Not charged: zero, outcome `failure`. |
 
-Free-form messages use the `service` category and its monthly allowance. Templates use `utility` or
+Free-form messages use the `service` category. Templates use `utility` or
 `marketing` from the purpose. The market is `NG` for `+234` recipients and `unknown` otherwise.
-A delivered service message is priced only when `NEO_WHATSAPP_ACCOUNT_TIMEZONE` names the Meta
-account billing time zone; without it the line stays pending. Service allowances are counted per
-business phone number. Template volume tiers are counted per WhatsApp business account, which is
+Delivery does not say whether Meta charged a service message: the monthly allowance is shared with
+ordinary replies, which Neo does not count here. Neo reads Meta's `pricing` from the evidence stored for
+the same registered number, matched by the SHA-256 of the message reference. `regular` is charged and the
+`free_*` types are free; without a type, `billable` decides. The charge is unclear when receipts disagree,
+a type is unknown, or a charged category differs from the line's, whose rate would then be wrong. A later
+receipt settles a line that is still pending. A settled line is not changed by later pricing; correct it
+with `adjustCost`. In particular a template is priced on delivery if Meta has stated nothing yet. A line first recorded with an
+unknown outcome takes the receipt's outcome when it is priced; until then it still reads unknown. While a line
+stays unpriced it counts as unknown spend, so a hard limit on the same owner pauses further priced work.
+`releaseOperatingReservation` closes it, but no command or screen calls it yet.
+A charged service message also needs `NEO_WHATSAPP_ACCOUNT_TIMEZONE`, which places it in the Meta
+billing month. Service volume is counted per business phone number. Template volume tiers are counted per WhatsApp business account, which is
 narrower than Meta's portfolio-level count when a portfolio has several accounts.
 
 Lines carry the participant, the task or else the intent workspace, the `notifications` capability

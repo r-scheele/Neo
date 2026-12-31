@@ -1,3 +1,4 @@
+import { recordReplyCost, settleReplyCost } from "./costs/whatsapp-pricing";
 import { verifiedPrivateHomesRoute } from "../../../../whatsapp/neo-commerce/src/private-turn";
 import { applyNotificationIngressForEvent, applyVerifiedNotificationIngress, recordNotificationIngress, verifiedNotificationIngress, withLegacyNotificationPolicy, type VerifiedNotificationIngress } from "./notifications/preferences";
 import { claimRetentionSend, isCheckoutReminder, receiveVerifiedRetentionStatuses, releaseRetentionSend, retentionCallbackData, retentionSendUnproven } from "./retention-notifications";
@@ -310,9 +311,31 @@ export async function deliverWhatsAppOutboxCommand(
     await persistWhatsAppOutboxDelivery(db, command, provider.name, delivery);
     if (command.domain === "homes" && command.payload.message.mediaUrl) await db.execute("UPDATE homes_media_dispatches SET status='accepted' WHERE tenant_id=$1 AND source_event_id=$2 AND status='prepared'", [command.tenantId, command.payload.sourceEventId]);
   } catch (error) {
+    await recordReplyLine(db, command, delivery.providerMessageId);
     throw new AmbiguousProviderError(error instanceof Error ? error.message : "WhatsApp send succeeded but local persistence failed.", delivery.providerMessageId, delivery.rawPayload ?? delivery);
   }
+  // Measured only after the delivery is saved, so bookkeeping never widens the window in which it could be lost.
+  await recordReplyLine(db, command, delivery.providerMessageId);
   return { providerReference: delivery.providerMessageId, response: delivery.rawPayload ?? delivery };
+}
+
+/** Measures an accepted free-form reply. Bookkeeping must never fail, delay for long or repeat the send. */
+async function recordReplyLine(db: AppDatabase, command: OutboxCommand<WhatsAppSendCommandPayload>, providerReference: string) {
+  const { message, routeId, sourceEventId } = command.payload;
+  if (command.provider !== "meta" || !routeId || !sourceEventId || message.messageType === "template") return;
+  // Each step holds cost locks only briefly and gives up rather than delaying the reply queue.
+  const bounded = <T>(work: (tx: AppDatabase) => Promise<T>) => db.transaction(async (tx) => {
+    await tx.execute("SET LOCAL lock_timeout = '500ms'");
+    return work(tx);
+  });
+  try {
+    const line = await bounded((tx) => recordReplyCost(tx, { commandId: command.id, attempt: command.attempts,
+      sourceEventId, routeId, providerReference, toPhoneNumber: message.toPhoneNumber, occurredAt: new Date() }));
+    // Pricing may already be stored. Without the billing time zone here, only a free message settles now.
+    if (line) await bounded((tx) => settleReplyCost(tx, line.route, line.referenceHash));
+  } catch (error) {
+    console.warn("whatsapp.reply_cost.unrecorded", operationErrorMetadata(error));
+  }
 }
 
 const HOMES_MATCH_QUOTA_SETTLEMENT = "homes_match_alert_quota_settlement";
@@ -570,6 +593,10 @@ export async function receiveWhatsAppCallback(db: AppDatabase, input: WhatsAppCa
     const applicationStatus = await input.receiveApplicationStatuses?.(receipts).catch(() => {
       throw new WebhookReceiptError(503, "WhatsApp delivery receipts could not be recorded.");
     });
+    // Stored first so that the notification cost line can read it. Losing it must not fail or repeat a receipt.
+    await receivePricingEvidence(db, input).catch((error) => {
+      console.warn("whatsapp.pricing_evidence.unrecorded", operationErrorMetadata(error));
+    });
     const notificationStatus = await receiveVerifiedNotificationStatuses(
       db, receipts, input.channelRoutes, input.environment, input.now ?? new Date().toISOString(), input.rawBody,
       input.whatsappAccountTimeZone,
@@ -577,10 +604,6 @@ export async function receiveWhatsAppCallback(db: AppDatabase, input: WhatsAppCa
     const retentionStatus = await receiveVerifiedRetentionStatuses(
       db, receipts, input.channelRoutes, input.environment, input.now ?? new Date().toISOString(),
     ).catch(() => { throw new WebhookReceiptError(503, "WhatsApp saved search receipts could not be recorded."); });
-    // Supporting evidence only. Losing it must not fail or repeat the receipt handling above.
-    await receivePricingEvidence(db, input).catch((error) => {
-      console.warn("whatsapp.pricing_evidence.unrecorded", operationErrorMetadata(error));
-    });
     if (isMetaWhatsAppNonMessageWebhook(input.rawBody)) {
       if (statusEvent || applicationStatus || ((notificationStatus || retentionStatus) && input.receiveApplicationStatuses)) return statusEvent;
       return await receiveIgnoredWhatsAppDelivery(db, input, "non_message_waba_update");
@@ -811,6 +834,11 @@ async function receivePricingEvidence(db: AppDatabase, input: WhatsAppCallbackIn
       traceId: input.traceId,
       now: input.now,
     });
+    for (const referenceHash of new Set(receipts.map((receipt) => receipt.providerReferenceSha256))) {
+      await settleReplyCost(db, route, referenceHash, input.whatsappAccountTimeZone).catch((error) => {
+        console.warn("whatsapp.reply_cost.unsettled", operationErrorMetadata(error));
+      });
+    }
   }
 }
 

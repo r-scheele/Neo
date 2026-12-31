@@ -106,6 +106,7 @@ export type WhatsAppCostInput = Omit<CostInput, "capability" | "product" | "oper
   volumeAccount: string;
   internationalAuthentication?: boolean;
   accountTimeZone?: string;
+  capability?: string;
 };
 
 export function recordWhatsAppCost(db: AppDatabase, input: WhatsAppCostInput) {
@@ -115,9 +116,9 @@ export function recordWhatsAppCost(db: AppDatabase, input: WhatsAppCostInput) {
     throw new Error("A billed service message needs the Meta account billing month.");
   }
   return recordCost(db, {
-    ...input, volumeMonth, capability: "notifications", product: "whatsapp",
+    ...input, volumeMonth, capability: input.capability ?? "notifications", product: "whatsapp",
     operation: input.category === "authentication" && input.internationalAuthentication ? "send-international" : "send", unit: "message",
-    quantity: input.billing === "unknown" ? null : "1",
+    quantity: input.billing === "unknown" ? null : "1", billed: input.billing === "billable",
     evidence: input.billing === "free" ? "non_billable" : input.billing === "billable" ? "actual" : "pending",
   }, input.billing !== "unknown");
 }

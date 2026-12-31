@@ -365,8 +365,10 @@ or message reference is stored.
 The reference hash is pseudonymous: anyone holding the original reference can match it. Account erasure
 matches phone numbers, so it leaves these rows in place.
 
-The rows are evidence only. They are not an amount or an invoice, they do not feed cost records, budgets or
-`STAGING_REMINDER_ZERO_CHARGE`, and a past receipt says nothing about the next message. The same message
+The rows are not an amount or an invoice. They decide only whether a notification cost line and its budget hold
+are charged, free or still open (see [notification cost accounting](specs/DESIGN-SPEC-0515-notification-delivery.md#cost-accounting)
+and [ordinary reply costs](#ordinary-reply-costs)).
+They do not feed `STAGING_REMINDER_ZERO_CHARGE`, and a past receipt says nothing about the next message. The same message
 appears once for each receipt that carried pricing, so count distinct references, not rows. Capture starts
 when this build runs; earlier pricing blocks were not kept. If a write fails, receipt handling carries on
 and the log shows `whatsapp.pricing_evidence.unrecorded`.
@@ -382,6 +384,32 @@ GROUP BY 1, 2, 3;
 ```
 
 Locally, run `node --import tsx --test test/whatsapp-pricing-evidence.test.ts` in `platform/neo-api`.
+
+## Ordinary reply costs
+
+Each accepted free-form reply sent through the `whatsapp_send` outbox adds one `conversation` line in
+`neo_cost_events` (category `service`, state `pending`). It names the customer only when the recipient sent the
+signed message being answered; any other reply is overhead. The line holds a SHA-256 of the message reference,
+never the reference, phone number or text. It has no workspace, so it holds no budget and cannot pause one.
+
+Meta's signed pricing settles it: free at zero, charged at the recorded rate once a delivery or read receipt
+states it and `NEO_WHATSAPP_ACCOUNT_TIMEZONE` is set. Without that, it stays `pending`. A notification never
+gets a reply line.
+
+Not measured: templates, sends that bypass the outbox (sign-in codes, registration and other direct sends),
+replies whose source is not a signed WhatsApp message (payment and delivery callbacks), and sends with no
+provider answer. A failed write logs `whatsapp.reply_cost.unrecorded` or `whatsapp.reply_cost.unsettled`; the
+message is not sent again.
+
+The workspace cost report does not include these lines. To read them per customer on the target database:
+
+```sql
+SELECT participant_id, state, count(*) AS replies, sum(ngn_minor) AS kobo
+FROM neo_current_cost_events WHERE environment = '<environment>' AND capability = 'conversation'
+GROUP BY 1, 2;
+```
+
+Locally, run `node --import tsx --test test/whatsapp-reply-costs.test.ts` in `platform/neo-api`.
 
 ## Database facts
 
@@ -489,10 +517,19 @@ approval, an approved recipient, route and category, a verified rate, and room u
 | Outcome | Effect on the cap |
 | --- | --- |
 | Accepted, not yet delivered | Estimate stays held |
-| Delivery receipt | Settled at the recorded cost (`neo_cost_events`, under the paying workspace) |
+| Delivery with Meta pricing | Settled: at the recorded rate when charged, at zero when Meta says free |
+| Delivery without pricing, template | Settled at the recorded rate (`neo_cost_events`, under the paying workspace) |
+| Delivery without pricing, service message | Stays held until a later receipt carries pricing |
+| Unclear or contradicting pricing | Stays held |
 | Refused or failed | Settled at no charge |
 | Never sent (lease lost, policy changed) | Released, `release_reason = 'not_sent'` |
-| Unknown | Stays held, in every period, until a signed receipt or `releaseOperatingReservation` by a workspace billing manager |
+| Unknown | Stays held, in every period, until a signed receipt settles it. `releaseOperatingReservation` would release it, but no command or screen calls it yet |
+
+A line with no price pauses further priced work under the same hard limit. No command releases it yet.
+A charged service message is priced only when `NEO_WHATSAPP_ACCOUNT_TIMEZONE` names the Meta account billing
+time zone; without it the line stays unpriced. Read the zone from the Meta account, never assume it, and hold
+rollout of paid service sends until it is confirmed. A template that Meta bills under another category than Neo
+recorded also stays unpriced.
 
 **Emergency stop:** pass the approval exactly as recorded (reference, period, cap, times). Only `true` means this call
 stopped it; `false` changed nothing (no such approval, expired, or already replaced by a later limit of that period), so
@@ -506,7 +543,7 @@ erasing a recipient deletes their notifications and identity but never returns s
 the route's provider and market, and random send ids that no remaining record resolves. An unknown send of an erased recipient
 can no longer get a receipt, and neither can one Meta accepted but had not yet confirmed delivered: the record a receipt
 matches is gone. Both stay held at their estimate, in every period, until `releaseOperatingReservation` (reason code, billing
-manager). Releasing gives that room back although Meta may still bill the message, so check the Meta invoice first.
+manager), which no command or screen calls yet. Releasing gives that room back although Meta may still bill the message, so check the Meta invoice first.
 Consequences: cost reports attribute item alerts to the workspace, not the recipient, and a recipient-scoped
 `neo_cost_budget_limits` row does not apply to them.
 
