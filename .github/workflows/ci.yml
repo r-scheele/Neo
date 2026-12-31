@@ -65,6 +65,9 @@ jobs:
     steps:
       - name: Check out repository
         uses: actions/checkout@v7
+        with:
+          # The merge commit and its first parent, so the documentation check can see the change.
+          fetch-depth: 2
 
       - name: Set up Node.js
         uses: actions/setup-node@v7
@@ -88,16 +91,27 @@ jobs:
       - name: Test documentation content
         run: node --test --import tsx test/documentation.test.ts test/neo-core-programme.test.ts
 
+      - name: Require a documentation update
+        if: ${{ github.event_name == 'pull_request' && github.event.pull_request.user.login != 'dependabot[bot]' }}
+        run: npm run docs:updated -- HEAD^1
+
+      - name: Test landing page logic
+        run: node --test ../../landing/tests/*.test.mjs
+
       - name: Audit production dependencies
         run: npm audit --omit=dev --audit-level=high
 
   postgres-tests:
-    name: PostgreSQL tests
+    name: PostgreSQL test shard
     needs: scope
     # A failed Scope job must run the tests, not skip them.
     if: ${{ !cancelled() && needs.scope.outputs.docs-only != 'true' }}
     runs-on: ubuntu-latest
-    timeout-minutes: 75
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
     env:
       APP_ENV: test
       APP_URL: http://localhost:3000
@@ -120,7 +134,10 @@ jobs:
           cache: npm
           cache-dependency-path: platform/neo-api/package-lock.json
       - name: Install media tools
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+        # Refreshing the package index can take minutes on a slow mirror, so only do it if needed.
+        run: |
+          sudo apt-get install -y --no-install-recommends ffmpeg ||
+            { sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg; }
       - name: Install dependencies
         run: npm ci
       - name: Validate canonical WhatsApp Flow assets
@@ -129,10 +146,11 @@ jobs:
       - name: Run migrations and the full test suite
         env:
           NEO_TEST_POSTGRES_WORKERS: "4"
+          NEO_TEST_POSTGRES_SHARD: "${{ matrix.shard }}/4"
         run: npm run db:migrate:postgres && npm run test:postgres:sharded
       - name: Run Neo Core acceptance evaluation
         id: neo-core-eval
-        if: ${{ github.event_name == 'pull_request' && github.base_ref == 'programme/neo-core' }}
+        if: ${{ matrix.shard == 1 && github.event_name == 'pull_request' && github.base_ref == 'programme/neo-core' }}
         env:
           NEO_TEST_POSTGRES_URL: ${{ env.POSTGRES_DATABASE_URL }}
         run: npm run ai:eval:neo-core
@@ -143,6 +161,21 @@ jobs:
           name: neo-core-eval-v1
           path: platform/neo-api/artifacts/neo-core-eval-v1.json
           if-no-files-found: error
+
+  # One stable name for branch protection and the release gate, whatever the number of shards.
+  postgres-result:
+    name: PostgreSQL tests
+    needs: [scope, postgres-tests]
+    # Runs after a cancellation too: GitHub counts a skipped required check as passed.
+    if: ${{ always() && needs.scope.outputs.docs-only != 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Require every test shard
+        working-directory: .
+        env:
+          SHARDS: ${{ needs.postgres-tests.result }}
+        run: test "$SHARDS" = success
 
   whatsapp-lab-browser:
     name: WhatsApp Lab browser regression
@@ -172,7 +205,10 @@ jobs:
           cache: npm
           cache-dependency-path: platform/neo-api/package-lock.json
       - name: Install media tools
-        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+        # Refreshing the package index can take minutes on a slow mirror, so only do it if needed.
+        run: |
+          sudo apt-get install -y --no-install-recommends ffmpeg ||
+            { sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg; }
       - name: Install dependencies
         run: npm ci
       - name: Install Chromium

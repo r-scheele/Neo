@@ -28,7 +28,7 @@ async function handedOver(f: Awaited<ReturnType<typeof distanceMoverFixture>>, r
 }
 function checkoutMock(context: TestContext) {
   context.mock.method(globalThis, "fetch", async (_url: unknown, init: RequestInit) => {
-    const request = JSON.parse(String(init.body));
+    const request = JSON.parse(await new Response(init.body).text());
     return new Response(JSON.stringify({ status: true, data: { reference: request.reference, authorization_url: "https://checkout.paystack.com/offline-fixture" } }), { status: 200 });
   });
 }

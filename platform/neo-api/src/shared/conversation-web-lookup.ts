@@ -1,5 +1,3 @@
-import { createHash } from "node:crypto";
-
 import { insertAuditLogAsync } from "./audit";
 import { asksAboutWebAccess, webSearchTarget } from "./conversation-about-neo";
 import type { AppDatabase } from "./db";
@@ -20,6 +18,9 @@ export type WebLookupRequest = {
 
 export type WebLookupSource = {
   sourceUrl: string;
+  /** Untrusted page text. Read by the assistant model only, never sent to the chat as it stands. */
+  title?: string;
+  snippet?: string;
 };
 
 export type WebLookupUnavailableReason =
@@ -27,6 +28,7 @@ export type WebLookupUnavailableReason =
   | "disabled"
   | "denied"
   | "budget"
+  | "limit"
   | "busy"
   | "timeout"
   | "link"
@@ -106,44 +108,108 @@ export function detectWebLookupRequest(input: {
 /** Firecrawl charges 2 credits for a search of up to 10 results. */
 const SEARCH_CREDITS = 2;
 const DEFAULT_MONTHLY_CREDITS = 500;
+const DEFAULT_DAILY_SEARCHES_PER_PERSON = 20;
 const SEARCH_ACTION = "web_lookup.search";
+/** Free searches count toward a person's daily limit but never toward the paid service's monthly allowance. */
+const FREE_SEARCH_ACTOR = "web-lookup:searxng";
+
+/** Emails and phone, account or ID numbers never leave Neo in a search. Prices and years stay. */
+function searchQuery(query: string): string {
+  return query.replace(/\S+@\S+/gu, " ").replace(/\p{Nd}(?:[\s.()+_\/\p{Pd}-]*\p{Nd}){9,}/gu, " ").replace(/\s+/g, " ").trim();
+}
 
 /**
- * One bounded Firecrawl search for public links. Page text and titles are never returned, so nothing a web page says
- * reaches the chat. Every attempt is counted before it is sent, which keeps the monthly cap when calls fail or race.
+ * Counts a search against its person's last 24 hours, and against the shared monthly allowance when the service charges
+ * for one. Every attempt is counted before it is sent, which keeps both limits when calls fail or race.
+ */
+async function reserveSearch(db: AppDatabase, participantUserId: string, limits: { daily: number; monthlyCredits?: number }): Promise<"limit" | "budget" | undefined> {
+  const now = new Date();
+  const month = `${now.toISOString().slice(0, 7)}-01T00:00:00.000Z`;
+  const dayAgo = new Date(now.getTime() - 24 * 60 * 60 * 1_000).toISOString();
+  const count = async (sql: string, values: string[]) => Number((await db.queryOne<{ count: number | string }>(sql, values))?.count ?? 0);
+  return db.withAdvisoryLock("web-lookup-budget", async () => {
+    if (await count("SELECT COUNT(*) AS count FROM audit_logs WHERE entity_type = 'web_lookup' AND entity_id = $1 AND action = $2 AND created_at >= $3",
+      [participantUserId, SEARCH_ACTION, dayAgo]) >= limits.daily) return "limit";
+    if (limits.monthlyCredits !== undefined && (await count("SELECT COUNT(*) AS count FROM audit_logs WHERE action = $1 AND created_at >= $2 AND actor_id <> $3", [SEARCH_ACTION, month, FREE_SEARCH_ACTOR]) + 1) * SEARCH_CREDITS > limits.monthlyCredits) return "budget";
+    // The query itself is not recorded here: it already sits in the chat history, which erasure covers.
+    await insertAuditLogAsync(db, {
+      actor: { actorType: "system", actorId: limits.monthlyCredits === undefined ? FREE_SEARCH_ACTOR : "web-lookup" }, action: SEARCH_ACTION,
+      entityType: "web_lookup", entityId: participantUserId, before: null, after: null,
+    });
+    return undefined;
+  });
+}
+
+/** Results as a search service returned them, reduced to links with bounded page text. */
+function searchSources(results: ReadonlyArray<{ url?: unknown; title?: unknown; text?: unknown }>): WebLookupSource[] {
+  return results.flatMap(({ url, title, text }) => typeof url === "string" ? [{
+    sourceUrl: url,
+    ...(typeof title === "string" ? { title: title.slice(0, 200) } : {}),
+    ...(typeof text === "string" ? { snippet: text.slice(0, 500) } : {}),
+  }] : []);
+}
+
+/**
+ * Search through a self-hosted SearXNG, which charges nothing per search. Engines often block server addresses and
+ * SearXNG then answers 200 with no results, so that case is reported as a failure and logged.
+ */
+export function createSearxngSearchProvider(db: AppDatabase, config: {
+  baseUrl: string;
+  dailySearchesPerPerson?: number;
+  fetch?: typeof fetch;
+}): WebLookupProvider {
+  const send = config.fetch ?? fetch;
+  return {
+    name: "searxng",
+    async lookup(request) {
+      if (!request.participantUserId) return { status: "unavailable", reason: "denied" };
+      if (request.url) return { status: "unavailable", reason: "link" };
+      const query = searchQuery(request.query);
+      if (!query) return { status: "unavailable", reason: "empty" };
+      const refused = await reserveSearch(db, request.participantUserId, { daily: config.dailySearchesPerPerson ?? DEFAULT_DAILY_SEARCHES_PER_PERSON });
+      if (refused) return { status: "unavailable", reason: refused };
+      try {
+        const url = new URL("search", `${config.baseUrl.replace(/\/$/, "")}/`);
+        url.search = new URLSearchParams({ q: query, format: "json" }).toString();
+        const response = await send(url, { redirect: "error", signal: AbortSignal.timeout(WEB_LOOKUP_TOTAL_DEADLINE_MS) });
+        if (!response.ok) return { status: "unavailable", reason: response.status === 429 ? "busy" : "provider_error" };
+        const payload = await response.json() as { results?: Array<{ url?: unknown; title?: unknown; content?: unknown }>; unresponsive_engines?: unknown[] };
+        const sources = searchSources((payload.results ?? []).map((result) => ({ url: result.url, title: result.title, text: result.content })))
+          .filter(({ sourceUrl }) => sourceUrl.startsWith("https://")).slice(0, 10);
+        if (sources.length) return { status: "ok", query, sources };
+        if (payload.unresponsive_engines?.length) {
+          console.warn(`SearXNG returned nothing; unresponsive engines: ${JSON.stringify(payload.unresponsive_engines).slice(0, 300)}`);
+          return { status: "unavailable", reason: "provider_error" };
+        }
+        return { status: "unavailable", reason: "empty" };
+      } catch {
+        return { status: "unavailable", reason: "provider_error" };
+      }
+    },
+  };
+}
+
+/**
+ * One bounded Firecrawl search. The links-only reply never shows page text or titles.
  */
 export function createFirecrawlSearchProvider(db: AppDatabase, config: {
   apiKey: string;
   monthlyCredits?: number;
+  dailySearchesPerPerson?: number;
   fetch?: typeof fetch;
 }): WebLookupProvider {
   const cap = config.monthlyCredits ?? DEFAULT_MONTHLY_CREDITS;
   const send = config.fetch ?? fetch;
-
-  async function reserve(request: WebLookupRequest): Promise<boolean> {
-    const month = `${new Date().toISOString().slice(0, 7)}-01T00:00:00.000Z`;
-    return db.withAdvisoryLock("web-lookup-budget", async () => {
-      const used = await db.queryOne<{ count: number | string }>(
-        "SELECT COUNT(*) AS count FROM audit_logs WHERE action = $1 AND created_at >= $2", [SEARCH_ACTION, month]);
-      if ((Number(used?.count ?? 0) + 1) * SEARCH_CREDITS > cap) return false;
-      // The query itself is not recorded here: it already sits in the chat history, which erasure covers.
-      await insertAuditLogAsync(db, {
-        actor: { actorType: "system", actorId: "web-lookup" }, action: SEARCH_ACTION,
-        entityType: "web_lookup", entityId: createHash("sha256").update(request.messageEventId).digest("hex"), before: null, after: null,
-      });
-      return true;
-    });
-  }
 
   return {
     name: "firecrawl",
     async lookup(request) {
       if (!request.participantUserId) return { status: "unavailable", reason: "denied" };
       if (request.url) return { status: "unavailable", reason: "link" };
-      // Emails and phone, account or ID numbers never leave Neo in a search. Prices and years stay.
-      const query = request.query.replace(/\S+@\S+/gu, " ").replace(/\p{Nd}(?:[\s.()+_\/\p{Pd}-]*\p{Nd}){9,}/gu, " ").replace(/\s+/g, " ").trim();
+      const query = searchQuery(request.query);
       if (!query) return { status: "unavailable", reason: "empty" };
-      if (!await reserve(request)) return { status: "unavailable", reason: "budget" };
+      const refused = await reserveSearch(db, request.participantUserId, { daily: config.dailySearchesPerPerson ?? DEFAULT_DAILY_SEARCHES_PER_PERSON, monthlyCredits: cap });
+      if (refused) return { status: "unavailable", reason: refused };
       try {
         const response = await send("https://api.firecrawl.dev/v2/search", {
           method: "POST",
@@ -153,8 +219,8 @@ export function createFirecrawlSearchProvider(db: AppDatabase, config: {
           signal: AbortSignal.timeout(WEB_LOOKUP_TOTAL_DEADLINE_MS),
         });
         if (!response.ok) return { status: "unavailable", reason: response.status === 429 ? "busy" : "provider_error" };
-        const payload = await response.json() as { data?: { web?: Array<{ url?: unknown }> } };
-        const sources = (payload.data?.web ?? []).flatMap(({ url }) => typeof url === "string" ? [{ sourceUrl: url }] : []);
+        const payload = await response.json() as { data?: { web?: Array<{ url?: unknown; title?: unknown; description?: unknown }> } };
+        const sources = searchSources((payload.data?.web ?? []).map((result) => ({ url: result.url, title: result.title, text: result.description })));
         return sources.length ? { status: "ok", query, sources } : { status: "unavailable", reason: "empty" };
       } catch {
         return { status: "unavailable", reason: "provider_error" };
@@ -174,6 +240,8 @@ export function formatWebLookupUnavailableReply(reason: WebLookupUnavailableReas
       return "I couldn’t run that web lookup right now because access was not permitted for this request.";
     case "empty":
       return "I checked the web for that, but I couldn’t find any matching results right now.";
+    case "limit":
+      return "You’ve reached today’s web search limit. Please try again tomorrow.";
     case "budget":
       return "I’ve used up this month’s web searches, so I can’t check that right now.";
     case "busy":

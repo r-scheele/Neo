@@ -821,23 +821,8 @@ test("candidate runtime replays identity-bound seller registration from the froz
   const db = openTestDatabase();
   try {
     await runMigrations(db);
-    const plan: ConversationPlan = {
-      intent: "seller_registration", roleContext: "seller", confidence: 0.99, replyMode: "text", action: "none", selectionIndex: 0,
-      needsClarification: false, clarificationQuestion: "", language: "en-NG", reason: "Create one seller workspace.",
-      intents: [{ type: "seller_action", confidence: 0.99 }], extractedEntities: {}, proposedStateChanges: [], requiredTools: [], missingInformation: [],
-      requiresConfirmation: false, confirmationProvided: false, responsePlan: "Create the workspace without verification.",
-    };
-    const rawBody = JSON.stringify({ eventId: "seller-registration-replay", providerMessageId: "seller-registration-replay", fromPhoneNumber: "+2348047002599", messageType: "text", body: "Register my shop" });
-    const ingested = await ingestWhatsAppWebhook(db, {
-      rawBody,
-      signature: createMockWhatsAppSignature(rawBody),
-      conversationPlanner: { name: "seller-registration-replay", plan: () => structuredClone(plan) },
-      applicationRelease: "seller-registration-production-v1",
-      assistantGroundedResponseEnabled: true,
-      assistantDialoguePolicyEnabled: true,
-      automatedCommerceWritesEnabled: false,
-    });
-    const production = await loadConversationReplayTrace(db, ingested.session.id);
+    // Signed mock turn captured at 2ebbe8ad, before WhatsApp signup was retired.
+    const production: ConversationReplayTrace = JSON.parse(readFileSync(new URL("./fixtures/legacy-seller-registration.json", import.meta.url), "utf8"));
     assert.equal((production.turns[0]?.response.composition as { purpose?: string }).purpose, "seller_registration_completed");
     const before = {
       merchants: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM merchants"))?.count,

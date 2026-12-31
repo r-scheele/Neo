@@ -1,3 +1,4 @@
+import type { AssistantTurnRunner } from "./assistant-turn";
 import { type DisputeType } from "./domain";
 import { type CatalogueSearchResult } from "../commerce/catalog";
 import { type MerchantRecord, type StoreRecord } from "../commerce/commerce";
@@ -97,6 +98,8 @@ export type ProductCreationMetadata = {
 export type BuyerDiscoveryMetadata = {
   step: "results" | "selected" | "address" | "payment" | "confirm" | "ordered" | "paid";
   query?: string;
+  /** The "Save request" button shown with a search that found nothing, the search and what the buyer typed (#976). */
+  saveOffer?: { id: string; query: string; words?: string };
   recommendations?: BuyerRecommendation[];
   externalRecommendations?: ExternalBuyerRecommendation[];
   supplyDemandLedgerId?: string;
@@ -191,9 +194,45 @@ type ConversationPresentationMetadata = {
   categoryBrowseOffer?: PresentationOffer;
   /** The outbound message that showed the offer; any newer outbound message retires it. */
   categoryBrowseMessageId?: string;
+  /** The last sent rows or buttons whose ids name no record; see commerce-bound-choices. */
+  choiceOffer?: PresentationOffer;
+  choiceMessageId?: string;
+  /** Set when that offer is a greeting's Continue / Cancel. */
+  choiceFromGreeting?: boolean;
+  /** The offer a greeting's buttons were sent after. It stays usable under its own record check and expiry. */
+  heldChoiceOffer?: PresentationOffer;
+  /**
+   * The last bound tap acted on, so a second tap repeats its replies instead of acting again. It holds message ids,
+   * never reply text: a reply is rebuilt from the message's own record, which erasure already covers.
+   */
+  lastChoiceTap?: {
+    controlId: string;
+    label: string;
+    stateVersion: number;
+    at: string;
+    messageIds: string[];
+    /** The order the tap was about, and a digest of its card once the tap was handled. */
+    orderId?: string;
+    orderCard?: string;
+  };
+  /** The last publication card that was confirmed, so a later tap on it reports the product instead of running. */
+  lastPublication?: { confirmation: string; productId: string; variantId: string; messageIds: string[] };
 };
 
+/**
+ * Offers and the last tap are bookkeeping for taps, so they are left out wherever a conversation is copied elsewhere:
+ * the planner's context and a support case's resume point.
+ */
+export function withoutBoundChoiceState<T extends ChatMetadata | undefined>(metadata: T): T {
+  if (!metadata?.presentation) return metadata;
+  const { choiceOffer, choiceMessageId, choiceFromGreeting, heldChoiceOffer, lastChoiceTap, lastPublication, ...presentation } = metadata.presentation;
+  return { ...metadata, presentation };
+}
+
 export type ChatMetadata = {
+  personalSalePrompt?: "intent" | "private";
+  /** The next typed message may add details to a saved request under review. */
+  savedRequestPrompt?: string;
   sellerRegistration?: SellerRegistrationMetadata;
   productCreation?: ProductCreationMetadata;
   sellerOrders?: SellerOrdersMetadata;
@@ -353,6 +392,8 @@ export type ConversationPlanner = {
   converse?: ConversationalReplyWriter;
   /** Checks a model-written reply about Neo or small talk against Neo's facts and live capabilities before it is sent. */
   checkReply?: ConversationalReplyChecker;
+  /** Answers a turn with read-only tools. Used only while the assistant-tools switch is on. */
+  assist?: AssistantTurnRunner;
 };
 
 export type OpenAiConversationPlannerConfig = {

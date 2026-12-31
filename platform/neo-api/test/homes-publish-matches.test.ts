@@ -128,6 +128,14 @@ test("publishing a listing to many matching searches", { timeout: 180_000 }, asy
     });
 
     // Last, because an erased person stays erased.
+    await context.test("a listing withdrawn after the search read cannot receive a new match", async () => {
+      const result = await whileHolding(db,
+        (holder) => holder.execute("UPDATE homes_listings SET status = 'withdrawn' WHERE id = 'l-11'"),
+        () => publish(db, "l-11", "s-01"), async () => undefined);
+      assert.deepEqual(result, { eligible: [], queuedAlerts: 0 });
+      assert.deepEqual(await written(db, "l-11"), { matches: 0, alerts: 0, commands: 0, events: 0 });
+    });
+
     await context.test("saves nothing for a person erased while the listing is being published, and alerts everyone else", async () => {
       await activeSearches(db, 4);
       // The matches of l-13 are saved without alerts, so publishing it again only queues alerts.
@@ -206,3 +214,31 @@ async function written(db: AppDatabase, listingId: string) {
     FROM homes_matches m LEFT JOIN homes_match_alerts a ON a.match_id = m.id LEFT JOIN outbox_commands c ON c.id = a.outbox_command_id
       LEFT JOIN homes_connection_events e ON e.subject_id = a.id AND e.event_type = 'match_alert_queued' WHERE m.listing_id = $1`, [listingId]);
 }
+
+for (const saved of [false, true]) test(`owner erasure during refresh blocks a late ${saved ? "alert for a saved match" : "match and alert"}`, { timeout: 30_000 }, async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    await marketplace(db, 1);
+    await activeSearches(db, 1);
+    const owner = (await db.queryOne<{ id: string }>("SELECT owner_participant_id AS id FROM homes_listings WHERE id = 'l-1'"))!.id;
+    const authority = await homesErasureAuthority(db, tenantId, owner);
+    // An alert queued before erasure must be suppressed, even if the worker runs later.
+    assert.equal((await publish(db, "l-2")).queuedAlerts, 1);
+    if (saved) {
+      await db.execute("INSERT INTO homes_mobile_notification_preferences (tenant_id, participant_id, kind, enabled, updated_at) VALUES ($1, 'p-01', 'match_alert', FALSE, $2)", [tenantId, now]);
+      assert.equal((await publish(db, "l-1")).queuedAlerts, 0);
+      await db.execute("DELETE FROM homes_mobile_notification_preferences WHERE participant_id = 'p-01'");
+    }
+    const refreshed = await whileHolding(db,
+      (holder) => deleteHomesParticipantData(holder, { tenantId, participantId: owner, actorId: "homes-privacy", sourceEventId: "erase-owner", traceId: "erase-owner", authority }),
+      () => publish(db, "l-1", "s-01"), async () => undefined);
+    assert.deepEqual(refreshed, { eligible: [], queuedAlerts: 0 });
+    assert.deepEqual(await written(db, "l-1"), { matches: Number(saved), alerts: 0, commands: 0, events: 0 });
+    assert.deepEqual(await db.query("SELECT id FROM homes_matches WHERE status = 'eligible'"), []);
+    const alert = await db.queryOne<{ status: string; id: string }>("SELECT status, outbox_command_id AS id FROM homes_match_alerts");
+    assert.equal(alert?.status, "suppressed");
+    const command = await getOutboxCommand<HomesMatchAlertCommandPayload>(db, alert!.id);
+    await dispatchHomesMatchAlert(db, command, async () => assert.fail("withdrawn listing was sent"));
+  } finally { await db.close(); }
+});
