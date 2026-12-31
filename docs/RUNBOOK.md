@@ -177,6 +177,8 @@ service; keep the tables and the erasure step.
   The runner also migrates one template database (`neo_test_tpl_*`). When a test calls `runMigrations`
   on an untouched `openTestDatabase()`, it gets a copy of that template instead of running every
   migration again. Plain `node --test` has no template and migrates each time.
+  The Homes restart test filters `pg_locks` by database before disconnecting clients.
+  Copies of the template share table IDs, so a table ID alone can match a different worker.
   CI splits the files across four machines with `NEO_TEST_POSTGRES_SHARD` (`1/4` to `4/4`).
   The check named `PostgreSQL tests` passes only when all four parts pass.
   The full suite includes the WhatsApp Lab tests, which require exclusive use of their fixed ports and databases.

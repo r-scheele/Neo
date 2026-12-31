@@ -595,7 +595,8 @@ test("Homes deliveries cannot lock up with the requests and erasures that wait f
       await due();
       const restarted = await deliverWhileRowsAreHeld(step, db, /SELECT response_json FROM outbox_commands/, async () => {
         const dropped = await observer!.query(`SELECT pg_terminate_backend(pid) FROM (SELECT DISTINCT pid FROM pg_locks
-          WHERE relation IN ('homes_listings'::regclass, 'outbox_commands'::regclass) AND pid <> pg_backend_pid()) AS held`);
+          WHERE database = (SELECT oid FROM pg_database WHERE datname = current_database())
+            AND relation IN ('homes_listings'::regclass, 'outbox_commands'::regclass) AND pid <> pg_backend_pid()) AS held`);
         assert.equal(dropped.length, 2);
         await new Promise((resolve) => setTimeout(resolve, 200));
         throw Object.assign(new Error("the database system is starting up"), { code: "57P03" });

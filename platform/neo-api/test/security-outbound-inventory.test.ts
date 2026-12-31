@@ -220,6 +220,8 @@ test("outbound sender call sites match the guarded paths and reviewed legacy inv
     ["platform/neo-api/src/neo-core/firecrawl-reads.ts", "enqueue enqueueOutboxCommand"],
     // Internal matching pages carry only a subject ID, version and cursor. They send no message.
     ["platform/neo-api/src/neo-core/item-match-jobs.ts", "enqueueMatch enqueueOutboxCommand"],
+    // Internal wake: local provider, opaque occurrence ID only, settled in the database.
+    ["platform/neo-api/src/neo-core/task-wakes.ts", "queueOccurrence enqueueOutboxCommand"],
     // The opportunity queue accepts only its source refresh command and sends no message.
     ["platform/neo-api/src/neo-core/opportunity-discovery.ts", "createOpportunityDiscovery.requestRefresh enqueueOutboxCommand"],
     // Approved capability actions queue a versioned command with a confirmation reference.
