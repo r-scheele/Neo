@@ -302,7 +302,7 @@ test("staging WhatsApp leads to the approved item and private offer without cont
   });
   const alias = "c".repeat(32);
   const facts = { name: "iPhone 13", storageGB: 128, priceKobo: 35000000, quantity: 1, condition: "used", area: "Tanke",
-    faults: [], acceptsOffers: true, fulfilment: "pickup", durationDays: 7 };
+    faults: [], acceptsOffers: true, fulfilment: "either", durationDays: 7 };
   await db.execute(`INSERT INTO neo_personal_items(reference,participant_id,state,facts,web_facts,expires_at)
     VALUES ('private-item','outsider','published',$1,$1,clock_timestamp()+interval '1 day')`, [JSON.stringify(facts)]);
   await approvePersonalItem(db, "private-item", facts, "neo", 1);
@@ -350,12 +350,39 @@ test("staging WhatsApp leads to the approved item and private offer without cont
   await login(owner, OUTSIDER, "/interest");
   const detail = (await owner.send("/interest")).body.match(/href="(\/interest\?conversation=[a-f0-9-]+)"/)?.[1];
   assert.ok(detail);
+  const ask = "Can you deliver it to me?";
+  assert.doesNotMatch(await inbound(ask, OUTSIDER), /conversation=/);
   await decide(owner, detail, "Agree to discuss");
+  for (const phone of [OUTSIDER, TESTER]) {
+    const reply = await inbound(ask, phone);
+    assert.ok(reply.includes(source.APP_URL + detail), reply);
+    assert.match(reply, /Simulate delivery quote/);
+    assert.match(reply, /Simulation only. No payment, booking or dispatch/);
+    assert.doesNotMatch(reply.replace(detail, ""), /agree|330|234800|private-item|iPhone|Tanke|delivery:cancel/i);
+  }
   for (const page of [buyer, owner]) {
     const html = (await page.send(detail)).body;
+    assert.match(html, /Simulate delivery quote/);
     assert.match(html, /Contact sharing is unavailable/);
     assert.doesNotMatch(html, /234800|Verify a contact|Share contact details/);
   }
+  await insertFixtureUser(db, "another-buyer", "+2348000000003");
+  const second = randomUUID();
+  await db.execute(`INSERT INTO item_interests(id,tenant_id,buyer_id,owner_id,reference,listing_version,revision,state,expires_at)
+    VALUES ($1,'neo','another-buyer','outsider','private-item',1,1,'accepted',clock_timestamp()+interval '1 day')`, [second]);
+  await db.execute(`INSERT INTO item_proposals(exchange_id,revision,sender_id,recipient_id,amount_kobo,decision)
+    VALUES ($1,1,'another-buyer','outsider',32000000,'accepted')`, [second]);
+  const ambiguous = await inbound(ask, OUTSIDER);
+  assert.ok(ambiguous.includes(source.APP_URL + "/interest"), ambiguous);
+  assert.match(ambiguous, /Which conversation/);
+  assert.doesNotMatch(ambiguous, /conversation=|320|330/);
+  assert.ok((await inbound(ask)).includes(source.APP_URL + detail));
+  await db.execute("UPDATE item_interests SET expires_at=clock_timestamp() WHERE id=$1", [second]);
+  assert.ok((await inbound(ask, OUTSIDER)).includes(source.APP_URL + detail));
+  await db.execute("UPDATE item_proposals SET amount_kobo=NULL WHERE exchange_id=$1", [detail.split("=")[1]]);
+  assert.doesNotMatch(await inbound(ask), /conversation=/);
+  assert.deepEqual(await db.query("SELECT * FROM personal_delivery_arrangements"), []);
+  assert.deepEqual(await db.query("SELECT * FROM personal_delivery_attempts"), []);
   assert.deepEqual(await db.query("SELECT * FROM orders"), []);
 });
 
@@ -563,22 +590,31 @@ test("open staging keeps a signed-in owner's listing photo in isolated storage, 
     const path = "/sell/items/" + reference;
     const formProof = /"x-neo-form-proof": "([^"]+)"/.exec((await owner.page.send(path)).body)![1]!;
     // The deployed proxy forwards the public host over plain HTTP.
+    let answer = "";
     const media = (data: Buffer, type: string, jar = owner.jar) => new Promise<number>((resolve, reject) => {
       const outgoing = request({ host: "127.0.0.1", port: w.port, path: path + "/media", method: "POST", headers: {
         host: "stage.example.test", origin: source.APP_URL, "content-type": type, "content-length": data.length, "x-neo-form-proof": formProof,
-        cookie: [...jar].map(([key, value]) => `${key}=${value}`).join("; ") } }, response => { response.resume(); response.on("end", () => resolve(response.statusCode!)); });
+        cookie: [...jar].map(([key, value]) => `${key}=${value}`).join("; ") } }, response => {
+          answer = "";
+          response.setEncoding("utf8").on("data", chunk => { answer += chunk; });
+          response.on("end", () => resolve(response.statusCode!));
+        });
       outgoing.on("error", reject);
       outgoing.end(data);
     });
-    return { w, owner, other, path, media };
+    return { w, owner, other, path, media, answer: () => answer };
   }
   const rows = (db: Awaited<ReturnType<typeof world>>["db"]) => db.query<{ owner_user_id: string; purpose: string; storage_key: string }>(
     "SELECT owner_user_id, purpose, storage_key FROM private_uploads");
 
   // A bucket or disk that production also names is refused at startup; this is the storage rule's other condition.
   const refused = await upload({ CLOSED_BETA_PROVIDER_WRITES_ENABLED: "false" });
-  assert.notEqual(await refused.media(png, "image/png"), 204, "provider writes off");
+  assert.equal(await refused.media(png, "image/png"), 503, "provider writes off");
+  assert.equal(refused.answer(), "Photos cannot be added right now. Your item is saved. Try again later, or continue without photos.");
   assert.deepEqual([await rows(refused.w.db), (await stored()).length], [[], 0]);
+  assert.deepEqual(await refused.w.db.query("SELECT id FROM personal_web_upload_intents"), [], "nothing counts against the photo limit");
+  // The page shows that reason, not advice to change a photo that was fine.
+  assert.match((await refused.owner.page.send(refused.path)).body, /503: "Photos cannot be added right now\./);
 
   const { w, owner, other, path, media } = await upload({});
   assert.notEqual(await media(png, "image/png", new Map()), 204, "signed out");

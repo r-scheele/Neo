@@ -1096,6 +1096,10 @@ export async function ingestWhatsAppWebhook(
   const conversationHistory = conversationalTurn?.kind === "chat" && existingSession
     ? await readConversationHistory(db, existingSession.id, event.fromPhoneNumber, now).catch(() => undefined)
     : undefined;
+  const privateHelp = conversationalTurn?.knownHelpPhrase && privateEnabled && channel
+    && WHAT_CAN_YOU_DO.test(event.body?.trim() ?? "") && await isCanonicalParticipantTenant(db, channel.tenantId);
+  const homesHelp = privateHelp && (channel.environment === "staging"
+    ? verifiedPrivateHomesRoute(input.privateHomesRoute, channel)?.homesTenantId : input.homesBrowseTenantId);
   const preparedConversationalReply: PreparedConversationalReply | undefined = directReply
     ? { kind: "chat", knownHelpPhrase: false, source: "fallback",
         body: privateTurn ? "That option is no longer available. Please ask again."
@@ -1106,6 +1110,15 @@ export async function ingestWhatsAppWebhook(
           : sellerContact ? "I haven’t contacted anyone. I can’t message a seller on your behalf here."
           : privateReply ? privateReply.body
           : "I can’t start a new job search, apply for you or schedule updates here. You can ask “Show my job matches” or “Show my job reports”." }
+    : privateHelp
+    ? { kind: "about_neo", knownHelpPhrase: true, source: "fallback", body: [
+        "I’m Neo, an AI assistant. Here’s how I can help.",
+        "• Shop for products and track orders",
+        await input.ownerEntry?.(channel) ? "• Sign in to list an item you want to sell" : "• Manage products and orders in your shop",
+        "• Save, change or cancel reminders",
+        ...(homesHelp ? ["• Search for apartments by area and budget"] : []),
+        "WhatsApp delivery of reminders is not guaranteed. Check availability before you confirm.",
+      ].join("\n") }
     : conversationalTurn
     ? await prepareConversationalReply(conversationPlanner, { kind: conversationalTurn.kind, body: event.body ?? "", capabilities: chatCapabilities, history: conversationHistory, ...(conversationalTurn.alongsideTask ? { alongsideTask: true } : {}) }, conversationalTurn.knownHelpPhrase)
     : undefined;
@@ -2599,7 +2612,9 @@ export async function ingestWhatsAppWebhook(
       commerceState = previousCommerceState;
       const deliveryUrl = siteMatches && (channel.environment === "local" || channel.environment === "test")
         && input.deliveryUrl === input.interestSite?.origin ? input.deliveryUrl : undefined;
-      const delivery = await itemDeliveryTurn(transaction, event, user.id, now, { deliveryUrl });
+      const delivery = await itemDeliveryTurn(transaction, event, user.id, now, {
+        deliveryUrl, stagingOrigin: siteMatches && channel.environment === "staging" ? input.interestSite?.origin : undefined,
+      });
       outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, savedRequestMessage(delivery), now);
       conversationalReplySent = true;
     } else if (isConversationalTurn && itemSearch && !itemSearch.notify) {
@@ -10319,12 +10334,14 @@ async function buyerOrderIdFromReorderRequest(db: AppDatabase, buyerId: string, 
   return (await db.queryOne<{ id: string }>("SELECT id FROM orders WHERE buyer_id = $1 AND order_number = $2", [buyerId, reference]))?.id;
 }
 
+const WHAT_CAN_YOU_DO = /^(?:(?:hi|hello|helo|hey)\s+neo\s+)?(?:what|wat)\s+(?:exactly\s+)?can\s+(?:you|u|neo)\s+do[!.?]*$/i;
+
 function isGeneralHelpRequest(body: string | undefined): boolean {
   const value = body?.trim().replaceAll(/[’']/g, "'").replaceAll(/\s+/g, " ") ?? "";
   return isGreetingRequest(value) || [
     /^(?:help|menu|start(?:\s+over)?)[!.?]*$/i,
     /^what(?:'s|\s+is)\s+going\s+on[!.?]*$/i,
-    /^(?:(?:hi|hello|helo|hey)\s+neo\s+)?(?:what|wat)\s+(?:exactly\s+)?can\s+(?:you|u|neo)\s+do[!.?]*$/i,
+    WHAT_CAN_YOU_DO,
     /^what\s+(?:exactly\s+)?(?:do\s+you\s+offer|does\s+neo\s+do|is\s+neo|are\s+you\s+for|services\s+do\s+you\s+provide)[!.?]*$/i,
     /^(?:how\s+(?:can\s+neo\s+help\s+me|does\s+this\s+work)|who\s+are\s+you|why\s+should\s+i\s+use\s+neo)[!.?]*$/i,
     /^(?:can|could)\s+you\s+(?:briefly\s+)?explain\s+(?:what\s+neo\s+does|your\s+purpose)[!.?]*$/i,

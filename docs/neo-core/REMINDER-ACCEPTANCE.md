@@ -12,6 +12,14 @@ The test stops the server, opens a fresh database pool and advances the worker t
 
 Mock provider acceptance does not establish staging access or handset delivery.
 
+## What can you do?
+
+Run `node --import tsx --test --test-name-pattern="signed help shows" test/open-staging-customers.test.ts` with the same local setup.
+Ask “What can you do?” on a number with private turns enabled. Help includes shopping, selling and
+reminder management, with a warning about WhatsApp delivery. Personal listings require the owner
+sign-in route. Apartment search appears only with a matching Homes mapping on staging.
+Disabling private turns keeps the existing Commerce help.
+
 ## Signed follow-ups in the same chat
 
 Run `node --import tsx --test --test-name-pattern="signed private follow-ups" test/open-staging-customers.test.ts`

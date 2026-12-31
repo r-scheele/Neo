@@ -104,7 +104,7 @@ test("each person sees only their own private details", async () => {
     await db.query("SELECT * FROM personal_delivery_quotes"), await db.query("SELECT * FROM personal_delivery_decisions"),
     await db.query("SELECT * FROM outbox_commands"),
   ]);
-  assert.doesNotMatch(stored, /Owner Street|Buyer Close|0800|gate|door/);
+  assert.doesNotMatch(stored, /Owner Street|Buyer Close|0800-(?:OWNER|BUYER)|234809596700[1-3]|gate|door/);
   assert.equal(calls[0].pickup.address, pickup.address);
   assert.equal(await count("outbox_commands"), 0);
 });

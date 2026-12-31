@@ -7,6 +7,7 @@
 import {
   cancelTestBooking, listDeliveryBookings, viewDeliveryBooking, TEST_BOOKING_NOTICE,
 } from "../../../platform/neo-api/src/commerce/personal-delivery-booking";
+import { eligibleOwner, getPublicPersonalItem } from "../../../platform/neo-api/src/commerce/personal-items";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
 import type { WhatsAppInboundWebhookEvent } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
 
@@ -45,6 +46,34 @@ async function offer(db: AppDatabase, actor: { tenantId: string; userId: string 
 
 const NOT_AVAILABLE = "Delivery is not available for this conversation.";
 
+// Only navigate. The signed-in conversation checks access again before showing the simulation.
+async function stagingQuote(db: AppDatabase, actor: { tenantId: string; userId: string }, origin?: string) {
+  if (!origin || !URL.canParse(origin)) return NOT_AVAILABLE;
+  const url = new URL(origin);
+  if (url.origin !== origin || url.protocol !== "https:") return NOT_AVAILABLE;
+  const inbox = origin + "/interest";
+  const notice = "Simulation only. No payment, booking or dispatch. Keep addresses out of chat.";
+  const rows = await db.query<{ id: string; reference: string; listing_version: number; priced: boolean }>(`
+    SELECT i.id, i.reference, i.listing_version, p.amount_kobo IS NOT NULL AS priced
+    FROM item_interests i JOIN item_proposals p ON p.exchange_id=i.id AND p.revision=i.revision
+    JOIN personal_web_submissions s ON s.reference=i.reference AND s.tenant_id=i.tenant_id AND s.user_id=i.owner_id
+    JOIN neo_personal_items item ON item.reference=i.reference AND item.participant_id=i.owner_id
+      AND item.version=i.listing_version AND item.state='published' AND item.expires_at>clock_timestamp()
+    WHERE i.tenant_id=$1 AND $2 IN (i.buyer_id,i.owner_id) AND i.state='accepted' AND i.expires_at>clock_timestamp()
+      AND (SELECT count(*) FROM users u WHERE u.id IN (i.buyer_id,i.owner_id) AND ${eligibleOwner})=2
+      AND NOT EXISTS (SELECT 1 FROM item_blocks b WHERE b.tenant_id=i.tenant_id
+        AND ((b.blocker_id=i.buyer_id AND b.blocked_id=i.owner_id) OR (b.blocker_id=i.owner_id AND b.blocked_id=i.buyer_id)))
+    LIMIT 2`, [actor.tenantId, actor.userId]);
+  if (rows.length > 1) return `Which conversation do you mean? Choose one at ${inbox}\n${notice}`;
+  const row = rows[0];
+  const item = row?.priced && await getPublicPersonalItem(db, row.reference, row.listing_version);
+  if (!item || item.fulfilment === "pickup") {
+    return `A simulated quote needs an accepted price and an item available for delivery. Check your conversations at ${inbox}\n${notice}`;
+  }
+  return `Open your private conversation and choose “Simulate delivery quote”:\n${inbox}?conversation=${encodeURIComponent(row.id)}\n`
+    + `If needed, sign in at ${inbox} first.\n${notice}`;
+}
+
 async function participant(db: AppDatabase, event: WhatsAppInboundWebhookEvent, userId: string) {
   const route = event.channelRoute;
   if (route && (!route.enabled || route.channel !== "whatsapp" || route.domain !== "commerce")) return;
@@ -82,13 +111,16 @@ export type ItemDeliveryTurn = { replyText: string; controls: { id: string; titl
  * One turn from one read: the buttons always belong to the booking the text describes, or there are none.
  */
 export async function itemDeliveryTurn(db: AppDatabase, event: WhatsAppInboundWebhookEvent, userId: string,
-  now: string, options: { deliveryUrl?: string } = {}): Promise<ItemDeliveryTurn> {
+  now: string, options: { deliveryUrl?: string; stagingOrigin?: string } = {}): Promise<ItemDeliveryTurn> {
   void now;
   const only = (replyText: string): ItemDeliveryTurn => ({ replyText, controls: [] });
   const about = (booking: Booking, more = ""): ItemDeliveryTurn =>
     ({ replyText: describe(booking) + more, controls: buttons(booking) });
   const actor = itemDeliveryIntent(event) ? await participant(db, event, userId) : undefined;
   if (!actor) return only(NOT_AVAILABLE);
+  if (event.channelRoute?.environment === "staging") {
+    return only(ASK.test(event.body ?? "") ? await stagingQuote(db, actor, options.stagingOrigin) : NOT_AVAILABLE);
+  }
   const control = tap(event);
   if (control) {
     const [, action, reference] = control;
