@@ -15,7 +15,7 @@ production or staging WhatsApp entry, and no web entry, calls it.
 | `condition` | `new`, `used`, `refurbished` or `any`. |
 | `location` | `area` with `flexibility`: `this_area`, `within_radius` (with `radiusKm`, 1 to 500) or `anywhere`. |
 | `priceCeiling` | `amountMinor` in NGN with `boundary` `below` (strictly less) or `at_most` (equal allowed). `null` means no limit. |
-| `notify` | Saved as `none`. `each_match` and `daily_digest` are reserved for alert choices, which do not exist yet. |
+| `notify` | Saved as `none`. `each_match` and `daily_digest` are set only by an approved alert choice (below), which no chat or web page offers yet. |
 | `expiresAt` | 30 days by default, at most 180. |
 
 Absent means not asked yet. `product` is needed to save; `condition`, `location` and `priceCeiling` (which may be
@@ -60,6 +60,78 @@ and declining a cancellation keeps the draft. Any change to the request supersed
 Content is cleared when a review stops being open. `purgeExpiredDemandReviews` deletes expired rows, 100 at most
 each time: the worker runs it in its 30-second cleanup pass and every new review runs it too. No fixed deletion
 time is promised, and nothing is deleted while neither runs. Account erasure deletes all of them.
+
+## Turning alerts on (backend only)
+
+`neo-core/demand-alerts.ts` is the only way to turn alerts on. Nothing calls it at runtime yet: no chat or web
+page offers the choice, and no public item link exists, so callers must report the link as unavailable.
+
+1. `openDemandAlertReview` holds the frequency for one active request as a 15-minute review (action `alerts`,
+   migration 208), bound to the route and the request version.
+2. `approveDemandAlert` rechecks everything and applies it once. `approveDemandReview` refuses this action.
+
+Both apply any waiting STOP first, under the participant lock, and answer without changing anything when:
+
+| Status | Meaning |
+| --- | --- |
+| `unavailable` | No working public item link. |
+| `opted_out` | All notifications or promotions are off. Saving or resuming never clears this. |
+| `consent_required` | The separate item match alert consent is missing. The module never records it. |
+| `overlap` | An older saved search may already alert for this. |
+| `send_in_progress` | An older alert is queued or its outcome is unknown. Wait for its delivery receipt; never resend it. |
+
+Overlap is deliberately strict. While the buyer holds a restock, price or saved search consent, every active
+product or search alert counts, because two wordings cannot be proved different. Only a single search with the
+same words as the request's product can be named and replaced. It is removed in the same transaction that turns
+the new alert on, so a failure keeps both as they were. Saved carts are ignored. An overlap that appears later
+stops the new alert at dispatch.
+
+Turning alerts on re-runs matching: matches already found are grouped into the daily summary, and later listings
+arrive at the chosen frequency.
+
+**Withdrawal.** STOP, stop promotions, stop item alerts, revoking consent and a provider opt-out set every
+request of that buyer back to `notify=none` and drop choices waiting for approval. Starting notifications or
+consenting again restores neither; each request needs a new choice.
+
+**Older alerts.** At its final claim a queued saved search alert is cancelled without sending unless its
+delivery, buyer, number, consent, template and saved search (when it has one) all still match, and STOP has not
+been sent.
+
+**The final claim is the cutoff.** The claim commits `buyer_notification_deliveries.send_started_at`, then the
+provider is called outside any transaction. A STOP saved before the claim prevents the send. A STOP saved after it
+cannot recall that one attempt, which may still arrive. STOP withdraws consent and prevents every later attempt,
+and leaves the started command in place so its outcome is recorded.
+
+**Unknown outcomes.** Only an explicit 4xx rejection (not 408) allows a retry. A timeout, 408, 5xx or any other
+failure after the claim sets the command to `reconciling`. So does a replay or reclaimed lease of an attempt
+without a proved outcome, without sending. Switching stays `send_in_progress` until `queue-ops reconcile-failed`
+records that it was not delivered.
+
+**Only a delivery receipt settles an unknown alert.** Each attempt asks WhatsApp to return a random
+`neo-retention:<token>`, which carries nothing about the buyer or the search. The signed status callback settles
+the alert only when the token, business account, number, environment and recipient match the original attempt, and
+no other delivery or command holds the message reference. `sent` only says WhatsApp accepted the message: it binds
+that reference and the alert stays unknown. `delivered` or `read` records it as delivered. `failed` records a failure and clears the attempt, so an operator may run `replay-outbox` for one new attempt;
+STOP still cancels it. Anything missing, repeated, late for an earlier attempt or contradictory changes nothing. A
+timeout or a typed note is never proof: `reconcile-succeeded` and `reconcile-failed` both refuse these alerts. A
+receipt that arrives before the attempt has recorded its own result is answered with 503 so WhatsApp sends it again.
+
+**An unknown alert holds only its own search.** Retention alerts queue per buyer. While a saved search alert is
+unknown, a later alert for the same search waits, and the buyer's other searches and checkout reminders are still
+sent. The unknown attempt is not replayed. Checkout reminders wait for each other as before and do not hold saved
+search alerts. Ordering of every other command is unchanged.
+
+The claim, receipt and recovery rules here apply to saved search, restock and price alerts. Checkout reminders
+keep their earlier send, retry and `queue-ops` behaviour.
+
+**Recovery limit.** An alert can be settled only if it was queued with its sending route
+(`queueDueRetentionAlert({ route })`). One queued without a route, attempted before migration 208, or never
+reported by WhatsApp stays unknown: it is never resent and that search cannot be switched. No running code queues
+saved search alerts yet.
+
+**Check it:** `test/neo-demand-notifications.test.ts`. **Roll back:** stop offering the choice and leave
+STOP withdrawal and the send check running. Migration 208 (a wider check, one column and a trigger) is additive and can stay. A removed older
+search is not restored.
 
 ## Chat handler (local Lab only)
 

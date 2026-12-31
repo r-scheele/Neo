@@ -7,7 +7,8 @@ import {
   issueOwnerChallenge, OwnerSessionError, resolveOwnerRoute, revokeOwnerSession, verifyOwnerChallenge, withCommerceOwner,
   type OwnerChallengeDelivery, type OwnerRoute,
 } from "../src/commerce/owner-session";
-import { createAppServer } from "../src/entry/dev-server";
+import { ingestWhatsAppWebhook } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
+import { createAppServer, personalSaleEntry } from "../src/entry/dev-server";
 import { resolveNeoProgrammeSession } from "../src/entry/neo-programme-session";
 import { webResponseForRequest } from "../src/entry/web";
 import { createHomesMobileSession, resolveHomesMobileSession } from "../src/homes/homes-mobile-auth";
@@ -296,6 +297,33 @@ const env: RuntimeEnv = {
   MOCK_LOGISTICS_PROVIDER: true, MOCK_AI_PROVIDER: true, MOCK_IDENTITY_PROVIDER: true, MOCK_UPLOAD_PROVIDER: true,
   AUTH_SESSION_SECRET: SECRET,
 };
+
+test("personal sale guidance omits the link outside the matching local test route", async t => {
+  const db = openTestDatabase();
+  t.after(() => db.close());
+  await runMigrations(db);
+  const commerce = channelRoute("commerce-primary");
+  const session = { delivery: mailbox().delivery, routes: [commerce] };
+  const cases: [RuntimeEnv, ChannelRoute][] = [
+    [env, channelRoute("another-route")],
+    [env, channelRoute("commerce-primary", "commerce", "another-tenant")],
+    [{ ...env, APP_URL: "https://example.invalid" }, commerce],
+    [{ ...env, APP_ENV: "local" }, { ...commerce, environment: "local" }],
+    [{ ...env, AUTH_SESSION_SECRET: undefined }, commerce],
+    [{ ...env, MOCK_WHATSAPP_PROVIDER: false }, commerce],
+  ];
+  for (const [index, [config, incoming]] of cases.entries()) {
+    const id = "sale-guidance-" + index;
+    const result = await ingestWhatsAppWebhook(db, {
+      ownerEntry: personalSaleEntry(db, config, { ...session, routes: [{ ...commerce, environment: config.APP_ENV }] }),
+      verifiedEvent: { eventId: id, providerMessageId: id, fromPhoneNumber: "+234809000010" + index,
+        messageType: "text", body: "I want to sell my iPhone 13 for ₦350k.", channelRoute: incoming, rawPayload: {} },
+    });
+    const reply = result.outboundMessage?.body ?? "";
+    assert.match(reply, /prepare privately/, id);
+    assert.doesNotMatch(reply, /https?:|\/sell/, id);
+  }
+});
 
 async function serve(server: Server): Promise<string> {
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));

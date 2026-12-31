@@ -27,6 +27,10 @@ const LIST = /^\s*(?:(?:show|list)\s+)?(?:my\s+(?:saved\s+)?|saved\s+)requests\s
 const CANCEL = /^\s*cancel\s+(?:my\s+|the\s+)?(?:saved\s+)?request\s*[.!?]?$/i;
 const SILENCE = /^\s*(?:stop|turn off)\s+(?:my\s+)?(?:saved\s+)?request\s+alerts\s*[.!?]?$/i;
 
+export function savedRequestProduct(body: string): string | undefined {
+  return SAVE.test(body) ? parseRequestDetails(body.replace(SAVE, ""), "product").requirements.product : undefined;
+}
+
 /**
  * Pure: whether this turn belongs to saved requests. `controlId` is only ever a tap the caller resolved from a
  * control Neo sent to this chat. The same id typed, quoted or forwarded is `untrusted` and changes nothing.
@@ -104,10 +108,10 @@ export function searchDetails(query: string, words?: string): SearchDetails {
   const typed = readSearch(words);
   const tokens = (value = ""): string[] => value.toLowerCase().match(/[a-z0-9]+/g) ?? [];
   const named = tokens(words);
-  const priceCeiling = typed.requirements.priceCeiling ?? searched.requirements.priceCeiling;
+  const priceCeiling = typed.requirements.priceCeiling === undefined ? searched.requirements.priceCeiling : typed.requirements.priceCeiling;
   const found = searched.requirements.product && tokens(searched.requirements.product).every((token) => named.includes(token))
     ? typed : { ...searched, unsupported: [...new Set([...searched.unsupported, ...typed.unsupported])] };
-  return { ...found, requirements: { ...found.requirements, ...(priceCeiling ? { priceCeiling } : {}) } };
+  return { ...found, requirements: { ...found.requirements, ...(priceCeiling !== undefined ? { priceCeiling } : {}) } };
 }
 
 /**
@@ -121,6 +125,11 @@ function readSearch(query: string): SearchDetails {
   let text = query.trim().replace(/\s+/g, " ").replace(
     /((?:₦|\bngn|\bn(?=\d)|\b(?:under|below|less than|maximum|max|at most|up to|not more than|budget|between|and|from))\s?\d{1,3})((?: \d{3})+)(?![\w.])/gi,
     (_, head: string, groups: string) => head + groups.replace(/ /g, ""));
+  const unlimited = /\b(?:at\s+)?(?:any price|no (?:price )?limit|no budget)\b/i;
+  if (unlimited.test(text)) {
+    requirements.priceCeiling = null;
+    text = text.replace(unlimited, " ").trim();
+  }
   const ceilings: { naira: number; boundary: "below" | "at_most" }[] = [];
   for (let price = parseNigerianPriceConstraint(text); price; price = parseNigerianPriceConstraint(text)) {
     // "Max" is part of many product names, so it is never taken out. That can only make the request narrower.
@@ -152,7 +161,8 @@ function readSearch(query: string): SearchDetails {
   text = text.replace(/\s+/g, " ").replace(/(?:\s*[,;])+(?=\s*[,;])/g, "").replace(/\s+(?=[,;])/g, "").replace(/[,;.!?\s]+$/, "");
   const around = /\s(?:around|near)\s+([^,;]{2,60})$/i.exec(text);
   if (around) text = text.slice(0, around.index);
-  const product = text.replace(/^(?:(?:please|pls|abeg|hi|hello|can you|could you|help me)[\s,]+)*/i, "").replace(/^(?:(?:find|get|show)\s+(?:me\s+)?|i\s+(?:want|need)\s+|(?:i(?:'|’| a)m\s+)?looking\s+for\s+)?(?:(?:an?|the|some)\s+)?/i, "")
+  const product = text.replace(/^how about (?:this |that )?(.+) instead$/i, "$1")
+    .replace(/^(?:(?:please|pls|abeg|hi|hello|can you|could you|help me)[\s,]+)*/i, "").replace(/^(?:(?:find|get|show)\s+(?:me\s+)?|i\s+(?:want|need)\s+|(?:i(?:'|’| a)m\s+)?looking\s+for\s+)?(?:(?:an?|the|some)\s+)?/i, "")
     .replace(/[\s,;]+$/, "");
   if (product) requirements.product = product;
   return { requirements, unsupported, ...(around ? { around: around[1]!.trim() } : {}) };

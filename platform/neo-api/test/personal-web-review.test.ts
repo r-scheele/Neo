@@ -278,7 +278,7 @@ test("staff reviewing each other's items get an answer without a deadlock", asyn
   const first = await submit(db, OWNER, "a");
   const second = await submit(db, OTHER, "b");
   const reviews = [await ask(db, first), await ask(db, second)];
-  const operators = [];
+  const operators: Parameters<typeof decideReview>[1][] = [];
   for (const [index, phone] of [OWNER, OTHER].entries()) {
     await db.execute("UPDATE users SET roles_json = '[\"super_admin\"]' WHERE phone_number = $1", [phone]);
     const session = await verifyAdminAuthChallenge(db, (await createAdminAuthChallenge(db, phone)).token);
@@ -286,14 +286,14 @@ test("staff reviewing each other's items get an answer without a deadlock", asyn
       [index ? second.user : first.user]);
     operators.push({ cookie: adminSessionCookie(session, SECRET).split(";")[0]!, secret: SECRET });
   }
-  for (let round = 0; round < 3; round += 1) {
-    const results: PromiseSettledResult<void>[] = await Promise.allSettled([
-      decideReview(db, operators[0]!, { reviewId: reviews[1]!, decision: "approved" }),
-      decideReview(db, operators[1]!, { reviewId: reviews[0]!, decision: "approved" }),
-    ]);
-    for (const result of results) {
-      if (result.status === "rejected") assert.ok(code("busy")(result.reason) || code("stale")(result.reason), String(result.reason));
-    }
+  const approve = (index: number) =>
+    decideReview(db, operators[index]!, { reviewId: reviews[1 - index]!, decision: "approved" });
+  const results = await Promise.allSettled([approve(0), approve(1)]);
+  // Both reviewers can meet a busy row. Retry only unfinished reviews after the competing locks are released.
+  for (const [index, result] of results.entries()) {
+    if (result.status === "fulfilled") continue;
+    assert.ok(code("busy")(result.reason), String(result.reason));
+    await approve(index);
   }
   assert.equal((await db.queryOne<{ count: number }>("SELECT count(*)::int AS count FROM personal_web_reviews WHERE decision='approved'"))?.count, 2);
 });

@@ -31,7 +31,7 @@ export type PersonalImageProcessor = {
 };
 
 export class PublicationError extends Error {
-  constructor(public code: "unavailable" | "stale" | "changed_key" | "too_long" | "invalid" | "image" | "photo_limit" | "denied" | "busy") {
+  constructor(public code: "unavailable" | "stale" | "changed_key" | "too_long" | "invalid" | "image" | "photo_limit" | "denied" | "busy" | "approval") {
     super(code);
     this.name = "PublicationError";
   }
@@ -40,6 +40,8 @@ export class PublicationError extends Error {
 export type Submission = {
   id: string; reference: string; revision: number; state: "draft" | "published" | "paused" | "withdrawn" | "sold" | "expired";
   facts: PersonalItemFacts; imageIds: string[]; chunks: string[];
+  /** A new price for a published or paused item that the owner has not confirmed yet. */
+  proposedPriceKobo?: number;
   review?: { id: string; decision: "pending" | "approved" | "rejected" | "revoked"; reason: string | null; current: boolean };
 };
 
@@ -69,8 +71,9 @@ export async function listSubmissions(tx: AppDatabase, userId: string) {
 }
 
 export async function readSubmission(tx: AppDatabase, userId: string, reference: string): Promise<Submission> {
-  const row = await tx.queryOne<{ id: string; revision: number; state: Submission["state"]; facts: PersonalItemFacts; chunks: string[] }>(
-    `SELECT s.id, s.revision, s.description_chunks AS chunks, COALESCE(i.web_facts, i.facts) AS facts,
+  const row = await tx.queryOne<{ id: string; revision: number; state: Submission["state"]; facts: PersonalItemFacts; chunks: string[];
+    price: number | null }>(
+    `SELECT s.id, s.revision, s.description_chunks AS chunks, s.proposed_price_kobo::float8 AS price, COALESCE(i.web_facts, i.facts) AS facts,
        CASE WHEN i.state IN ('published','paused') AND i.expires_at <= clock_timestamp() THEN 'expired' ELSE i.state END AS state
      FROM personal_web_submissions s JOIN neo_personal_items i ON i.reference = s.reference
      WHERE s.reference = $1 AND s.user_id = $2`, [reference, userId]);
@@ -85,6 +88,7 @@ export async function readSubmission(tx: AppDatabase, userId: string, reference:
        (approved_until IS NULL OR approved_until > clock_timestamp()) AS live
      FROM personal_web_reviews WHERE submission_id=$1 ORDER BY requested_at DESC, id DESC LIMIT 1`, [row.id]);
   const submission: Submission = { id: row.id, reference, revision: row.revision, state: row.state, facts: row.facts, imageIds, chunks: row.chunks };
+  if (row.price && (row.state === "published" || row.state === "paused")) submission.proposedPriceKobo = row.price;
   if (latest) submission.review = { id: latest.id, decision: latest.decision, reason: latest.reason,
     current: latest.live && latest.revision === row.revision && latest.policy === PUBLICATION_POLICY
       && latest.digest === publicationDigest(proposedFacts(submission)) };
@@ -92,7 +96,8 @@ export async function readSubmission(tx: AppDatabase, userId: string, reference:
 }
 
 /** Exactly what would be published: the saved text plus the processed photos, never originals. */
-export function proposedFacts(submission: Pick<Submission, "state" | "facts" | "imageIds">): PersonalItemFacts {
+export function proposedFacts(submission: Pick<Submission, "state" | "facts" | "imageIds" | "proposedPriceKobo">): PersonalItemFacts {
+  if (submission.proposedPriceKobo) return { ...submission.facts, priceKobo: submission.proposedPriceKobo };
   return submission.state === "draft" && submission.imageIds.length
     ? { ...submission.facts, imageIds: submission.imageIds } : submission.facts;
 }
@@ -108,6 +113,40 @@ async function revise(tx: AppDatabase, submission: Submission, chunks = submissi
     [submission.id, JSON.stringify(chunks)]);
   // A pending request described the old content.
   await tx.execute("DELETE FROM personal_web_reviews WHERE submission_id=$1 AND decision='pending'", [submission.id]);
+}
+
+// A price confirmation on screen describes the proposal it was made from.
+async function dropPriceConfirmation(tx: AppDatabase, reference: string) {
+  await tx.execute(`UPDATE neo_personal_items SET review=NULL, review_until=NULL
+    WHERE reference=$1 AND review->>'action'='price'`, [reference]);
+}
+
+/**
+ * Forgets the unconfirmed price and the reviews made for it, so the approval of the published
+ * facts is the newest again. A withdrawal by staff is kept.
+ */
+export async function discardPrice(tx: AppDatabase, userId: string, reference: string, revision: number) {
+  const submission = await readSubmission(tx, userId, reference);
+  if (!submission.proposedPriceKobo || submission.revision !== revision) throw new PublicationError("stale");
+  await tx.execute(`DELETE FROM personal_web_reviews WHERE submission_id=$1 AND publication_version IS NULL
+    AND decision<>'revoked' AND digest=$2`, [submission.id, publicationDigest(proposedFacts(submission))]);
+  await tx.execute("UPDATE personal_web_submissions SET proposed_price_kobo=NULL WHERE id=$1", [submission.id]);
+  await dropPriceConfirmation(tx, reference);
+}
+
+/** Sends a new price to staff. Buyers keep seeing the published one until the owner confirms. */
+export async function proposePrice(tx: AppDatabase, userId: string, reference: string, revision: number, priceKobo: number) {
+  const submission = await readSubmission(tx, userId, reference);
+  if (!["published", "paused"].includes(submission.state) || submission.revision !== revision) throw new PublicationError("stale");
+  // The same price again asks once more, for example after a refusal.
+  if (submission.proposedPriceKobo === priceKobo) return requestReview(tx, userId, reference, revision, true);
+  if (!Number.isSafeInteger(priceKobo) || priceKobo <= 0 || priceKobo === submission.facts.priceKobo) {
+    throw new PublicationError("invalid");
+  }
+  if (submission.proposedPriceKobo) await discardPrice(tx, userId, reference, revision);
+  await tx.execute("UPDATE personal_web_submissions SET proposed_price_kobo=$2 WHERE id=$1", [submission.id, priceKobo]);
+  await dropPriceConfirmation(tx, reference);
+  await requestReview(tx, userId, reference, revision, true);
 }
 
 async function saveDraft(tx: AppDatabase, context: CanonicalParticipantContext, submission: Submission, patch: Partial<PersonalItemFacts>) {
@@ -285,6 +324,8 @@ export async function requestReview(tx: AppDatabase, userId: string, reference: 
 export type Operator = { cookie?: string; secret?: string };
 export type ReviewEntry = {
   id: string; decision: "pending" | "approved"; reference: string; userId: string; facts: PersonalItemFacts;
+  /** Set when the facts are a new price for an item published at this one. */
+  publishedPriceKobo?: number;
 };
 
 const activeGrant = `EXISTS (SELECT 1 FROM personal_review_grants g WHERE g.tenant_id = s.tenant_id AND g.user_id = $1
@@ -300,15 +341,20 @@ async function reviewer(db: AppDatabase, operator: Operator) {
   return await activeAccount(db, staff.user.id) ? staff : undefined;
 }
 
+// The approval behind a published or paused listing: the one bound last. Pausing moves the item's
+// version on, so it is not compared. A withdrawn one leaves nothing: no older approval replaces it.
+const live = `(r.decision = 'approved' AND i.state IN ('published','paused') AND r.publication_version =
+  (SELECT max(b.publication_version) FROM personal_web_reviews b WHERE b.submission_id = r.submission_id))`;
+
 // What a reviewer may see: the newest review of the current revision and policy, still open or in
-// force, for an eligible owner other than themselves. Filtered here so stale rows never fill a page.
+// force, and the approval behind a published or paused listing, for an eligible owner other than themselves. Filtered here so stale rows never fill a page.
 const reviewable = `FROM personal_web_reviews r JOIN personal_web_submissions s ON s.id = r.submission_id
   JOIN neo_personal_items i ON i.reference = s.reference JOIN users u ON u.id = s.user_id
   WHERE r.revision = s.revision AND r.policy_version = '${PUBLICATION_POLICY}'
   AND (r.decision = 'pending' OR (r.decision = 'approved' AND r.approved_until > clock_timestamp()))
   AND i.state IN ('draft','published','paused') AND (i.expires_at IS NULL OR i.expires_at > clock_timestamp())
-  AND NOT EXISTS (SELECT 1 FROM personal_web_reviews later WHERE later.submission_id = r.submission_id
-    AND (later.requested_at, later.id) > (r.requested_at, r.id))
+  AND (${live} OR NOT EXISTS (SELECT 1 FROM personal_web_reviews later WHERE later.submission_id = r.submission_id
+    AND (later.requested_at, later.id) > (r.requested_at, r.id)))
   AND ${eligibleOwner} AND s.user_id <> $1 AND ${activeGrant}`;
 
 /**
@@ -318,8 +364,8 @@ const reviewable = `FROM personal_web_reviews r JOIN personal_web_submissions s 
 export async function reviewQueue(db: AppDatabase, operator: Operator, approvedPage = 1): Promise<ReviewEntry[] | undefined> {
   const staff = await reviewer(db, operator);
   if (!staff) return undefined;
-  type Row = { id: string; decision: ReviewEntry["decision"]; reference: string; user_id: string };
-  const select = `SELECT r.id, r.decision, s.reference, s.user_id ${reviewable}`;
+  type Row = { id: string; decision: ReviewEntry["decision"]; reference: string; user_id: string; live: boolean };
+  const select = `SELECT r.id, r.decision, s.reference, s.user_id, COALESCE(${live}, false) AS live ${reviewable}`;
   const rows = [
     ...await db.query<Row>(`${select} AND r.decision = 'pending' ORDER BY r.requested_at, r.id LIMIT 50`, [staff.user.id]),
     ...await db.query<Row>(`${select} AND r.decision = 'approved' ORDER BY r.decided_at DESC, r.id DESC LIMIT $2 OFFSET $3`,
@@ -328,8 +374,11 @@ export async function reviewQueue(db: AppDatabase, operator: Operator, approvedP
   const entries: ReviewEntry[] = [];
   for (const row of rows) {
     const submission = await readSubmission(db, row.user_id, row.reference);
-    if (submission.review?.id === row.id && submission.review.current) {
-      entries.push({ id: row.id, decision: row.decision, reference: row.reference, userId: row.user_id, facts: proposedFacts(submission) });
+    const entry = { id: row.id, decision: row.decision, reference: row.reference, userId: row.user_id };
+    if (row.live) entries.push({ ...entry, facts: submission.facts });
+    else if (submission.review?.id === row.id && submission.review.current) {
+      entries.push({ ...entry, facts: proposedFacts(submission),
+        ...(submission.proposedPriceKobo ? { publishedPriceKobo: submission.facts.priceKobo } : {}) });
     }
   }
   return entries;
@@ -381,6 +430,11 @@ export async function decideReview(db: AppDatabase, operator: Operator,
       await tx.execute(`UPDATE personal_web_reviews SET decision=$2, reviewer_user_id=$3, reason=$4, decided_at=clock_timestamp(),
         approved_until=CASE WHEN $2='approved' THEN clock_timestamp()+make_interval(days => $5::int) ELSE approved_until END WHERE id=$1`,
       [input.reviewId, input.decision, staff.user.id, input.reason?.trim().slice(0, 200) || null, APPROVAL_DAYS]);
+      // Nothing else approved or waiting for this item may bring it back after a withdrawal.
+      if (input.decision === "revoked") {
+        await tx.execute(`UPDATE personal_web_reviews SET decision='revoked', decided_at=clock_timestamp(), reviewer_user_id=$2
+          WHERE submission_id=$1 AND id<>$3 AND decision IN ('pending','approved')`, [submission.id, staff.user.id, input.reviewId]);
+      }
       // The row keeps only the latest decision; the audit trail keeps who approved before a withdrawal.
       await insertAuditLogAsync(tx, { actor, action: "personal_review." + input.decision,
         entityType: "personal_review", entityId: input.reviewId,

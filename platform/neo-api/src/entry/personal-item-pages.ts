@@ -1,12 +1,15 @@
 import { randomUUID } from "node:crypto";
 
+import { cardControls, cardSource } from "./item-card";
+import { approvedItemLink, publicItemLink, type PublicItemSite } from "../commerce/public-item";
 import { adminSessionContext } from "../commerce/admin-auth";
 import {
-  addDescriptionChunk, addImage, APPROVED_PAGE, canReviewPhoto, changeFaults, clearDescription, createSubmission, decideReview, listSubmissions,
-  proposedFacts, PublicationError, readSubmission, removeImage, requestReview, reviewQueue,
-  type PersonalImageProcessor, type Submission,
+  addDescriptionChunk, addImage, APPROVED_PAGE, canReviewPhoto, changeFaults, clearDescription, createSubmission, decideReview,
+  discardPrice, isApprovedPublication, listSubmissions, proposedFacts, proposePrice, PublicationError, readSubmission, removeImage,
+  requestReview, reviewQueue, type PersonalImageProcessor, type Submission,
 } from "../commerce/owner-publication";
-import type { PersonalItemFacts } from "../commerce/personal-items";
+import { decide, OWNER_ACTIONS, pendingDecision, prepareDecision, type Decision, type OwnerAction } from "../commerce/owner-decision";
+import { readPersonalItem, type PersonalItemFacts } from "../commerce/personal-items";
 import { withCommerceOwner, type CommerceOwner, type OwnerRoute } from "../commerce/owner-session";
 import type { AppDatabase } from "../shared/db";
 import { canonicalOwnerFromCommerceSession, type CanonicalParticipantContext } from "../shared/identity";
@@ -15,11 +18,14 @@ import { maskNeoWebCsrf } from "./neo-web-csrf";
 import { neoProgrammeFormProof, readNeoProgrammeForm } from "./neo-programme-session";
 
 // Owner item pages under /sell and staff review under /admin/personal-items. Both exist only in
-// the local or test composition that serves /sell. Nothing here publishes or sends anything.
+// the local or test composition that serves /sell. Nothing here sends anything: publishing makes an
+// approved item available to matching. Copying also requires a matching local public site.
 
 export type PersonalImages = { processor: PersonalImageProcessor; storage: UploadStorage };
+/** Runs `use` with the photo body, unless this owner or the server has too many uploads in hand. */
+export type WithOwnerPhoto = <T>(ownerId: string, use: (data: Buffer) => Promise<T>) => Promise<{ value: T } | { retryAfterSeconds: number }>;
 export type PageRequest = {
-  body: string; rawBody?: Buffer; contentType?: string; cookie?: string; origin?: string; fetchSite?: string; formProof?: string;
+  body: string; withPhoto?: WithOwnerPhoto; contentType?: string; cookie?: string; origin?: string; fetchSite?: string; formProof?: string;
 };
 export type PageResponse = { status: number; contentType: string; body: string | Buffer; headers: Record<string, string> };
 type Shell = (title: string, body: string) => string;
@@ -44,6 +50,7 @@ const MESSAGES: Record<string, string> = {
   unavailable: "That item is not available.",
   photo_limit: "This item has had too many photo uploads to add another.",
   denied: "You cannot decide this review.",
+  approval: "Staff need to approve this first. Send it for review.",
   busy: "Someone else is working on this. Open the queue and try again.",
 };
 // The item service reports these as plain errors.
@@ -72,6 +79,12 @@ function readForm(request: PageRequest, proof: Buffer, allowed: string[]) {
 const FIELDS = ["creationKey", "name", "condition", "area", "price", "quantity", "offers", "fulfilment", "days",
   "model", "variant", "size", "storageGB", "battery"];
 
+function kobo(value: string | null | undefined): number {
+  const price = /^([0-9]{1,9})(?:[.]([0-9]{1,2}))?$/.exec(value?.trim().replace(/,/g, "") ?? "");
+  if (!price) throw new PublicationError("invalid");
+  return Number(price[1]) * 100 + Number((price[2] ?? "").padEnd(2, "0"));
+}
+
 function basics(form: URLSearchParams): Partial<PersonalItemFacts> {
   const text = (name: string) => form.get(name)?.trim() || undefined;
   const whole = (name: string) => {
@@ -80,11 +93,10 @@ function basics(form: URLSearchParams): Partial<PersonalItemFacts> {
     if (!/^[0-9]{1,9}$/.test(value)) throw new PublicationError("invalid");
     return Number(value);
   };
-  const price = /^([0-9]{1,9})(?:[.]([0-9]{1,2}))?$/.exec(text("price")?.replace(/,/g, "") ?? "");
-  if (!price || !["yes", "no"].includes(form.get("offers") ?? "")) throw new PublicationError("invalid");
+  if (!["yes", "no"].includes(form.get("offers") ?? "")) throw new PublicationError("invalid");
   const facts = {
     name: text("name"), condition: text("condition") as PersonalItemFacts["condition"], area: text("area"),
-    priceKobo: Number(price[1]) * 100 + Number((price[2] ?? "").padEnd(2, "0")), quantity: whole("quantity"),
+    priceKobo: kobo(text("price")), quantity: whole("quantity"),
     acceptsOffers: form.get("offers") === "yes", fulfilment: text("fulfilment") as PersonalItemFacts["fulfilment"],
     durationDays: whole("days"), model: text("model"), variant: text("variant"), size: text("size"),
     storageGB: whole("storageGB"), batteryHealthPercent: whole("battery"),
@@ -137,30 +149,88 @@ const summary = (facts: PersonalItemFacts) => `<dl>${[
   ["Faults", facts.faults?.join(", ") || "None listed"],
 ].filter(([, value]) => value !== undefined).map(([label, value]) => `<dt>${label}</dt><dd>${escape(value)}</dd>`).join("")}</dl>`;
 
-function status(item: Submission) {
+const NO_LINK = " Link sharing isn’t available here.";
+const CLOSED: Partial<Record<Submission["state"], string>> = {
+  sold: "Marked as sold. Buyers do not see it.", withdrawn: "Withdrawn. Buyers do not see it.",
+  expired: "This listing has expired. Buyers do not see it.",
+};
+
+function status(item: Submission, visible: boolean, links?: boolean) {
   const review = item.review;
   const current = review?.current ? review : undefined;
-  if (current?.decision === "approved") return "Staff approved this. It is not published: confirming publication is not available yet.";
+  const reason = review?.reason ? `: ${review.reason}` : ".";
+  const closed = CLOSED[item.state];
+  if (closed) return closed;
+  if (item.proposedPriceKobo) {
+    const price = naira(item.proposedPriceKobo);
+    const unchanged = "The published price has not changed.";
+    if (current?.decision === "approved") return `Staff approved the new price ${price}. Review and confirm it to change the price. ${unchanged}`;
+    if (current?.decision === "pending") return `The new price ${price} is waiting for staff review. ${unchanged}`;
+    return `Staff did not approve the new price ${price}${reason} ${unchanged}`;
+  }
+  if (item.state === "published" && visible) return "Published. Neo can match it with buyers." + (links ? "" : NO_LINK);
   if (current?.decision === "pending") return "Waiting for staff review. Nothing is public.";
-  if (review?.decision === "rejected") return `Staff did not approve this${review.reason ? `: ${review.reason}` : "."} Nothing is public.`;
+  if (current?.decision === "approved") {
+    if (item.state === "published") return "Staff approved this again. Pause it, then resume it, to show it to buyers.";
+    return item.state === "paused" ? "Paused. Buyers do not see it." : "Staff approved this. Nothing is public until you publish it.";
+  }
+  if (review?.decision === "rejected") return `Staff did not approve this${reason} Nothing is public.`;
   if (review?.decision === "revoked") return "The approval was withdrawn. Ask for a new review. Nothing new will be public until then.";
+  if (item.state === "published") return "Buyers do not see this right now. Ask for a new staff review.";
+  if (item.state === "paused") return "Paused. Buyers do not see it.";
   return "Private draft. Nothing is public.";
 }
 
-function itemPage(input: { item: Submission; token: string; secret: string; images?: PersonalImages; shell: Shell; status?: number; error?: string }) {
+type View = {
+  item: Submission; visible: boolean; token: string; secret: string; images?: PersonalImages; links?: boolean; shell: Shell;
+  canShare?: boolean; status?: number; error?: string; notice?: string;
+};
+
+const button = (label: string, kind = "primary") => `<button class="${kind} submit" type="submit">${label}</button>`;
+// Every action form is bound to this session, item and revision.
+const itemProof = ({ item, token, secret }: View, action: string) =>
+  neoProgrammeFormProof(secret, ["personal-item", action, token, item.reference, String(item.revision)]);
+const itemForm = (view: View, action: string, inner: string, className = "checkout-form") =>
+  `<form class="${className}" method="post" action="/sell/items/${view.item.reference}/${action}">
+    ${hidden("csrf", maskNeoWebCsrf(itemProof(view, action)))}${hidden("revision", view.item.revision)}${inner}</form>`;
+
+// Publish, price change and the actions on a listed item. Each leads to its own confirmation.
+function manage(view: View) {
+  const { item } = view;
+  const prepare = (action: OwnerAction, label: string, inner = "", kind = "secondary", className = "") =>
+    itemForm(view, "prepare", hidden("action", action) + inner + button(label, kind), className);
+  const approved = item.review?.current && item.review.decision === "approved";
+  if (item.state === "draft") {
+    return approved ? prepare("publish", "Review and publish", view.links
+      ? `<label><input type="checkbox" name="allowStatus" value="yes"> If it sells or expires, a shared link may say so for up to 7 days</label>`
+      : "", "primary", "checkout-form") : "";
+  }
+  if (item.state !== "published" && item.state !== "paused") return "";
+  return `<section class="summary"><h2>Manage</h2>
+    ${item.proposedPriceKobo && approved ? prepare("price", "Review new price", "", "primary") : ""}
+    ${item.proposedPriceKobo ? itemForm(view, "discard-price", button("Discard new price", "secondary"), "") : ""}
+    ${item.state === "published" ? prepare("pause", "Pause") : prepare("resume", "Resume", "", "primary")}
+    ${prepare("sold", "Mark as sold")}${prepare("withdraw", "Withdraw")}
+    ${itemForm(view, "price", field("New price in naira", "price", "required inputmode=\"decimal\" maxlength=\"12\"")
+      + button("Send new price for review", "secondary"), "")}
+  </section>`;
+}
+
+function itemPage(input: View) {
   const { item } = input;
   const base = `/sell/items/${item.reference}`;
-  const proof = (action: string) => neoProgrammeFormProof(input.secret, ["personal-item", action, input.token, item.reference, String(item.revision)]);
-  const form = (action: string, inner: string, className = "checkout-form") => `<form class="${className}" method="post" action="${base}/${action}">
-    ${hidden("csrf", maskNeoWebCsrf(proof(action)))}${hidden("revision", item.revision)}${inner}</form>`;
-  const button = (label: string) => `<button class="primary submit" type="submit">${label}</button>`;
+  const form = (action: string, inner: string, className?: string) => itemForm(input, action, inner, className);
   const draft = item.state === "draft";
   const waiting = item.review?.current && ["pending", "approved"].includes(item.review.decision);
   return page(input.shell, input.status ?? 200, "Your item", `
     <p><a href="/sell">All your items</a></p><h1>${escape(item.facts.name)}</h1>
     ${input.error ? `<p class="error" role="alert">${escape(input.error)}</p>` : ""}
-    <p role="status">${escape(status(item))}</p>
-    <section class="summary"><h2>What buyers would see</h2>${summary(proposedFacts(item))}</section>
+    ${input.notice ? `<p role="alert">${escape(input.notice)}</p>` : ""}
+    <p role="status">${escape(status(item, input.visible, input.links))}</p>
+    ${manage(input)}
+    ${input.canShare ? `<a href="${base}/share">Share</a>` : ""}
+    <section class="summary"><h2>${item.state === "published" ? "What buyers see" : "What buyers would see"}</h2>
+    ${summary(draft ? proposedFacts(item) : item.facts)}</section>
     <section class="summary"><h2>Photos</h2>
     ${item.imageIds.map((_, index) => `<figure><img src="${base}/photo/${index}" alt="Item photo ${index + 1}">${draft && input.images
       ? form("remove-photo", hidden("index", index) + button("Remove photo"), "") : ""}</figure>`).join("")}
@@ -169,7 +239,7 @@ function itemPage(input: { item: Submission; token: string; secret: string; imag
       <script>document.getElementById("photo").addEventListener("change", async event => {
         const file = event.target.files[0]; if (!file) return;
         const response = await fetch(${JSON.stringify(base + "/media")}, { method: "POST", body: file,
-          headers: { "content-type": file.type, "x-neo-form-proof": ${JSON.stringify(maskNeoWebCsrf(proof("media")))} } }).catch(() => undefined);
+          headers: { "content-type": file.type, "x-neo-form-proof": ${JSON.stringify(maskNeoWebCsrf(itemProof(input, "media")))} } }).catch(() => undefined);
         if (response && response.ok) return location.reload();
         const message = response && response.status === 400 ? await response.text() : ${JSON.stringify(MESSAGES.image)};
         const notice = document.getElementById("photo-error"); notice.hidden = false; notice.textContent = message;
@@ -189,13 +259,51 @@ function itemPage(input: { item: Submission; token: string; secret: string; imag
 
 const ACTIONS: Record<string, string[]> = {
   faults: ["fault"], "remove-fault": ["index"], description: ["index", "text"], "clear-description": [],
-  review: ["textOnly"], "remove-photo": ["index"],
+  review: ["textOnly"], "remove-photo": ["index"], price: ["price"], "discard-price": [], prepare: ["action", "allowStatus"],
 };
+
+const QUESTIONS: Record<OwnerAction, { title: string; button: string; detail: string; done: string }> = {
+  publish: { title: "Publish this item?", button: "Publish", done: "You published this item.",
+    detail: "Neo can then match it with buyers looking for one. They see only what is shown here. Your number, private description and address stay private." },
+  price: { title: "Change the price?", button: "Change price", done: "You changed the price.",
+    detail: "Buyers will see the item with this price. Until you confirm, they see the old one." },
+  pause: { title: "Pause this item?", button: "Pause", done: "You paused this item.",
+    detail: "Buyers stop seeing it until you resume it." },
+  resume: { title: "Resume this item?", button: "Resume", done: "You resumed this item.",
+    detail: "Buyers can see it again as shown here." },
+  withdraw: { title: "Withdraw this item?", button: "Withdraw", done: "You withdrew this item.",
+    detail: "Buyers stop seeing it. You cannot bring it back." },
+  sold: { title: "Mark this item as sold?", button: "Mark as sold", done: "You marked this item as sold.",
+    detail: "Buyers stop seeing it. You cannot bring it back." },
+};
+const day = (date: Date) => date.toLocaleDateString("en-NG", { dateStyle: "long", timeZone: "Africa/Lagos" });
+const decideProof = (secret: string, token: string, reference: string, review: string) =>
+  neoProgrammeFormProof(secret, ["personal-item", "decide", token, reference, review]);
+
+function confirmPage(input: {
+  reference: string; pending: NonNullable<Awaited<ReturnType<typeof pendingDecision>>>; token: string; secret: string; links?: boolean; shell: Shell;
+}) {
+  const { reference, pending } = input;
+  const question = QUESTIONS[pending.action];
+  const facts = pending.facts as PersonalItemFacts;
+  const base = `/sell/items/${reference}`;
+  const expiry = pending.expiresAt ? `Listed until ${day(pending.expiresAt)}.`
+    : `Listed for ${facts.durationDays} days, until ${day(new Date(Date.now() + facts.durationDays * 86_400_000))}.`;
+  return page(input.shell, 200, question.title, `
+    <p><a href="${base}">Edit or go back</a></p><h1>${question.title}</h1>
+    <p>${question.detail}${pending.action === "publish" && !input.links ? NO_LINK : ""}</p><p>${expiry}</p>
+    <section class="summary"><h2>What buyers see</h2>${summary(facts)}
+    ${(facts.imageIds ?? []).map((_, index) => `<img src="${base}/photo/${index}" alt="Item photo ${index + 1}">`).join("")}</section>
+    <form class="checkout-form" method="post" action="${base}/decide">
+    ${hidden("csrf", maskNeoWebCsrf(decideProof(input.secret, input.token, reference, pending.token)))}${hidden("review", pending.token)}
+    <button class="primary submit" type="submit" name="choice" value="confirm">${question.button}</button>
+    <button class="secondary submit" type="submit" name="choice" value="cancel">Cancel</button></form>`);
+}
 
 /** Owner item routes below /sell. Every operation rechecks the session under the participant lock. */
 export async function ownerItemResponse(db: AppDatabase, input: {
   method: "GET" | "POST"; path: string; route: OwnerRoute; token: string | undefined; secret: string; origin: string;
-  images?: PersonalImages; request: PageRequest; shell: Shell;
+  images?: PersonalImages; links?: boolean; shareSite?: PublicItemSite; request: PageRequest; shell: Shell;
 }): Promise<PageResponse | undefined> {
   const match = /^\/sell\/items(?:\/([0-9a-f-]{36})(?:\/([a-z-]+)(?:\/([0-9]))?)?)?$/.exec(input.path);
   if (!match) return undefined;
@@ -210,17 +318,99 @@ export async function ownerItemResponse(db: AppDatabase, input: {
       const context = await canonicalOwnerFromCommerceSession(tx, { tenantId: input.route.tenantId, sessionId: owner.sessionId });
       return work(tx, owner.userId, context!);
     });
-  const show = async (code?: string) => {
-    const shown = await run((tx, userId) => readSubmission(tx, userId, reference!));
+  const link = input.shareSite && publicItemLink(input.shareSite);
+  const show = async (code?: string, decision?: Decision) => {
+    const shown = await run(async (tx, userId, context) => {
+      const item = await readSubmission(tx, userId, reference!);
+      const { version } = await readPersonalItem(tx, context, reference!);
+      const visible = item.state === "published" && await isApprovedPublication(tx, reference!, version);
+      return { item, visible, canShare: visible && !!link && !!await link(tx, reference!, version) };
+    });
     if (!shown) return signIn();
-    return itemPage({ item: shown.value, token, secret, images, shell,
-      ...(code ? { status: 400, error: MESSAGES[code] } : {}) });
+    return itemPage({ ...shown.value, token, secret, images, links: input.links, shell,
+      ...(code ? { status: 400, error: MESSAGES[code] } : {}),
+      ...(decision ? { notice: decision.outcome === "confirmed" ? QUESTIONS[decision.action].done : "Cancelled. Nothing changed." } : {}) });
   };
 
   try {
+    if (action === "share" && reference && photo === undefined) {
+      if (!link || !input.shareSite) return undefined;
+      if (method === "POST" && (request.origin !== input.origin || crossSite(input.origin, request))) return refused();
+      const site = input.shareSite;
+      const card = method === "POST" && new URLSearchParams(request.body).get("card");
+      const readShare = () => run(async (tx, userId, context) => {
+        const { revision } = await readSubmission(tx, userId, reference);
+        const { version, facts } = await readPersonalItem(tx, context, reference);
+        const current = await approvedItemLink(tx, site, reference, version);
+        if (!current) return;
+        const { url, alias } = current;
+        const cardProof = neoProgrammeFormProof(secret, ["item-card", token, reference, String(revision), url]);
+        if (card) {
+          if (!images || (card !== "prepare" && card !== "check")) return;
+          const fields = readForm(request, cardProof, card === "check" ? ["card", "alias", "version"] : ["card"]);
+          if (!fields || (card === "check" && (fields.get("alias") !== alias || fields.get("version") !== String(version)))) return;
+          const source = await cardSource(tx, facts.imageIds?.[0], current.item, current);
+          if (source) return { source, target: { alias, version } };
+          return;
+        }
+        const proof = neoProgrammeFormProof(secret, ["copy-link", token, reference, String(revision), url]);
+        if (method === "POST") {
+          if (!readForm(request, proof, [])) return;
+          return { status: 200, contentType: "text/plain; charset=utf-8", body: url, headers: HEADERS };
+        }
+        return page(shell, 200, "Share this item", `<h1>Share this item</h1>
+          <p>Anyone with the link can open the public listing. Neo can’t recall copies you share.</p>
+          <form id="copy-link" method="post">${hidden("csrf", maskNeoWebCsrf(proof))}
+            <button class="primary" type="submit" disabled>Copy link</button></form>
+          <p role="status" id="copy-result"></p>
+          ${images && facts.imageIds?.length ? cardControls(maskNeoWebCsrf(cardProof)) : ""}
+          <a href="/sell">All your items</a>
+          <script>
+          const form = document.getElementById("copy-link"), button = form.querySelector("button");
+          const result = document.getElementById("copy-result");
+          button.disabled = false;
+          form.onsubmit = async event => {
+            event.preventDefault();
+            button.disabled = true;
+            result.textContent = "Checking the listing…";
+            try {
+              const response = await fetch(location.pathname, {method:"POST", body:new URLSearchParams(new FormData(form)),
+                cache:"no-store", redirect:"error"});
+              const url = await response.text();
+              if (!response.ok || document.hidden || !url.startsWith(location.origin + "/i/")) throw Error();
+              await navigator.clipboard.writeText(url);
+              result.textContent = "Link copied.";
+            } catch {
+              result.textContent = "Couldn’t copy the link. Reopen your item and try again.";
+            } finally { button.disabled = false; }
+          };
+          addEventListener("pagehide", () => form.remove());
+          addEventListener("pageshow", event => { if (event.persisted) location.reload(); });
+          </script>`);
+      });
+      const unavailable = { status: 403, contentType: "text/plain; charset=utf-8", body: "Link unavailable.", headers: HEADERS };
+      const checked = (await readShare())?.value;
+      if (!checked) return unavailable;
+      if (!("source" in checked) || !checked.source) return checked;
+      const { source, target } = checked;
+      const json = (data: object) => ({ status: 200, contentType: "application/json", headers: HEADERS, body: JSON.stringify(data) });
+      if (card === "check") return json({ remaining: source.until - Date.now() });
+      // Don't hold database locks while reading storage. Revalidate before releasing bytes.
+      const data = await images!.storage.get(source.upload.storageKey).catch(() => undefined);
+      if (!data || data.length !== source.upload.byteSize) return unavailable;
+      const again = (await readShare())?.value;
+      if (!again || !("source" in again) || !again.source || again.source.upload.storageKey !== source.upload.storageKey) return unavailable;
+      return json({ target, text: again.source.text, remaining: again.source.until - Date.now(),
+        type: source.upload.contentType, photo: data.toString("base64") });
+    }
     if (method === "GET") {
       if (!reference) return redirect("/sell");
       if (!action) return await show();
+      if (action === "confirm" && photo === undefined) {
+        const found = await run((tx, userId, context) => pendingDecision(tx, context, userId, reference));
+        if (!found) return signIn();
+        return found.value ? confirmPage({ reference, pending: found.value, token, secret, links: input.links, shell }) : redirect(`/sell/items/${reference}`);
+      }
       if (action !== "photo" || photo === undefined || !images) return undefined;
       const found = await run(async (tx, userId) => {
         const item = await readSubmission(tx, userId, reference);
@@ -246,11 +436,23 @@ export async function ownerItemResponse(db: AppDatabase, input: {
         neoProgrammeFormProof(secret, ["personal-item", "media", token, reference, String(item.revision)]));
         return "error" in read ? undefined : { userId, revision: item.revision };
       });
-      if (!open?.value || !request.rawBody) return refused();
-      const saved = await addImage(db, images, { ...open.value, reference,
-        file: { data: request.rawBody, contentType: request.contentType ?? "" } },
-      async work => Boolean(await run(work)));
-      return saved ? { status: 204, contentType: "text/plain; charset=utf-8", body: "", headers: HEADERS } : refused();
+      if (!open?.value || !request.withPhoto) return refused();
+      const upload = await request.withPhoto(open.value.userId, data => addImage(db, images, { ...open.value!, reference,
+        file: { data, contentType: request.contentType ?? "" } },
+      async work => Boolean(await run(work))));
+      if ("retryAfterSeconds" in upload) {
+        return { status: 429, contentType: "text/plain; charset=utf-8", body: "Too many photo uploads. Please retry shortly.",
+          headers: { ...HEADERS, "Retry-After": String(upload.retryAfterSeconds) } };
+      }
+      return upload.value ? { status: 204, contentType: "text/plain; charset=utf-8", body: "", headers: HEADERS } : refused();
+    }
+    if (action === "decide") {
+      const review = new URLSearchParams(request.body).get("review") ?? "";
+      const form = readForm(request, decideProof(secret, token, reference, review), ["review", "choice"]);
+      const choice = form ? form.get("choice") : null;
+      if (choice !== "confirm" && choice !== "cancel") return refused();
+      const decided = await run((tx, userId, context) => decide(tx, context, userId, reference, review, choice));
+      return decided ? await show(undefined, decided.value) : refused();
     }
     if (!action || !Object.hasOwn(ACTIONS, action)) return undefined;
     const revision = Number(new URLSearchParams(request.body).get("revision"));
@@ -265,10 +467,17 @@ export async function ownerItemResponse(db: AppDatabase, input: {
         (form.get("text") ?? "").replace(/\r\n/g, "\n"));
       else if (action === "clear-description") await clearDescription(tx, context, userId, reference, revision);
       else if (action === "review") await requestReview(tx, userId, reference, revision, form.get("textOnly") === "yes");
+      else if (action === "price") await proposePrice(tx, userId, reference, revision, kobo(form.get("price")));
+      else if (action === "discard-price") await discardPrice(tx, userId, reference, revision);
+      else if (action === "prepare") {
+        const wanted = OWNER_ACTIONS.find(name => name === form.get("action"));
+        if (!wanted || (form.has("allowStatus") && (!link || wanted !== "publish"))) throw new PublicationError("invalid");
+        await prepareDecision(tx, context, userId, reference, revision, wanted, form.get("allowStatus") === "yes");
+      }
       else if (images) await removeImage(tx, userId, reference, revision, index);
       return true;
     });
-    return done ? redirect(`/sell/items/${reference}`) : refused();
+    return done ? redirect(`/sell/items/${reference}${action === "prepare" ? "/confirm" : ""}`) : refused();
   } catch (error) {
     const code = errorCode(error);
     if (!code) throw error;
@@ -308,7 +517,8 @@ export async function staffReviewResponse(db: AppDatabase, input: {
     return page(shell, status, "Personal item review", `<h1>Personal item review</h1>
       ${error ? `<p class="error" role="alert">${error}</p>` : ""}
       ${current.length ? "" : "<p>Nothing to review.</p>"}
-      ${current.map(entry => `<section class="summary"><h2>${escape(entry.facts.name)} (${entry.decision})</h2>${summary(entry.facts)}
+      ${current.map(entry => `<section class="summary"><h2>${escape(entry.facts.name)} (${entry.decision})</h2>
+        ${entry.publishedPriceKobo ? `<p>Price change. Published now at ${naira(entry.publishedPriceKobo)}.</p>` : ""}${summary(entry.facts)}
         ${(entry.facts.imageIds ?? []).map((id, index) => `<img src="/admin/personal-items/media/${id}" alt="Proposed photo ${index + 1}">`).join("")}
         <form method="post" action="/admin/personal-items">${hidden("csrf", maskNeoWebCsrf(proof(entry.id)))}${hidden("reviewId", entry.id)}
         <label>Reason (shown to the owner) <input name="reason" maxlength="200"></label>

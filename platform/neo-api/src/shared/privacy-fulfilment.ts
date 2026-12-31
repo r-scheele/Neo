@@ -1,3 +1,4 @@
+import { eraseParticipantDeliveries } from "../commerce/personal-delivery";
 import { eraseParticipantNotifications } from "./notifications/store";
 import { eraseLinkedHomesParticipant, HOMES_ERASURE_HOLD_DAYS, HOMES_STAFF_AUDIT_ENTITY_TYPES } from "../homes/homes-privacy";
 import { randomUUID } from "node:crypto";
@@ -163,9 +164,19 @@ const identityHandler = defineHandler({
         + (SELECT COUNT(*) FROM neo_job_daily_reports WHERE participant_id = $1)
         + (SELECT COUNT(*) FROM neo_demand_requests WHERE participant_id = $1)
         + (SELECT COUNT(*) FROM neo_demand_reviews WHERE participant_id = $1)
+        + (SELECT COUNT(*) FROM personal_delivery_arrangements WHERE buyer_id = $1 OR owner_id = $1)
+        + (SELECT COUNT(*) FROM platform_pending_confirmations WHERE domain = 'personal-delivery' AND actor_id = $1)
         + (SELECT COUNT(*) FROM platform_pending_confirmations WHERE domain = 'web-handoff' AND actor_id = $1)
+        + (SELECT COUNT(*) FROM item_interest_challenges WHERE user_id=$1)
+        + (SELECT COUNT(*) FROM item_interest_sessions WHERE user_id=$1)
+        + (SELECT COUNT(*) FROM item_interests WHERE $1 IN (buyer_id,owner_id))
+        + (SELECT COUNT(*) FROM item_blocks WHERE $1 IN (blocker_id,blocked_id))
+        + (SELECT COUNT(*) FROM item_reports WHERE $1 IN (reporter_id,subject_id))
+        + (SELECT COUNT(*) FROM platform_pending_confirmations WHERE domain='item-interest'
+          AND (actor_id=$1 OR canonical_payload_json::jsonb->>'recipient'=$1))
         + (SELECT COUNT(*) FROM commerce_web_challenges WHERE user_id = $1)
         + (SELECT COUNT(*) FROM commerce_web_sessions WHERE user_id = $1)
+        + (SELECT COUNT(*) FROM personal_item_links JOIN personal_web_submissions USING (reference) WHERE user_id = $1)
         + (SELECT COUNT(*) FROM personal_web_submissions WHERE user_id = $1)
         + (SELECT COUNT(*) FROM personal_web_decisions WHERE user_id = $1)
         + (SELECT COUNT(*) FROM personal_review_grants WHERE user_id = $1)
@@ -187,7 +198,17 @@ const identityHandler = defineHandler({
     await eraseParticipantNotifications(db, subject.userId, now);
     await db.execute("DELETE FROM neo_job_daily_reports WHERE participant_id = $1", [subject.userId]);
     await eraseParticipantDemandRequests(db, subject.userId);
+    await eraseParticipantDeliveries(db, subject.userId);
     await db.execute("DELETE FROM platform_pending_confirmations WHERE domain = 'web-handoff' AND actor_id = $1", [subject.userId]);
+    await db.execute("DELETE FROM item_interest_challenges WHERE user_id=$1", [subject.userId]);
+    await db.execute("DELETE FROM item_interest_sessions WHERE user_id=$1", [subject.userId]);
+    await db.execute("DELETE FROM item_interests WHERE $1 IN (buyer_id,owner_id)", [subject.userId]);
+    await db.execute("DELETE FROM item_blocks WHERE $1 IN (blocker_id,blocked_id)", [subject.userId]);
+    await db.execute("DELETE FROM item_reports WHERE NOT legal_hold AND $1 IN (reporter_id,subject_id)", [subject.userId]);
+    await db.execute("UPDATE item_reports SET reporter_id=NULL WHERE reporter_id=$1", [subject.userId]);
+    await db.execute("UPDATE item_reports SET subject_id=NULL WHERE subject_id=$1", [subject.userId]);
+    await db.execute(`DELETE FROM platform_pending_confirmations WHERE domain='item-interest'
+      AND (actor_id=$1 OR canonical_payload_json::jsonb->>'recipient'=$1)`, [subject.userId]);
     await db.execute("DELETE FROM commerce_web_challenges WHERE user_id = $1", [subject.userId]);
     await db.execute("DELETE FROM commerce_web_sessions WHERE user_id = $1", [subject.userId]);
     await db.execute("DELETE FROM personal_web_submissions WHERE user_id = $1", [subject.userId]);
@@ -260,9 +281,19 @@ const identityHandler = defineHandler({
         + (SELECT COUNT(*) FROM neo_job_daily_reports WHERE participant_id = $1)
         + (SELECT COUNT(*) FROM neo_demand_requests WHERE participant_id = $1)
         + (SELECT COUNT(*) FROM neo_demand_reviews WHERE participant_id = $1)
+        + (SELECT COUNT(*) FROM personal_delivery_arrangements WHERE buyer_id = $1 OR owner_id = $1)
+        + (SELECT COUNT(*) FROM platform_pending_confirmations WHERE domain = 'personal-delivery' AND actor_id = $1)
         + (SELECT COUNT(*) FROM platform_pending_confirmations WHERE domain = 'web-handoff' AND actor_id = $1)
+        + (SELECT COUNT(*) FROM item_interest_challenges WHERE user_id=$1)
+        + (SELECT COUNT(*) FROM item_interest_sessions WHERE user_id=$1)
+        + (SELECT COUNT(*) FROM item_interests WHERE $1 IN (buyer_id,owner_id))
+        + (SELECT COUNT(*) FROM item_blocks WHERE $1 IN (blocker_id,blocked_id))
+        + (SELECT COUNT(*) FROM item_reports WHERE $1 IN (reporter_id,subject_id))
+        + (SELECT COUNT(*) FROM platform_pending_confirmations WHERE domain='item-interest'
+          AND (actor_id=$1 OR canonical_payload_json::jsonb->>'recipient'=$1))
         + (SELECT COUNT(*) FROM commerce_web_challenges WHERE user_id = $1)
         + (SELECT COUNT(*) FROM commerce_web_sessions WHERE user_id = $1)
+        + (SELECT COUNT(*) FROM personal_item_links JOIN personal_web_submissions USING (reference) WHERE user_id = $1)
         + (SELECT COUNT(*) FROM personal_web_submissions WHERE user_id = $1)
         + (SELECT COUNT(*) FROM personal_web_decisions WHERE user_id = $1)
         + (SELECT COUNT(*) FROM personal_review_grants WHERE user_id = $1)

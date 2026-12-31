@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { legacyAlertOverlap } from "../neo-core/demand-alerts";
 import { listDemandCandidates, lockCurrentDemand, withinPriceCeiling, type DemandRequirements } from "../neo-core/demand-requests";
 import { enqueueMatch, MATCH_CONTRACT, MATCH_DOMAIN, type MatchJob } from "../neo-core/item-match-jobs";
 import type { AppDatabase } from "../shared/db";
@@ -47,6 +48,9 @@ async function currentMatch(tx: AppDatabase, pair: Pair, approved: Approval) {
   if (!demand || demand.participantId !== participantId) return;
   const item = await lockCurrentPersonalItem(tx, reference, itemVersion, participantId);
   if (!item || !await approved(tx, reference, itemVersion)) return;
+  if (await tx.queryOne(`SELECT 1 FROM personal_web_submissions s JOIN item_blocks b ON b.tenant_id=s.tenant_id
+    WHERE s.reference=$1 AND ((b.blocker_id=$2 AND b.blocked_id=s.user_id)
+      OR (b.blocked_id=$2 AND b.blocker_id=s.user_id))`, [reference,participantId])) return;
   const want = demand.requirements;
   const keys = await tx.queryOne<Keys>(`SELECT neo_match_key($1) AS product, neo_match_key($2) AS name,
     neo_match_key($3) AS model, neo_match_key($4) AS variant, neo_match_key($5) AS item_variant,
@@ -229,6 +233,8 @@ export function itemMatchRelevance(approved: Approval, publicItemLink: PublicIte
         AND expires_at > clock_timestamp() AND requirements->>'notify' IN ('each_match','daily_digest') ORDER BY id`, [participantId]);
     for (const request of requests) {
       const pair = { participantId, reference, itemVersion, requestId: request.id, requestVersion: request.version };
+      // An older saved search for the same thing may have appeared since the choice. One alert route only.
+      if ((await legacyAlertOverlap(tx, participantId, request.id)).length) continue;
       if (await currentMatch(tx, pair, approved)) return (await currentLink(tx, publicItemLink, reference, itemVersion)) ?? null;
     }
   };

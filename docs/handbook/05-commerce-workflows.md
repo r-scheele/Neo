@@ -11,6 +11,12 @@ saved only on confirmation (a search that finds nothing offers **Save request**)
 are confirmed first. Only a tap on Neo's current button acts. It grants no alert consent. It is not
 available on staging or production. See [private product requests](../neo-core/PRIVATE-DEMAND-REQUESTS.md).
 
+Match alerts for a saved request are a separate, per-request choice with their own consent. The backend rules
+exist, but no page or chat offers them yet. STOP silences every request, and consenting again restores none.
+For older saved search alerts the final send claim is the cutoff: a STOP saved after it cannot recall that one
+attempt, but nothing is sent again, and an unknown result is settled only by WhatsApp's signed delivery receipt, and otherwise stays unknown.
+See [turning alerts on](../neo-core/PRIVATE-DEMAND-REQUESTS.md#turning-alerts-on-backend-only).
+
 ## Personal items
 
 In WhatsApp, send “I want to start selling” for private guidance. An uncaptioned photo outside an active task prompts Buy or Sell. For voice notes, type the request instead. Receipts, returns and existing merchant uploads stay in their own workflows. Cancel closes the personal prompt and leaves shopping choices available. The session keeps only the prompt type for this step. Ordinary chat history still applies. No listing, photo transfer or website link is created. Check this in WhatsApp Lab by sending Publish and Cancel, then selecting a result from the earlier search.
@@ -106,13 +112,15 @@ The existing registered seller catalogue, attention, and order reads can receive
 
 ## Selling one personal item
 
-A person without a shop can sign in on the web, prepare an item and send it for staff review. Staff can approve, reject or withdraw approval. Publishing it, confirming a resume and changing a live price have no web step yet, and no WhatsApp entry offers any of this.
+A person without a shop can sign in on the web, prepare an item and send it for staff review. Staff can approve, reject or withdraw approval. The owner then publishes and manages it on the same pages. Sharing is available only with the local public site configured (see Personal item links in local tests). Chat alone cannot publish an item.
 
 `/sell` is served only when all of these hold, and is otherwise the ordinary not-found page:
 
 - `APP_ENV` is `local` or `test`, `MOCK_WHATSAPP_PROVIDER` is on and `AUTH_SESSION_SECRET` is set;
 - the composition supplies an owner-session delivery adapter and channel routes, with exactly one enabled Commerce WhatsApp route for that environment;
 - that route's tenant belongs to the canonical participant set.
+
+In a loopback WhatsApp Lab test, pass a mock delivery adapter through `startWhatsAppLab({ ownerSession: { delivery } })`. Send “I want to sell my iPhone 13 for ₦350k.” The matching Commerce route offers only the ordinary `/sell` address. Sign in separately and enter the public details again. No chat text, photos, codes or account identifiers travel in the link. Without the adapter the Lab keeps the private preparation prompt. Verify with `test/owner-handoff.test.ts`.
 
 The ordinary dev server supplies no composition, so `/sell` is absent there, in staging and in production. There is no real code delivery.
 
@@ -146,11 +154,40 @@ The signed-in `/sell` page lists the person's web items and adds new ones. The i
 
 ### Publication needs a current approval
 
-`src/commerce/publication-approval.ts` is checked by the item service itself, so a direct service call cannot skip it. Publish, price change and resume need the newest review request to be an unexpired approval of the current revision, under the current policy, of exactly those facts and photos; the check binds it to the new version. An older approval never stands in for a newer request that is pending, rejected, expired or withdrawn, so a resume after an unapproved price proposal needs a new review of the current price. A live version also disappears when any later review is withdrawn. Public reads, photo references and `lockCurrentPersonalItem` (matching and dispatch) return nothing without that binding. `isApprovedPublication(tx, reference, version)` answers the same question for a caller already holding the item lock; contention raises `55P03` and the whole transaction must retry.
+`src/commerce/publication-approval.ts` is checked by the item service itself, so a direct service call cannot skip it. Publish, price change and resume need the newest review request to be an unexpired approval of the current revision, under the current policy, of exactly those facts and photos; the check binds it to the new version. An older approval never stands in for a newer request that is pending, rejected, expired or withdrawn, so a resume while a price is unapproved needs that price discarded or a new review. A live version also disappears when any later review is withdrawn. A staff withdrawal also withdraws every other approval and waiting request for that item. Public reads, photo references and `lockCurrentPersonalItem` (matching and dispatch) return nothing without that binding. `isApprovedPublication(tx, reference, version)` answers the same question for a caller already holding the item lock; contention raises `55P03` and the whole transaction must retry.
 
 An approval lasts 90 days. A paused item keeps it, and an unchanged confirmed resume binds it again. Withdrawing approval or its expiry hides the item. Suspending the owner pauses published items and withdraws every approval: coming back needs a new review and a confirmed resume.
 
 The plan asked for the check to be injected into the item service. It is a separate module imported directly instead, so there is no cycle and no caller can supply a weaker check.
+
+### Publishing and managing
+
+Every change is put up first and then confirmed or cancelled. Nothing changes on the first click.
+
+| Action | From | Needs | Result |
+| --- | --- | --- | --- |
+| Review and publish | Draft | A current approval and a draft less than 30 days old | Listed for the chosen number of days; Neo may match it with buyers. |
+| Pause, Resume | Published, paused | Resume needs a current approval | Hidden, or shown again. The expiry date does not move. |
+| Mark as sold, Withdraw | Published, paused | Nothing more | Closed for good. |
+| Change price | Published, paused | Staff approval of the new price, then the owner's confirmation | Until both, buyers keep the old price. **Discard new price** drops the unconfirmed one. |
+
+The confirmation page shows what buyers would see, the approved photos and the expiry date, with **Publish** (or the action's name), **Cancel** and a link back to edit. It lasts 15 minutes. It stops working if the item, its photos, its approval or the proposed price changes. For publish and price changes the server issues the single-use receipt itself, only after approval, tied to the owner, item, version and exact facts.
+
+The answer is stored in `personal_web_decisions` in the same transaction as the change, keyed by a digest of the confirmation token; the token itself is not stored there. Sending the same answer again, also after a restart, returns the stored result and changes nothing. When Publish and Cancel arrive together, one wins and both requests report it. A failed write leaves the item as it was. Cancelling is audited as `personal_item.cancelled`.
+
+A published item hidden by a withdrawn or expired approval shows again only after a new staff approval, a pause and a resume. The page says so.
+
+Only the price of a listed item can change. The proposed price is held in `personal_web_submissions.proposed_price_kobo` (migration 207), classified as sensitive in the data registry until it is published, and erased with the submission. While it waits, the staff queue shows the request with the published price beside it, and keeps the approval behind the published or paused listing so it can still be withdrawn. A paused listing does not resume after that withdrawal, even once the price is discarded, and no earlier approval takes its place.
+
+With a matching local public site, the `links` flag enables an unticked choice at publication to let a shared link say for a limited time that the item sold or expired. It is off by default. This choice is separate from sharing. With a matching local public site and links enabled, the owner can choose **Share** on an approved, published item and then **Copy link**. Each click checks the signed-in owner and current listing again. The copied address contains only the public alias and version. Neo cannot recall copies already shared.
+
+For an approved photo, choose **Prepare card** and check the preview or open **Card details**. **Download card** saves the picture. **Share card** appears on browsers that support file sharing. The card shows the first approved photo, advertised date, price, condition, area, faults and a link to that version. If the photo cannot load or the text will not fit, use **Copy link**. Leaving the page clears the preview. A changed or expired listing cannot be downloaded from an old preview.
+
+### Personal item links in local tests
+
+Confirming an independently approved publication issues a random link. Opening it does not save a request, grant permission or contact anyone. The stable link follows approved price changes and resumes. A link to a particular version shows a change notice instead of a different price. A pause hides the listing. Withdrawal, a withdrawn approval or a deletion request revokes the link.
+
+Only an explicit choice at publication permits a sold or expired notice. That notice shows no item details and lasts at most seven days, subject to continuing approval. Open pages recheck at the earlier cutoff using elapsed time, even if the device clock is wrong. The page shows no contact, chat, raw description or upload reference. On a current listing, **Ask to connect** opens separate buyer sign-in only when the local interest service is configured for this site and tenant. Only the public alias and version travel in the link. Opening it does not contact the owner. Changed, sold and expired pages omit the link. With the same local setup, sold and expired notices offer **Find another**. Buyers sign in separately and enter a new item, condition, area and maximum price in whole naira. Nothing carries over from the listing. **Discard** cancels the draft. **Confirm** saves a private request with alerts off. Repeating a request leaves the original and its alert settings alone. General publication remains off.
 
 ### Photos and the decoder
 
@@ -298,6 +335,24 @@ Courier booking happens after the relevant confirmation and through the provider
 
 Address-change and rescheduling requests in post-purchase support are human-reviewed support subjects. They do not directly mutate a live courier booking.
 
+## Delivery between two people (test only, no route yet)
+
+`platform/neo-api/src/commerce/personal-delivery.ts` lets the buyer and owner of a personal item agree delivery
+terms and compare test prices (ENG-PLAN-0967, Phase A). It has no web form or chat route yet, nothing is booked,
+paid or sent, and no real courier can be reached: couriers and the #960 conversation reader are passed in by the
+caller, and without them every action is refused.
+
+- The owner writes the pickup and the buyer writes the destination. Each sees their own details and only the other
+  person's area. Addresses go to the test couriers and are not copied into receipts, audit rows or messages.
+- Either person proposes quantity, item total, delivery payer, package and collection window. Both approve the
+  same terms before any courier is asked. Changing a term or an address voids approvals and prices.
+- A price counts only with every charge stated in NGN, a future expiry and a collection window still open. A
+  guaranteed arrival counts only if it is after both now and the first pickup time. A courier that fails or does not answer
+  within 10 seconds is left out and not retried. With no price the two people arrange delivery themselves.
+- `checkDeliveryQuote` is the read-only check for saved requests (#976). It fails closed.
+- Closing, a changed listing or conversation, account erasure and `purgeAbandonedDeliveries` (24 hours) remove the
+  private details. No worker runs the purge yet.
+
 ## Seller fulfilment
 
 Seller order work is intentionally two-stage for consequential transitions.
@@ -415,3 +470,22 @@ Retention capabilities remain Commerce features behind independent flags.
 - Personalisation cannot override the current explicit request or infer sensitive traits.
 
 Next: [Reliability, safety, and operations](06-reliability-safety-operations.md).
+
+### Private item proposals (#960, local and test only)
+
+A signed-in buyer can ask to connect or propose a price on an approved item that allows offers.
+The private inbox checks up to 20 conversations at a time. Follow its next cursor even on an
+empty page, since newer items can become unavailable. Only the signed-in parties can page through
+their conversations. A failed confirmation leaves the existing review in place.
+The owner may agree to discuss, decline or counter. Agreement creates no order or payment.
+Each party enters a separate contact and verifies it with a test adapter. Both must review
+and approve the same pair of verified contacts before either can see the other’s detail.
+Changing a contact or revoking permission removes both approvals. Someone may keep a detail
+already seen. Blocking closes exchanges between the two people and suppresses their matches.
+Reporting is independent of blocking. Private outcomes do not change stock.
+
+In the local test site, open /interest and sign in separately from /sell. Choose a conversation
+to reply, verify a contact or review sharing. Confirm each decision on its review page. Reopen
+the conversation to see a mutually approved contact. An old conversation link still lets its
+participants report, block or revoke after a sale, without showing the item or contact.
+No public entry point or notification sender is enabled.

@@ -323,9 +323,43 @@ export async function silenceDemandRequest(db: AppDatabase, participantId: strin
   });
 }
 
+export type DemandAlertChoice = { frequency: "each_match" | "daily_digest"; replaceSavedIntentId?: string };
+
+/**
+ * Applies a held alert choice once. Only demand-alerts.ts calls it, after checking consent, opt-outs and
+ * older saved searches in the same transaction under the participant lock.
+ */
+export async function applyDemandAlertReview(db: AppDatabase, participantId: string, id: string, routeBinding: string,
+  now = Date.now()): Promise<{ request: DemandRequest; choice: DemandAlertChoice }> {
+  return await asParticipant(db, participantId, async (tx) => {
+    const row = await reviewTarget(tx, participantId, id);
+    const review = await pendingReview(tx, participantId, id, routeBinding, now);
+    if (review.action !== "alerts" || !row || view(row, now).state !== "active" || row.version !== review.expected_version) {
+      throw new DemandRequestError("conflict", "That review is no longer open. Read the request again.");
+    }
+    const choice = review.proposal as DemandAlertChoice;
+    await tx.execute("UPDATE neo_demand_reviews SET status = 'consumed', proposal = NULL WHERE id = $1", [id]);
+    const requirements = { ...row.requirements, notify: choice.frequency };
+    return { request: await save(tx, participantId, { ...row, requirements }, "alerts_on", now), choice };
+  });
+}
+
+/**
+ * STOP and every other withdrawal of match alerts: each request goes silent and a choice still waiting for
+ * approval is dropped. Consent given again later restores neither. The caller holds the participant lock.
+ */
+export async function withdrawDemandAlerts(db: AppDatabase, participantId: string): Promise<void> {
+  await db.execute(`UPDATE neo_demand_reviews SET status = 'superseded', proposal = NULL
+    WHERE participant_id = $1 AND action = 'alerts' AND status = 'pending'`, [participantId]);
+  const silenced = await db.query<Row>(`UPDATE neo_demand_requests
+      SET requirements = jsonb_set(requirements, '{notify}', '"none"'), updated_at = now()
+    WHERE participant_id = $1 AND requirements->>'notify' IN ('each_match', 'daily_digest') RETURNING *`, [participantId]);
+  for (const row of silenced) await audit(db, participantId, row, "silenced");
+}
+
 /** A proposal waits this long for its owner. It never outlives the request it changes. */
 export const DEMAND_REVIEW_MS = 15 * 60_000;
-export type DemandReviewAction = "confirm" | "replace" | "incomplete" | "pause" | "resume" | "cancel" | "fulfil";
+export type DemandReviewAction = "confirm" | "replace" | "incomplete" | "pause" | "resume" | "cancel" | "fulfil" | "alerts";
 export type DemandReview = {
   id: string; action: DemandReviewAction; requestId?: string; expectedVersion?: number;
   proposal: Record<string, unknown>; expiresAt: string;
@@ -360,7 +394,8 @@ export async function openDemandReview(db: AppDatabase, participantId: string, i
   tenantId: string; routeBinding: string;
 } & ({ action: "confirm" | "pause" | "resume" | "cancel" | "fulfil"; requestId: string; expectedVersion: number }
   | { action: "replace"; requestId: string; expectedVersion: number; requirements: unknown }
-  | { action: "incomplete"; requirements: unknown; unsupported: string[]; requestId?: string; expectedVersion?: number }),
+  | { action: "incomplete"; requirements: unknown; unsupported: string[]; requestId?: string; expectedVersion?: number }
+  | { action: "alerts"; requestId: string; expectedVersion: number; choice: DemandAlertChoice }),
 now = Date.now()): Promise<DemandReview> {
   return await asParticipant(db, participantId, async (tx) => {
     let requestId: string | null = null;
@@ -370,7 +405,7 @@ now = Date.now()): Promise<DemandReview> {
       row = await owned(tx, participantId, input.requestId);
       const { state } = view(row, now);
       const allowed: DemandState[] = input.action === "replace" || input.action === "incomplete"
-        ? ["draft", "active", "paused"] : TRANSITIONS[input.action].from;
+        ? ["draft", "active", "paused"] : input.action === "alerts" ? ["active"] : TRANSITIONS[input.action].from;
       if (!allowed.includes(state)) throw new DemandRequestError("conflict", `A ${state} request cannot be reviewed.`);
       if (row.version !== input.expectedVersion) throw new DemandRequestError("conflict", "The request has changed. Read it again.");
       requestId = row.id;
@@ -380,6 +415,8 @@ now = Date.now()): Promise<DemandReview> {
     if (input.action === "incomplete") {
       if (!input.unsupported.length || input.unsupported.length > 10) refuse();
       proposal = { requirements: silent(parseDemandRequirements(input.requirements)), unsupported: input.unsupported.map(words) };
+    } else if (input.action === "alerts") {
+      proposal = { ...input.choice };
     } else {
       proposal = input.action === "replace" ? silent(parseDemandRequirements(input.requirements)) : row!.requirements;
       if (!(proposal as DemandRequirements).product) refuse("Say what product is wanted.");
@@ -431,6 +468,8 @@ export async function approveDemandReview(db: AppDatabase, participantId: string
     await reviewTarget(tx, participantId, id);
     const review = await pendingReview(tx, participantId, id, routeBinding, now);
     if (review.action === "incomplete") throw new DemandRequestError("conflict", "That proposal cannot be saved yet.");
+    // An alert choice has its own consent and overlap checks in demand-alerts.ts.
+    if (review.action === "alerts") throw new DemandRequestError("conflict", "That alert choice needs its own approval.");
     const request = review.action === "replace"
       ? await editDemandRequest(tx, participantId, review.request_id!,
         { requirements: review.proposal, expectedVersion: review.expected_version! }, now)

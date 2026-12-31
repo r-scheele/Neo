@@ -83,6 +83,7 @@ export type RuntimeEnv = {
   PAYOUT_CREDENTIAL_VERSION?: string;
   IDENTITY_CREDENTIAL_VERSION?: string;
   PROCESS_ROLE?: ProcessRole;
+  WORKER_LANES?: number;
   NEO_TASK_WAKE_PRODUCTION_ENABLED?: boolean;
   NEO_NOTIFICATION_DISPATCH_ENABLED?: boolean;
   NEO_NOTIFICATION_TEMPLATE_MAX_AGE_HOURS?: number;
@@ -389,6 +390,10 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     issues.push("PRIVACY_FULFILMENT_V2_ENFORCED cannot be disabled; terminal privacy completion always requires proved postconditions.");
   }
   const processRole = readEnum(source.PROCESS_ROLE, "all", ["all", "web", "worker"] as const, "PROCESS_ROLE", issues);
+  const workerLanes = Number(blankToUndefined(source.WORKER_LANES) ?? "1");
+  if (!Number.isInteger(workerLanes) || workerLanes < 1 || workerLanes > 4) {
+    issues.push("WORKER_LANES must be a whole number between 1 and 4.");
+  }
   const neoTaskWakeProductionEnabled = readBoolean(source.NEO_TASK_WAKE_PRODUCTION_ENABLED, false, "NEO_TASK_WAKE_PRODUCTION_ENABLED", issues);
   const defaultDeliveryMode: ProviderDeliveryMode = isRemoteDeployedEnv(appEnv) ? "outbox" : "direct";
   const notificationDispatch = readBoolean(source.NEO_NOTIFICATION_DISPATCH_ENABLED, false, "NEO_NOTIFICATION_DISPATCH_ENABLED", issues);
@@ -470,6 +475,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     PRIVACY_FULFILMENT_V2_ENFORCED: privacyFulfilmentV2Enforced,
     PRIVACY_FULFILMENT_EXECUTION_ENABLED: privacyFulfilmentExecutionEnabled,
     PROCESS_ROLE: processRole,
+    WORKER_LANES: workerLanes,
     NEO_TASK_WAKE_PRODUCTION_ENABLED: neoTaskWakeProductionEnabled,
     NEO_NOTIFICATION_DISPATCH_ENABLED: notificationDispatch,
     NEO_NOTIFICATION_TEMPLATE_MAX_AGE_HOURS: maxTemplateAgeHours,
