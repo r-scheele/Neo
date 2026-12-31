@@ -5,6 +5,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { createAppServer } from "../src/entry/dev-server";
 import { createMerchant, createStore, createUser, findUserByPhoneNumber } from "../src/commerce/commerce";
 import { createProduct, createProductVariant, getPublicProductPage, publishProduct } from "../src/commerce/catalog";
+import { createSubmission } from "../src/commerce/owner-publication";
+import { canonicalEntryFromVerifiedRoute } from "../src/shared/identity";
 import { createCreatorProfile } from "../src/commerce/creators";
 import { submitCheckout } from "../src/entry/web";
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl } from "../src/shared/db";
@@ -104,8 +106,14 @@ test("signed help shows reminders and apartment search only where enabled", asyn
       assert.equal(/reminders/i.test(text), config !== source);
       assert.equal(/apartments/i.test(text), config === mapped);
       if (config !== source) {
-        assert.match(text, /shop for products/i);
-        assert.equal(/list an item you want to sell/i.test(text), config !== shopOnly);
+        for (const question of ["Help", "Menu"]) {
+          assert.equal((await app.send("+2348100101295", question)).text, text);
+        }
+        for (const option of ["Find products", "Cancel an order", "refund", "return", "payout", "person on the Neo team", "delete your Neo data"]) {
+          assert.ok(text.includes(option), option);
+        }
+        assert.doesNotMatch(text, /(?:register|create|open|start) (?:as a seller|a shop)/i);
+        assert.equal(/list an item you want to sell without opening a shop/i.test(text), config !== shopOnly);
         assert.match(text, /WhatsApp delivery.*not guaranteed/i);
       }
     } finally {
@@ -141,6 +149,68 @@ test("signed private follow-ups take precedence over order tracking", async t =>
   assert.match((await send("Track the price for me.")).text, /can’t track that price/i);
   assert.match((await send("Show me everything I’m tracking.")).text, /drink water/i);
   assert.match((await send("Stop monitoring the apartment.")).text, /can’t check property watches.*nothing was changed/i);
+});
+
+test("activity buttons read current records for the sender without changing them", async t => {
+  const db = openTestDatabase();
+  const start = customerServer(readEnv({ ...source, STAGING_PRIVATE_TURNS_ENABLED: "true",
+    STAGING_PRIVATE_HOMES_ROUTE: JSON.stringify({ routeId: "commerce-primary", tenantId: "neo",
+      homesTenantId: "neo-homes", catalogue: "local", accountId: source.META_WHATSAPP_BUSINESS_ACCOUNT_ID,
+      addressId: source.META_WHATSAPP_PHONE_NUMBER_ID }),
+  }));
+  let server: Awaited<ReturnType<typeof start>> | undefined;
+  t.after(async () => { await server?.close(); await db.close(); });
+  await runMigrations(db);
+  const app = server = await start(db);
+  const phone = "+2348100101296";
+  const send = (input: string | { id: string; title: string }) => app.send(phone, input);
+  const buttons = (reply: Awaited<ReturnType<typeof send>>) => {
+    assert.ok(reply.controls?.type === "button", reply.text);
+    return reply.controls.buttons;
+  };
+  assert.equal((await send("My activity")).controls, undefined);
+  const review = await send("Remind me in two minutes to drink water.");
+  await send(buttons(review).find(b => b.title === "Confirm reminder")!);
+  const first = buttons(await send("What are you currently doing for me?"));
+  assert.deepEqual(first.map(b => b.title), ["Reminder times"]);
+  assert.match((await send(first[0]!)).text, /drink water.*Africa\/Lagos/s);
+  await send("I’m looking for a one-bedroom apartment in Karsana under ₦3 million per year.");
+  const records = () => Promise.all(["neo_reminders", "neo_tasks", "neo_task_wake_rules", "homes_search_subscriptions",
+    "neo_demand_requests", "neo_notification_permissions"].map(table => db.query(`SELECT * FROM ${table}`)));
+  const before = await records();
+  const both = buttons(await send("Show me everything I’m tracking."));
+  assert.deepEqual(both.map(b => b.title), ["Reminder times", "Home search details"]);
+  const home = await send(both[1]!);
+  assert.match(home.text, /Karsana.*₦3,000,000/s);
+  assert.doesNotMatch(home.text, /drink water/);
+  assert.equal((await send("Home search details")).text, home.text);
+  assert.match((await send(buttons(home)[0]!)).text, /drink water.*Karsana/s);
+  assert.doesNotMatch((await app.send("+2348100101298", both[1]!)).text, /Karsana|drink water/);
+  assert.deepEqual(await records(), before);
+  await send("Save request: black sneakers, under ₦20,000");
+  const all = buttons(await send("My activity"));
+  const budgets = await send(all.find(b => b.title === "Request budgets")!);
+  assert.match(budgets.text, /black sneakers.*below ₦20,000/s);
+  assert.ok(buttons(await send("used, Tanke only")).some(b => b.title === "Confirm"));
+});
+
+test("old activity buttons cannot answer a draft after private turns are disabled", async t => {
+  const db = openTestDatabase();
+  let app: Awaited<ReturnType<ReturnType<typeof customerServer>>> | undefined;
+  t.after(async () => { await app?.close(); await db.close(); });
+  await runMigrations(db);
+  app = await customerServer(readEnv({ ...source, STAGING_PRIVATE_TURNS_ENABLED: "false" }))(db);
+  const phone = "+2348100101296";
+  await app.send(phone, "Save request: black sneakers, under ₦20,000");
+  for (const tap of [{ id: "activity:times", title: "Reminder times" }, { id: "activity:back", title: "Back to activity" }]) {
+    const stale = await app.send(phone, tap);
+    assert.match(stale.text, /out of date/i);
+    assert.equal(stale.controls, undefined);
+  }
+  const review = await app.send(phone, "used, Tanke only");
+  assert.match(review.text, /black sneakers/i);
+  assert.ok(review.controls?.type === "button" && review.controls.buttons.some(b => b.title === "Confirm"));
+  assert.deepEqual(await db.query("SELECT state FROM neo_demand_requests"), [{ state: "draft" }]);
 });
 
 test("a forwarded price question cannot trigger a private reply when private turns are disabled", async t => {
@@ -515,4 +585,53 @@ test("a repeated order or creator request does not repeat a link that is already
   await claim(dispute, buyer, "buyer-order-challenge");
   await claim(dispute, buyer, "buyer-order-challenge");
   assert.equal(links(buyer, orderPath + "/verify").filter(m => (m.interactive as { url: string }).url.includes("next=dispute")).length, 1);
+});
+
+test("seller details after a private handoff keep the review private and leave other topics alone", async t => {
+  const db = openTestDatabase();
+  const start = customerServer(readEnv({ ...source, STAGING_PRIVATE_TURNS_ENABLED: "true",
+    STAGING_PRIVATE_HOMES_ROUTE: JSON.stringify({ routeId: "commerce-primary", tenantId: "neo",
+      homesTenantId: "neo-homes", catalogue: "local", accountId: source.META_WHATSAPP_BUSINESS_ACCOUNT_ID,
+      addressId: source.META_WHATSAPP_PHONE_NUMBER_ID }),
+  }));
+  let server: Awaited<ReturnType<typeof start>> | undefined;
+  t.after(async () => { await server?.close(); await db.close(); });
+  await runMigrations(db);
+  const app = server = await start(db);
+  const phone = "+2348100101297";
+  const send = async (body: string) => (await app.send(phone, body)).text;
+  const link = source.APP_URL + "/sell";
+  assert.deepEqual(await db.query("SELECT id FROM users WHERE phone_number=$1", [phone]), []);
+  assert.ok((await send("I want to sell my phone")).includes(link));
+  const reply = await send("iPhone 12, used, 250000, Tanke");
+  assert.deepEqual(reply.match(/https?:\/\/\S+/g), [link]);
+  assert.match(reply, /Nothing was listed.*Sign in.*review/i);
+  assert.doesNotMatch(reply, /iPhone|250000|Tanke/);
+  assert.doesNotMatch(await send("My activity"), /\/sell|iPhone|250000/);
+  assert.deepEqual(await db.query("SELECT reference FROM neo_personal_items"), []);
+  assert.deepEqual(await db.query("SELECT reference FROM personal_web_submissions"), []);
+  const seller = await findUserByPhoneNumber(db, phone);
+  assert.ok(seller);
+  const context = canonicalEntryFromVerifiedRoute({ tenantId: "neo", domain: "commerce", routeId: "commerce-primary" }, phone)!;
+  await db.transaction(tx => createSubmission(tx, context, seller.id, "web-draft", { name: "Old phone" }));
+  const drafts = () => db.query("SELECT * FROM neo_personal_items");
+  const before = await drafts();
+  assert.equal(before.length, 1);
+  for (const details of ["iPhone 12, used, ₦240,000, Tanke", "iPhone 12, used, N250,000, Tanke",
+    "iPhone 12, used, 250000 Tanke", "iPhone 12, good condition, 250000, Tanke",
+    "iPhone 12 used 250000 Tanke", "iPhone 12, used, 250000 naira, Tanke",
+    "iPhone 12, used, price 250k", "iPhone 12, used, asking 250000", "iPhone 12, used - 250000",
+    "iPhone 12, 250000, used", "iPhone 12, tokunbo, 250k", "iPhone 12, used, 250k, I can show photos",
+    "used 3 bedroom furniture set, 80k", "iPhone 12, I used it for 6 months, 250k",
+    "iPhone 12 we used it small, 250k", "used 128GB iPhone 12, 250k", "fairly used 16GB laptop, 150k",
+    "iPhone 12, used 64gb, 200k", "used house generator, 80k"]) {
+    assert.ok((await send(details)).includes(link), details);
+  }
+  assert.match(await send("Cancel"), /closed this prompt/);
+  await send("I want to sell my phone");
+  const home = await send("I’m looking for a one-bedroom apartment in Karsana under ₦3 million per year.");
+  assert.match(home, /Karsana/i);
+  assert.doesNotMatch(home, /\/sell|iPhone/i);
+  assert.deepEqual(await drafts(), before);
+  assert.deepEqual(await db.query("SELECT id FROM merchants"), []);
 });

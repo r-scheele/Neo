@@ -56,6 +56,9 @@ know when you find one.”, and can pause, change the budget, set quiet hours, l
 
 Match alerts for a saved request are a separate, per-request choice with their own consent, given by tapping **Turn on
 alerts** after reading what will be sent. No running server offers them yet, so the chat says alerts are not open.
+“Track the price” straight after a search with a naira limit offers to save that request; nothing watches one item’s
+price. Where alerts are open, they include a matching Neo listing whose price comes down into the budget. See
+[price follow-ups](../neo-core/PRIVATE-DEMAND-REQUESTS.md#track-the-price-after-a-search-961-686).
 STOP silences every request, and consenting again restores none.
 For older saved search alerts the final send claim is the cutoff: a STOP saved after it cannot recall that one
 attempt, but nothing is sent again, and an unknown result is settled only by WhatsApp's signed delivery receipt, and otherwise stays unknown.
@@ -175,6 +178,9 @@ A person without a shop can sign in on the web, prepare an item and send it for 
 - `APP_ENV` is `local` or `test`, `MOCK_WHATSAPP_PROVIDER` is on and `AUTH_SESSION_SECRET` is set;
 - the composition supplies an owner-session delivery adapter and channel routes, with exactly one enabled Commerce WhatsApp route for that environment;
 - that route's tenant belongs to the canonical participant set.
+
+After “I want to sell my phone”, send “iPhone 12, used, 250000, Tanke”. Neo links back to owner sign-in for review. The chat leaves any existing web draft unchanged. Type “Cancel” to close the chat prompt without deleting that draft.
+Try “iPhone 12, tokunbo, 250k” or “used 3 bedroom furniture set, 80k” during the prompt. Both lead to private review. A year in a greeting or a report of data usage should not trigger the seller reply.
 
 In a loopback WhatsApp Lab test, pass a mock delivery adapter through `startWhatsAppLab({ ownerSession: { delivery } })`. Send “I want to sell my iPhone 13 for ₦350k.” The matching Commerce route offers only the ordinary `/sell` address. Sign in separately and enter the public details again. No chat text, photos, codes or account identifiers travel in the link. Without the adapter the Lab keeps the private preparation prompt. Verify with `test/owner-handoff.test.ts`.
 

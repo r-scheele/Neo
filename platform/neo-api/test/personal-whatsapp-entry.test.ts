@@ -321,3 +321,13 @@ test("merchant edits bypass private listing controls outside the enabled owner r
   assert.doesNotMatch(await send("edit this item", phone, { ownerEntry: async () => undefined }), /Listing controls|Your items|\/sell/i);
   assert.ok((await send("edit this item", phone)).includes(link));
 });
+
+test("numbers in unrelated messages do not continue a private sale", async () => {
+  const phone = "+2348098000988";
+  for (const text of ["new 2 bedroom flat for rent in Wuse", "I have used 2 of my data bundles",
+    "Happy new year 2027", "I used 5000 naira of my data yesterday", "I need a new phone under 200k",
+    "I used 5000 naira airtime yesterday", "I've used 5000 naira of data", "new 3 bedroom flat in Wuse under 2m", "new 3 bedroom flat in Wuse, budget 2,000,000"]) {
+    assert.ok((await send("I want to sell my phone", phone)).includes(link));
+    assert.doesNotMatch(await send(text, phone), /Nothing was listed|\/sell/);
+  }
+});

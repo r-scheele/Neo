@@ -369,7 +369,16 @@ const UNTRACKED = "I can’t track prices or send a price alert. Nothing was sav
 function trackPrice(turn: Turn): SavedRequestReply {
   const terms = priceTrackOffer(turn.body, turn.offer, turn.previousBody);
   if (!terms) return reply(UNTRACKED);
-  return reply(`I can’t track prices or send a price alert.\nI can save a private request for Neo listings:\n${describe(terms)}\n`
+  // A saved request matches listings; it never follows one item. Alerts are promised only where they can be sent.
+  const [cannot, next] = turn.alertsAvailable
+    ? ["I can’t watch the price of one particular item, on Neo or at another shop.",
+      "Once it is saved you can turn on match alerts. They cover a Neo listing whose name or model is "
+        + `“${terms.product}” and fits these terms, including one whose price comes down into your budget. `
+        + "Your alert settings and WhatsApp sending limits still apply."]
+    : ["I can’t track prices or send a price alert.",
+      "It keeps what you are looking for and does not watch any item’s price. Match alerts are not open yet, "
+        + "so I will not message you about it."];
+  return reply(`${cannot}\nI can save a private request for Neo listings:\n${describe(terms)}\n${next}\n`
     + "Nothing is saved yet. Tap Save request to check the details; it is saved only when you confirm.",
   [{ id: `saved-request:offer:${turn.offer!.id}`, title: "Save request" }]);
 }

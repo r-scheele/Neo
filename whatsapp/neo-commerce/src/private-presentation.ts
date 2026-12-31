@@ -5,6 +5,7 @@ import { choiceSurface } from "../../../platform/neo-api/src/shared/presentation
 import type { WhatsAppOutboundMessagePayload } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
 
 const surfaces = {
+  activity: { prefix: "activity:", button: "View activity" },
   reminder: { prefix: "rt:", button: "My reminders" },
   property: { prefix: "pw:", button: "Choose an option" },
   shopping: { prefix: "shop:", button: "Choose size" },
@@ -31,7 +32,7 @@ export function presentPrivateReply(workflow: PrivateWorkflow, reply: PrivateRep
   const fallback = (reason: string): WhatsAppOutboundMessagePayload => {
     recordPrivateTurn(workflow, reason);
     const safe = choices.length <= L.listRows && choices.every(({ title }) =>
-      title.trim() && title.length <= 80 && !/[\r\n]|(?:rt|pw|shop):/i.test(title));
+      title.trim() && title.length <= 80 && !/[\r\n]|(?:rt|pw|shop|activity):/i.test(title));
     const labels = safe ? choices.map(({ title }) => title.trim()) : [];
     const hint = labels.length && new Set(labels.map(normalizeLabel)).size === labels.length
       ? "Reply with " + labels.map(label => "“" + label + "”").join(" or ") + "."

@@ -71,7 +71,7 @@ import { withoutBoundChoiceState } from "../../../platform/neo-api/src/shared/co
 import { isWatchRequest, outsideShopIntent, outsideShopTurn } from "./outside-shop-turn";
 import { presentPrivateReply } from "./private-presentation";
 import { expired as expiredPrivateReply, preparePrivateTurn, privateRouteAllowed, verifiedPrivateHomesRoute, type PrivateTurnOptions } from "./private-turn";
-import { activityIntent, activityReply } from "./activity-turn";
+import { activityIntent, activityView } from "./activity-turn";
 import { itemDeliveryIntent, itemDeliveryTurn } from "./item-delivery-turn";
 import { itemInterestIntent, itemInterestReply, type InterestDestination } from "./item-interest-turn";
 import { publicHousingSearch } from "../../../platform/neo-api/src/homes/public-housing-search";
@@ -729,7 +729,17 @@ export async function ingestWhatsAppWebhook(
   const privateRouteEnabled = Boolean(eligibleRoute && input.privateTurnsEnabled
     && privateRouteAllowed(channel, event.fromPhoneNumber, input.stagingCommerceEnv));
   const privateEnabled = privateRouteEnabled && !event.forwarded;
-  const activityTurn = personalRoute && (input.savedRequestsEnabled || privateEnabled) && activityIntent(event);
+  const activityTurn = personalRoute && (input.savedRequestsEnabled || privateEnabled) && activityIntent(event, privateEnabled);
+  // Retired activity controls must never answer the next question in another workflow.
+  if (commerceEnabled && !activityTurn && event.messageType === "interactive" && event.body?.startsWith("activity:")) {
+    return answerTapWithoutTurn(db, {
+      event: { ...event, body: "An earlier activity option" }, provider, now, routeConversationIdentity,
+      inboxEvent: input.lateEvent ? undefined : input.inboxEvent,
+      respond: async (tx, session) => conversationSupportHold || input.lateEvent
+        ? { supersedes: false }
+        : sendOutOfDateReply(tx, session, provider, STALE_CHOICE_REPLY, now),
+    });
+  }
   const canRoutePrivateTurn = personalRoute && !activityTurn && !command && !interestTurn && !deliveryTurn
     && !activeShopNameChange && !requestedPostPurchaseOperation && !savedRequestControl
     && categoryResolution.kind === "none" && boundChoice.kind === "none";
@@ -1096,10 +1106,19 @@ export async function ingestWhatsAppWebhook(
   const conversationHistory = conversationalTurn?.kind === "chat" && existingSession
     ? await readConversationHistory(db, existingSession.id, event.fromPhoneNumber, now).catch(() => undefined)
     : undefined;
+  const helpText = event.body?.trim() ?? "";
   const privateHelp = conversationalTurn?.knownHelpPhrase && privateEnabled && channel
-    && WHAT_CAN_YOU_DO.test(event.body?.trim() ?? "") && await isCanonicalParticipantTenant(db, channel.tenantId);
-  const homesHelp = privateHelp && (channel.environment === "staging"
-    ? verifiedPrivateHomesRoute(input.privateHomesRoute, channel)?.homesTenantId : input.homesBrowseTenantId);
+    && (WHAT_CAN_YOU_DO.test(helpText) || /^(?:help|menu)[!.?]*$/i.test(helpText))
+    && await isCanonicalParticipantTenant(db, channel.tenantId);
+  if (privateHelp) {
+    const homes = channel.environment === "staging"
+      ? verifiedPrivateHomesRoute(input.privateHomesRoute, channel)?.homesTenantId : input.homesBrowseTenantId;
+    chatCapabilities.unshift({ id: "reminders", summary: "Save, change or cancel reminders. WhatsApp delivery is not guaranteed." });
+    if (homes) chatCapabilities.unshift({ id: "apartment_search", summary: "Search for apartments by area and budget" });
+    if (await input.ownerEntry?.(channel)) {
+      chatCapabilities.unshift({ id: "personal_listing", summary: "Sign in to list an item you want to sell without opening a shop" });
+    }
+  }
   const preparedConversationalReply: PreparedConversationalReply | undefined = directReply
     ? { kind: "chat", knownHelpPhrase: false, source: "fallback",
         body: privateTurn ? "That option is no longer available. Please ask again."
@@ -1111,14 +1130,8 @@ export async function ingestWhatsAppWebhook(
           : privateReply ? privateReply.body
           : "I can’t start a new job search, apply for you or schedule updates here. You can ask “Show my job matches” or “Show my job reports”." }
     : privateHelp
-    ? { kind: "about_neo", knownHelpPhrase: true, source: "fallback", body: [
-        "I’m Neo, an AI assistant. Here’s how I can help.",
-        "• Shop for products and track orders",
-        await input.ownerEntry?.(channel) ? "• Sign in to list an item you want to sell" : "• Manage products and orders in your shop",
-        "• Save, change or cancel reminders",
-        ...(homesHelp ? ["• Search for apartments by area and budget"] : []),
-        "WhatsApp delivery of reminders is not guaranteed. Check availability before you confirm.",
-      ].join("\n") }
+    ? { kind: "about_neo", knownHelpPhrase: true, source: "fallback",
+        body: fallbackConversationalReply({ kind: "about_neo", body: helpText, capabilities: chatCapabilities }) }
     : conversationalTurn
     ? await prepareConversationalReply(conversationPlanner, { kind: conversationalTurn.kind, body: event.body ?? "", capabilities: chatCapabilities, history: conversationHistory, ...(conversationalTurn.alongsideTask ? { alongsideTask: true } : {}) }, conversationalTurn.knownHelpPhrase)
     : undefined;
@@ -2640,11 +2653,12 @@ export async function ingestWhatsAppWebhook(
       }
       if (privateReply?.prompt) nextMetadata = { ...metadata, personalSalePrompt: privateReply.prompt };
       // Routed inbox events already record STOP in receipt order. Direct verified turns apply it here.
+      const activity = activityTurn ? await activityView(transaction, event, user.id, now, privateEnabled,
+        privateEnabled ? (event.channelRoute?.environment === "staging"
+          ? verifiedPrivateHomesRoute(input.privateHomesRoute, event.channelRoute)?.homesTenantId
+          : input.homesBrowseTenantId) : undefined) : undefined;
       let reply = stop && !input.inboxEvent ? await applyNotificationCommand(transaction, user.id, stop, now)
-        : activityTurn ? await activityReply(transaction, event, user.id, now, privateEnabled,
-            privateEnabled ? (event.channelRoute?.environment === "staging"
-              ? verifiedPrivateHomesRoute(input.privateHomesRoute, event.channelRoute)?.homesTenantId
-              : input.homesBrowseTenantId) : undefined)
+        : activity ? activity.body
         : interestTurn ? await itemInterestReply(transaction, event, user.id, now, input.interestSite) : conversationalReply.body;
       if ((jobTurn === "reports" || jobTurn === "matches") && event.channelRoute) {
         const context = await isCanonicalParticipantTenant(transaction, event.channelRoute.tenantId)
@@ -2654,7 +2668,7 @@ export async function ingestWhatsAppWebhook(
           ? await (jobTurn === "matches" ? jobMatchesReply : latestJobReportReply)(transaction, user.id)
           : "I couldn’t verify access to your job information here.";
       }
-      let content = textInputPrompt(reply);
+      let content = activity ? presentPrivateReply("activity", activity) : textInputPrompt(reply);
       if (privateEnabled && channel && privateReply?.prompt === "intent" && event.messageType === "image") {
         if (event.media?.kind === "image" && event.media.id && input.assistantToolsEnabled && conversationPlanner.assist && provider.downloadMedia) {
           nextMetadata = { ...nextMetadata, pendingItemPhoto: {
@@ -12372,8 +12386,16 @@ async function personalSaleGuidance(db: AppDatabase, event: WhatsAppInboundWebho
     if (entry) return { prompt: "private", body: `I haven’t opened a shop. Sign in to enter your item and photos separately for review. Have the condition, known faults, area and price ready. Nothing from this chat is copied.\n${entry}\nType Cancel to close this prompt.` };
     return { prompt: "private", body: "I haven’t opened a shop. Personal listings aren’t available here yet. To prepare privately, check the item’s condition, faults and asking price. Keep your details and photos with you. Type Cancel to close this prompt." };
   }
-  if (prompt === "private" && (event.messageType === "image" || /^(?:yes|publish|confirm|edit)$|^(?:actually|correction)\b/i.test(text))) {
+  // Keep item descriptions out of the planner. A bare year isn't a price, and "used" can be a verb.
+  const saleDetails = prompt === "private" && event.messageType === "text"
+    && /\b(?:new|used|tokunbo|refurbished|condition)\b/i.test(text)
+    && !/\bused\s+(?:up\s+)?(?:₦|n(?:gn)?)?\s*\d[\d,.]*\s*(?:(?:[gm]b|naira)\s+)?(?:of|data|airtime)\b/i.test(text)
+    && /(?:₦|\bn(?:gn)?)\s*\d|\b(?!(?:19|20)\d{2}\b)\d{4,}\b|\b\d+(?:,\d{3})+\b|\b\d+(?:\.\d+)?(?:k|m|\s*naira)\b/i.test(text)
+    && !/\b(?:buy|find|show me|order|search|track|rent|apartments?|flats?|bedrooms? houses?|looking for)\b|^show\b|\?/i.test(text)
+    && !buyerWant(text) && !leavesSavedRequestPrompt(text);
+  if (prompt === "private" && (saleDetails || event.messageType === "image" || /^(?:yes|publish|confirm|edit)$|^(?:actually|correction)\b/i.test(text))) {
     const entry = event.channelRoute && await ownerEntry?.(event.channelRoute);
+    if (entry && saleDetails) return { prompt, body: `Nothing was listed. Sign in to enter the details for review or continue your draft. Chat details aren’t copied.\n${entry}\nType Cancel to close this prompt.` };
     if (entry) return { prompt, body: `Nothing was listed. Enter the details and photos separately on the site.\n${entry}` };
     return { prompt, body: "Nothing was listed. You’ll need to enter details and upload photos separately when the listing site is available." };
   }

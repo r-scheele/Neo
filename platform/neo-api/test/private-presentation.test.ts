@@ -37,3 +37,11 @@ test("text fallback gives typed labels without exposing control identifiers", ()
   const unsafe = presentPrivateReply("reminder", { body, choices: [{ id: "rt:opaque", title: "rt:opaque\n" }] });
   assert.doesNotMatch(unsafe.body!, /opaque/);
 });
+
+test("long activity summaries offer typed labels without exposing button IDs", () => {
+  const summary = "x".repeat(1025);
+  const result = presentPrivateReply("activity", {
+    body: summary, choices: [{ id: "activity:times", title: "Reminder times" }],
+  });
+  assert.deepEqual(result, { messageType: "text", body: summary + '\nReply with “Reminder times”.' });
+});

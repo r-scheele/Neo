@@ -150,7 +150,7 @@ search is not restored.
 | “I’m looking for a fairly used iPhone 13, 128GB, under ₦370k around Tanke, Ilorin. Let me know when you find one.” (also “I need/want …”, “find me …” with “notify/alert/tell me”) | A draft under review: product, storage, used, below ₦370,000. “Around …” is quoted back and the buyer picks the area rule. A plain search without the ask is left to discovery. A condition written after the ask stops the sentence matching. |
 | “Tell me when you find one.” | Saves the search on screen, or asks what to look for. |
 | “Let me know immediately.” / “Send me a daily summary.” | Shows the disclosure for the one active request (a list if there are several). |
-| “Track the price for me.” straight after a Neo item search with a price limit | Says Neo cannot track prices or send a price alert, shows the item and limit, and offers “Save request”. Nothing is written until the tap, which opens the usual draft; only Confirm saves it, silent. See below. |
+| “Track the price for me.” straight after a Neo item search with a price limit | Says Neo does not watch one item’s price, shows the item and limit, and offers “Save request”; the alert wording depends on whether alerts are open. Nothing is written until the tap, which opens the usual draft; only Confirm saves it, silent. See below. |
 | “Pause my alerts.” / “Resume my alerts.” | Holds or releases all item alerts. Resume never grants consent. |
 | “Don’t message me after 8pm.” | Sets the quiet-hours start for all Neo notifications (evening times only). |
 | “Only notify me on weekends.” / “Notify me any day.” | Stores or clears a weekends-only limit on item alerts. It turns nothing on. |
@@ -267,8 +267,18 @@ filled in from the query. A second amount anywhere in the message, or a minimum 
 “on” or “from” somewhere else, or a web address), a home, an order, conditions that cannot be saved, and anything after
 another topic are not offered. A merchant named only with “at” and not in the known list is not recognised. With no savable search the module does
 not claim the turn; with a search that is no longer the previous message it answers that it cannot track prices and that
-nothing was saved. The caller must pass `previousBody`, and must check that the offer belongs to this customer, route and
-chat and is recent: the module cannot. It never watches a price, anywhere, and adds no consent, message or spend.
+nothing was saved.
+
+The offer's wording depends on whether alerts are open. **Open:** Neo says it does not watch one item's price, on Neo or
+at another shop, and that match alerts can be turned on after saving; they cover a listing whose name or model is exactly
+the requested product and fits the terms, including one repriced into the budget. **Not open:** Neo says it cannot track
+prices, that the request only keeps what the buyer wants, and that no message will follow. “Under ₦20,000” excludes
+exactly ₦20,000. After an attempted alert only a lower price of that listing qualifies again, and a sold listing or
+withdrawn consent suppresses a waiting one. Check the chain with
+`node --import tsx --test test/neo-price-track-chain.test.ts`.
+
+The caller must pass `previousBody`, and must check that the offer belongs to this customer, route and
+chat and is recent: the module cannot. This reply itself watches nothing and adds no consent, message or spend.
 On private WhatsApp turns, the router checks the active sender and session, the route, the immediately
 preceding search and its delivered Save request button. A topic change or expired session prevents reuse.
 On an eligible private route, a forwarded price question gets a refusal without opening orders or offering a save.
