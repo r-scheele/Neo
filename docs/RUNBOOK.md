@@ -86,6 +86,20 @@ DELETE FROM commerce_web_challenges;
 
 To switch it off, stop supplying the composition. Keep the two tables and their privacy handling.
 
+## Personal item links (local and test only)
+
+Apply migration 205. Pass `publicItems: { tenantId: "neo", origin: "http://127.0.0.1:5968" }` to the local test server, replacing the origin with the actual loopback origin. No environment setting turns it on. After owner confirmation, the stable path is `/i/{alias}` and the exact path is `/i/{alias}/v/{version}`. Never substitute a private reference. The optional matcher resolver is `publicItemLink(site)` under the caller's existing locks. Leave it unset without the page. No alert delivery is enabled here.
+
+For local owner sharing, enable `ownerSession.links` and set `APP_URL` to the public site origin. The enabled owner route must match the site tenant. Open a published item at `/sell`, choose **Share**, then **Copy link**. Each same-origin POST checks the owner session, revision, current approval and version before returning a link. The sold or expired notice remains a separate opt-in. Run `NEO_BROWSER_FIXTURE_EVIDENCE=/tmp/neo-copy node --import tsx --test test/owner-publication.test.ts` with the same setup below to verify the clipboard and stale refusals.
+
+For **Prepare card**, configure the local owner image processor and storage and publish a photo approved by staff. The first approved, processed photo is the only image used. The browser builds a 1080 × 1350 PNG, checks the alias and version after rendering and checks again before each download or share. Text-only items keep **Copy link**. The owner browser test above saves the preview, PNG and refusal screenshots. The same test file checks that withdrawing approval while paused keeps both old URLs and Copy link unavailable after reapproval and resume, whether the proposed price was pending, rejected or approved. It simulates a cancelled share sheet and never posts to a service.
+
+For **Ask to connect**, set the same loopback origin in `APP_URL` and `publicItems.origin`. Configure mock WhatsApp, a session secret and `itemInterest` with mock delivery, one enabled Commerce WhatsApp route for this environment and tenant, and `links: { lookupPublicReference, resolvePublicItem }` from `commerce/public-item`. Omitting the callbacks hides the link. The buyer signs in separately at `/interest`.
+
+The worker removes up to 100 closed links per cleanup pass, about every 30 seconds when running with the composition. Status requires `allowStatus: true` on the confirmed web submission. Access checks apply even when cleanup stops. A busy row gives a temporary refusal. No previous content is served. For rollback, omit the composition and resolver, keep the migration and erasure handling, and run `purgeClosedItemLinks` during local cleanup.
+
+From `platform/neo-api` with Node 24, mock providers and a private PostgreSQL 17 test URL in `NEO_TEST_POSTGRES_URL`, run `NEO_BROWSER_FIXTURE_EVIDENCE=/tmp/neo-item-check node --import tsx --test test/public-item.test.ts`. This includes Chromium desktop and mobile screenshots under `public-item`.
+
 ## Personal item review (local and test only)
 
 The `/sell` item pages and `/admin/personal-items` use the same composition as `/sell` sign-in. To add photos, it also passes `images: { processor: createPersonalImageProcessor(), storage }`. A reviewer needs a local super admin session and a grant:
@@ -101,8 +115,19 @@ After pulling this change run `npm ci` once: it installs the `sharp` binaries fo
 cd platform/neo-api
 npm run db:test:ensure
 APP_ENV=test MOCK_WHATSAPP_PROVIDER=true MOCK_AI_PROVIDER=true MOCK_PAYMENT_PROVIDER=true \
-  node --import tsx --test --test-concurrency=1 test/personal-web-review.test.ts test/personal-image-processor.test.ts test/personal-items.test.ts
+  node --import tsx --test --test-concurrency=1 test/personal-web-review.test.ts test/personal-image-processor.test.ts test/personal-items.test.ts \
+  test/owner-publication.test.ts
 ```
+
+To check publishing by hand: send an item for review, approve it at `/admin/personal-items`, then use **Review and publish** on the item page. To see what the owner answered, without any token:
+
+```sql
+SELECT reference, action, outcome, expected_revision, created_at FROM personal_web_decisions ORDER BY created_at DESC LIMIT 20;
+```
+
+A price waiting on the owner or on staff is `personal_web_submissions.proposed_price_kobo`; use **Discard new price** to clear it rather than editing the row. Rolling back the code leaves migration 207's column unused and harmless; published items stay as they are and can be paused or withdrawn through the item service.
+
+Two reviewers deciding each other's items at the same moment can both be told to retry. That is expected: retry only the decision that answered busy, after the other request has finished. `test/personal-web-review.test.ts` does the same, and still requires both approvals.
 
 Failed photo uploads are cleared by the running dev server. To see any that are still waiting:
 
@@ -237,3 +262,31 @@ reported usage in the original plan period. A timeout, unknown usage, or a
 crash before settlement keeps the estimate charged against the budget. If a
 provider reports usage above the reserved bounds, Neo records that usage,
 discards the model result, and uses the resulting balance for future checks.
+
+### Local private item interest service (#960)
+
+Apply migrations 201 and 202 together before using the service. Use an isolated PostgreSQL 17
+test database and mock sign-in and contact verification only. From platform/neo-api, set
+NEO_TEST_POSTGRES_URL and run `node --test --import tsx test/item-interest.test.ts`.
+Run `node --test --import tsx test/neo-item-matching.test.ts` to check blocking after account erasure.
+The erasure test uses dedicated accounts so the shared buyer and seller remain available.
+Interest sessions and owner sessions have separate credentials and share issuance limits.
+Decisions expire after 15 minutes. Exchanges last at most seven days. Contact proofs last at
+most 15 minutes. Run `purgeItemInterests(db)` to remove expired proofs, close stale exchanges
+and purge closed exchanges and resolved reports after 30 days. Held reports are excluded.
+Repeat the transaction after a failed sweep. No automatic worker is connected.
+
+The optional `createAppServer` input `itemInterest` serves only the exact path `/interest` in
+local or test with mocked WhatsApp, one Commerce route, a session secret and mock code delivery.
+For a new proposal pass #968's lookupPublicReference and resolvePublicItem in `links` and open
+`/interest?alias=<public alias>&version=<version>`. Without the callbacks no new approach opens.
+The separate `mock` verifier is required for contact verification and disclosure. Leave these
+adapters out of deployed environments. To check both people on loopback with test data, run
+`NEO_BROWSER_FIXTURE_EVIDENCE=/tmp/interest-check node --test --import tsx test/item-interest-http.test.ts`
+with local Playwright Chromium installed. It uses fixture link callbacks and writes screenshots.
+With the same mock setup, open a permitted sold or expired notice and click **Find another**.
+Buyer sign-in returns only to `/interest/find-another` with no query. Enter fresh criteria and
+review, then discard or confirm. Run `NEO_BROWSER_FIXTURE_EVIDENCE=/tmp/item-check node --test --import tsx test/public-item.test.ts`
+to check both notices, blank fields, cancellation, silent confirmation and repeat submissions.
+Keep new approaches and disclosure disconnected during rollback. Preserve the tables and
+the ability to revoke, block, report and erase records.

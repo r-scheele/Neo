@@ -47,6 +47,9 @@ async function currentMatch(tx: AppDatabase, pair: Pair, approved: Approval) {
   if (!demand || demand.participantId !== participantId) return;
   const item = await lockCurrentPersonalItem(tx, reference, itemVersion, participantId);
   if (!item || !await approved(tx, reference, itemVersion)) return;
+  if (await tx.queryOne(`SELECT 1 FROM personal_web_submissions s JOIN item_blocks b ON b.tenant_id=s.tenant_id
+    WHERE s.reference=$1 AND ((b.blocker_id=$2 AND b.blocked_id=s.user_id)
+      OR (b.blocked_id=$2 AND b.blocker_id=s.user_id))`, [reference,participantId])) return;
   const want = demand.requirements;
   const keys = await tx.queryOne<Keys>(`SELECT neo_match_key($1) AS product, neo_match_key($2) AS name,
     neo_match_key($3) AS model, neo_match_key($4) AS variant, neo_match_key($5) AS item_variant,

@@ -16,7 +16,7 @@ declare const verifiedCanonicalContext: unique symbol;
 const issuedCanonicalContexts = new WeakSet<object>();
 
 type CanonicalDomain = "commerce" | "homes";
-type StoredOwnerBinding = { kind: "homes_mobile_session" | "commerce_web_session"; id: string };
+type StoredOwnerBinding = { kind: "homes_mobile_session" | "commerce_web_session" | "item_interest_session"; id: string };
 
 export type CanonicalParticipantContext = {
   readonly [verifiedCanonicalContext]: true;
@@ -126,6 +126,22 @@ export async function canonicalOwnerFromCommerceSession(
   return canonicalContext({
     tenantId: row.tenant_id, routeId: row.route_id, domain: "commerce", phoneNumber: row.canonical_phone,
     claim: { kind: "stored_owner", binding: { kind: "commerce_web_session", id: input.sessionId } },
+  });
+}
+
+/** Resume from a live private interest session. Resolve-only: it never provisions or relinks. */
+export async function canonicalOwnerFromInterestSession(
+  db: AppDatabase,
+  input: { tenantId: string; sessionId: string },
+): Promise<CanonicalParticipantContext | undefined> {
+  const row = await db.queryOne<{ tenant_id: string; route_id: string; canonical_phone: string }>(
+    "SELECT tenant_id, route_id, canonical_phone FROM item_interest_sessions WHERE id = $1 AND tenant_id = $2 AND revoked_at IS NULL AND expires_at > $3",
+    [input.sessionId, input.tenantId, new Date().toISOString()],
+  );
+  if (!row) return undefined;
+  return canonicalContext({
+    tenantId: row.tenant_id, routeId: row.route_id, domain: "commerce", phoneNumber: row.canonical_phone,
+    claim: { kind: "stored_owner", binding: { kind: "item_interest_session", id: input.sessionId } },
   });
 }
 
@@ -255,6 +271,7 @@ async function loadStoredOwner(
   binding: StoredOwnerBinding,
   input: CanonicalParticipantContext,
 ): Promise<{ userId: string; participantId?: string } | undefined> {
+  if (binding.kind === "item_interest_session") return input.domain === "commerce" ? loadCommerceWebOwner(db, binding.id, input, true) : undefined;
   if (binding.kind === "commerce_web_session") return input.domain === "commerce" ? loadCommerceWebOwner(db, binding.id, input) : undefined;
   if (binding.kind !== "homes_mobile_session" || input.domain !== "homes") return undefined;
   const row = await db.queryOne<{ tenant_id: string; route_id: string; participant_id: string; user_id: string | null; phone: string | null }>(
@@ -274,11 +291,12 @@ async function loadCommerceWebOwner(
   db: AppDatabase,
   sessionId: string,
   input: CanonicalParticipantContext,
+  interest = false,
 ): Promise<{ userId: string } | undefined> {
   const row = await db.queryOne<{ tenant_id: string; route_id: string; user_id: string; phone: string | null; current: string | null }>(
     `SELECT s.tenant_id, s.route_id, s.user_id, canonical_participant_phone_key(s.canonical_phone) AS phone,
        canonical_participant_phone_key(u.phone_number) AS current
-     FROM commerce_web_sessions s JOIN users u ON u.id = s.user_id
+     FROM ${interest ? "item_interest_sessions" : "commerce_web_sessions"} s JOIN users u ON u.id = s.user_id
      WHERE s.id = $1 AND s.revoked_at IS NULL AND s.expires_at > $2 AND u.identity_state = 'active'
        AND NOT EXISTS (SELECT 1 FROM neo_task_erased_participants e WHERE e.participant_id = u.id)
        AND NOT EXISTS (SELECT 1 FROM privacy_requests p WHERE p.user_id = u.id AND p.request_type = 'deletion'
@@ -303,6 +321,8 @@ export async function purgeExpiredCanonicalIdentityProofs(db: AppDatabase, now: 
   const staffAuthorizations = Number((await db.execute("DELETE FROM homes_staff_authorizations WHERE expires_at < $1", [before(30)])).changes);
   await db.execute("DELETE FROM commerce_web_challenges WHERE expires_at < $1", [before(1)]);
   await db.execute("DELETE FROM commerce_web_sessions WHERE expires_at < $1", [before(7)]);
+  await db.execute("DELETE FROM item_interest_challenges WHERE expires_at < $1", [before(1)]);
+  await db.execute("DELETE FROM item_interest_sessions WHERE expires_at < $1", [before(7)]);
   return { checkoutProofs, staffAuthorizations };
 }
 

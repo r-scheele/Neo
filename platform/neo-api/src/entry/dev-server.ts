@@ -24,6 +24,7 @@ import { closeNeoProgrammeFromScheduledAction } from "../neo-core/programme-runt
 import { createNeoCoreTelemetry, operationErrorMetadata, readWorkspaceOperationTrace, type NeoCoreHttpOperation } from "../neo-core/operation-telemetry";
 import { buildNeoScheduledOutboxHandler } from "../neo-core/scheduled-actions";
 import { sweepNeoWorkflowDeadlines } from "../neo-core/workflow-engine";
+import { resolveOwnerRoute } from "../commerce/owner-session";
 import { itemMatchingQueue } from "../commerce/item-matching";
 import { sweepPersonalUploads } from "../commerce/owner-publication";
 import { isApprovedPublication } from "../commerce/publication-approval";
@@ -32,6 +33,7 @@ import { sweepNeoCommunicationCampaigns } from "../neo-core/communication-campai
 import { configuredDocumentScanner } from "./neo-document-scanner";
 import { purgeExpiredNeoDocuments, type NeoDocumentInspection } from "../neo-core/document-collection";
 import { purgeExpiredProfileMemory } from "../neo-core/profile-memory";
+import { localItemSite, purgeClosedItemLinks, type PublicItemSite } from "../commerce/public-item";
 import { purgeExpiredDemandReviews } from "../neo-core/demand-requests";
 import { createNeoProgrammeSandboxPaystackProvider, NeoProgrammePaymentError, receiveNeoProgrammePaymentWebhook } from "../neo-core/programme-payment-intents";
 import { handoffNeoScheduledMessage, isNeoProgrammeMessageSourceEligible, sweepNeoDocumentMessages } from "../neo-core/programme-message-sources";
@@ -152,7 +154,17 @@ export async function guardDurableWorkerPass(pass: () => Promise<void>, log?: (m
   }
 }
 
-export function createAppServer(input: { db: AppDatabase; ownerSession?: import("./owner-publication").OwnerSessionComposition; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; inspectNeoDocument?: NeoDocumentInspection; neoApplicationVerification?: NeoApplicationVerificationReaders; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; savedRequestsEnabled?: boolean; webLookupProvider?: WebLookupProvider; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; neoCampaignMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; neoApplicationMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void; neoApplicationMessageAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter> }) {
+export function personalSaleEntry(db: AppDatabase, env: RuntimeEnv, session?: import("./owner-publication").OwnerSessionComposition) {
+  if (!session || env.APP_ENV !== "test" || !env.MOCK_WHATSAPP_PROVIDER || !env.AUTH_SESSION_SECRET) return;
+  const url = new URL("/sell", applicationUrl(env));
+  if (url.hostname !== "127.0.0.1" || url.username || url.password) return;
+  return async (route: { tenantId: string; routeId: string }) => {
+    const owner = await resolveOwnerRoute(db, session.routes, env.APP_ENV);
+    if (owner && owner.tenantId === route.tenantId && owner.routeId === route.routeId) return url.href;
+  };
+}
+
+export function createAppServer(input: { db: AppDatabase; publicItems?: PublicItemSite; ownerSession?: import("./owner-publication").OwnerSessionComposition; itemInterest?: import("./item-interest").InterestSite; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; inspectNeoDocument?: NeoDocumentInspection; neoApplicationVerification?: NeoApplicationVerificationReaders; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; savedRequestsEnabled?: boolean; webLookupProvider?: WebLookupProvider; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; neoCampaignMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; neoApplicationMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void; neoApplicationMessageAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter> }) {
   const env = input.env ?? readEnv();
   if (input.env?.APP_ENV === "staging") {
     const violations = validateEnvironmentIsolation(env);
@@ -377,6 +389,7 @@ export function createAppServer(input: { db: AppDatabase; ownerSession?: import(
     paymentDeliveryMode: effectivePaymentDeliveryMode(env),
     logisticsDeliveryMode: effectiveLogisticsDeliveryMode(env),
     appUrl: applicationUrl(env),
+    ownerEntry: personalSaleEntry(db, env, input.ownerSession),
     metaCatalogId: env.META_COMMERCE_CATALOG_ID,
     addressFlowId: env.META_WHATSAPP_ADDRESS_FLOW_ID,
     paymentFlowId: env.META_WHATSAPP_PAYMENT_FLOW_ID,
@@ -474,6 +487,11 @@ export function createAppServer(input: { db: AppDatabase; ownerSession?: import(
         await purgeExpiredDemandReviews(db).catch((error: unknown) => {
           if (env.APP_ENV !== "test") console.error("Demand review cleanup failed", durableWorkerFailureCode(error));
         });
+        if (input.publicItems && localItemSite(input.publicItems) && (env.APP_ENV === "local" || env.APP_ENV === "test")) {
+          await purgeClosedItemLinks(db).catch((error: unknown) => {
+            if (env.APP_ENV !== "test") console.error("Item link cleanup failed", durableWorkerFailureCode(error));
+          });
+        }
         const logCleanupFailure = (error: unknown) => {
           if (env.APP_ENV !== "test") console.error("Neo document cleanup failed", durableWorkerFailureCode(error));
         };
@@ -579,7 +597,7 @@ export function createAppServer(input: { db: AppDatabase; ownerSession?: import(
     const neoOperation = malformedPath ? undefined : operation;
     const neoRequest = neoOperation && neoCoreTelemetry.request(neoOperation, startedAt);
     const requestId = neoRequest?.requestId ?? requestCorrelationId();
-    const logPath = httpTelemetryRoute(malformedPath ? "/invalid-path" : url.pathname);
+    const logPath = url.pathname.startsWith("/i/") ? "/i" : httpTelemetryRoute(malformedPath ? "/invalid-path" : url.pathname);
     const recordProviderEvent = (event: Omit<ProviderEventInput, "error" | "requestId" | "durationMs">) => {
       observability.recordProviderEvent({
         ...event, requestId, durationMs: Math.max(0, Date.now() - startedAt),
@@ -1117,6 +1135,8 @@ export function createAppServer(input: { db: AppDatabase; ownerSession?: import(
         acceptLanguage: headerValue(request.headers["accept-language"]),
         contentType,
         ownerSession: input.ownerSession,
+        publicItems: input.publicItems,
+        itemInterest: input.itemInterest,
         formProof,
         origin: headerValue(request.headers.origin),
         fetchSite: headerValue(request.headers["sec-fetch-site"]),
