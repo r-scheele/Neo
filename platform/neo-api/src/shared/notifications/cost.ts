@@ -2,6 +2,7 @@ import { insertAuditLogAsync } from "../audit";
 import { boundOperatingCost, reconcileOperatingReservation } from "../costs/budgets";
 import { findCurrentCost } from "../costs/events";
 import { observeOperatingCost, recordWhatsAppCost, type WhatsAppCostInput } from "../costs/metering";
+import { providerReferenceHash, statedCharge } from "../costs/whatsapp-pricing";
 import type { AppDatabase } from "../db";
 import type { AppEnv } from "../env";
 import { operationErrorMetadata } from "../../neo-core/operation-telemetry";
@@ -14,6 +15,7 @@ type SentAttempt = {
   state: "started" | "unknown" | "accepted" | "delivered" | "read" | "failed" | "rejected";
   mode: "in_session" | "template"; provider: string; accountId: string; addressId: string; environment: AppEnv;
   startedAt: Date; deliveryId: string; participantId: string; phone: string; intent: NotificationIntent;
+  routeId: string; reference: string | null;
 };
 
 /**
@@ -30,7 +32,8 @@ export async function recordNotificationCost(tx: AppDatabase, attemptId: string,
     const attempt = await tx.queryOne<SentAttempt>(
       `SELECT attempt.state, attempt.mode, attempt.provider, attempt.account_id AS "accountId", attempt.address_id AS "addressId",
          attempt.environment, attempt.started_at AS "startedAt", delivery.id AS "deliveryId",
-         delivery.participant_id AS "participantId", participant.phone_number AS phone, item.intent
+         delivery.participant_id AS "participantId", participant.phone_number AS phone, item.intent,
+         delivery.route_id AS "routeId", attempt.provider_reference AS reference
        FROM neo_notification_attempts attempt
        JOIN neo_notification_deliveries delivery ON delivery.id = attempt.delivery_id
        JOIN users participant ON participant.id = delivery.participant_id
@@ -53,8 +56,15 @@ async function record(tx: AppDatabase, attemptId: string, attempt: SentAttempt, 
   const category = attempt.mode === "in_session" ? "service" : notificationCategory(intent.purpose);
   const delivered = state === "delivered" || state === "read";
   const notCharged = state === "rejected" || state === "failed";
-  // A charged service message counts in the Meta account's billing month, which needs that account's time zone.
-  const billing = notCharged ? "free" : delivered && (category !== "service" || accountTimeZone) ? "billable" : "unknown";
+  // Delivery does not say whether Meta charged a service message: its free allowance is shared with traffic Neo does
+  // not count here. The line, and any budget held for it, stays open until Meta states the pricing. A template with
+  // nothing stated is priced on delivery. A charged service message also needs the Meta account's billing month.
+  const stated = delivered && attempt.reference ? (await statedCharge(tx, {
+    ...attempt, referenceHash: providerReferenceHash(attempt.reference), since: new Date(attempt.startedAt),
+  }, category)).charge : undefined;
+  const charge = stated ?? (category === "service" ? "unclear" : "billable");
+  const billing = notCharged || stated === "free" ? "free"
+    : delivered && charge === "billable" && (category !== "service" || accountTimeZone) ? "billable" : "unknown";
   // A task decides the tenant. Notification tasks are personal, so only untasked work names a workspace.
   const owner = intent.taskId ? { taskId: intent.taskId } : { workspaceId: intent.workspaceId };
   // A held reservation names the payer and budget. Its cost line must use the same ones, or the hold never settles.
