@@ -146,7 +146,7 @@ Open access in Neo does not lift Meta's own limits. A Meta test sender still del
 
 ### Rollback
 
-Stop the new worker first. Restore the previous public staging commit, image and release labels with their matching environment. Keep public access on and both tester lists empty. To roll back only the private conversation features, unset `STAGING_PRIVATE_HOMES_ROUTE` and `STAGING_REMINDER_ZERO_CHARGE` together with setting `STAGING_PRIVATE_TURNS_ENABLED=false` before restarting. Leaving either dependent setting populated prevents startup. Keep the database tables, consent records, delivery history and privacy handling. Do not reverse migrations.
+Stop the new worker first. Restore the previous public staging commit, image and release labels with their matching environment. Keep public access on and both tester lists empty. To roll back only the private conversation features, unset `STAGING_PRIVATE_HOMES_ROUTE`, `STAGING_PROPERTY_ALERT_ZERO_CHARGE` and `STAGING_REMINDER_ZERO_CHARGE` together with setting `STAGING_PRIVATE_TURNS_ENABLED=false` before restarting. Leaving either dependent setting populated prevents startup. Keep the database tables, consent records, delivery history and privacy handling. Do not reverse migrations.
 
 **Replayed or reclaimed Homes codes.** Once a send has started, a command with no saved receipt returns to `reconciling` on every later attempt, including after the code has expired or a setting has changed. It is never sent again and is not reported as skipped. A command that never started a send is still skipped. Check with `node --import tsx --test test/homes-mobile-auth-delivery.test.ts`.
 
@@ -669,7 +669,7 @@ the ability to revoke, block, report and erase records.
 
 `whatsapp/neo-commerce/src/property-watch-sweep.ts` runs the property watch pass for one page of registered people (20 by default, at most 100). Without `deliver` it runs only on an enabled `test` route, records `commerce_watch_simulated` events and publishes nothing. A watch registered under another account, address or tenant is left out of the page, the counts and the cursor; one call can then read every registration on the route, so `limit` bounds the people served, not the rows read. A person whose pass fails is counted in `failed`, does not hold back the others and is tried again next round.
 
-`platform/neo-api/src/entry/property-delivery.ts` turns that pass into WhatsApp alerts. The server composes it only when `createAppServer` receives `propertyDeliveryQualification`: `{ routeId, homesTenantId, freeServiceMessage(tx, { route, phone, at }) }`. **The staging entry point does not supply one yet, so nothing is sent on staging until that wiring lands.** It composes only on an enabled Commerce Meta route whose environment is `APP_ENV`: in test and local with the mock provider, or in staging with the real provider, the configured phone number and account, and private turns on. Production is never composed.
+`platform/neo-api/src/entry/property-delivery.ts` turns that pass into WhatsApp alerts. The server composes it only when `createAppServer` receives `propertyDeliveryQualification`: `{ routeId, homesTenantId, freeServiceMessage(tx, { route, phone, at }) }`. The staging entry point builds one from `STAGING_PROPERTY_ALERT_ZERO_CHARGE` (below). It composes only on an enabled Commerce Meta route whose environment is `APP_ENV`: in test and local with the mock provider, or in staging with the real provider, the configured phone number and account, and private turns on. Production is never composed.
 
 When composed, the worker sweeps one page every 30 seconds (every second in test) and publishes a `property_match` notification for each new match. It also offers the watch registration to private turns when the person's alert is covered.
 
@@ -686,7 +686,15 @@ The same three checks run before a watch is offered. `homesTenantId` must be the
 
 The message is fixed text: “A home matching your saved search is available. Reply “Any updates on the apartment?” to see it.” It carries no address, price or contact. Quiet hours and the daily limit apply. A person gets one alert per home.
 
-Limits: a match found while the window is closed is not captured and is tried again on a later sweep. A notice already published and then held (for example the free allowance ran out) is not sent again for that home.
+Limits: a match found while the window is closed, or while any of the three checks above fails for that person, is not captured and is tried again on a later sweep. Coverage that is lost in the moments between publishing and sending still holds that notice, and it is not sent again for that home.
+
+### Staging settings for apartment alerts
+
+`STAGING_PROPERTY_ALERT_ZERO_CHARGE` is empty by default, so nothing is composed. Set it only after verifying that this business account and number are not charged for these messages. It is one JSON object with exactly `routeId`, `accountId`, `phoneNumberId`, `homesTenantId`, `verifiedAt` and `expiresAt` (UTC, ending `Z`; a span over 7 days fails startup). The first four must equal the route, account, number and Homes tenant of `STAGING_PRIVATE_HOMES_ROUTE`, or startup fails. It covers property matches only, never reminders or item alerts.
+
+Staging also needs private turns on, a passed certification for the route and a current service rate of exactly zero. On staging a missing, unreadable or positive rate sends nothing. The [recorded Nigerian service rate](neo-core/0517-provider-pricing.md) is positive: never enter a zero rate to stand for unused allowance. So with today's recorded pricing these alerts stay off.
+
+Set the same value on web and worker and restart both. Evidence that expires stops offers and sends without stopping the server. To roll back, empty the setting; do so before removing `STAGING_PRIVATE_HOMES_ROUTE`, or startup fails. Check with `node --import tsx --test test/proactive-rental-acceptance.test.ts test/staging-env.test.ts`.
 
 A free-form item alert (no template button) now carries its public item link in the message text.
 

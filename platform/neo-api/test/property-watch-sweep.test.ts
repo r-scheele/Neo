@@ -8,7 +8,7 @@ import { simulatedWatchRegistration } from "../../../whatsapp/neo-commerce/src/p
 import { createUser } from "../src/commerce/commerce";
 import { loadProviderPricing } from "../src/shared/costs/pricing-import";
 import { revokeProviderCertification } from "../src/shared/provider-certification";
-import { composePropertyDelivery, type PropertyDeliveryQualification } from "../src/entry/property-delivery";
+import { composePropertyDelivery, stagingPropertyQualification, type PropertyDeliveryQualification } from "../src/entry/property-delivery";
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import { receiveInboxEvent, runDurableWorkerOnce } from "../src/shared/durable-queue";
 import type { RuntimeEnv } from "../src/shared/env";
@@ -230,12 +230,13 @@ test("a saved search match reaches its person once, free in the window, with no 
 
 test("without the free qualification, or with a priced estimate, nothing is sent", (t) => { atSendTime(t); return withWatchers(1, async (db, people) => {
   const { sent, property, drain } = await delivering(db, async () => false);
-  await property.sweep(now);
+  assert.equal((await property.sweep(now)).captures, 0);
   await drain();
   assert.deepEqual(sent, []);
   assert.deepEqual(await attempts(db), []);
   assert.equal(await property.available(route, people[0]!.phone), false);
   const free = (await delivering(db)).property;
+  assert.equal((await free.sweep(now)).captures, 1);
   assert.equal(await free.available(route, people[0]!.phone), true);
   assert.equal(await free.available({ ...route, accountId: "rotated" }, people[0]!.phone), false);
   const intent = (await db.queryOne<{ intent: never }>("SELECT intent FROM neo_notification_intents"))!.intent;
@@ -371,4 +372,52 @@ test("delivery is composed only for this route's certified provider and mapped H
   assert.equal(compose(staging({ ...mapping, addressId: "another" }), "meta", { on: named }), undefined, "another number");
   qualification.homesTenantId = "other-homes";
   assert.equal(compose(staging(mapping), "meta", { on: named, browse: "other-homes" }), undefined, "tenant mismatch");
+}));
+
+test("staging evidence alone is not enough: it must be in date, for this route, with a rate known to be zero", () => withWatchers(0, async (db) => {
+  const on = { ...route, environment: "staging" as const };
+  const env = (verifiedAt: string, expiresAt: string) => ({
+    APP_ENV: "staging", STAGING_PRIVATE_TURNS_ENABLED: true, STAGING_OPEN_ACCESS_ENABLED: true, STAGING_SAVED_REQUESTS_ENABLED: true,
+    META_WHATSAPP_BUSINESS_ACCOUNT_ID: on.accountId, META_WHATSAPP_PHONE_NUMBER_ID: on.addressId,
+    STAGING_PRIVATE_HOMES_ROUTE: JSON.stringify({ catalogue: "local", tenantId: "neo", homesTenantId: "neo-homes",
+      routeId: COMMERCE_ROUTE, accountId: on.accountId, addressId: on.addressId }),
+    STAGING_PROPERTY_ALERT_ZERO_CHARGE: JSON.stringify({ routeId: COMMERCE_ROUTE, accountId: on.accountId,
+      phoneNumberId: on.addressId, homesTenantId: "neo-homes", verifiedAt, expiresAt }),
+  }) as RuntimeEnv;
+  const named = { ...on, routeId: COMMERCE_ROUTE };
+  const ask = (verifiedAt: string, expiresAt: string, candidate = named) => db.transaction((tx) =>
+    stagingPropertyQualification(env(verifiedAt, expiresAt))!.freeServiceMessage(tx, { route: candidate, phone: "+2348100599700", at: sendAt }));
+  assert.equal(stagingPropertyQualification({ APP_ENV: "staging" } as RuntimeEnv), undefined, "no evidence");
+  assert.equal(await ask("2026-08-04T00:00:00Z", "2026-08-05T00:00:00Z"), false, "no rate record");
+  await loadProviderPricing(db, [serviceRate("0")]);
+  assert.equal(await ask("2026-08-04T00:00:00Z", "2026-08-05T00:00:00Z"), true);
+  assert.equal(await ask("2026-08-01T00:00:00Z", "2026-08-04T09:00:00Z"), false, "expired");
+  assert.equal(await ask("2026-08-04T10:00:00Z", "2026-08-05T00:00:00Z"), false, "not yet verified");
+  assert.equal(stagingPropertyQualification(env("2026-08-01T00:00:00Z", "2026-08-09T00:00:00Z")), undefined, "longer than a week");
+  assert.equal(await ask("2026-08-04T00:00:00Z", "2026-08-05T00:00:00Z", { ...named, addressId: "other" }), false, "another number");
+}));
+
+test("a match found while coverage has lapsed is kept, then sent once when it returns", () => withWatchers(3, async (db, people) => {
+  let covered = false;
+  const { sent, property, drain } = await delivering(db, async () => covered);
+  assert.equal((await property.sweep(now)).captures, 0);
+  await drain();
+  assert.deepEqual(await captured(db), []);
+  assert.deepEqual(await db.query("SELECT id FROM neo_notification_intents"), []);
+  covered = true;
+  assert.equal((await property.sweep(now)).captures, people.length);
+  await drain();
+  assert.equal((await property.sweep(now)).captures, 0);
+  await drain();
+  assert.deepEqual(sent.map((message) => message.toPhoneNumber).sort(), people.map((person) => person.phone).sort());
+}));
+
+test("one person without coverage does not hold back the others", () => withWatchers(3, async (db, [first, ...others]) => {
+  let covered = others.map((person) => person.phone);
+  const { sent, property, drain } = await delivering(db, async (_, input) => covered.includes(input.phone));
+  assert.equal((await property.sweep(now)).captures, 2);
+  covered = [first!.phone, ...covered];
+  assert.equal((await property.sweep(now)).captures, 1);
+  await drain();
+  assert.equal(sent.length, 3);
 }));

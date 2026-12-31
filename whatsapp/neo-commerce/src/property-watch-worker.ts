@@ -11,7 +11,9 @@ import { notificationDay } from "../../../platform/neo-api/src/shared/notificati
 import { propertyAlertsAllowed, propertyWatchIdentity } from "./property-watch";
 
 /** With `deliver`, a match also becomes a notification for the notification worker. Without it, it is only recorded. */
-type Audience = { route: ChannelRoute; homesTenantId: string; userId: string; deliver?: boolean };
+type Audience = { route: ChannelRoute; homesTenantId: string; userId: string; deliver?: boolean;
+  /** Whether a send to this phone is covered now. Delivery captures nothing without a yes. */
+  covered?: (tx: AppDatabase, phone: string, at: string) => Promise<boolean> };
 export function binding({ route, homesTenantId, userId }: Audience, version: number) {
   if (!route.enabled || !["local", "test", "staging"].includes(route.environment) || route.domain !== "commerce" || route.channel !== "whatsapp"
       || route.provider !== "meta" || ![route.tenantId, route.routeId, route.accountId, route.addressId, homesTenantId, userId].every(v => v?.trim())) return;
@@ -92,6 +94,8 @@ export async function simulatePropertyAlert(db: AppDatabase, audience: Audience,
       providerEligible: true, budgetAvailable: true, templates: [], maxTemplateAgeMs: 0,
     });
     if (decision.eligibility.mode !== "in_session") return false;
+    // A capture uses up this home for this person, so an uncovered send is left for a later pass.
+    if (audience.deliver && await audience.covered?.(tx, phone, now) !== true) return false;
     const captured = await tx.queryOne(`INSERT INTO homes_search_events
       (id,tenant_id,subscription_id,participant_id,actor_id,event_type,subscription_version,source_event_id,trace_id,metadata_json,created_at)
       VALUES ($1,$2,$3,$4,$5,'commerce_watch_simulated',$6,$7,$7,'{}',$8) ON CONFLICT DO NOTHING RETURNING id`,
