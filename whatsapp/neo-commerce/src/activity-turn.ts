@@ -1,13 +1,13 @@
 import { listReminders } from "../../../platform/neo-api/src/neo-core/reminders";
 import { getPublicPersonalItem, eligibleOwner } from "../../../platform/neo-api/src/commerce/personal-items";
-import { listHomesSearches } from "../../../platform/neo-api/src/homes/homes-searches";
+import { propertyWatchIdentity } from "./property-watch";
 import { listDemandRequests } from "../../../platform/neo-api/src/neo-core/demand-requests";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
 import { canonicalEntryFromVerifiedRoute, canonicalParticipantPhoneKeyOf, resolveCanonicalParticipant } from "../../../platform/neo-api/src/shared/identity";
 import type { WhatsAppInboundWebhookEvent } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
 
 // Whole messages only, so a sentence that merely mentions activity stays with its own workflow.
-const INTENT = /^(?:what are you (?:(?:currently )?doing|working on|tracking|monitoring) for me|what are you monitoring|(?:show )?my activity)[\s?.!]*$/i;
+const INTENT = /^(?:what are you (?:(?:currently )?doing|working on|tracking|monitoring) for me|what are you monitoring|show me everything i['’]m tracking|(?:show )?my activity)[\s?.!]*$/i;
 
 export function activityIntent(event: WhatsAppInboundWebhookEvent): boolean {
   return event.messageType === "text" && !event.forwarded && INTENT.test(event.body?.trim() ?? "");
@@ -26,7 +26,7 @@ function section(title: string, lines: string[]): string | undefined {
 }
 
 /** Read-only. Every line comes from a stored record the sender owns or takes part in. */
-export async function activityReply(tx: AppDatabase, event: WhatsAppInboundWebhookEvent, userId: string, now: string, remindersEnabled = false): Promise<string> {
+export async function activityReply(tx: AppDatabase, event: WhatsAppInboundWebhookEvent, userId: string, now: string, remindersEnabled = false, homesBrowseTenantId?: string): Promise<string> {
   const route = event.channelRoute;
   if (!activityIntent(event) || !route?.enabled || route.domain !== "commerce" || route.channel !== "whatsapp") return unavailable;
   const context = canonicalEntryFromVerifiedRoute(route, event.fromPhoneNumber, event.eventId);
@@ -58,15 +58,24 @@ export async function activityReply(tx: AppDatabase, event: WhatsAppInboundWebho
 
   const homesSearches: string[] = [];
   const homesListings: string[] = [];
-  // One Homes record per canonical user. Homes keeps its own tenant, so the Commerce route's does not filter it.
+  // A Commerce rental draft can precede the Homes account link. Only its bound conversation may see it.
+  for (const search of await tx.query<{ apartment_type: string | null; area_label: string | null; status: string; watch: boolean }>(
+    `SELECT s.apartment_type, s.area_label, s.status, s.commerce_watch_step IS NOT NULL AS watch
+     FROM homes_search_subscriptions s JOIN homes_participants p ON p.id=s.participant_id AND p.tenant_id=s.tenant_id
+     WHERE (s.expires_at IS NULL OR s.expires_at>$2)
+       AND ((s.commerce_watch_step IS NULL AND p.user_id=$1 AND s.status NOT IN ('expired','deleted'))
+         OR (s.commerce_watch_step IS NOT NULL AND s.status IN ('draft','active','paused')
+           AND s.tenant_id=$3 AND s.source_route_id=$4
+           AND s.conversation_identity=$5 AND p.canonical_phone=$6 AND (p.user_id IS NULL OR p.user_id=$1)))
+     ORDER BY s.updated_at DESC, s.id DESC`,
+    [userId, now, homesBrowseTenantId ?? null, route.routeId, propertyWatchIdentity(route, userId),
+      canonicalParticipantPhoneKeyOf(event.fromPhoneNumber)])) {
+    const status = search.status !== "draft" ? search.status : search.watch ? "saved search, no active alerts" : "not finished";
+    homesSearches.push(`${clean([search.apartment_type, search.area_label].filter(Boolean).join(", "), "Home search")}: ${status}`);
+  }
   const homes = await tx.queryOne<{ id: string; tenant_id: string }>(
     "SELECT id, tenant_id FROM homes_participants WHERE user_id=$1", [userId]);
   if (homes) {
-    for (const search of await listHomesSearches(tx, { tenantId: homes.tenant_id, participantId: homes.id })) {
-      if (search.status === "expired" || (search.expiresAt && search.expiresAt <= now)) continue;
-      const status = search.status === "draft" ? "not finished" : search.status;
-      homesSearches.push(`${clean([search.apartmentType, search.areaLabel].filter(Boolean).join(", "), "Home search")}: ${status}`);
-    }
     for (const home of await tx.query<{ apartment_type: string | null; area_label: string | null; status: string }>(
       `SELECT apartment_type, area_label, status FROM homes_listings
        WHERE owner_participant_id=$1 AND tenant_id=$2 AND status IN ('draft','review','published')
@@ -100,7 +109,7 @@ export async function activityReply(tx: AppDatabase, event: WhatsAppInboundWebho
     ? (await listReminders(tx, { context, routeId: route.routeId, now }))
       .filter(r => r.state !== "done" && r.state !== "cancelled")
       .map(r => clean(r.text, "Reminder") + " · " + (r.state === "sent" || r.state === "unconfirmed" ? "delivery unconfirmed"
-        : r.state === "scheduled" && r.lastSend === "unconfirmed" ? "scheduled, last delivery unconfirmed" : r.state))
+        : r.state === "scheduled" ? (r.lastSend === "unconfirmed" ? "saved, last delivery unconfirmed" : "saved") : r.state))
     : [];
   const sections = [
     section("Reminders", reminders),

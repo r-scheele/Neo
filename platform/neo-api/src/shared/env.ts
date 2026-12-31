@@ -1,6 +1,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
+import { COMMERCE_DEFAULT_ROUTE_ID, COMMERCE_DEFAULT_TENANT_ID, COMMERCE_WHATSAPP_CONTRACT, HOMES_MOBILE_DEFAULT_TENANT_ID } from "./first-party-routes";
 import { isTimezone } from "./notifications/contract";
 import { configuredWhatsAppRouteCredential, parseWhatsAppNumberRoutes, parseWhatsAppRouteAccessTokens } from "./whatsapp-route-config";
 
@@ -782,6 +783,26 @@ export function privateHomesRoute(env: RuntimeEnv) {
   if (!env.STAGING_PRIVATE_HOMES_ROUTE) return;
   try {
     const binding = JSON.parse(env.STAGING_PRIVATE_HOMES_ROUTE);
+    if (binding?.catalogue === "local") {
+      // Reuse the catalogue already browsed on public Commerce. This grants no Homes transport.
+      if (Object.keys(binding).length !== 6 || env.APP_ENV !== "staging" || !env.STAGING_PRIVATE_TURNS_ENABLED
+        || !env.STAGING_OPEN_ACCESS_ENABLED || !env.STAGING_SAVED_REQUESTS_ENABLED
+        || env.HOMES_ENABLED || binding.homesTenantId !== HOMES_MOBILE_DEFAULT_TENANT_ID
+        || binding.tenantId !== COMMERCE_DEFAULT_TENANT_ID) return;
+      const accountId = env.META_WHATSAPP_BUSINESS_ACCOUNT_ID;
+      const addressId = env.META_WHATSAPP_PHONE_NUMBER_ID;
+      if (!accountId || !addressId || binding.accountId !== accountId || binding.addressId !== addressId) return;
+      const routes = parseWhatsAppNumberRoutes(env.WHATSAPP_NUMBER_ROUTES);
+      const route = routes?.[0];
+      if (routes && (routes.length !== 1 || !route?.enabled || route.domain !== "commerce" || route.environment !== "staging"
+        || route.tenantId !== binding.tenantId || route.businessAccountId !== accountId || route.phoneNumberId !== addressId
+        || route.eventContractVersion !== COMMERCE_WHATSAPP_CONTRACT.eventContractVersion
+        || route.turnContractVersion !== COMMERCE_WHATSAPP_CONTRACT.turnContractVersion)) return;
+      const routeId = route?.routeId ?? COMMERCE_DEFAULT_ROUTE_ID;
+      if (routeId !== binding.routeId) return;
+      return { routeId, tenantId: COMMERCE_DEFAULT_TENANT_ID, homesTenantId: HOMES_MOBILE_DEFAULT_TENANT_ID,
+        provider: "meta" as const, accountId, addressId };
+    }
     if (!binding || Object.keys(binding).length !== 5) return;
     const pair = privateStagingRoutes(env, binding.routeId);
     if (!pair || pair.commerce.tenantId !== binding.tenantId || pair.commerce.businessAccountId !== binding.accountId

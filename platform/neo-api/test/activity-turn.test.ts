@@ -1,3 +1,4 @@
+import { propertyWatch } from "../../../whatsapp/neo-commerce/src/property-watch";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
@@ -19,9 +20,9 @@ const facts = (name: string) => ({ name, priceKobo: 35000000, quantity: 1, condi
 
 test("only whole activity questions are claimed", () => {
   for (const body of [event.body!, "what are you doing for me", "What are you working on for me??", "what are you tracking for me.",
-    "What are you monitoring for me", "my activity", "Show my activity"]) assert.ok(activityIntent({ ...event, body }), body);
+    "What are you monitoring for me", "my activity", "Show my activity", "Show me everything I’m tracking.", "Show me everything I'm tracking."]) assert.ok(activityIntent({ ...event, body }), body);
   for (const body of ["what are you doing", "what are you doing for me today, find a phone", "cancel my activity",
-    "my requests", "stop"]) assert.equal(activityIntent({ ...event, body }), false, body);
+    "my requests", "stop", "Show me everything I’m tracking and stop it"]) assert.equal(activityIntent({ ...event, body }), false, body);
   assert.equal(activityIntent({ ...event, forwarded: true }), false);
   assert.equal(activityIntent({ ...event, messageType: "image" }), false);
 });
@@ -121,4 +122,50 @@ test("the summary holds only what the sender owns or takes part in, and writes n
 
   await db.execute("INSERT INTO neo_task_erased_participants(participant_id,privacy_request_id) VALUES ('ada','request')");
   assert.equal(await ask(), "I can’t show your activity here. Nothing was changed.");
+});
+
+test("activity shows a mapped saved rental once, only for the verified conversation owner", async t => {
+  const db = openDatabase(testPostgresDatabaseUrl(), { schema: "neo_test_" + randomUUID().replaceAll("-", ""), dropSchemaOnClose: true });
+  t.after(() => db.close());
+  await runMigrations(db);
+  await insertFixtureUser(db, "ada", ADA);
+  await insertFixtureUser(db, "bola", BOLA);
+  const now = new Date().toISOString();
+  const tenant = "neo-homes";
+  const saved = await db.transaction(tx => propertyWatch(tx, {
+    tenantId: alertRoute.tenantId, routeId: alertRoute.routeId, homesBrowseTenantId: tenant,
+    userId: "ada", eventId: randomUUID(), now,
+    text: "I’m looking for a one-bedroom apartment in Karsana under ₦3 million per year.",
+  }));
+  assert.match(saved!.body, /saved your search/);
+  const ask = (mapped?: string, user = "ada", phone = ADA, route = alertRoute) => db.transaction(tx =>
+    activityReply(tx, { ...event, body: "Show me everything I’m tracking.", channelRoute: route, fromPhoneNumber: phone },
+      user, now, true, mapped));
+  const owner = await db.queryOne<{ id: string; user_id: string | null }>(
+    "SELECT id,user_id FROM homes_participants WHERE tenant_id=$1 AND canonical_phone=$2", [tenant, ADA]);
+  assert.equal(owner?.user_id, null);
+  await db.execute(`INSERT INTO homes_search_subscriptions(id,tenant_id,participant_id,conversation_identity,source_route_id,
+    source_event_id,status,area_label,created_at,updated_at)
+    VALUES ('native',$1,$2,'native','homes-primary','native','active','Private Estate',$3,$3)`, [tenant, owner!.id, now]);
+  const summary = await ask(tenant);
+  assert.doesNotMatch(summary, /Private Estate/);
+  assert.match(summary, /Home searches \(1\):\n• .*Karsana: saved search, no active alerts/);
+  assert.doesNotMatch(await ask(), /Karsana/);
+  assert.doesNotMatch(await ask("other"), /Karsana/);
+  assert.doesNotMatch(await ask(tenant, "bola", BOLA), /Karsana/);
+  assert.doesNotMatch(await ask(tenant, "bola", ADA), /Karsana/);
+  assert.doesNotMatch(await ask(tenant, "ada", ADA, { ...alertRoute, routeId: "other" }), /Karsana/);
+  await db.execute("UPDATE homes_participants SET user_id='ada' WHERE id=$1", [owner!.id]);
+  const linked = await ask(tenant);
+  assert.match(linked, /Home searches \(2\):/);
+  assert.match(linked, /Private Estate/);
+  assert.equal(linked.match(/Karsana/g)?.length, 1);
+  assert.doesNotMatch(await ask("other"), /Karsana/);
+  await db.execute("UPDATE homes_participants SET user_id='bola' WHERE id=$1", [owner!.id]);
+  assert.doesNotMatch(await ask(tenant), /Karsana/);
+  assert.doesNotMatch(await ask(tenant, "bola", BOLA), /Karsana/);
+  await db.execute("UPDATE homes_participants SET user_id=NULL WHERE id=$1", [owner!.id]);
+  await db.execute("UPDATE users SET phone_number=$1 WHERE id='ada'", [CHIKA]);
+  await insertFixtureUser(db, "replacement", ADA);
+  assert.doesNotMatch(await ask(tenant, "replacement"), /Karsana/);
 });

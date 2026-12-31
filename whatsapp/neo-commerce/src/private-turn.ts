@@ -1,6 +1,6 @@
 import { fixtureIntent, fixtureReply } from "./fixture-turn";
 import { simulatedWatchRegistration } from "./property-watch-worker";
-import { propertyWatch, propertyWatchIntent } from "./property-watch";
+import { propertyWatch, propertyWatchIntent, stopMonitoring } from "./property-watch";
 import { taskConversation, taskConversationIntent } from "./task-conversation";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
 import type { RuntimeEnv } from "../../../platform/neo-api/src/shared/env";
@@ -9,7 +9,7 @@ import type { ChannelRoute } from "../../../platform/neo-api/src/shared/platform
 import type { WhatsAppInboundWebhookEvent } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
 import { presentPrivateReply, recordPrivateTurn, type PrivateReply, type PrivateWorkflow } from "./private-presentation";
 
-type Probe = { tenantId: string; routeId: string; phone: string; now: string; userId?: string; text?: string; choiceId?: string; homesBrowseTenantId?: string };
+type Probe = { inboundEventId?: string; tenantId: string; routeId: string; phone: string; now: string; userId?: string; text?: string; choiceId?: string; homesBrowseTenantId?: string };
 type Turn = Probe & { registerWatch?: ReturnType<typeof simulatedWatchRegistration>; context: CanonicalParticipantContext; userId: string; eventId: string; deliveryAvailableAt?: (dueAt: string) => Promise<boolean>; deliveryAvailable?: boolean };
 type Handler = {
   accepts: (db: AppDatabase, input: Probe) => Promise<boolean>;
@@ -68,14 +68,17 @@ export async function preparePrivateTurn(db: AppDatabase, event: WhatsAppInbound
   }
   const homesBrowseTenantId = route.environment !== "staging" ? options.homesBrowseTenantId
     : verifiedPrivateHomesRoute(options.privateHomesRoute, route)?.homesTenantId;
-  const probe = { tenantId: route.tenantId, routeId: route.routeId, phone, userId: sender?.id, now, text, choiceId,
+  const probe = { inboundEventId: options.inboxEvent?.id, tenantId: route.tenantId, routeId: route.routeId, phone, userId: sender?.id, now, text, choiceId,
     homesBrowseTenantId };
   for (const workflow of ["property", "reminder"] as const) {
     const handler = handlers[workflow];
     if (choiceId && !choiceId.startsWith(workflow === "property" ? "pw:" : "rt:")) continue;
     if (!await handler.accepts(db, probe)) continue;
     if (workflow === "property" && !homesBrowseTenantId) {
-      return async () => presentPrivateReply("property", { body: "I can’t check rentals on this number yet. Nothing was saved." });
+      const body = stopMonitoring.test(text?.trim() ?? "")
+        ? "I can’t check property watches on this number. Nothing was changed."
+        : "I can’t check rentals on this number yet. Nothing was saved.";
+      return async () => presentPrivateReply("property", { body });
     }
     return async (tx: AppDatabase, userId: string) => {
       const context = canonicalEntryFromVerifiedRoute(route, phone, options.inboxEvent?.id);

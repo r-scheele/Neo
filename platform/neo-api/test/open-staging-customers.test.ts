@@ -42,25 +42,10 @@ const source = {
   META_WHATSAPP_BUSINESS_ACCOUNT_ID: "40001",
 };
 
-test("open staging keeps two new WhatsApp customers separate across follow-up, confirmation and restart", async t => {
-  const env = readEnv(source);
-  assert.equal(env.STAGING_ALLOWED_RECIPIENT_PHONES?.length ?? 0, 0);
-  assert.equal(env.CLOSED_BETA_PHONE_NUMBERS?.length ?? 0, 0);
-  const buyer = "+2348100101201";
-  const seller = "+2348100101202";
-  const db = openTestDatabase();
-  let app: Awaited<ReturnType<typeof start>> | undefined;
-  let restarted: typeof db | undefined;
-  t.after(async () => {
-    await app?.close();
-    await restarted?.close();
-    await db.close();
-  });
-  await runMigrations(db);
-  assert.deepEqual(await db.query("SELECT id FROM users WHERE phone_number IN ($1,$2)", [buyer, seller]), []);
+function customerServer(env: ReturnType<typeof readEnv>) {
   const sent: WhatsAppOutboundMessage[] = [];
   const { verifyWebhookSignature, parseInboundWebhook, parseInboundWebhookBatch } = createMetaWhatsAppProviderFromEnv(env);
-  async function start(connection: typeof db) {
+  return async function start(connection: ReturnType<typeof openTestDatabase>) {
     const server = createAppServer({ db: connection, env, workerEnabled: () => true, whatsappProvider: {
       name: "meta", verifyWebhookSignature, parseInboundWebhook, parseInboundWebhookBatch,
       sendMessage(message) {
@@ -94,7 +79,54 @@ test("open staging keeps two new WhatsApp customers separate across follow-up, c
         return { text: reply?.body ?? reply?.interactive?.body ?? "", controls: reply?.interactive };
       },
     };
-  }
+  };
+}
+
+test("signed private follow-ups take precedence over order tracking", async t => {
+  const db = openTestDatabase();
+  const start = customerServer(readEnv({ ...source, STAGING_PRIVATE_TURNS_ENABLED: "true" }));
+  let server: Awaited<ReturnType<typeof start>> | undefined;
+  t.after(async () => { await server?.close(); await db.close(); });
+  await runMigrations(db);
+  const app = server = await start(db);
+  const send = (body: string | { id: string; title: string }) => app.send("+2348100101296", body);
+  const review = await send("Remind me in two minutes to drink water.");
+  assert.ok(review.controls?.type === "button");
+  const confirm = review.controls.buttons.find(b => b.title === "Confirm reminder");
+  assert.ok(confirm);
+  assert.match((await send(confirm)).text, /reminder saved/i);
+  assert.match((await send("What are you currently doing for me?")).text, /drink water/i);
+  const change = await send("Change that reminder to five minutes.");
+  assert.match(change.text, /drink water/i);
+  assert.ok(change.controls?.type === "button" && change.controls.buttons.some(b => b.title === "Confirm reminder"));
+
+  await send("Find me black sneakers under ₦20,000.");
+  const price = await send("Track the price for me.");
+  assert.match(price.text, /nothing is being tracked.*black sneakers/is);
+  assert.doesNotMatch(price.text, /orders purchased/i);
+  assert.match((await send("Track my order")).text, /orders purchased/i);
+  assert.match((await send("Track the price for me.")).text, /can’t track that price/i);
+  assert.match((await send("Show me everything I’m tracking.")).text, /drink water/i);
+  assert.match((await send("Stop monitoring the apartment.")).text, /can’t check property watches.*nothing was changed/i);
+});
+
+test("open staging keeps two new WhatsApp customers separate across follow-up, confirmation and restart", async t => {
+  const env = readEnv(source);
+  assert.equal(env.STAGING_ALLOWED_RECIPIENT_PHONES?.length ?? 0, 0);
+  assert.equal(env.CLOSED_BETA_PHONE_NUMBERS?.length ?? 0, 0);
+  const buyer = "+2348100101201";
+  const seller = "+2348100101202";
+  const db = openTestDatabase();
+  const start = customerServer(env);
+  let app: Awaited<ReturnType<typeof start>> | undefined;
+  let restarted: typeof db | undefined;
+  t.after(async () => {
+    await app?.close();
+    await restarted?.close();
+    await db.close();
+  });
+  await runMigrations(db);
+  assert.deepEqual(await db.query("SELECT id FROM users WHERE phone_number IN ($1,$2)", [buyer, seller]), []);
   const requests = () => db.query(`SELECT u.phone_number, r.state, r.requirements->>'notify' AS notify
     FROM neo_demand_requests r JOIN users u ON u.id=r.participant_id`);
   app = await start(db);

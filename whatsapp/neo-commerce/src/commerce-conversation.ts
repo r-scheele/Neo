@@ -68,9 +68,9 @@ import { commerceChatCapabilities } from "./commerce-capabilities";
 import type { WhatsAppInboundWebhookEvent, WhatsAppProvider, WhatsAppOutboundMessage, WhatsAppOutboundDelivery, WhatsAppOutboundMessagePayload } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
 import { DEFAULT_PRESENTATION_ROUTE_CAPABILITIES, offerIdFromControlId, renderPresentation, resolveOfferReply, type Interaction, type InteractionChoice, type InteractionScope, type PresentationOffer } from "../../../platform/neo-api/src/shared/presentation";
 import { withoutBoundChoiceState } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
-import { outsideShopIntent, outsideShopTurn } from "./outside-shop-turn";
+import { isWatchRequest, outsideShopIntent, outsideShopTurn } from "./outside-shop-turn";
 import { presentPrivateReply } from "./private-presentation";
-import { expired as expiredPrivateReply, preparePrivateTurn, privateRouteAllowed, type PrivateTurnOptions } from "./private-turn";
+import { expired as expiredPrivateReply, preparePrivateTurn, privateRouteAllowed, verifiedPrivateHomesRoute, type PrivateTurnOptions } from "./private-turn";
 import { activityIntent, activityReply } from "./activity-turn";
 import { itemDeliveryIntent, itemDeliveryTurn } from "./item-delivery-turn";
 import { itemInterestIntent, itemInterestReply, type InterestDestination } from "./item-interest-turn";
@@ -748,6 +748,12 @@ export async function ingestWhatsAppWebhook(
     if (shop) privateTurn = async (_tx, userId) => userId === existingSession.userId
       ? presentPrivateReply("shopping", shop) : expiredPrivateReply("shopping");
   }
+  // A price follow-up without a usable search must not fall through to a purchase lookup.
+  if (canStartPrivateTurn && !privateTurn && !savedRequestPrompt && event.messageType === "text" && isWatchRequest(event.body ?? "")) {
+    privateTurn = async () => presentPrivateReply("shopping", {
+      body: "I can’t track that price. Nothing was saved and no alert was set.",
+    });
+  }
   // An old tap must not become a catalogue query when private shopping is switched off.
   if (canRoutePrivateTurn && !privateTurn && event.messageType === "interactive" && event.body?.startsWith("shop:")) {
     privateTurn = async () => expiredPrivateReply("shopping");
@@ -873,7 +879,8 @@ export async function ingestWhatsAppWebhook(
           : event.flowResponse?.flow_type === "payment_method" && existingSession?.state === "buyer_payment_method_pending"
             ? groundBuyerPaymentMethodPlan(planned)
           : groundConcreteBuyerDiscoveryPlan(planned, event.body);
-  if (buyerItemTrackingRequested && isPlainOrderTrackingRead(event.body)) {
+  const explicitOrderTracking = canStartPrivateTurn && event.messageType === "text" && /^track (?:my )?order[.!?]?$/i.test(event.body?.trim() ?? "");
+  if (!navigation && (buyerItemTrackingRequested || explicitOrderTracking) && isPlainOrderTrackingRead(event.body)) {
     plan = groundConcreteBuyerDiscoveryPlan({
       ...plan,
       intent: "order_tracking",
@@ -2605,7 +2612,10 @@ export async function ingestWhatsAppWebhook(
       if (privateReply?.prompt) nextMetadata = { ...metadata, personalSalePrompt: privateReply.prompt };
       // Routed inbox events already record STOP in receipt order. Direct verified turns apply it here.
       let reply = stop && !input.inboxEvent ? await applyNotificationCommand(transaction, user.id, stop, now)
-        : activityTurn ? await activityReply(transaction, event, user.id, now, privateEnabled)
+        : activityTurn ? await activityReply(transaction, event, user.id, now, privateEnabled,
+            privateEnabled ? (event.channelRoute?.environment === "staging"
+              ? verifiedPrivateHomesRoute(input.privateHomesRoute, event.channelRoute)?.homesTenantId
+              : input.homesBrowseTenantId) : undefined)
         : interestTurn ? await itemInterestReply(transaction, event, user.id, now, input.interestSite) : conversationalReply.body;
       if ((jobTurn === "reports" || jobTurn === "matches") && event.channelRoute) {
         const context = await isCanonicalParticipantTenant(transaction, event.channelRoute.tenantId)

@@ -1,6 +1,7 @@
 import { activityReply } from "../../../whatsapp/neo-commerce/src/activity-turn";
 import { alertRoute } from "./neo-demand-receipt-fixture";
-import { receiveInboxEvent } from "../src/shared/durable-queue";
+import { neoTaskWakeOutbox, sweepNeoTaskWakes } from "../src/neo-core/task-wakes";
+import { receiveInboxEvent, runDurableWorkerOnce } from "../src/shared/durable-queue";
 import { recordNotificationIngress, getNotificationPermission, getNotificationPreferences, setNotificationPreferences } from "../src/shared/notifications/preferences";
 import { listReminders } from "../src/neo-core/reminders";
 import test from "node:test";
@@ -209,4 +210,118 @@ test("review and consent check the exact due time again after edits and fail clo
   assert.match(saved!.body, /delivery is unavailable/i);
   assert.deepEqual(times, ["2027-01-02T09:00:21.000Z", "2026-12-31T09:05:21.000Z", "2026-12-31T09:05:21.000Z"]);
   assert.equal((await db.query("SELECT id FROM neo_tasks")).length, 1);
+});
+
+test("after activity, changing one saved reminder needs a fresh owner confirmation", async t => {
+  const db = openTestDatabase();
+  t.after(() => db.close());
+  await runMigrations(db);
+  const phone = "+2348019600003";
+  await insertFixtureUser(db, "ada", phone);
+  const route = { ...alertRoute, domain: "commerce" as const };
+  const actor = { tenantId: route.tenantId, routeId: route.routeId, userId: "ada", context: canonicalEntryFromVerifiedRoute(route, phone)!, now };
+  const otherPhone = "+2348019600004";
+  await insertFixtureUser(db, "bola", otherPhone);
+  const other = { ...actor, userId: "bola", context: canonicalEntryFromVerifiedRoute(route, otherPhone)! };
+  const send = (text?: string, choiceId?: string, sender = actor) => db.transaction(tx =>
+    taskConversation(tx, { ...sender, eventId: randomUUID(), text, choiceId }));
+  const reminders = () => db.transaction(tx => listReminders(tx, actor));
+  const change = "Change that reminder to five minutes.";
+  const first = await send("Remind me in two minutes to drink water.");
+  const savedReply = await send(undefined, first!.choices![0].id);
+  assert.match(savedReply!.body, /drink water · saved.*WhatsApp delivery is unavailable/s);
+  const [original] = await reminders();
+  assert.equal(original.nextDueAt, "2026-12-31T09:02:21.000Z");
+  const overview = (body: string) => db.transaction(tx => activityReply(tx, {
+    eventId: randomUUID(), providerMessageId: randomUUID(), messageType: "text", rawPayload: {},
+    fromPhoneNumber: phone, channelRoute: route, body,
+  }, "ada", now, true));
+  assert.match(await overview("What are you currently doing for me?"), /drink water · saved/);
+  const review = await send(change);
+  assert.match(review!.body, /drink water.*10:05.*WhatsApp delivery is unavailable/s);
+  const tap = review!.choices!.find(c => c.title === "Confirm reminder")!.id;
+  assert.match((await send(change, undefined, other))!.body, /^No .*reminders/);
+  assert.equal((await send(undefined, tap, other))?.outcome, "expired");
+  assert.deepEqual(await db.transaction(tx => listReminders(tx, other)), []);
+  assert.deepEqual(await reminders(), [original]);
+  const saved = await send(undefined, tap);
+  assert.match(saved!.body, /saved.*10:05.*WhatsApp delivery is unavailable/s);
+  const moved = await reminders();
+  assert.equal(moved.length, 1);
+  assert.equal(moved[0].id, original.id);
+  assert.equal(moved[0].nextDueAt, "2026-12-31T09:05:21.000Z");
+  assert.match(await overview("Show me everything I’m tracking."), /drink water/);
+  const draft = await send("Remind me in ten minutes to call Mum.");
+  assert.match((await send(change))!.body, /review/i);
+  assert.deepEqual(await send("Show pending reminders"), draft);
+  assert.deepEqual(await reminders(), moved);
+  await send("Confirm reminder");
+  const both = await reminders();
+  assert.equal(both.length, 2);
+  const ambiguous = await send(change);
+  assert.match(ambiguous!.body, /Choose a reminder/);
+  assert.ok(ambiguous!.choices!.every(c => c.title.startsWith("Reminder ")));
+  await send("Confirm reminder");
+  assert.deepEqual(await reminders(), both);
+});
+
+test("a reminder list and a correction allow editing without accepting an older time", async t => {
+  const db = openTestDatabase();
+  t.after(() => db.close());
+  await runMigrations(db);
+  const phone = "+2348019600005";
+  await insertFixtureUser(db, "ada", phone);
+  const route = { ...alertRoute, domain: "commerce" as const };
+  const actor = { tenantId: route.tenantId, routeId: route.routeId, userId: "ada", context: canonicalEntryFromVerifiedRoute(route, phone)!, now };
+  const send = (text?: string, choiceId?: string) => db.transaction(tx =>
+    taskConversation(tx, { ...actor, eventId: randomUUID(), text, choiceId }));
+  const reminders = () => db.transaction(tx => listReminders(tx, actor));
+  await send(water);
+  await send("Confirm reminder");
+  const before = await reminders();
+  await send("Show my reminders");
+  const edit = await send("Change that reminder to five minutes.");
+  assert.match(edit!.body, /drink water.*10:05/s);
+  const correction = await send("Change that reminder to seven minutes.");
+  assert.match(correction!.body, /drink water.*10:07/s);
+  assert.equal((await send(undefined, edit!.choices![0].id))?.outcome, "expired");
+  assert.deepEqual(await reminders(), before);
+  await send(undefined, correction!.choices![0].id);
+  assert.equal((await reminders())[0].nextDueAt, "2026-12-31T09:07:21.000Z");
+});
+
+test("fired history does not compete for an edit but paused and recurring reminders do", async t => {
+  const db = openTestDatabase();
+  t.after(() => db.close());
+  await runMigrations(db);
+  const phone = "+2348019600006";
+  await insertFixtureUser(db, "ada", phone);
+  const route = { ...alertRoute, domain: "commerce" as const };
+  const actor = { tenantId: route.tenantId, routeId: route.routeId, userId: "ada", context: canonicalEntryFromVerifiedRoute(route, phone)!, now };
+  const send = (text: string) => db.transaction(tx => taskConversation(tx, { ...actor, eventId: randomUUID(), text }));
+  const reminders = () => db.transaction(tx => listReminders(tx, actor));
+  const change = "Change that reminder to five minutes.";
+  await send("Remind me in one minute to call Mum.");
+  await send("Confirm reminder");
+  actor.now = "2026-12-31T09:01:21.000Z";
+  await sweepNeoTaskWakes(db, actor.now);
+  await runDurableWorkerOnce(db, {
+    inbox: () => assert.fail(), outbox: () => assert.fail(), taskWakeOutbox: neoTaskWakeOutbox,
+  }, { now: actor.now, clock: () => actor.now, workerId: "reminder-edit" });
+  const [past] = await reminders();
+  assert.equal(past.state, "sending");
+  await send(water);
+  await send("Confirm reminder");
+  assert.match((await send(change))!.body, /drink water.*10:06/s);
+  await send("Confirm reminder");
+  assert.deepEqual((await reminders()).find(r => r.id === past.id), past);
+  await send("Remind me daily at 11am to take a walk.");
+  await send("Confirm reminder");
+  const recurring = await send(change);
+  assert.match(recurring!.body, /Choose a reminder/);
+  assert.deepEqual(recurring!.choices!.map(c => c.description), ["drink water", "take a walk"]);
+  await send("Reminder 2");
+  await send("Pause reminder");
+  assert.ok((await reminders()).some(r => r.state === "paused" && r.repeat === "daily"));
+  assert.match((await send(change))!.body, /Choose a reminder/);
 });
