@@ -7,9 +7,9 @@ request. “At any price” removes the price filter and records an explicit cho
 With no price choice the draft still asks for one. The buyer must confirm before saving.
 
 For a housing search such as “Find me an apartment in Tanke” or “2-bed in Gwarinpa”,
-Commerce asks the customer to send the request to Neo Homes on WhatsApp. It does not forward
-the message, open a Homes search or offer to save a shopping request. The existing conversation
-and account stay on their verified route. This also applies to “Save a request for an apartment
+the Lab has no rental catalogue configured. The reply names the area, says rentals cannot
+be checked there yet and confirms no home search was saved. It stays in the same chat
+without offering to save a shopping request. This also applies to “Save a request for an apartment
 in Tanke” and “Save request: apartment, Tanke only, under ₦500k”. A request for flats can
 still mean shoes. “How about this laptop instead?” starts a fresh search without the shoe budget.
 

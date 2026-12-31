@@ -1,3 +1,4 @@
+import { composeItemAlerts, type ItemAlertPermission } from "./item-alerts";
 import { notificationQueue, type NotificationRuntime } from "../shared/notifications/dispatch";
 import { sweepNotificationDigests } from "../shared/notifications/store";
 import { createNotificationWhatsAppAdapter } from "../shared/notifications/whatsapp";
@@ -34,7 +35,10 @@ import { sweepNeoCommunicationCampaigns } from "../neo-core/communication-campai
 import { configuredDocumentScanner } from "./neo-document-scanner";
 import { purgeExpiredNeoDocuments, type NeoDocumentInspection } from "../neo-core/document-collection";
 import { purgeExpiredProfileMemory } from "../neo-core/profile-memory";
-import { localItemSite, purgeClosedItemLinks, type PublicItemSite } from "../commerce/public-item";
+import { interestServes } from "./item-interest";
+import { publicItemLink, servedItemSite, purgeClosedItemLinks, type PublicItemSite } from "../commerce/public-item";
+import { stagingPersonalItems, stagingPersonalItemsOn } from "./staging-personal-items";
+import { runSandboxDeliveries } from "../commerce/personal-delivery-sandbox";
 import { purgeExpiredDemandReviews } from "../neo-core/demand-requests";
 import { createNeoProgrammeSandboxPaystackProvider, NeoProgrammePaymentError, receiveNeoProgrammePaymentWebhook } from "../neo-core/programme-payment-intents";
 import { handoffNeoScheduledMessage, isNeoProgrammeMessageSourceEligible, sweepNeoDocumentMessages } from "../neo-core/programme-message-sources";
@@ -161,16 +165,17 @@ export async function guardDurableWorkerPass(pass: () => Promise<void>, log?: (m
 }
 
 export function personalSaleEntry(db: AppDatabase, env: RuntimeEnv, session?: import("./owner-publication").OwnerSessionComposition) {
-  if (!session || env.APP_ENV !== "test" || !env.MOCK_WHATSAPP_PROVIDER || !env.AUTH_SESSION_SECRET) return;
+  if (!session || !env.AUTH_SESSION_SECRET) return;
+  if (session.staging ? !stagingPersonalItemsOn(env) : env.APP_ENV !== "test" || !env.MOCK_WHATSAPP_PROVIDER) return;
   const url = new URL("/sell", applicationUrl(env));
-  if (url.hostname !== "127.0.0.1" || url.username || url.password) return;
+  if ((session.staging ? url.protocol !== "https:" : url.hostname !== "127.0.0.1") || url.username || url.password) return;
   return async (route: { tenantId: string; routeId: string }) => {
     const owner = await resolveOwnerRoute(db, session.routes, env.APP_ENV);
     if (owner && owner.tenantId === route.tenantId && owner.routeId === route.routeId) return url.href;
   };
 }
 
-export function createAppServer(input: { db: AppDatabase; publicItems?: PublicItemSite; ownerSession?: import("./owner-publication").OwnerSessionComposition; itemInterest?: import("./item-interest").InterestSite; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; inspectNeoDocument?: NeoDocumentInspection; neoApplicationVerification?: NeoApplicationVerificationReaders; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; savedRequestsEnabled?: boolean; webLookupProvider?: WebLookupProvider; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; neoCampaignMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; neoApplicationMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; ownerBodyTimeoutsMs?: { photo: number; form: number }; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void; neoApplicationMessageAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter> }) {
+export function createAppServer(input: import("../shared/provider-runtime").PersonalShoppingRuntime & { itemAlertPermission?: ItemAlertPermission; db: AppDatabase; publicItems?: PublicItemSite; ownerSession?: import("./owner-publication").OwnerSessionComposition; itemInterest?: import("./item-interest").InterestSite; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; inspectNeoDocument?: NeoDocumentInspection; neoApplicationVerification?: NeoApplicationVerificationReaders; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; savedRequestsEnabled?: boolean; webLookupProvider?: WebLookupProvider; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; neoCampaignMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; neoApplicationMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; ownerBodyTimeoutsMs?: { photo: number; form: number }; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void; neoApplicationMessageAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter> }) {
   const env = input.env ?? readEnv();
   if (input.env?.APP_ENV === "staging") {
     const violations = validateEnvironmentIsolation(env);
@@ -291,6 +296,19 @@ export function createAppServer(input: { db: AppDatabase; publicItems?: PublicIt
       ), route?.addressId),
     ];
   }));
+  const personalItems = stagingPersonalItems({
+    env, routes: [...whatsappRoutesById.values()], providers: whatsappProvidersByRouteId, storage: uploadStorage,
+    onDeliveryFailure: () => observability.log({ event: "staging.owner_code_delivery_failed", level: "warn", ...deployment }),
+  });
+  if (personalItems) input = { ...input, ...personalItems };
+  // Advertise only the site actually served by this deployment. Staging never inherits caller-supplied links.
+  const site = personalItems?.publicItems;
+  const buyer = personalItems?.itemInterest;
+  const route = buyer?.routes[0];
+  const destination = site && buyer?.links && interestServes(env, buyer) && servedItemSite(site)
+    && site.origin === new URL(applicationUrl(env)).origin && route?.tenantId === site.tenantId
+    ? { origin: site.origin, tenantId: site.tenantId, routeId: route.routeId } : undefined;
+  const fixtures = env.APP_ENV === "test" || env.APP_ENV === "local";
   const registrationProgrammes = parseNeoRegistrationProgrammes(env.NEO_WHATSAPP_REGISTRATION);
   const registrationRoutes = [...whatsappRoutesById.values()].filter((route) => route.enabled && route.domain === NEO_REGISTRATION_DOMAIN);
   if (registrationProgrammes.some((programme) => !registrationRoutes.some((route) => route.routeId === programme.routeId))) {
@@ -362,7 +380,12 @@ export function createAppServer(input: { db: AppDatabase; publicItems?: PublicIt
   const applicationQueueAdapters = applicationAdapters ? new Map([...applicationMessageAdapters, ...applicationAdapters]) : applicationMessageAdapters;
   const notificationsEnabled = env.NEO_NOTIFICATION_DISPATCH_ENABLED === true
     && (env.APP_ENV === "local" || env.APP_ENV === "test") && env.MOCK_WHATSAPP_PROVIDER && whatsappProvider.name === "mock";
-  const notifications: NotificationRuntime = {
+  const alertSite = staging && env.STAGING_SAVED_REQUESTS_ENABLED && destination
+    && destination.routeId === input.itemAlertPermission?.routeId ? site
+    : env.APP_ENV === "test" && input.savedRequestsEnabled ? input.publicItems : undefined;
+  const itemAlerts = notificationsEnabled ? undefined : composeItemAlerts(db, env, alertSite,
+    whatsappRoutesById, whatsappProvidersByRouteId, whatsappCertificationTargetsByRouteId, input.itemAlertPermission);
+  const notifications: NotificationRuntime = itemAlerts?.runtime ?? {
     enabled: notificationsEnabled,
     environment: env.APP_ENV,
     whatsappAccountTimeZone: env.NEO_WHATSAPP_ACCOUNT_TIMEZONE,
@@ -374,8 +397,8 @@ export function createAppServer(input: { db: AppDatabase; publicItems?: PublicIt
   let lastNotificationSweep = 0;
   const workerHandlers = createRuntimeWorkerHandlers(db, {
     domainQueueRegistrations: [
-      itemMatchingQueue(isApprovedPublication),
-      ...(notificationsEnabled ? [notificationQueue(notifications)] : []),
+      itemMatchingQueue(isApprovedPublication, itemAlerts?.matching),
+      ...(notifications.enabled ? [notificationQueue(notifications)] : []),
       neoApplicationMessagingQueue(applicationQueueAdapters, isNeoProgrammeMessageSourceEligible, campaignAdapters, staging ? {
         recipients: env.STAGING_OPEN_ACCESS_ENABLED ? undefined : new Set(env.STAGING_ALLOWED_RECIPIENT_PHONES),
         async certifyRoute(tx, routeId) {
@@ -395,8 +418,15 @@ export function createAppServer(input: { db: AppDatabase; publicItems?: PublicIt
     paymentDeliveryMode: effectivePaymentDeliveryMode(env),
     logisticsDeliveryMode: effectiveLogisticsDeliveryMode(env),
     appUrl: applicationUrl(env),
+    homesBrowseTenantId: input.homesBrowseTenantId,
+    publicItemLink: fixtures ? input.publicItemLink : destination && site ? publicItemLink(site) : undefined,
+    interestSite: fixtures ? input.interestSite : destination,
+    itemAlertsAvailable: input.itemAlertPermission ? itemAlerts?.available
+      : fixtures ? input.itemAlertsAvailable : undefined,
     ownerEntry: personalSaleEntry(db, env, input.ownerSession),
     metaCatalogId: env.META_COMMERCE_CATALOG_ID,
+    deliveryUrl: input.itemInterest?.testDelivery && fixtures && env.MOCK_WHATSAPP_PROVIDER
+      ? new URL(applicationUrl(env)).origin : undefined,
     addressFlowId: env.META_WHATSAPP_ADDRESS_FLOW_ID,
     paymentFlowId: env.META_WHATSAPP_PAYMENT_FLOW_ID,
     buyerCheckoutFlowId: env.META_WHATSAPP_BUYER_CHECKOUT_FLOW_ID,
@@ -505,9 +535,16 @@ export function createAppServer(input: { db: AppDatabase; publicItems?: PublicIt
         await purgeExpiredDemandReviews(db).catch((error: unknown) => {
           if (env.APP_ENV !== "test") console.error("Demand review cleanup failed", durableWorkerFailureCode(error));
         });
-        if (input.publicItems && localItemSite(input.publicItems) && (env.APP_ENV === "local" || env.APP_ENV === "test")) {
+        if (input.publicItems && servedItemSite(input.publicItems)
+          && (input.publicItems.deployed ? stagingPersonalItemsOn(env) : env.APP_ENV === "local" || env.APP_ENV === "test")) {
           await purgeClosedItemLinks(db).catch((error: unknown) => {
             if (env.APP_ENV !== "test") console.error("Item link cleanup failed", durableWorkerFailureCode(error));
+          });
+        }
+        if (input.itemInterest?.testDelivery && env.MOCK_WHATSAPP_PROVIDER && env.AUTH_SESSION_SECRET
+          && (env.APP_ENV === "local" || env.APP_ENV === "test")) {
+          await runSandboxDeliveries(db, env.AUTH_SESSION_SECRET.trim()).catch((error: unknown) => {
+            if (env.APP_ENV !== "test") console.error("Test delivery pass failed", durableWorkerFailureCode(error));
           });
         }
         const logCleanupFailure = (error: unknown) => {
@@ -562,9 +599,9 @@ export function createAppServer(input: { db: AppDatabase; publicItems?: PublicIt
           if (env.APP_ENV !== "test") console.error("Neo task wake sweep failed", durableWorkerFailureCode(error));
         });
       }
-      if (notificationsEnabled && !shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastNotificationSweep >= 1_000) {
+      if (notifications.enabled && !shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastNotificationSweep >= 1_000) {
         lastNotificationSweep = Date.now();
-        await sweepNotificationDigests(db, new Date(lastNotificationSweep).toISOString()).catch((error: unknown) => {
+        await sweepNotificationDigests(db, new Date(lastNotificationSweep).toISOString(), 20, itemAlerts?.scope).catch((error: unknown) => {
           if (env.APP_ENV !== "test") console.error("Neo notification digest sweep failed", durableWorkerFailureCode(error));
         });
       }
@@ -583,7 +620,7 @@ export function createAppServer(input: { db: AppDatabase; publicItems?: PublicIt
         for (let index = 0; index < 50 && !shuttingDown; index += 1) {
           if (input.workerEnabled?.() === false) break;
           const startedAt = Date.now();
-          const run = () => runDurableWorkerOnce(db, { ...workerHandlers, scheduledOutbox, taskWakeOutbox: neoTaskWakeOutbox, notificationsEnabled }, { workerId, lane });
+          const run = () => runDurableWorkerOnce(db, { ...workerHandlers, scheduledOutbox, taskWakeOutbox: neoTaskWakeOutbox, notificationsEnabled: itemAlerts?.scope ?? notificationsEnabled }, { workerId, lane });
           const result = telemetryWriter ? await telemetryWriter.observePass(env.APP_ENV, run, (pass) => pass.outbox) : await run();
           const command = result.outbox;
           if (command?.commandType === NEO_SCHEDULED_COMMAND) {
@@ -767,6 +804,18 @@ export function createAppServer(input: { db: AppDatabase; publicItems?: PublicIt
       }
 
       const publicUrl = publicSiteUrl(env);
+      if (destination && (url.pathname === "/interest" || url.pathname.startsWith("/interest/") || url.pathname.startsWith("/i/"))
+        && (request.headers.host?.toLowerCase() !== new URL(destination.origin).host || url.origin !== destination.origin)) {
+        send(404, "text/plain", "Not found.", { "Cache-Control": "private, no-store" });
+        return;
+      }
+      // Staging owner and staff pages answer on the same canonical host as the buyer pages.
+      const ownerOrigin = input.ownerSession?.staging ? new URL(applicationUrl(env)).origin : undefined;
+      if (ownerOrigin && /^\/(sell|admin\/personal-items)(\/|$)/.test(url.pathname)
+        && (request.headers.host?.toLowerCase() !== new URL(ownerOrigin).host || url.origin !== ownerOrigin)) {
+        send(404, "text/plain", "Not found.", { "Cache-Control": "private, no-store" });
+        return;
+      }
 
       if (url.pathname.startsWith("/api/homes") || url.pathname === "/api/auth/session" || url.pathname === "/api/auth/sign-out") {
         const handled = await homesMobileRouter.handle({ req: request, res: response, url, method: request.method ?? "GET", pathname: url.pathname, db, env });
@@ -1182,7 +1231,7 @@ export function createAppServer(input: { db: AppDatabase; publicItems?: PublicIt
         contentType,
         ownerSession: input.ownerSession,
         publicItems: input.publicItems,
-        itemInterest: input.itemInterest,
+        itemInterest: fixtures ? input.itemInterest : destination ? buyer : undefined,
         formProof,
         withPhoto,
         origin: headerValue(request.headers.origin),

@@ -80,7 +80,7 @@ export const cardControls = (csrf: string) => `
         ctx.fillText(row, 64, y);
       }
       const ink = "#17211c", green = "#176b45";
-      line("Neo Commerce", 80, "bold 46px sans-serif", green, 1);
+      line("Neo", 80, "bold 46px sans-serif", green, 1);
       line(text.date, 134, "32px sans-serif", ink, 1);
       const scale = Math.min(952 / image.width, 530 / image.height);
       const w = image.width * scale, h = image.height * scale;

@@ -882,22 +882,22 @@ test("WhatsApp Lab separates home searches, new products and genuine budget refi
     await tap(review, "Discard");
     return row.requirements;
   };
-  const housing = async (value: string) => {
+  const housing = async (value: string, area: string) => {
     const response = await ask(value);
-    assert.match(response.body ?? "", /Neo Homes/);
+    assert.equal(response.body, `I can’t check rentals around ${area} here yet. I haven’t saved this home search.`);
     assert.doesNotMatch(response.body ?? "", /stock|₦/);
     assert.equal(response.interactive, undefined);
     assert.equal(await lab.db.queryOne("SELECT 1 FROM neo_demand_requests WHERE state='draft'"), undefined);
   };
-  await housing("Save a request for an apartment in Tanke");
-  await housing("Save request: apartment, Tanke only, under ₦500k");
-  await housing("Find me an apartment in Tanke.");
+  await housing("Save a request for an apartment in Tanke", "Tanke");
+  await housing("Save request: apartment, Tanke only, under ₦500k", "Tanke");
+  await housing("Find me an apartment in Tanke.", "Tanke");
   await text("iPhone");
-  await housing("2-bed in Gwarinpa");
+  await housing("2-bed in Gwarinpa", "Gwarinpa");
   await post("/api/reset", {});
-  await housing("Find me an apartment in Tanke.");
+  await housing("Find me an apartment in Tanke.", "Tanke");
   assert.match((await ask("iPhone under 1.2m")).body ?? "", /iPhone under ₦1,200,000/i);
-  await housing("2-bed in Gwarinpa");
+  await housing("2-bed in Gwarinpa", "Gwarinpa");
   const consoleSearch = await ask("Find me a PlayStation 5");
   assert.doesNotMatch(consoleSearch.body ?? "", /₦|under/);
   assert.deepEqual(await draft(consoleSearch), { product: "PlayStation 5", notify: "none" });

@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { withInterestBuyer } from "../commerce/item-interest";
 import { resolveOwnerRoute } from "../commerce/owner-session";
-import { localItemSite, lookupPublicReference, resolvePublicItem, type PublicItemSite } from "../commerce/public-item";
+import { servedItemSite, lookupPublicReference, resolvePublicItem, type PublicItemSite } from "../commerce/public-item";
 import { approveDemandReview, createDemandRequest, DemandRequestError, discardDemandReview, openDemandReview } from "../neo-core/demand-requests";
 import type { AppDatabase } from "../shared/db";
 import type { RuntimeEnv } from "../shared/env";
@@ -14,7 +14,7 @@ import type { PageRequest, PageResponse } from "./personal-item-pages";
 export const FIND_ANOTHER = "/interest/find-another";
 
 export async function buyerRoute(db: AppDatabase, site: PublicItemSite, interest: InterestSite | undefined, environment: string) {
-  if (!localItemSite(site) || interest?.links?.lookupPublicReference !== lookupPublicReference
+  if (!servedItemSite(site) || interest?.links?.lookupPublicReference !== lookupPublicReference
     || interest.links.resolvePublicItem !== resolvePublicItem || typeof interest.delivery?.deliver !== "function") return;
   const route = await resolveOwnerRoute(db, interest.routes, environment);
   return route?.tenantId === site.tenantId ? route : undefined;

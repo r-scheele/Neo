@@ -1,5 +1,6 @@
-import { localItemSite, type PublicItemSite } from "../commerce/public-item";
-import { randomBytes } from "node:crypto";
+import { normalizeNigerianWhatsAppPhone } from "../shared/phone";
+import { servedItemSite, type PublicItemSite } from "../commerce/public-item";
+import { randomBytes, randomUUID } from "node:crypto";
 
 import {
   issueOwnerChallenge,
@@ -15,6 +16,7 @@ import type { AppDatabase } from "../shared/db";
 import type { RuntimeEnv } from "../shared/env";
 import type { ChannelRoute } from "../shared/platform/channel-routing";
 import { maskNeoWebCsrf } from "./neo-web-csrf";
+import { stagingPersonalItemsOn } from "./staging-personal-items";
 import { neoProgrammeFormProof, readNeoProgrammeForm } from "./neo-programme-session";
 import {
   ownerHome, ownerItemResponse, staffReviewResponse, type PageRequest, type PageResponse, type PersonalImages,
@@ -26,7 +28,9 @@ import {
 /** Without `images` there is no decoder, so no photo can be added. */
 export type OwnerSessionComposition = { delivery: OwnerChallengeDelivery; routes: readonly ChannelRoute[]; images?: PersonalImages;
   /** Set once a public item page serves approved versions; it shows the sold-status choice. */
-  links?: boolean };
+  links?: boolean;
+  /** Set only by the staging composition. Only these numbers may use the pages. */
+  staging?: { allows(phone: string): boolean } };
 
 type Request = PageRequest;
 type Response = PageResponse;
@@ -45,7 +49,10 @@ const HEADERS = { "Cache-Control": "private, no-store", "Referrer-Policy": "same
 export async function ownerSessionResponse(db: AppDatabase, env: RuntimeEnv, origin: string, method: "GET" | "POST",
   path: string, composition: OwnerSessionComposition, request: Request, shell: Shell, publicItems?: PublicItemSite): Promise<Response | undefined> {
   const secret = env.AUTH_SESSION_SECRET;
-  if ((env.APP_ENV !== "local" && env.APP_ENV !== "test") || !env.MOCK_WHATSAPP_PROVIDER || !secret) return undefined;
+  const { staging } = composition;
+  const open = staging ? stagingPersonalItemsOn(env)
+    : (env.APP_ENV === "local" || env.APP_ENV === "test") && env.MOCK_WHATSAPP_PROVIDER;
+  if (!open || !secret) return undefined;
   const items = path === "/sell/items" || path.startsWith("/sell/items/");
   const staff = path === "/admin/personal-items" || path.startsWith("/admin/personal-items/");
   if (!items && !staff && !(method === "GET" ? ["/sell"] : ["/sell/start", "/sell/verify", "/sell/signout"]).includes(path)) return undefined;
@@ -54,9 +61,13 @@ export async function ownerSessionResponse(db: AppDatabase, env: RuntimeEnv, ori
 
   const shared = { method, path, secret, origin, images: composition.images, request, shell };
   if (staff) return staffReviewResponse(db, shared);
-  const token = cookie(request.cookie, SESSION_COOKIE);
+  let token = cookie(request.cookie, SESSION_COOKIE);
+  if (staging && token) {
+    const signedIn = await withCommerceOwner(db, { route, token }, async (_tx, owner) => owner.canonicalPhone);
+    if (signedIn && !staging.allows(signedIn.value)) token = undefined;
+  }
   if (items) {
-    const shareSite = composition.links && publicItems && localItemSite(publicItems)
+    const shareSite = composition.links && publicItems && servedItemSite(publicItems)
       && publicItems.tenantId === route.tenantId && publicItems.origin === origin ? publicItems : undefined;
     return ownerItemResponse(db, { ...shared, route, token, links: !!shareSite, shareSite });
   }
@@ -110,11 +121,20 @@ export async function ownerSessionResponse(db: AppDatabase, env: RuntimeEnv, ori
       headers: { ...HEADERS, Location: "/sell", "Set-Cookie": setCookie(SESSION_COOKIE, "", 0) } };
   }
   if (path === "/sell/start") {
+    if (staging) {
+      let phone: string;
+      try { phone = normalizeNigerianWhatsAppPhone(read.form.get("phoneNumber")!); }
+      catch { return phonePage(400, "Enter a valid WhatsApp number."); }
+      // An unlisted number gets the same form and nothing is stored.
+      if (!staging.allows(phone)) return codePage(randomUUID());
+    }
     try {
       const issued = await issueOwnerChallenge(db, { route, secret, delivery: composition.delivery, phoneNumber: read.form.get("phoneNumber")! });
       return codePage(issued.challengeId);
     } catch (error) {
       if (!(error instanceof OwnerSessionError)) throw error;
+      // A wait message would set a listed number apart from an unlisted one.
+      if (staging && error.code === "challenge_rate_limited") return codePage(randomUUID());
       return error.code === "invalid_phone_number" ? phonePage(400, "Enter a valid WhatsApp number.")
         : phonePage(429, "A code was requested recently. Wait a few minutes, then try again.");
     }

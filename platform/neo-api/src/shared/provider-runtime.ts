@@ -24,6 +24,7 @@ import { homesRewardEvidenceFromRecords } from "../homes/homes-mover-evidence";
 import { processHomesConversation } from "../../../../whatsapp/neo-homes/src/homes-conversation";
 import { homesNativeMediaAllowed, refreshHomesNativeMediaUrl } from "../homes/homes-native-media";
 import { homesReply } from "../../../../whatsapp/neo-homes/src/homes-replies";
+import { HOMES_MOBILE_DEFAULT_TENANT_ID } from "../homes/homes-mobile-auth";
 import { deliverHomesMobileAuthCommand, type HomesMobileAuthDeliveryPayload } from "../homes/homes-mobile-auth-delivery";
 import { deliverHomesDomainNotification } from "../../../../whatsapp/neo-homes/src/homes-notifications";
 import { retireShownHomesOffer } from "../../../../whatsapp/neo-homes/src/homes-offers";
@@ -48,7 +49,7 @@ import {
 } from "./platform/domain-queue";
 import { createPlatformCompositionRoot, defineDomainModule, executePlatformTurn } from "./platform/domain-module";
 import type { ChannelRoute, ChannelRouteDirectory } from "./platform/channel-routing";
-import { ingestWhatsAppWebhook, ensureWhatsAppShipmentMilestone, processWhatsAppPaymentEvent } from "../../../../whatsapp/neo-commerce/src/commerce-conversation";
+import { type PersonalShoppingOptions, ingestWhatsAppWebhook, ensureWhatsAppShipmentMilestone, processWhatsAppPaymentEvent } from "../../../../whatsapp/neo-commerce/src/commerce-conversation";
 import { isMetaWhatsAppNonMessageWebhook, metaWhatsAppChannelAddress, metaWhatsAppEnvelopeAddresses, metaWhatsAppStatusReceipts, redactSensitiveIdentityEvent, type MetaWhatsAppStatusReceipt } from "./whatsapp-provider";
 import { type CatalogueAiProvider, type ConversationPlanner } from "./commerce-conversation-contracts";
 import type { WebLookupProvider } from "./conversation-web-lookup";
@@ -74,7 +75,11 @@ class UnregisteredWhatsAppNumberError extends WebhookReceiptError {
   constructor() { super(400, "WhatsApp receiving number is not registered for this environment."); }
 }
 
-export type RuntimeWorkerDependencies = {
+export type PersonalShoppingRuntime = Omit<PersonalShoppingOptions, "itemAlertsAvailable"> & {
+  itemAlertsAvailable?: (route: ChannelRoute, phone: string) => boolean | Promise<boolean>;
+};
+
+export type RuntimeWorkerDependencies = PersonalShoppingRuntime & {
   whatsappProvider: WhatsAppProvider;
   paymentProvider: PaymentProvider;
   logisticsProvider: LogisticsProvider;
@@ -878,6 +883,11 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
       if (lateEvent) await db.execute("UPDATE inbox_events SET write_eligible = 0 WHERE id = $1", [event.id]);
       const result = await ingestWhatsAppWebhook(db, {
         verifiedEvent: inbound,
+        homesBrowseTenantId: dependencies.stagingCommerceEnv ? HOMES_MOBILE_DEFAULT_TENANT_ID : dependencies.homesBrowseTenantId,
+        publicItemLink: dependencies.publicItemLink,
+        interestSite: dependencies.interestSite,
+        deliveryUrl: dependencies.deliveryUrl,
+        itemAlertsAvailable: inbound.channelRoute?.enabled && await dependencies.itemAlertsAvailable?.(inbound.channelRoute, inbound.fromPhoneNumber),
         provider,
         aiProvider: dependencies.aiProvider,
         conversationPlanner: dependencies.conversationPlanner,

@@ -5,7 +5,7 @@ import { createUser } from "../src/commerce/commerce";
 import { itemMatchRelevance, itemMatchingQueue } from "../src/commerce/item-matching";
 import { approveDemandAlert, openDemandAlertReview } from "../src/neo-core/demand-alerts";
 import {
-  approveDemandReview, changeDemandRequest, createDemandRequest, getDemandRequest, type DemandAlertChoice, type DemandRequest,
+  approveDemandReview, changeDemandRequest, createDemandRequest, getDemandRequest, openDemandReview, type DemandAlertChoice, type DemandRequest,
 } from "../src/neo-core/demand-requests";
 import { enqueueMatch } from "../src/neo-core/item-match-jobs";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
@@ -16,14 +16,18 @@ import {
 import { dispatchNotification, recordNotificationQueueFailure, type NotificationRuntime } from "../src/shared/notifications/dispatch";
 import {
   applyNotificationCommand, getNotificationPermission, getNotificationPreferences, notificationRouteBinding, parseNotificationCommand,
-  recordNotificationIngress, recordProviderMarketingOptOut, setNotificationPurposeConsent,
+  recordNotificationIngress, recordProviderMarketingOptOut, setNotificationPause, setNotificationPurposeConsent,
+  setNotificationWeekendsOnly,
 } from "../src/shared/notifications/preferences";
+import { weekendHold } from "../src/shared/notifications/time";
+import { sweepNotificationDigests } from "../src/shared/notifications/store";
 import { proposeNotificationTemplate, saveNotificationTemplateSnapshot } from "../src/shared/notifications/templates";
 import { createNotificationWhatsAppAdapter } from "../src/shared/notifications/whatsapp";
 import { defineChannelRoute } from "../src/shared/platform/channel-routing";
 import { createDomainQueueDirectory, dispatchDomainOutbox } from "../src/shared/platform/domain-queue";
 import { deliverWhatsAppOutboxCommand, reconcileProviderCommandSucceeded } from "../src/shared/provider-runtime";
 import { queueDueRetentionAlert, scheduleRetentionAlert } from "../src/shared/retention-notifications";
+import { handleSavedRequestTurn } from "../../../whatsapp/neo-commerce/src/saved-requests";
 import { listBuyerSavedIntents, saveBuyerIntent, setBuyerNotificationConsent } from "../src/shared/saved-intents";
 import type { WhatsAppOutboundMessage } from "../src/shared/whatsapp-contracts";
 import { mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
@@ -121,9 +125,9 @@ async function tick(dispatch = false) {
 async function matchAll() {
   for (let job = await tick(); job; job = await tick()) assert.equal(job.status, "completed", job.errorMessage ?? "unexpected job status");
 }
-async function item(name = "iPhone 13") {
+async function item(name = "iPhone 13", extra: Record<string, unknown> = {}) {
   const reference = randomUUID();
-  const facts = { name, condition: "used", area: "Tanke", quantity: 1, fulfilment: "pickup", faults: [], priceKobo: 500000 };
+  const facts = { name, condition: "used", area: "Tanke", quantity: 1, fulfilment: "pickup", faults: [], priceKobo: 500000, ...extra };
   await db.execute(`INSERT INTO neo_personal_items(reference, participant_id, version, state, facts, web_facts, expires_at)
     VALUES ($1,$2,1,'published','{}',$3,$4)`, [reference, owner, JSON.stringify(facts), later(7200)]);
   await approvePersonalItem(db, reference, facts, "neo", 1);
@@ -727,3 +731,378 @@ for (const [name, change] of [
     assert.equal(sent.length, 0);
   });
 }
+
+test("the weekend is Saturday and Sunday in Lagos, whatever the server clock says", () => {
+  // 2027-01-01 is a Friday; Lagos is UTC+1.
+  assert.equal(weekendHold("2027-01-01T22:59:59.000Z"), "2027-01-01T23:00:00.000Z");
+  assert.equal(weekendHold("2027-01-01T23:00:00.000Z"), undefined);
+  assert.equal(weekendHold("2027-01-03T22:59:59.000Z"), undefined);
+  assert.equal(weekendHold("2027-01-03T23:00:00.000Z"), "2027-01-08T23:00:00.000Z");
+});
+
+/** The next Tuesday, 10:00 UTC (11:00 in Lagos). */
+function onTuesday() {
+  const day = new Date(Date.now() + 86400000);
+  while (day.getUTCDay() !== 2) day.setUTCDate(day.getUTCDate() + 1);
+  return day.toISOString().slice(0, 10) + "T10:00:00.000Z";
+}
+async function at(instant: string) {
+  now = instant;
+  await db.execute("UPDATE neo_notification_templates SET last_verified_at=NULL");
+  await saveNotificationTemplateSnapshot(db, route, [{ name: "fixture_match", language: "en", version: 1,
+    status: "approved", category: "marketing", bodyVariableCount: 1, quickReplyIndices: [] }], later(-60));
+}
+const held2 = () => db.query<{ state: string; reason: string | null }>(
+  "SELECT state, reason_code AS reason FROM neo_notification_deliveries ORDER BY created_at, id");
+/** Saturday 08:00 in Lagos, after the default quiet hours. */
+const saturday = () => new Date(Date.parse(now.slice(0, 10) + "T07:00:00.000Z") + 4 * 86400000).toISOString();
+
+for (const frequency of ["each_match", "daily_digest"] as const) {
+  test(`weekends only holds a weekday ${frequency} alert at send time and sends it once on Saturday`, async () => {
+    await at(onTuesday());
+    await consent();
+    await turnOn(await request(), { frequency });
+    await matchAll();
+    await setNotificationWeekendsOnly(db, buyer, purpose, true);
+    await item();
+    await matchAll();
+    if (frequency === "daily_digest") await at(new Date(Date.parse(now) + 86400000).toISOString());
+    const weekday = now;
+    if (frequency === "daily_digest") await sweepNotificationDigests(db, now);
+    await tick(true);
+    assert.equal(messages.length, 0);
+    assert.deepEqual(await held2(), [{ state: "deferred", reason: "weekends_only" }]);
+    await at(new Date(Date.parse(saturday()) - (frequency === "daily_digest" ? 86400000 : 0)).toISOString());
+    assert.ok(now > weekday);
+    await tick(true);
+    assert.equal(messages.length, 1);
+  });
+}
+
+for (const [name, change] of [
+  ["STOP", () => command("stop")],
+  ["a pause", () => setNotificationPause(db, buyer, { purpose }, "9999-01-01T00:00:00.000Z")],
+] as const) {
+  test(`${name} after a weekend hold means nothing is sent on Saturday`, async () => {
+    await at(onTuesday());
+    await consent();
+    await turnOn(await request());
+    await matchAll();
+    await setNotificationWeekendsOnly(db, buyer, purpose, true);
+    await item();
+    await matchAll();
+    await tick(true);
+    await change();
+    await at(saturday());
+    await tick(true);
+    assert.equal(messages.length, 0);
+  });
+}
+
+test("allowing any day again releases a weekend hold", async () => {
+  await at(onTuesday());
+  await consent();
+  await turnOn(await request());
+  await matchAll();
+  await setNotificationWeekendsOnly(db, buyer, purpose, true);
+  await item();
+  await matchAll();
+  await tick(true);
+  assert.equal(messages.length, 0);
+  await setNotificationWeekendsOnly(db, buyer, purpose, false);
+  await tick(true);
+  assert.equal(messages.length, 1);
+});
+
+test("a weekend choice survives STOP and a later opt-in, and grants nothing by itself", async () => {
+  await setNotificationWeekendsOnly(db, buyer, purpose, true);
+  assert.deepEqual(await getNotificationPermission(db, buyer, "purpose", purpose),
+    { granted: false, pausedUntil: undefined, weekendsOnly: true });
+  await consent();
+  await command("stop");
+  const after = await getNotificationPermission(db, buyer, "purpose", purpose);
+  assert.deepEqual([after!.granted, after!.weekendsOnly], [false, true]);
+});
+
+test("chat alone takes the Tanke sentence to one alert, and STOP ends it", async () => {
+  const chat = (body: string, extra: { controlId?: string; prompt?: string } = {}) => db.transaction(async (tx) => (await handleSavedRequestTurn(tx, {
+    participantId: buyer, tenantId: "neo", routeBinding: binding, inboundEventId: randomUUID(), body, alertsAvailable: true, ...extra,
+  }))!);
+  const tap = (reply: Awaited<ReturnType<typeof chat>>, title: string) => {
+    const controlId = reply.controls.find((control) => control.title === title)!.id;
+    return chat(controlId, { controlId });
+  };
+  const asked = await chat("I’m looking for a fairly used iPhone 13, 128GB, under ₦370k around Tanke, Ilorin. Let me know when you find one.");
+  const saved = await tap(await chat("Tanke only", { prompt: asked.prompt }), "Confirm");
+  await tap(await tap(saved, "Tell me at once"), "Turn on alerts");
+  await matchAll(); // The request's own jobs run before the listing exists; a later listing is then immediate.
+  await item("iPhone 13", { storageGB: 128, priceKobo: 35_000_000 });
+  await matchAll();
+  assert.equal((await tick(true))?.status, "completed");
+  assert.equal(messages.length, 1);
+  await command("stop");
+  await item("iPhone 13", { storageGB: 128, priceKobo: 34_000_000 });
+  await matchAll();
+  assert.equal(await tick(true), undefined);
+  assert.equal(messages.length, 1);
+});
+
+test("the buyer's tap records no consent while an older saved search already alerts", async () => {
+  const target = await request();
+  await legacy();
+  const review = await openDemandReview(db, buyer, { tenantId: "neo", routeBinding: binding, action: "alerts",
+    requestId: target.id, expectedVersion: target.version, choice: { frequency: "each_match" } });
+  const result = await approveDemandAlert(db, buyer, review.id, binding, { available: true, grantConsent: true });
+  assert.equal(result.status, "overlap");
+  assert.equal(await getNotificationPermission(db, buyer, "purpose", purpose), undefined);
+  assert.equal(await notify(target.id), "none");
+});
+
+async function allowFixtureRate() {
+  await db.execute(`INSERT INTO neo_cost_rates (id,provider,product,model,operation,market,category,unit,currency,effective_at,
+    tiers,monthly_free_units,source_url,verified_on,confidence) VALUES ('scope','meta','whatsapp','','send','NG','marketing','message','NGN',
+    '2026-10-01','[{"from":"0","minorPerUnit":"7"}]',0,'https://pricing.example.test','2026-10-01','verified') ON CONFLICT (id) DO NOTHING`);
+}
+
+test("item alert composition restricts matching, claims, delivery and receipts to the opted-in route and buyer", async () => {
+  const { composeItemAlerts } = await import("../src/entry/item-alerts");
+  const { notificationQueue } = await import("../src/shared/notifications/dispatch");
+  const { isApprovedPublication } = await import("../src/commerce/publication-approval");
+  const site = { tenantId: "neo", origin: "https://localhost" };
+  const env = { APP_ENV: "test", MOCK_WHATSAPP_PROVIDER: true, STAGING_ALLOWED_RECIPIENT_PHONES: [phone],
+    CLOSED_BETA_PHONE_NUMBERS: [phone, "+2348095920001"] } as import("../src/shared/env").RuntimeEnv;
+  const directory = new Map([[alertRoute.routeId, alertRoute]]);
+  const providers = new Map([[alertRoute.routeId, { ...mockWhatsAppProvider, sendMessage(message: WhatsAppOutboundMessage) {
+    messages.push(message);
+    return { providerMessageId: "wamid.fixture", rawPayload: {} };
+  } }]]);
+  let budget = true;
+  const permission = { routeId: alertRoute.routeId, allowsCost: async (_tx: AppDatabase, recipient: string, price: number) =>
+    budget && recipient === phone && price === 7 };
+  const compose = (config = env) => composeItemAlerts(db, config, site, directory, providers, new Map(), permission);
+  assert.equal(composeItemAlerts(db, env, site, directory, providers, new Map()), undefined);
+  assert.equal(compose({ ...env, APP_ENV: "production" }), undefined);
+  assert.equal(compose({ ...env, APP_ENV: "staging" }), undefined);
+  assert.equal(compose({ ...env, STAGING_OPEN_ACCESS_ENABLED: true }), undefined);
+  assert.equal(compose({ ...env, CLOSED_BETA_PHONE_NUMBERS: [] }), undefined);
+  const alerts = compose()!;
+  assert.equal(await alerts.available(alertRoute, phone), false);
+  await proposeNotificationTemplate(db, alertRoute, { name: "fixture_scoped", language: "en", version: 1, purpose, category: "marketing",
+    eventTypes: ["item_match"], variables: [{ field: "count", maxLength: 3, sensitivity: "public" }], quickReplies: [] });
+  const refresh = (at: string) => saveNotificationTemplateSnapshot(db, alertRoute, [{ name: "fixture_scoped", language: "en", version: 1,
+    status: "approved", category: "marketing", bodyVariableCount: 1, quickReplyIndices: [] }], at);
+  await refresh(new Date().toISOString());
+  assert.equal(await alerts.available(alertRoute, phone), false);
+  await allowFixtureRate();
+  assert.equal(await alerts.available(alertRoute, phone), true);
+  const unavailable = composeItemAlerts(db, env, site, directory, providers, new Map(), {
+    routeId: alertRoute.routeId, allowsCost: async () => { throw new Error("Budget check offline"); },
+  });
+  assert.equal(await unavailable?.available(alertRoute, phone), false);
+  assert.equal(await alerts.available(alertRoute, "+2348095920001"), false);
+  assert.equal(await alerts.available({ ...alertRoute, addressId: "other" }, phone), false);
+  budget = false;
+  assert.equal(await alerts.available(alertRoute, phone), false);
+  budget = true;
+  await refresh(later(-1));
+  await db.execute("UPDATE neo_notification_windows SET route_id=$1,route_binding=$2 WHERE participant_id=$3",
+    [alertRoute.routeId, notificationRouteBinding(alertRoute), buyer]);
+  const worker = (instance = alerts) => {
+    const queues = createDomainQueueDirectory(itemMatchingQueue(isApprovedPublication, instance.matching),
+      notificationQueue({ ...instance.runtime, clock }));
+    return runDurableWorkerOnce(db, { notificationsEnabled: instance.scope, inbox: () => assert.fail("unexpected inbox"),
+      outbox: async job => { await dispatchDomainOutbox(db, queues, job); } }, { workerId: randomUUID(), now, clock }).then(r => r.outbox);
+  };
+  await consent();
+  await turnOn(await request());
+  for (let i = 0; i < 2; i++) assert.equal((await worker())?.commandType, "match_demand");
+  assert.equal(await worker(), undefined);
+  const publish = async () => {
+    const reference = await item();
+    const alias = randomUUID().replaceAll("-", "");
+    await db.execute("INSERT INTO personal_item_links(alias,tenant_id,reference) VALUES ($1,'neo',$2)", [alias, reference]);
+    assert.equal((await worker())?.status, "completed");
+    return alias;
+  };
+  const alias = await publish();
+  assert.equal((await intents()).length, 1);
+  const other = { ...alerts, scope: { ...alerts.scope, recipients: ["+2348095920001"] } };
+  assert.equal(await worker(other), undefined);
+  assert.equal(await worker({ ...alerts, scope: { ...alerts.scope, routeId: route.routeId } }), undefined);
+  assert.equal((await worker(compose()!))?.status, "completed");
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].toPhoneNumber, phone);
+  assert.ok(JSON.stringify(messages[0].template).includes(site.origin + "/i/" + alias + "/v/1"));
+  const delivery = () => db.queryOne<{ state: string }>("SELECT state FROM neo_notification_deliveries LIMIT 1");
+  assert.equal((await delivery())?.state, "accepted");
+  await receipt(db, messages[0], { recipient: "2348095920001" });
+  assert.equal((await delivery())?.state, "accepted");
+  await receipt(db, messages[0]);
+  await receipt(db, messages[0]);
+  assert.equal((await delivery())?.state, "delivered");
+  assert.equal(await worker(), undefined);
+  await publish();
+  budget = false;
+  await worker();
+  assert.equal(messages.length, 1);
+  assert.ok(await db.queryOne("SELECT 1 FROM neo_notification_deliveries WHERE reason_code='budget_unavailable'"));
+  budget = true;
+  const revoked = await publish();
+  await db.execute("UPDATE personal_item_links SET revoked_at=now() WHERE alias=$1", [revoked]);
+  assert.equal((await worker())?.status, "completed");
+  assert.ok((await intents()).some(row => row.suppressed_reason === "no_public_link"));
+  assert.equal(messages.length, 1);
+  await publish();
+  assert.ok(await db.queryOne("SELECT 1 FROM neo_notification_deliveries WHERE state='queued'"));
+  await command("stop");
+  await worker();
+  assert.equal(messages.length, 1);
+  assert.equal(await alerts.available({ ...alertRoute, enabled: false }, phone), false);
+});
+
+test("item alert composition leaves unrelated digests and queued messages untouched", async () => {
+  const { publishNotificationIntent, sweepNotificationDigests } = await import("../src/shared/notifications/store");
+  const scope = { routeId: route.routeId, recipients: [phone] };
+  await consent();
+  await item();
+  const target = await request();
+  await matchAll();
+  await turnOn(target);
+  await matchAll();
+  assert.deepEqual((await intents()).map(row => row.mode), ["daily_digest"]);
+  for (const mode of ["daily_digest", "immediate"] as const) {
+    await publishNotificationIntent(db, {
+      version: 1, participantId: buyer, routeId: route.routeId, eventType: "task_progress", data: { phase: "completed", count: 1 },
+      purpose: "task_updates", priority: "normal", delivery: { mode }, expiresAt: later(7200),
+      deduplicationKey: randomUUID(), correlationId: randomUUID(), sensitivity: "public", language: "en",
+      cost: { estimatedMinor: 0, currency: "NGN" },
+    }, later(-2880));
+  }
+  const due = later(1440);
+  assert.equal(await sweepNotificationDigests(db, due, 20, { ...scope, routeId: alertRoute.routeId }), 0);
+  assert.equal(await sweepNotificationDigests(db, due, 20, { ...scope, recipients: [] }), 0);
+  assert.equal(await sweepNotificationDigests(db, due, 20, scope), 1);
+  assert.equal(await sweepNotificationDigests(db, due, 20, scope), 0);
+  assert.ok(await db.queryOne("SELECT 1 FROM neo_notification_intents WHERE purpose='task_updates' AND delivery_id IS NULL AND digest_due_at <= $1", [due]));
+  const claim = await claimNextOutboxCommand(db, "scoped", { now: due, includeNotifications: scope });
+  assert.ok(claim);
+  assert.ok(await db.queryOne(`SELECT 1 FROM neo_notification_intents i JOIN neo_notification_deliveries d ON d.id=i.delivery_id
+    WHERE d.outbox_id=$1 AND i.purpose='item_match_alerts'`, [claim.id]));
+  assert.equal(await claimNextOutboxCommand(db, "scoped", { now: due, includeNotifications: scope }), undefined);
+  const generic = await claimNextOutboxCommand(db, "generic", { now: due, includeNotifications: true });
+  assert.equal(generic?.attempts, 1);
+});
+
+test("item alert composition runs through the server worker with generic dispatch off", async () => {
+  const { once } = await import("node:events");
+  const { setTimeout: delay } = await import("node:timers/promises");
+  const { readEnv } = await import("../src/shared/env");
+  const { createAppServer } = await import("../src/entry/dev-server");
+  const { whatsappRouteDirectoryFromEnv } = await import("../src/shared/whatsapp-routing");
+  const { setNotificationPreferences } = await import("../src/shared/notifications/preferences");
+  const env = readEnv({ APP_ENV: "test", DATABASE_URL: testPostgresDatabaseUrl(), MOCK_WHATSAPP_PROVIDER: "true",
+    META_WHATSAPP_BUSINESS_ACCOUNT_ID: "12345", META_WHATSAPP_PHONE_NUMBER_ID: "12346",
+    CLOSED_BETA_PHONE_NUMBERS: phone });
+  env.STAGING_ALLOWED_RECIPIENT_PHONES = [phone];
+  const target = [...whatsappRouteDirectoryFromEnv(env)!.values()][0];
+  now = new Date().toISOString();
+  await consent();
+  await setNotificationPreferences(db, buyer, { quietFrom: 0, quietTo: 0 });
+  await db.execute("UPDATE neo_notification_windows SET route_id=$1,route_binding=$2,last_inbound_at=$3 WHERE participant_id=$4",
+    [target.routeId, notificationRouteBinding(target), now, buyer]);
+  await proposeNotificationTemplate(db, target, { name: "fixture_server", language: "en", version: 1, purpose, category: "marketing",
+    eventTypes: ["item_match"], variables: [{ field: "count", maxLength: 3, sensitivity: "public" }], quickReplies: [] });
+  await saveNotificationTemplateSnapshot(db, target, [{ name: "fixture_server", language: "en", version: 1,
+    status: "approved", category: "marketing", bodyVariableCount: 1, quickReplyIndices: [] }], now);
+  await allowFixtureRate();
+  await turnOn(await request());
+  now = new Date().toISOString();
+  await matchAll();
+  const reference = await item();
+  const alias = randomUUID().replaceAll("-", "");
+  await db.execute("INSERT INTO personal_item_links(alias,tenant_id,reference) VALUES ($1,'neo',$2)", [alias, reference]);
+  const server = createAppServer({ db, env, savedRequestsEnabled: true, publicItems: { tenantId: "neo", origin: "https://localhost" },
+    itemAlertPermission: { routeId: target.routeId, allowsCost: async (_tx, recipient, price) => recipient === phone && price === 7 },
+    whatsappProvider: { ...mockWhatsAppProvider, async sendMessage(message) {
+      messages.push(message);
+      return { providerMessageId: "wamid.server" };
+    } } });
+  try {
+    server.listen(0, "127.0.0.1");
+    await once(server, "listening");
+    for (let n = 0; n < 100 && !await db.queryOne("SELECT 1 FROM neo_notification_deliveries WHERE state='accepted'"); n++) await delay(100);
+    assert.deepEqual(messages.map(m => m.toPhoneNumber), [phone]);
+    assert.ok(JSON.stringify(messages[0].template).includes("https://localhost/i/" + alias + "/v/1"));
+    assert.ok(await db.queryOne("SELECT 1 FROM neo_notification_deliveries WHERE state='accepted'"));
+  } finally {
+    await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
+  }
+});
+
+test("item alert composition blocks missing and revoked certification before spending", async () => {
+  const { composeItemAlerts } = await import("../src/entry/item-alerts");
+  const candidate = defineChannelRoute({ ...alertRoute, environment: "staging" });
+  const env = { APP_ENV: "staging", MOCK_WHATSAPP_PROVIDER: false, STAGING_SAVED_REQUESTS_ENABLED: true,
+    STAGING_PERSONAL_ITEMS_ENABLED: true, META_WHATSAPP_BUSINESS_ACCOUNT_ID: candidate.accountId,
+    META_WHATSAPP_PHONE_NUMBER_ID: candidate.addressId, STAGING_ALLOWED_RECIPIENT_PHONES: [phone],
+    CLOSED_BETA_PHONE_NUMBERS: [phone] } as import("../src/shared/env").RuntimeEnv;
+  const site = { origin: "https://example.invalid", tenantId: candidate.tenantId, deployed: true as const };
+  const providers = new Map([[candidate.routeId, { ...mockWhatsAppProvider, name: "meta" as const,
+    sendMessage() { return assert.fail("Unexpected provider call"); } }]]);
+  const routes = new Map([[candidate.routeId, candidate]]);
+  let checks = 0;
+  const permission = { routeId: candidate.routeId, allowsCost: async () => { checks++; return true; } };
+  assert.equal(composeItemAlerts(db, env, site, routes, providers, new Map(), permission), undefined);
+  const targets = new Map([[candidate.routeId, { provider: "meta", capability: "whatsapp" as const, environment: "staging",
+    adapterVersion: "fixture", callbackUrl: "https://example.invalid/webhooks/whatsapp",
+    credentialVersion: candidate.operationalProfile.credentialVersion }]]);
+  const alerts = composeItemAlerts(db, env, site, routes, providers, targets, permission);
+  assert.ok(alerts);
+  assert.equal(await alerts.available(candidate, phone), false);
+  assert.equal(checks, 0);
+  const { recordProviderCertification, requiredCertificationChecks, revokeProviderCertification } = await import("../src/shared/provider-certification");
+  const actor = { actorType: "system" as const, actorId: "fixture" };
+  const at = new Date().toISOString();
+  const certification = await recordProviderCertification(db, {
+    actor, target: targets.get(candidate.routeId)!, idempotencyKey: randomUUID(),
+    startedAt: at, completedAt: at, expiresAt: new Date(Date.now() + 3600000).toISOString(),
+    checks: requiredCertificationChecks("whatsapp").map(name => ({ name, status: "passed", observedAt: at, evidence: { drill: name } })),
+  });
+  await allowFixtureRate();
+  await proposeNotificationTemplate(db, candidate, { name: "fixture_cert", language: "en", version: 1, purpose, category: "marketing",
+    eventTypes: ["item_match"], variables: [{ field: "count", maxLength: 3, sensitivity: "public" }], quickReplies: [] });
+  const refresh = (time: string) => saveNotificationTemplateSnapshot(db, candidate, [{ name: "fixture_cert", language: "en", version: 1,
+    status: "approved", category: "marketing", bodyVariableCount: 1, quickReplyIndices: [] }], time);
+  await refresh(at);
+  assert.equal(await alerts.available(candidate, phone), true);
+  await refresh(later(-1));
+  await db.execute("UPDATE neo_notification_windows SET route_id=$1,route_binding=$2 WHERE participant_id=$3",
+    [candidate.routeId, notificationRouteBinding(candidate), buyer]);
+  await consent();
+  await turnOn(await request());
+  await matchAll();
+  const reference = await item();
+  await db.execute("INSERT INTO personal_item_links(alias,tenant_id,reference) VALUES ($1,'neo',$2)", [randomUUID().replaceAll("-", ""), reference]);
+  const { isApprovedPublication } = await import("../src/commerce/publication-approval");
+  const directory = createDomainQueueDirectory(itemMatchingQueue(isApprovedPublication, alerts.matching));
+  await runDurableWorkerOnce(db, { inbox: () => assert.fail(), outbox: async job => { await dispatchDomainOutbox(db, directory, job); } },
+    { workerId: randomUUID(), now, clock });
+  assert.equal((await intents()).length, 1);
+  await revokeProviderCertification(db, { actor, certificationRunId: certification.id, reason: "Fixture revoked after matching" });
+  runtime = { ...alerts.runtime, clock };
+  assert.equal((await tick(true))?.status, "completed");
+  assert.equal(checks, 1);
+  assert.ok(await db.queryOne("SELECT 1 FROM neo_notification_deliveries WHERE reason_code='budget_unavailable'"));
+  assert.deepEqual(await db.query("SELECT id FROM neo_notification_attempts"), []);
+});
+
+test("the buyer's tap records no consent while the older search being replaced is mid-send", async () => {
+  const target = await request();
+  const saved = await legacy();
+  await queuedLegacy(saved.id);
+  const review = await openDemandReview(db, buyer, { tenantId: "neo", routeBinding: binding, action: "alerts",
+    requestId: target.id, expectedVersion: target.version, choice: { frequency: "each_match", replaceSavedIntentId: saved.id } });
+  const result = await approveDemandAlert(db, buyer, review.id, binding, { available: true, grantConsent: true });
+  assert.equal(result.status, "send_in_progress");
+  assert.equal(await getNotificationPermission(db, buyer, "purpose", purpose), undefined);
+});

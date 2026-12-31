@@ -70,21 +70,29 @@ export class DeliveryUnavailableError extends Error {
   }
 }
 
-const unavailable = () => new DeliveryUnavailableError();
+export const unavailable = () => new DeliveryUnavailableError();
 
 // Stable over key order at every depth: stored JSONB does not keep the order it was written in.
-const digestOf = (value: unknown) => createHash("sha256").update(JSON.stringify(value, (_key, item) =>
+export const digestOf = (value: unknown) => createHash("sha256").update(JSON.stringify(value, (_key, item) =>
   item && typeof item === "object" && !Array.isArray(item)
     ? Object.fromEntries(Object.entries(item).sort(([a], [b]) => (a < b ? -1 : 1))) : item)).digest("hex");
-const CONFIRMATION_MS = 15 * 60_000;
+export const CONFIRMATION_MS = 15 * 60_000;
 const QUOTE_TIMEOUT_MS = 10_000;
 
 type QuotePayload = { arrangementId: string; revision: number; digest: string };
-const confirmations = defineDomainConfirmationRegistration<"personal-delivery", "quote", QuotePayload>({
+export type BookingPayload = QuotePayload & { quoteId: string; reference: string };
+const bookingPayload = (payload: BookingPayload) => {
+  if (!payload?.arrangementId || !Number.isSafeInteger(payload.revision) || !payload.digest || !payload.quoteId || !payload.reference) {
+    throw unavailable();
+  }
+};
+export const confirmations = defineDomainConfirmationRegistration<"personal-delivery", "quote" | "booking" | "dispatch", QuotePayload | BookingPayload>({
   schemaVersion: "neo-domain-confirmation-registration-v1",
   domain: "personal-delivery",
   actionContractVersion: "neo-personal-delivery-actions-v1",
   codecs: {
+    booking: { payloadSchemaVersion: "neo-personal-delivery-booking-v1", validate: (payload) => bookingPayload(payload as BookingPayload) },
+    dispatch: { payloadSchemaVersion: "neo-personal-delivery-dispatch-v1", validate: (payload) => bookingPayload(payload as BookingPayload) },
     quote: {
       payloadSchemaVersion: "neo-personal-delivery-quote-v1",
       validate(payload) {
@@ -94,19 +102,19 @@ const confirmations = defineDomainConfirmationRegistration<"personal-delivery", 
   },
 });
 
-type Arrangement = {
+export type Arrangement = {
   id: string; tenant_id: string; exchange_id: string; buyer_id: string; owner_id: string; item_reference: string;
   listing_version: number; conversation_revision: number; terms: DeliveryTerms | null; revision: number;
 };
-type Point = DeliveryPoint & { side: Side; actor_id: string; revision: number };
-type QuoteRow = {
+export type Point = DeliveryPoint & { side: Side; actor_id: string; revision: number };
+export type QuoteRow = {
   id: string; revision: number; pickup_revision: number; destination_revision: number; courier: string;
   fee_kobo: string | number; currency: string; charges: { label: string; amountKobo: number }[];
   delivery_window: string; latest_arrival: Date | null; valid_until: Date;
 };
 
 // The #960 reader and the item lock use NOWAIT, so a busy row retries the whole transaction.
-async function locked<T>(db: AppDatabase, work: (tx: AppDatabase) => Promise<T>): Promise<T> {
+export async function locked<T>(db: AppDatabase, work: (tx: AppDatabase) => Promise<T>): Promise<T> {
   for (let attempt = 1; ; attempt += 1) {
     try {
       return await db.transaction(work);
@@ -119,7 +127,7 @@ async function locked<T>(db: AppDatabase, work: (tx: AppDatabase) => Promise<T>)
   }
 }
 
-async function eligibility(tx: AppDatabase, deps: DeliveryDeps, actor: DeliveryActor, exchangeId: string) {
+export async function eligibility(tx: AppDatabase, deps: DeliveryDeps, actor: DeliveryActor, exchangeId: string) {
   if (!deps.readExchange || !actor.tenantId || !actor.userId) throw unavailable();
   const exchange = await deps.readExchange(tx, { tenantId: actor.tenantId, exchangeId, actorUserId: actor.userId });
   if (!exchange || (actor.userId !== exchange.buyerUserId && actor.userId !== exchange.ownerUserId)) throw unavailable();
@@ -134,7 +142,7 @@ async function eligibility(tx: AppDatabase, deps: DeliveryDeps, actor: DeliveryA
 }
 
 // Everything about an existing arrangement goes through here, so each call rechecks the exchange.
-async function withArrangement<T>(
+export async function withArrangement<T>(
   db: AppDatabase, deps: DeliveryDeps, actor: DeliveryActor, id: string,
   work: (tx: AppDatabase, state: Awaited<ReturnType<typeof eligibility>> & { arrangement: Arrangement; side: Side }) => Promise<T>,
 ): Promise<T> {
@@ -155,7 +163,7 @@ async function withArrangement<T>(
   });
 }
 
-function points(tx: AppDatabase, arrangementId: string) {
+export function points(tx: AppDatabase, arrangementId: string) {
   return tx.query<Point>(
     "SELECT side, actor_id, revision, area, contact, address, directions FROM personal_delivery_points WHERE arrangement_id=$1 ORDER BY side",
     [arrangementId]);
@@ -169,7 +177,7 @@ async function changed(tx: AppDatabase, arrangement: Arrangement, actorId: strin
   return revision;
 }
 
-async function audit(tx: AppDatabase, actorId: string, action: string, id: string, revision: number) {
+export async function audit(tx: AppDatabase, actorId: string, action: string, id: string, revision: number) {
   // Opaque references only: never a price, address or contact.
   await insertAuditLogAsync(tx, { actor: { actorType: "user", actorId }, action: "personal_delivery." + action,
     entityType: "personal_delivery", entityId: id, before: null, after: { revision } });
@@ -286,14 +294,14 @@ export async function saveDeliveryPoint(db: AppDatabase, deps: DeliveryDeps, act
 }
 
 // What both people approve. It covers the address revisions without containing an address.
-function termsDigest(arrangement: Arrangement, rows: Point[]): string {
+export function termsDigest(arrangement: Arrangement, rows: Point[]): string {
   return digestOf({ terms: arrangement.terms, listingVersion: arrangement.listing_version,
     conversationRevision: arrangement.conversation_revision, points: rows.map((row) => [row.side, row.revision]) });
 }
 
 const pickupClosed = (terms: DeliveryTerms) => !(Date.parse(terms.collectBefore) > Date.now());
 
-async function currentQuotes(tx: AppDatabase, arrangement: Arrangement): Promise<QuoteRow[]> {
+export async function currentQuotes(tx: AppDatabase, arrangement: Arrangement): Promise<QuoteRow[]> {
   // A price for a collection that can no longer happen counts for nothing.
   if (!arrangement.terms || pickupClosed(arrangement.terms)) return [];
   return tx.query<QuoteRow>(`SELECT * FROM personal_delivery_quotes
@@ -301,14 +309,15 @@ async function currentQuotes(tx: AppDatabase, arrangement: Arrangement): Promise
   [arrangement.id, arrangement.revision]);
 }
 
-async function approvals(tx: AppDatabase, arrangement: Arrangement, digest: string): Promise<Set<string>> {
+export async function approvals(tx: AppDatabase, arrangement: Arrangement, digest: string,
+  action: "quote" | "booking" = "quote"): Promise<Set<string>> {
   const rows = await tx.query<{ actor_id: string }>(`SELECT actor_id FROM personal_delivery_decisions
-    WHERE arrangement_id=$1 AND action='quote' AND revision=$2 AND terms_digest=$3`,
-  [arrangement.id, arrangement.revision, digest]);
+    WHERE arrangement_id=$1 AND action=$4 AND revision=$2 AND terms_digest=$3`,
+  [arrangement.id, arrangement.revision, digest, action]);
   return new Set(rows.map((row) => row.actor_id));
 }
 
-function totals(terms: DeliveryTerms, feeKobo: number) {
+export function totals(terms: DeliveryTerms, feeKobo: number) {
   const buyerKobo = terms.itemSubtotalKobo + (terms.payer === "buyer" ? feeKobo : 0);
   const ownerKobo = terms.payer === "owner" ? feeKobo : 0;
   return { buyerKobo, ownerKobo };
@@ -356,7 +365,7 @@ export async function reviewDeliveryQuoteTerms(db: AppDatabase, deps: DeliveryDe
       tenantId: actor.tenantId, actionType: "quote", actorId: actor.userId, subjectId: arrangementId, sessionId,
       payload: { arrangementId, revision: arrangement.revision, digest: termsDigest(arrangement, rows) },
       displayedSummary: "Use both addresses to get test delivery prices", idempotencyKey: randomUUID(),
-      expiresAt: new Date(Date.now() + CONFIRMATION_MS).toISOString(), supersedeScope: "subject_action",
+      expiresAt: new Date(Date.now() + CONFIRMATION_MS).toISOString(),
     });
     return { token, revision: arrangement.revision, terms: arrangement.terms,
       areas: Object.fromEntries(rows.map((row) => [row.side, row.area])) as Record<Side, string> };
@@ -522,6 +531,10 @@ export async function purgeAbandonedDeliveries(db: AppDatabase): Promise<number>
 }
 
 export async function eraseParticipantDeliveries(tx: AppDatabase, userId: string): Promise<void> {
+  // A booking the courier may hold is the only record of it, so it stays (opaque ids and amounts) until resolved.
+  await tx.execute(`DELETE FROM personal_delivery_attempts WHERE (buyer_id=$1 OR owner_id=$1)
+    AND state NOT IN ('started','unknown','cancel_requested')
+    AND NOT (state='booked' AND tracking_status NOT IN ('delivered','failed','returned'))`, [userId]);
   // Cascades to both people's points, decisions and quotes.
   await tx.execute("DELETE FROM personal_delivery_arrangements WHERE buyer_id=$1 OR owner_id=$1", [userId]);
   await tx.execute("DELETE FROM platform_pending_confirmations WHERE domain='personal-delivery' AND actor_id=$1", [userId]);

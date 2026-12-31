@@ -157,9 +157,27 @@ export async function setNotificationPause(
   });
 }
 
+/** A restriction only: it grants nothing, and STOP or a later opt-in leaves it as the participant set it. */
+export async function setNotificationWeekendsOnly(
+  db: AppDatabase, participantId: string, purpose: NotificationPurpose, weekendsOnly: boolean,
+) {
+  if (!isPurpose(purpose) || typeof weekendsOnly !== "boolean") throw new Error("Invalid notification days.");
+  await withNotificationChoice(db, participantId, async (tx) => {
+    await tx.execute(
+      `INSERT INTO neo_notification_permissions (participant_id, scope, scope_key, weekends_only) VALUES ($1, 'purpose', $2, $3)
+       ON CONFLICT (participant_id, scope, scope_key) DO UPDATE SET weekends_only = EXCLUDED.weekends_only`,
+      [participantId, purpose, weekendsOnly],
+    );
+    // A delivery held for Saturday is looked at again now rather than on Saturday.
+    if (!weekendsOnly) await tx.execute(
+      `UPDATE outbox_commands SET next_attempt_at = now() WHERE id IN (SELECT outbox_id FROM neo_notification_deliveries
+         WHERE participant_id = $1 AND state = 'deferred' AND reason_code = 'weekends_only')`, [participantId]);
+  });
+}
+
 export function getNotificationPermission(db: AppDatabase, participantId: string, scope: "purpose" | "task", key: string) {
-  return db.queryOne<{ granted: boolean; pausedUntil: Date | null }>(
-    `SELECT granted, paused_until AS "pausedUntil" FROM neo_notification_permissions
+  return db.queryOne<{ granted: boolean; pausedUntil: Date | null; weekendsOnly: boolean }>(
+    `SELECT granted, paused_until AS "pausedUntil", weekends_only AS "weekendsOnly" FROM neo_notification_permissions
      WHERE participant_id = $1 AND scope = $2 AND scope_key = $3`, [participantId, scope, key],
   ).then((row) => row && ({ ...row, pausedUntil: row.pausedUntil?.toISOString() }));
 }
@@ -285,6 +303,15 @@ export async function applyVerifiedNotificationIngress(db: AppDatabase, phone: s
       if (user && await notificationParticipant(tx, user.id)) await syncNotificationInbox(tx, user.id, phone);
     });
   });
+}
+
+// A late turn may report the opt-out, but must never apply a pending command itself.
+export async function hasAppliedNotificationStop(db: AppDatabase, participantId: string, inboxEventId: string) {
+  return Boolean(await db.queryOne(
+    `SELECT 1 FROM neo_notification_preferences WHERE participant_id = $1 AND opted_out
+       AND NOT EXISTS (SELECT 1 FROM neo_notification_ingress WHERE inbox_event_id = $2)`,
+    [participantId, inboxEventId],
+  ));
 }
 
 export async function applyNotificationIngressForEvent(db: AppDatabase, inboxEventId: string) {

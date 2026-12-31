@@ -360,8 +360,10 @@ const HELD_BY_ANOTHER_LANE_UNKNOWN = `(earlier.aggregate_type = 'retention_notif
     AND ${retentionLane("lost")} IS NOT DISTINCT FROM ${retentionLane("held")}
     AND unknown.status = 'reconciling' AND unknown.ordering_sequence <= earlier.ordering_sequence))`;
 
+export type ItemAlertScope = { routeId: string; recipients: readonly string[] };
+
 export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, options: {
-  now?: string; leaseMs?: number; includeScheduledActions?: boolean; browserWorkspaceId?: string; includeNotifications?: boolean; includeTaskWakes?: boolean;
+  now?: string; leaseMs?: number; includeScheduledActions?: boolean; browserWorkspaceId?: string; includeNotifications?: boolean | ItemAlertScope; includeTaskWakes?: boolean;
   /** Aggregates and people the other lanes of this process hold. When given, the claim also keeps clear of other processes. */
   busy?: string[];
 } = {}): Promise<OutboxCommand | undefined> {
@@ -371,13 +373,23 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
   return await db.transaction(async (transaction) => {
     if (transaction.dialect === "postgres") {
       // $1 to $7 belong to the search, the rest to the update.
-      const search = [now, options.includeScheduledActions === true, options.browserWorkspaceId ?? null, DURABLE_DISPATCH_COMMAND_TYPES, options.includeNotifications === true, options.includeTaskWakes === true];
+      // A restricted worker must not claim or settle somebody else's notification.
+      const scope = typeof options.includeNotifications === "object" ? options.includeNotifications : undefined;
+      const notificationFilter = scope ? `EXISTS (
+        SELECT 1 FROM neo_notification_deliveries d JOIN users u ON u.id = d.participant_id
+        JOIN neo_notification_intents i ON i.delivery_id = d.id
+        WHERE d.outbox_id = command.id AND d.route_id = $5::jsonb->>'routeId'
+          AND ($5::jsonb->'recipients') ? u.phone_number
+        GROUP BY d.id HAVING bool_and(i.purpose = 'item_match_alerts' AND i.route_id = d.route_id
+          AND i.participant_id = d.participant_id AND (i.intent->>'eventType') IS NOT DISTINCT FROM 'item_match')
+      )` : "$5";
+      const search = [now, options.includeScheduledActions === true, options.browserWorkspaceId ?? null, DURABLE_DISPATCH_COMMAND_TYPES, scope ? JSON.stringify(scope) : options.includeNotifications === true, options.includeTaskWakes === true];
       const lapsedOrDue = `((command.status IN ('pending', 'retry') AND command.next_attempt_at <= $1)
              OR (command.status = 'processing' AND command.lease_expires_at <= $1))`;
       const due = `${lapsedOrDue}
            AND command.privacy_erased_at IS NULL
            AND ($2 OR command.command_type <> 'neo_scheduled_action')
-           AND ($5 OR command.command_type <> 'neo_notification')
+           AND (command.command_type <> 'neo_notification' OR ${notificationFilter})
            AND ($6 OR command.command_type <> 'neo_task_wake')
            AND (command.command_type <> 'neo_browser_step' OR command.tenant_id = $3)
            AND ${AGGREGATE} <> ALL($7::text[])`;
@@ -756,7 +768,7 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
   scheduledOutbox?: ScheduledOutboxHandler;
   taskWakeOutbox?: TaskWakeOutboxHandler;
   browserStep?: { workspaceId: string; execute: (command: OutboxCommand) => Promise<void> };
-  notificationsEnabled?: boolean;
+  notificationsEnabled?: boolean | ItemAlertScope;
 }, options: {
   workerId?: string; now?: string; clock?: () => string; afterHandler?: (kind: "inbox" | "outbox", id: string) => void; lane?: WorkerLane;
 } = {}): Promise<{ inbox?: InboxEvent; outbox?: OutboxCommand }> {
