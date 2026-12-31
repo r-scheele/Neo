@@ -1049,9 +1049,9 @@ export const PLATFORM_IDENTITY_DATA_CLASSIFICATION: readonly NeoCoreTableClassif
   },
   {
     table: "personal_web_submissions", category: "workspace_metadata",
-    privacySensitiveFields: fields("user_id creation_key input_digest reference description_chunks"),
+    privacySensitiveFields: fields("user_id creation_key input_digest reference description_chunks proposed_price_kobo"),
     nonSensitiveFields: fields("id tenant_id revision draft_until created_at"),
-    retention: { kind: "while_active", note: "Proof of an independent web draft; item text stays in the item. An unsent draft lapses after draft_until." },
+    retention: { kind: "while_active", note: "Proof of an independent web draft; item text stays in the item. An unsent draft lapses after draft_until. proposed_price_kobo is an unpublished price, cleared when confirmed or discarded." },
     deletion: { method: "participant_erase", note: "Deleted on owner erasure, and cascades with the item." },
     legalHold: "not_applicable",
   },

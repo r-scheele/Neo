@@ -106,7 +106,7 @@ The existing registered seller catalogue, attention, and order reads can receive
 
 ## Selling one personal item
 
-A person without a shop can sign in on the web, prepare an item and send it for staff review. Staff can approve, reject or withdraw approval. Publishing it, confirming a resume and changing a live price have no web step yet, and chat alone cannot publish an item.
+A person without a shop can sign in on the web, prepare an item and send it for staff review. Staff can approve, reject or withdraw approval. The owner then publishes and manages it on the same pages. The owner pages show no public link or sharing control (see Personal item links in local tests). Chat alone cannot publish an item.
 
 `/sell` is served only when all of these hold, and is otherwise the ordinary not-found page:
 
@@ -148,11 +148,32 @@ The signed-in `/sell` page lists the person's web items and adds new ones. The i
 
 ### Publication needs a current approval
 
-`src/commerce/publication-approval.ts` is checked by the item service itself, so a direct service call cannot skip it. Publish, price change and resume need the newest review request to be an unexpired approval of the current revision, under the current policy, of exactly those facts and photos; the check binds it to the new version. An older approval never stands in for a newer request that is pending, rejected, expired or withdrawn, so a resume after an unapproved price proposal needs a new review of the current price. A live version also disappears when any later review is withdrawn. Public reads, photo references and `lockCurrentPersonalItem` (matching and dispatch) return nothing without that binding. `isApprovedPublication(tx, reference, version)` answers the same question for a caller already holding the item lock; contention raises `55P03` and the whole transaction must retry.
+`src/commerce/publication-approval.ts` is checked by the item service itself, so a direct service call cannot skip it. Publish, price change and resume need the newest review request to be an unexpired approval of the current revision, under the current policy, of exactly those facts and photos; the check binds it to the new version. An older approval never stands in for a newer request that is pending, rejected, expired or withdrawn, so a resume while a price is unapproved needs that price discarded or a new review. A live version also disappears when any later review is withdrawn. A staff withdrawal also withdraws every other approval and waiting request for that item. Public reads, photo references and `lockCurrentPersonalItem` (matching and dispatch) return nothing without that binding. `isApprovedPublication(tx, reference, version)` answers the same question for a caller already holding the item lock; contention raises `55P03` and the whole transaction must retry.
 
 An approval lasts 90 days. A paused item keeps it, and an unchanged confirmed resume binds it again. Withdrawing approval or its expiry hides the item. Suspending the owner pauses published items and withdraws every approval: coming back needs a new review and a confirmed resume.
 
 The plan asked for the check to be injected into the item service. It is a separate module imported directly instead, so there is no cycle and no caller can supply a weaker check.
+
+### Publishing and managing
+
+Every change is put up first and then confirmed or cancelled. Nothing changes on the first click.
+
+| Action | From | Needs | Result |
+| --- | --- | --- | --- |
+| Review and publish | Draft | A current approval and a draft less than 30 days old | Listed for the chosen number of days; Neo may match it with buyers. |
+| Pause, Resume | Published, paused | Resume needs a current approval | Hidden, or shown again. The expiry date does not move. |
+| Mark as sold, Withdraw | Published, paused | Nothing more | Closed for good. |
+| Change price | Published, paused | Staff approval of the new price, then the owner's confirmation | Until both, buyers keep the old price. **Discard new price** drops the unconfirmed one. |
+
+The confirmation page shows what buyers would see, the approved photos and the expiry date, with **Publish** (or the action's name), **Cancel** and a link back to edit. It lasts 15 minutes. It stops working if the item, its photos, its approval or the proposed price changes. For publish and price changes the server issues the single-use receipt itself, only after approval, tied to the owner, item, version and exact facts.
+
+The answer is stored in `personal_web_decisions` in the same transaction as the change, keyed by a digest of the confirmation token; the token itself is not stored there. Sending the same answer again, also after a restart, returns the stored result and changes nothing. When Publish and Cancel arrive together, one wins and both requests report it. A failed write leaves the item as it was. Cancelling is audited as `personal_item.cancelled`.
+
+A published item hidden by a withdrawn or expired approval shows again only after a new staff approval, a pause and a resume. The page says so.
+
+Only the price of a listed item can change. The proposed price is held in `personal_web_submissions.proposed_price_kobo` (migration 207), classified as sensitive in the data registry until it is published, and erased with the submission. While it waits, the staff queue shows the request with the published price beside it, and keeps the approval behind the published or paused listing so it can still be withdrawn. A paused listing does not resume after that withdrawal, even once the price is discarded, and no earlier approval takes its place.
+
+A `links` flag on the composition shows an unticked choice on the publish step, to let a shared link say for a limited time that the item sold or expired. It is off by default. While it is off the owner pages do not mention any link and the choice is not offered.
 
 ### Personal item links in local tests
 

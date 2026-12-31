@@ -109,8 +109,19 @@ After pulling this change run `npm ci` once: it installs the `sharp` binaries fo
 cd platform/neo-api
 npm run db:test:ensure
 APP_ENV=test MOCK_WHATSAPP_PROVIDER=true MOCK_AI_PROVIDER=true MOCK_PAYMENT_PROVIDER=true \
-  node --import tsx --test --test-concurrency=1 test/personal-web-review.test.ts test/personal-image-processor.test.ts test/personal-items.test.ts
+  node --import tsx --test --test-concurrency=1 test/personal-web-review.test.ts test/personal-image-processor.test.ts test/personal-items.test.ts \
+  test/owner-publication.test.ts
 ```
+
+To check publishing by hand: send an item for review, approve it at `/admin/personal-items`, then use **Review and publish** on the item page. To see what the owner answered, without any token:
+
+```sql
+SELECT reference, action, outcome, expected_revision, created_at FROM personal_web_decisions ORDER BY created_at DESC LIMIT 20;
+```
+
+A price waiting on the owner or on staff is `personal_web_submissions.proposed_price_kobo`; use **Discard new price** to clear it rather than editing the row. Rolling back the code leaves migration 207's column unused and harmless; published items stay as they are and can be paused or withdrawn through the item service.
+
+Two reviewers deciding each other's items at the same moment can both be told to retry. That is expected: retry only the decision that answered busy, after the other request has finished. `test/personal-web-review.test.ts` does the same, and still requires both approvals.
 
 Failed photo uploads are cleared by the running dev server. To see any that are still waiting:
 
