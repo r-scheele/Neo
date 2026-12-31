@@ -64,3 +64,42 @@ export async function changeReviewGrant(db: AppDatabase, operator: Operator,
       before: before ? snapshot(before) : null, after: snapshot(after) });
   });
 }
+
+/**
+ * Gives or removes the named staging reviewer's access. For an operator who already holds the database
+ * and the deployment settings; no page or message reaches it. The account comes from the settings, so
+ * no command line or output carries it.
+ */
+export async function setStagingReviewerGrant(db: AppDatabase,
+  env: { APP_ENV: string; STAGING_PERSONAL_REVIEWER_USER_ID?: string },
+  input: { tenantId: string; action: "grant" | "revoke" }): Promise<Date> {
+  const userId = env.STAGING_PERSONAL_REVIEWER_USER_ID;
+  if (env.APP_ENV !== "staging" || !userId) throw new ReviewGrantError("denied");
+  const { tenantId, action } = input;
+  return await db.transaction(async (tx) => {
+    if (action === "grant" && !await tx.queryOne(
+      `SELECT u.id FROM users u WHERE u.id=$1 AND ${eligibleOwner} FOR SHARE OF u`, [userId])) {
+      throw new ReviewGrantError("ineligible");
+    }
+    type Grant = { granted_until: Date; revoked_at: Date | null };
+    const before = await tx.queryOne<Grant>(
+      "SELECT granted_until, revoked_at FROM personal_review_grants WHERE tenant_id=$1 AND user_id=$2 FOR UPDATE",
+      [tenantId, userId]);
+    const after = action === "grant"
+      ? await tx.queryOne<Grant>(
+        `INSERT INTO personal_review_grants (tenant_id, user_id, granted_until)
+           VALUES ($1, $2, clock_timestamp() + make_interval(hours => $3::int))
+         ON CONFLICT (tenant_id, user_id) DO UPDATE SET granted_until=EXCLUDED.granted_until, revoked_at=NULL
+         RETURNING granted_until, revoked_at`, [tenantId, userId, REVIEW_GRANT_HOURS])
+      : await tx.queryOne<Grant>(
+        `UPDATE personal_review_grants SET revoked_at=clock_timestamp()
+         WHERE tenant_id=$1 AND user_id=$2 AND revoked_at IS NULL RETURNING granted_until, revoked_at`, [tenantId, userId]);
+    if (!after) throw new ReviewGrantError("stale");
+    const snapshot = (row: Grant) => ({ grantedUntil: row.granted_until, revokedAt: row.revoked_at });
+    await insertAuditLogAsync(tx, { actor: { actorType: "system", actorId: "staging-reviewer-operator" },
+      action: `personal_review_grant.${action === "grant" ? "granted" : "revoked"}`,
+      entityType: "personal_review_grant", entityId: `${tenantId}:${userId}`,
+      before: before ? snapshot(before) : null, after: snapshot(after) });
+    return after.granted_until;
+  });
+}

@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "../shared/db";
-import { withCanonicalParticipantLock, type CanonicalParticipantContext } from "../shared/identity";
+import { canonicalOwnerFromCommerceSession, resolveCanonicalParticipant, withCanonicalParticipantLock, type CanonicalParticipantContext } from "../shared/identity";
+import type { OwnerRoute } from "./owner-session";
 import { insertAuditLogAsync } from "../shared/audit";
 import { createPrivateUpload, privateUploadKey, type UploadStorage } from "../shared/uploads";
 import { adminSessionContext, lockSuperAdminActor } from "./admin-auth";
@@ -321,7 +322,13 @@ export async function requestReview(tx: AppDatabase, userId: string, reference: 
   [randomUUID(), submission.id, submission.revision, publicationDigest(facts), JSON.stringify(facts.imageIds ?? []), PUBLICATION_POLICY]);
 }
 
-export type Operator = { cookie?: string; secret?: string };
+/**
+ * The one staging account the operator named, using its own sign-in. It can only review, in its
+ * route's tenant, while it holds a grant. It is never an admin session.
+ */
+export type StagingReviewer = { userId: string; token: string | undefined; route: OwnerRoute };
+export type Operator = { cookie?: string; secret?: string; reviewer?: StagingReviewer };
+export const REVIEW_SIGN_IN_MINUTES = 60;
 export type ReviewEntry = {
   id: string; decision: "pending" | "approved"; reference: string; userId: string; facts: PersonalItemFacts;
   /** Set when the facts are a new price for an item published at this one. */
@@ -335,10 +342,39 @@ async function activeAccount(db: AppDatabase, userId: string) {
   return Boolean(await db.queryOne(`SELECT 1 AS active FROM users u WHERE u.id=$1 AND ${eligibleOwner}`, [userId]));
 }
 
-async function reviewer(db: AppDatabase, operator: Operator) {
+/**
+ * The named reviewer's live grant and a sign-in verified after it was issued, within the last hour.
+ * Returns when the grant was issued. A session from before the grant, or before a regrant, never counts.
+ * `hold` keeps both rows for the rest of the caller's transaction, without waiting.
+ */
+export async function namedReviewerSignIn(db: AppDatabase, named: StagingReviewer, hold = false): Promise<string | undefined> {
+  if (!named.token) return undefined;
+  const found = await db.queryOne<{ id: string; issued: string }>(
+    `SELECT s.id, g.issued_at::text AS issued FROM commerce_web_sessions s
+     JOIN personal_review_grants g ON g.tenant_id = s.tenant_id AND g.user_id = s.user_id
+     WHERE s.token_digest = $1 AND s.purpose = 'personal_item_owner' AND s.user_id = $2 AND s.tenant_id = $3 AND s.route_id = $4
+       AND s.revoked_at IS NULL AND s.expires_at > clock_timestamp()
+       AND s.verified_at > g.issued_at AND s.verified_at > clock_timestamp() - make_interval(mins => $5::int)
+       AND g.revoked_at IS NULL AND g.granted_until > clock_timestamp() ${hold ? "FOR SHARE OF s, g NOWAIT" : ""}`,
+    [createHash("sha256").update(named.token).digest("hex"), named.userId, named.route.tenantId, named.route.routeId,
+      REVIEW_SIGN_IN_MINUTES]);
+  if (!found) return undefined;
+  // The same account, number, suspension and deletion rules as any other use of this session.
+  const context = await canonicalOwnerFromCommerceSession(db, { tenantId: named.route.tenantId, sessionId: found.id });
+  const participant = context && await resolveCanonicalParticipant(db, context);
+  return participant?.userId === named.userId ? found.issued : undefined;
+}
+
+/** Who may look at the queue, and the one tenant they are held to. An admin is held to their grants. */
+async function reviewer(db: AppDatabase, operator: Operator): Promise<{ userId: string; tenantId: string | null } | undefined> {
+  const named = operator.reviewer;
+  if (named) {
+    if (!await namedReviewerSignIn(db, named) || !await activeAccount(db, named.userId)) return undefined;
+    return { userId: named.userId, tenantId: named.route.tenantId };
+  }
   const staff = await adminSessionContext(db, operator.cookie, operator.secret);
   if (staff?.role !== "super_admin" || staff.session.role !== "super_admin") return undefined;
-  return await activeAccount(db, staff.user.id) ? staff : undefined;
+  return await activeAccount(db, staff.user.id) ? { userId: staff.user.id, tenantId: null } : undefined;
 }
 
 // The approval behind a published or paused listing: the one bound last. Pausing moves the item's
@@ -355,7 +391,7 @@ const reviewable = `FROM personal_web_reviews r JOIN personal_web_submissions s 
   AND i.state IN ('draft','published','paused') AND (i.expires_at IS NULL OR i.expires_at > clock_timestamp())
   AND (${live} OR NOT EXISTS (SELECT 1 FROM personal_web_reviews later WHERE later.submission_id = r.submission_id
     AND (later.requested_at, later.id) > (r.requested_at, r.id)))
-  AND ${eligibleOwner} AND s.user_id <> $1 AND ${activeGrant}`;
+  AND ${eligibleOwner} AND s.user_id <> $1 AND s.tenant_id = COALESCE($2::text, s.tenant_id) AND ${activeGrant}`;
 
 /**
  * Up to 50 waiting reviews, oldest first, and one page of approvals in force, newest first, of the
@@ -367,9 +403,9 @@ export async function reviewQueue(db: AppDatabase, operator: Operator, approvedP
   type Row = { id: string; decision: ReviewEntry["decision"]; reference: string; user_id: string; live: boolean };
   const select = `SELECT r.id, r.decision, s.reference, s.user_id, COALESCE(${live}, false) AS live ${reviewable}`;
   const rows = [
-    ...await db.query<Row>(`${select} AND r.decision = 'pending' ORDER BY r.requested_at, r.id LIMIT 50`, [staff.user.id]),
-    ...await db.query<Row>(`${select} AND r.decision = 'approved' ORDER BY r.decided_at DESC, r.id DESC LIMIT $2 OFFSET $3`,
-      [staff.user.id, APPROVED_PAGE, (approvedPage - 1) * APPROVED_PAGE]),
+    ...await db.query<Row>(`${select} AND r.decision = 'pending' ORDER BY r.requested_at, r.id LIMIT 50`, [staff.userId, staff.tenantId]),
+    ...await db.query<Row>(`${select} AND r.decision = 'approved' ORDER BY r.decided_at DESC, r.id DESC LIMIT $3 OFFSET $4`,
+      [staff.userId, staff.tenantId, APPROVED_PAGE, (approvedPage - 1) * APPROVED_PAGE]),
   ];
   const entries: ReviewEntry[] = [];
   for (const row of rows) {
@@ -387,8 +423,8 @@ export async function reviewQueue(db: AppDatabase, operator: Operator, approvedP
 /** Whether this staff member may see a proposed photo, on whichever queue page its item is. */
 export async function canReviewPhoto(db: AppDatabase, operator: Operator, uploadId: string): Promise<boolean> {
   const staff = await reviewer(db, operator);
-  return Boolean(staff) && Boolean(await db.queryOne(`SELECT 1 AS shown ${reviewable} AND r.media_ids @> jsonb_build_array($2::text)`,
-    [staff!.user.id, uploadId]));
+  return Boolean(staff) && Boolean(await db.queryOne(`SELECT 1 AS shown ${reviewable} AND r.media_ids @> jsonb_build_array($3::text)`,
+    [staff!.userId, staff!.tenantId, uploadId]));
 }
 
 /**
@@ -406,15 +442,19 @@ export async function decideReview(db: AppDatabase, operator: Operator,
       await tx.query("SELECT id FROM users WHERE id=$1 FOR UPDATE", [peek.user_id]);
       await tx.query("SELECT reference FROM neo_personal_items WHERE reference=$1 FOR UPDATE", [peek.reference]);
       if (!await activeAccount(tx, peek.user_id)) throw new PublicationError("unavailable");
-      const staff = await adminSessionContext(tx, operator.cookie, operator.secret);
-      if (!staff || staff.user.id === peek.user_id) throw new PublicationError("denied");
-      await tx.query("SELECT id FROM users WHERE id=$1 FOR SHARE NOWAIT", [staff.user.id]);
-      await tx.query("SELECT id FROM admin_sessions WHERE id=$1 FOR SHARE NOWAIT", [staff.session.id]);
+      const named = operator.reviewer;
+      const staff = named ? undefined : await adminSessionContext(tx, operator.cookie, operator.secret);
+      const reviewerId = named?.userId ?? staff?.user.id;
+      if (!reviewerId || reviewerId === peek.user_id) throw new PublicationError("denied");
+      await tx.query("SELECT id FROM users WHERE id=$1 FOR SHARE NOWAIT", [reviewerId]);
+      if (staff) await tx.query("SELECT id FROM admin_sessions WHERE id=$1 FOR SHARE NOWAIT", [staff.session.id]);
       const granted = await tx.queryOne(`SELECT g.user_id FROM personal_review_grants g
         JOIN personal_web_submissions s ON s.tenant_id = g.tenant_id JOIN personal_web_reviews r ON r.submission_id = s.id
-        WHERE r.id = $2 AND g.user_id = $1 AND g.revoked_at IS NULL AND g.granted_until > clock_timestamp()
-        FOR SHARE OF g NOWAIT`, [staff.user.id, input.reviewId]);
-      const actor = granted && await lockSuperAdminActor(tx, operator);
+        WHERE r.id = $2 AND g.user_id = $1 AND g.tenant_id = COALESCE($3::text, g.tenant_id)
+          AND g.revoked_at IS NULL AND g.granted_until > clock_timestamp()
+        FOR SHARE OF g NOWAIT`, [reviewerId, input.reviewId, named?.route.tenantId ?? null]);
+      const actor = !granted ? undefined : !named ? await lockSuperAdminActor(tx, operator)
+        : await namedReviewerSignIn(tx, named, true) ? { actorType: "admin" as const, actorId: named.userId } : undefined;
       // Rechecked now that the staff rows are locked.
       if (!actor || !await activeAccount(tx, actor.actorId)) throw new PublicationError("denied");
 
@@ -429,18 +469,19 @@ export async function decideReview(db: AppDatabase, operator: Operator,
         || review.digest !== publicationDigest(proposedFacts(submission)))) throw new PublicationError("stale");
       await tx.execute(`UPDATE personal_web_reviews SET decision=$2, reviewer_user_id=$3, reason=$4, decided_at=clock_timestamp(),
         approved_until=CASE WHEN $2='approved' THEN clock_timestamp()+make_interval(days => $5::int) ELSE approved_until END WHERE id=$1`,
-      [input.reviewId, input.decision, staff.user.id, input.reason?.trim().slice(0, 200) || null, APPROVAL_DAYS]);
+      [input.reviewId, input.decision, actor.actorId, input.reason?.trim().slice(0, 200) || null, APPROVAL_DAYS]);
       // Nothing else approved or waiting for this item may bring it back after a withdrawal.
       if (input.decision === "revoked") {
         await tx.execute(`UPDATE personal_web_reviews SET decision='revoked', decided_at=clock_timestamp(), reviewer_user_id=$2
-          WHERE submission_id=$1 AND id<>$3 AND decision IN ('pending','approved')`, [submission.id, staff.user.id, input.reviewId]);
+          WHERE submission_id=$1 AND id<>$3 AND decision IN ('pending','approved')`, [submission.id, actor.actorId, input.reviewId]);
       }
       // The row keeps only the latest decision; the audit trail keeps who approved before a withdrawal.
       await insertAuditLogAsync(tx, { actor, action: "personal_review." + input.decision,
         entityType: "personal_review", entityId: input.reviewId,
         before: { decision: review.decision, reviewerUserId: review.reviewer_user_id, decidedAt: review.decided_at,
           approvedUntil: review.approved_until },
-        after: { decision: input.decision, reviewerUserId: actor.actorId, reference: peek.reference, revision: review.revision } });
+        after: { decision: input.decision, reviewerUserId: actor.actorId, reference: peek.reference, revision: review.revision,
+          ...(named ? { authority: "staging_named_reviewer" } : {}) } });
     });
   } catch (error) {
     if ((error as { code?: string }).code === "55P03") throw new PublicationError("busy");

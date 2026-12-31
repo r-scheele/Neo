@@ -167,6 +167,19 @@ Open staging never sends a paid authentication code in response to a web form. T
 
 Staff approval needs review access. A signed-in super admin opens `/admin/personal-items/access` and gives access to an existing super admin, who may be themself, for 8 hours. **Remove access** ends it on that reviewer's next request. Both are written to the audit log. Nothing creates a super admin or changes a role: the reviewer must already be one. To sign in at `/admin`, their number must be able to receive the step-up link: inside WhatsApp's 24-hour window and eligible to receive staging messages.
 
+### Named staging reviewer
+
+One account may review personal items on staging without being a super admin. It gets the review queue, photos, approve, reject and withdraw at `/sell/review`, for the route's tenant only. It gets no admin session, no `/admin` page and no way to give access. It cannot review its own item.
+
+It needs open staging with WhatsApp sign-in (`STAGING_OPEN_ACCESS_ENABLED=true` and `PUBLIC_WHATSAPP_PHONE_NUMBER`), and the account must already exist. Without open access, sign-in is by template code and works the same way.
+
+1. Apply migration 218.
+2. In the staging API settings, set `STAGING_PERSONAL_REVIEWER_USER_ID` to the account's user id and restart. Read the id from the staging database. Do not put it in a ticket, a commit or a chat. Production, local and test refuse this setting.
+3. Inside the staging API environment, from `platform/neo-api`: `node --import tsx scripts/staging-reviewer.ts grant`. It gives 8 hours and writes the audit log. It prints no account detail.
+4. The reviewer then signs in at `/sell` and opens `/sell/review`. If they were already signed in, they must **Sign out** and sign in again: only a sign-in verified after the grant counts, for 1 hour.
+
+`node --import tsx scripts/staging-reviewer.ts revoke` ends it on the next request. Giving access again does not revive an earlier sign-in; any change to a grant row issues it again. To remove the reviewer, revoke and unset the setting.
+
 Rollback: set `STAGING_PERSONAL_ITEMS_ENABLED=false` (or unset it) and restart. Keep the tables and privacy handling. Check sign-in restrictions and the outbound sender inventory with `node --import tsx --test test/staging-personal-items.test.ts test/security-outbound-inventory.test.ts`.
 
 ## Personal item links (local and test only)

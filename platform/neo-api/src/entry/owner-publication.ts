@@ -60,7 +60,10 @@ export async function ownerSessionResponse(db: AppDatabase, env: RuntimeEnv, ori
   const staff = path === "/admin/personal-items" || path.startsWith("/admin/personal-items/");
   // One way in at a time: where WhatsApp confirms sign-in, no typed code is accepted.
   const signIn = composition.whatsApp ? "/sell/continue" : "/sell/verify";
-  if (!items && !staff && !(method === "GET" ? ["/sell", ...(composition.whatsApp ? [signIn] : [])]
+  // The named reviewer's pages exist only in the staging composition with the setting.
+  const reviewerId = staging ? env.STAGING_PERSONAL_REVIEWER_USER_ID : undefined;
+  const review = Boolean(reviewerId) && (path === "/sell/review" || path.startsWith("/sell/review/"));
+  if (!items && !staff && !review && !(method === "GET" ? ["/sell", ...(composition.whatsApp ? [signIn] : [])]
     : ["/sell/start", "/sell/signout", "/sell/verify", signIn]).includes(path)) return undefined;
   const route = await resolveOwnerRoute(db, composition.routes, env.APP_ENV);
   if (!route) return undefined;
@@ -72,6 +75,7 @@ export async function ownerSessionResponse(db: AppDatabase, env: RuntimeEnv, ori
     const signedIn = await withCommerceOwner(db, { route, token }, async (_tx, owner) => owner.canonicalPhone);
     if (signedIn && !staging.allows(signedIn.value)) token = undefined;
   }
+  if (review) return staffReviewResponse(db, { ...shared, tenantId: route.tenantId, reviewer: { userId: reviewerId!, token, route } });
   if (items) {
     const shareSite = composition.links && publicItems && servedItemSite(publicItems)
       && publicItems.tenantId === route.tenantId && publicItems.origin === origin ? publicItems : undefined;
