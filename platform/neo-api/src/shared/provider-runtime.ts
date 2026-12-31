@@ -750,6 +750,13 @@ async function receiveRegistrationReceipts(db: AppDatabase, input: {
   return first;
 }
 
+export function stagingSaveAllowed(env: RuntimeEnv, route: Pick<ChannelRoute, "environment" | "domain" | "enabled"> | undefined, sender: string): boolean {
+  const phone = canonicalParticipantPhoneKeyOf(sender);
+  return env.APP_ENV === "staging" && env.STAGING_SAVED_REQUESTS_ENABLED === true && !env.STAGING_OPEN_ACCESS_ENABLED
+    && route?.environment === "staging" && route.enabled && route.domain === "commerce"
+    && !!phone && env.STAGING_ALLOWED_RECIPIENT_PHONES?.includes(phone) === true && env.CLOSED_BETA_PHONE_NUMBERS?.includes(phone) === true;
+}
+
 function resolveInboundRoute(
   directory: ChannelRouteDirectory,
   provider: string,
@@ -901,7 +908,8 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         retentionSavedIntentsEnabled: dependencies.retentionSavedIntentsEnabled,
         retentionAlertsEnabled: dependencies.retentionAlertsEnabled,
         ownerEntry: dependencies.ownerEntry,
-        savedRequestsEnabled: dependencies.savedRequestsEnabled,
+        savedRequestsEnabled: dependencies.savedRequestsEnabled && (!dependencies.stagingCommerceEnv
+          || stagingSaveAllowed(dependencies.stagingCommerceEnv, inbound.channelRoute, inbound.fromPhoneNumber)),
         retentionPersonalizationEnabled: dependencies.retentionPersonalizationEnabled,
         supplyOrchestrator: dependencies.supplyOrchestrator,
         supplyComparisonEnabled: dependencies.supplyComparisonEnabled,

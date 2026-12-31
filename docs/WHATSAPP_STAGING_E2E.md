@@ -287,3 +287,9 @@ The first real-device run requires the approved phone to be connected to the pro
 Manual logistics qualification signs diagnostic evidence for the staging signed-message receipt and one Meta-accepted reply to the approved tester. Quote, checkout review and checkout completion remain unproved. Promotion requires the certified sandbox endpoint evidence and rejects this diagnostic artifact.
 
 A shared WABA requires the exact `STAGING_ACKNOWLEDGED_SHARED_WABA_ID`. The staging phone and Flow IDs must still differ from production, and the protected promotion job needs the production IDs for comparison. For device qualification, configure the pinned backend attestation key ID and public key, and use the dialable number Meta reports for the attested staging phone ID.
+
+### Private shopping requests on staging
+
+Keep `STAGING_SAVED_REQUESTS_ENABLED` off until the staging isolation checks above pass. To test private saves, set it to true only in staging with `STAGING_OPEN_ACCESS_ENABLED=false`. Put the approved buyer in both `CLOSED_BETA_PHONE_NUMBERS` and `STAGING_ALLOWED_RECIPIENT_PHONES`. Startup rejects disjoint lists. The worker checks the sender against both lists on each enabled staging Commerce route. A beta invitation alone does not qualify.
+
+Use a signed search that has no results. Confirm the private request and check it survives a worker restart. Repeat with a fixture outside either list and verify no request was stored. Saving alone grants no notification permission. Turn the switch off and restart to stop new saves without removing existing requests.

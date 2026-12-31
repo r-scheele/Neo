@@ -428,8 +428,9 @@ export function createAppServer(input: { db: AppDatabase; publicItems?: PublicIt
     retentionReorderEnabled: env.RETENTION_REORDER_ENABLED ?? false,
     retentionSavedIntentsEnabled: env.RETENTION_SAVED_INTENTS_ENABLED ?? false,
     retentionAlertsEnabled: env.RETENTION_ALERTS_ENABLED ?? false,
-    // No environment variable turns this on: only the local Lab passes it (#976 phase A).
-    savedRequestsEnabled: input.savedRequestsEnabled === true && env.APP_ENV !== "staging" && env.MOCK_WHATSAPP_PROVIDER === true,
+    // The Lab injects its switch. Staging checks each sender again in the worker.
+    savedRequestsEnabled: staging ? env.STAGING_SAVED_REQUESTS_ENABLED === true
+      : (env.APP_ENV === "local" || env.APP_ENV === "test") && input.savedRequestsEnabled === true && env.MOCK_WHATSAPP_PROVIDER === true,
     retentionPersonalizationEnabled: env.RETENTION_PERSONALIZATION_ENABLED ?? false,
     supplyOrchestrator: env.COMMERCE_EXTERNAL_SUPPLY_ROUTING_ENABLED ? input.supplyOrchestrator : undefined,
     supplyComparisonEnabled: Boolean(
