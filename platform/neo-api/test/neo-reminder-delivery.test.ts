@@ -687,3 +687,34 @@ test("a paid reminder retries a definitive 429 once under a one-send cap", () =>
   assert.equal(staged.sends.length, 2);
   assert.deepEqual(await attempts(), [rejected, { state: "accepted", amount: 7, open: true, settled: null }]);
 }));
+
+for (const [kind, type, billable, settled] of [["free", "free_customer_service", false, 0], ["charged", "regular", true, 7]] as const) {
+  test(`a ${kind} signed receipt settles the paid reminder's hold`, () => withDb(async f => {
+    const { createHmac } = await import("node:crypto");
+    const { createChannelRouteDirectory } = await import("../src/shared/platform/channel-routing");
+    const { receiveWhatsAppCallback } = await import("../src/shared/provider-runtime");
+    const { createMetaWhatsAppProvider } = await import("../src/shared/whatsapp-provider");
+    const staged = await paidReminder(f);
+    const { occurrenceId } = await f.publish();
+    await staged.tick();
+    const attempt = (await f.db.queryOne<{ id: string; reference: string }>(
+      "SELECT id, provider_reference AS reference FROM neo_notification_attempts"))!;
+    const money = () => f.db.query(`SELECT r.settled_at IS NULL AS open, e.ngn_minor::int AS settled
+      FROM neo_cost_reservations r LEFT JOIN neo_cost_events e ON e.id=r.settled_event_id`);
+    assert.deepEqual(await money(), [{ open: true, settled: null }]);
+    const rawBody = JSON.stringify({ object: "whatsapp_business_account", entry: [{ id: route.accountId, changes: [{ field: "messages", value: {
+      messaging_product: "whatsapp", metadata: { display_phone_number: "2348000000000", phone_number_id: route.addressId },
+      statuses: [{ id: attempt.reference, status: "delivered", timestamp: String(Math.floor(Date.now() / 1000)),
+        recipient_id: phone.slice(1), biz_opaque_callback_data: `neo-notification:${attempt.id}`,
+        pricing: { pricing_model: "PMP", type, category: "service", billable } }] } }] }] });
+    const secret = "reminder-receipt-test-secret";
+    await receiveWhatsAppCallback(f.db, {
+      provider: createMetaWhatsAppProvider({ appSecret: secret, accessToken: "token", phoneNumberId: route.addressId }),
+      rawBody, channelRoutes: createChannelRouteDirectory(staged.staging), environment: "staging",
+      signature: "sha256=" + createHmac("sha256", secret).update(rawBody).digest("hex"), whatsappAccountTimeZone: "Africa/Lagos",
+    });
+    assert.deepEqual(await money(), [{ open: false, settled }]);
+    assert.equal((await f.status(occurrenceId))?.state, "delivered");
+    assert.equal(staged.sends.length, 1);
+  }));
+}

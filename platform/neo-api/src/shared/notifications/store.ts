@@ -89,7 +89,7 @@ async function queueNotificationDelivery(
       eventId: item.id, tenantId: intent.workspaceId ?? "neo", participantId: intent.participantId,
       parameters: intent.eventType === "item_match" ? [String(intent.data.count)]
         // A reminder's words are checked against the body when the message is built.
-        : intent.eventType === "reminder" ? [] : Object.values(intent.data).map(String),
+        : intent.eventType === "reminder" || intent.eventType === "property_match" ? [] : Object.values(intent.data).map(String),
     });
     if (disclosure.allowed) allowed.push(item);
     else await tx.execute("UPDATE neo_notification_intents SET suppressed_reason = 'disclosure_blocked' WHERE id = $1", [item.id]);

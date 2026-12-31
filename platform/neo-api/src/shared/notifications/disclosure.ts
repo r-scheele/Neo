@@ -7,6 +7,7 @@ import { isJobReportBody, isJobReportValue, type JobReportCopy } from "./job-rep
 const COPY = {
   item: "A matching item is available. Check availability on Neo.",
   reminderDue: "You have a reminder.",
+  property: "A home matching your saved search is available. Reply \u201cAny updates on the apartment?\u201d to see it.",
   actionRequired: "A Neo task needs your input.", completed: "A Neo task update is ready.",
   noChange: "There is no change to your Neo task.", started: "A Neo task started.",
 };
@@ -22,6 +23,7 @@ export function notificationBody(intents: readonly NotificationIntent[], report?
   if (first?.eventType === "reminder") return `Reminder: ${first.data.text}`;
   if (first?.eventType === "item_match") return intents.length === 1 ? COPY.item
     : `You have ${intents.length} matching items. Check availability on Neo.`;
+  if (first?.eventType === "property_match") return COPY.property;
   return report && intents.length === 1 ? report.body
     : intents.length > 1 ? `You have ${intents.length} Neo updates. Open Neo to see them.`
     : first.eventType === "task_action_required" ? COPY.actionRequired

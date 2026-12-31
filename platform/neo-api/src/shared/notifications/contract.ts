@@ -6,6 +6,8 @@ type NotificationEvent =
   | { eventType: "item_match"; data: { count: number; reference: string } }
   /** A personal reminder in the recipient's own words. `version` fences the buttons against a later edit. */
   | { eventType: "reminder"; data: { text: string; version: number } }
+  /** A home that fits a saved rental search. `reference` is the Homes match, re-read before anything is sent. */
+  | { eventType: "property_match"; data: { reference: string } }
   | { eventType: "task_progress"; data: { phase: "started" | "completed" | "no_change"; count: number } }
   | { eventType: "task_action_required"; data: { action: "review" | "provide_input" } };
 
@@ -120,6 +122,10 @@ export function validateNotificationIntent(intent: NotificationIntent): Notifica
       || /[\p{Cc}\p{Cs}\u2028\u2029]/u.test(text) || !isInteger(version, 1, 2_147_483_647) || !reminderId(intent)
       || intent.purpose !== "task_updates" || intent.priority !== "action_required" || intent.sensitivity !== "private"
       || delivery.mode !== "immediate") throw bad();
+  } else if (intent.eventType === "property_match") {
+    if (!hasOnlyKeys(intent.data, ["reference"]) || !isKey(intent.data.reference) || intent.purpose !== "apartment_match_alerts"
+      || intent.priority !== "normal" || intent.sensitivity !== "private" || delivery.mode !== "immediate"
+      || intent.taskId || intent.workspaceId) throw bad();
   } else if (intent.eventType === "task_progress") {
     if (!hasOnlyKeys(intent.data, ["phase", "count"]) || !["started", "completed", "no_change"].includes(intent.data.phase)
       || !isInteger(intent.data.count, 0, 100_000) || (intent.data.phase === "no_change" && intent.data.count !== 0)) throw bad();

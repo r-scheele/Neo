@@ -1549,3 +1549,18 @@ test("opt-in: an opt-in dated before the latest STOP does not override it", () =
   await f.inbound(shift(start, minute), { body: "subscribe" });
   assert.equal((await getNotificationPreferences(f.db, f.participantId)).optedOut, false);
 }));
+
+test("a free-form item alert carries its public link in the text, not in the checked copy", async () => {
+  const sent: { body: string; messageType: string }[] = [];
+  const adapter = createNotificationWhatsAppAdapter({ name: "mock", async sendMessage(message: { body: string; messageType: string }) {
+    sent.push(message); return { providerMessageId: "wamid.link" };
+  } } as never);
+  const prepared = adapter.prepare({ attemptId: "attempt", deliveryId: "delivery", toPhoneNumber: "+2348100000000",
+    route: { routeId: "r", accountId: "a", addressId: "n" } as never, itemLink: "https://neo.example/i/abc",
+    intents: [{ eventType: "item_match", correlationId: "trace", data: { count: 1, reference: "x" } } as never],
+    eligibility: { mode: "in_session" } });
+  await prepared.send();
+  assert.equal(sent[0]!.messageType, "text");
+  assert.equal(sent[0]!.body, "A matching item is available. Check availability on Neo.\nhttps://neo.example/i/abc");
+  assert.equal(prepared.content.body, "A matching item is available. Check availability on Neo.");
+});

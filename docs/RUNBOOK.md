@@ -482,6 +482,19 @@ With open access off, a number must also be on both tester lists before money is
 confirmation names another route, the approval is left out. This setting only supplies the permission: the reminder
 composition decides whether and how to use it. Test with `test/neo-reminder-budget.test.ts`.
 
+The paid path also needs these on web and worker, then a restart:
+
+- `NEO_WHATSAPP_ACCOUNT_TIMEZONE`: the IANA time zone of the Meta account's billing month, as the account shows it.
+  While it is empty the paid approval is ignored without an error.
+- `NEO_TASK_WAKE_PRODUCTION_ENABLED=true`: without it no due reminder is picked up. The staging template leaves it
+  `false`. This setting starts all task wake sweeps. Check overdue tasks and upgrade every outbox consumer first.
+  Follow [the task wake rollout and rollback steps](neo-core/OPERATOR-RUNBOOK.md#recover-local-task-wakes)
+  to stop new work and drain pending commands before rolling back.
+
+Neither setting approves spending. A delivered reminder keeps its hold until Meta's signed receipt states the price:
+a free receipt settles it at zero, a charged one at the rate, and without either it stays held against the cap. Check
+with `node --import tsx --test --test-name-pattern="receipt settles" test/neo-reminder-delivery.test.ts`.
+
 ### Item match alert spending limit (#959)
 
 Item match alerts spend only inside a recorded approval (`ItemAlertBudget` in `platform/neo-api/src/entry/item-alert-budget.ts`):
@@ -650,6 +663,29 @@ to check both notices, blank fields, cancellation, silent confirmation and repea
 Keep new approaches and disclosure disconnected during rollback. Preserve the tables and
 the ability to revoke, block, report and erase records.
 
-## Property watch sweep (simulation only)
+## Property watch sweep and alerts
 
-`whatsapp/neo-commerce/src/property-watch-sweep.ts` runs the property watch pass for one page of registered people (20 by default, at most 100) on an enabled `test` route; any other route returns zeros without reading registrations. It records `commerce_watch_simulated` events and sends nothing. No running service calls it, and live chat does not yet register watches. A watch registered under another account, address or tenant is left out of the page, the counts and the cursor; one call can then read every registration on the route, so `limit` bounds the people served, not the rows read. Pass the returned `after` to the next call until it is empty. A person whose pass fails is counted in `failed`, does not hold back the others and is tried again next round. Check it with `node --import tsx --test --test-force-exit --test-concurrency=1 test/property-watch-sweep.test.ts` from `platform/neo-api`.
+`whatsapp/neo-commerce/src/property-watch-sweep.ts` runs the property watch pass for one page of registered people (20 by default, at most 100). Without `deliver` it runs only on an enabled `test` route, records `commerce_watch_simulated` events and publishes nothing. A watch registered under another account, address or tenant is left out of the page, the counts and the cursor; one call can then read every registration on the route, so `limit` bounds the people served, not the rows read. A person whose pass fails is counted in `failed`, does not hold back the others and is tried again next round.
+
+`platform/neo-api/src/entry/property-delivery.ts` turns that pass into WhatsApp alerts. The server composes it only when `createAppServer` receives `propertyDeliveryQualification`: `{ routeId, homesTenantId, freeServiceMessage(tx, { route, phone, at }) }`. **The staging entry point does not supply one yet, so nothing is sent on staging until that wiring lands.** It composes only on an enabled Commerce Meta route whose environment is `APP_ENV`: in test and local with the mock provider, or in staging with the real provider, the configured phone number and account, and private turns on. Production is never composed.
+
+When composed, the worker sweeps one page every 30 seconds (every second in test) and publishes a `property_match` notification for each new match. It also offers the watch registration to private turns when the person's alert is covered.
+
+An alert is sent only when all of these hold. Each is read again when the attempt is reserved, and consent, STOP, pause, availability and the free-message check once more just before transport:
+
+- the person allowed apartment alerts, has not stopped or paused them, and the Homes match alert preference is not off;
+- the watch still stands on this route and the home is still available;
+- the 24-hour window since their last message is open (never a template);
+- the route has a passed, unexpired, unrevoked WhatsApp provider certification for its exact target;
+- the number is Nigerian, and there is either no service rate record or the record comes to zero. A positive rate, or one that cannot be converted, is never sent;
+- `freeServiceMessage` returns true from verified evidence that this message is not charged. An unfunded or unverified account is not evidence. No cost is claimed without a receipt.
+
+The same three checks run before a watch is offered. `homesTenantId` must be the tenant in `STAGING_PRIVATE_HOMES_ROUTE`, on the same route, account and number (in test and local without a mapping, the tenant private turns search). A marketing opt out blocks the offer and, checked again just before transport, the send of any marketing notice.
+
+The message is fixed text: “A home matching your saved search is available. Reply “Any updates on the apartment?” to see it.” It carries no address, price or contact. Quiet hours and the daily limit apply. A person gets one alert per home.
+
+Limits: a match found while the window is closed is not captured and is tried again on a later sweep. A notice already published and then held (for example the free allowance ran out) is not sent again for that home.
+
+A free-form item alert (no template button) now carries its public item link in the message text.
+
+Check it with `node --import tsx --test --test-concurrency=1 test/property-watch-sweep.test.ts` from `platform/neo-api`.
