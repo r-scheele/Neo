@@ -101,7 +101,7 @@ The number must be certified, or each tester must also pass the closed-beta rule
 
 Owner and staff pages answer only on the `APP_URL` host; any other host gets "Not found" and nothing is stored. A number outside the allow list is never sent a message and no sign-in code is created for it. It sees the same code form as a listed number, including when a listed number asks again too soon. Removing a number ends its access on the next request. A sign-in code is sent once and is not queued: if sending fails, `staging.owner_code_delivery_failed` is logged and the tester asks for a new code.
 
-Staff approval has no supported way to create a review grant on staging yet, so submitted items stay private there until that is added.
+Staff approval needs review access. A signed-in super admin opens `/admin/personal-items/access` and gives access to an existing super admin, who may be themself, for 8 hours. **Remove access** ends it on that reviewer's next request. Both are written to the audit log. Nothing creates a super admin or changes a role: the reviewer must already be one. To sign in at `/admin`, their number must be able to receive the step-up link: inside WhatsApp's 24-hour window and eligible to receive staging messages.
 
 Rollback: set `STAGING_PERSONAL_ITEMS_ENABLED=false` (or unset it) and restart. Keep the tables and privacy handling. Check sign-in restrictions and the outbound sender inventory with `node --import tsx --test test/staging-personal-items.test.ts test/security-outbound-inventory.test.ts`.
 
@@ -121,7 +121,7 @@ From `platform/neo-api` with Node 24, mock providers and a private PostgreSQL 17
 
 ## Personal item review (local and test only)
 
-The `/sell` item pages and `/admin/personal-items` use the same composition as `/sell` sign-in. To add photos, it also passes `images: { processor: createPersonalImageProcessor(), storage }`. A reviewer needs a local super admin session and a grant:
+The `/sell` item pages and `/admin/personal-items` use the same composition as `/sell` sign-in. To add photos, it also passes `images: { processor: createPersonalImageProcessor(), storage }`. A reviewer needs a super admin session and a grant, given at `/admin/personal-items/access`. For a local test database, SQL also works:
 
 ```sql
 INSERT INTO personal_review_grants (tenant_id, user_id, granted_until) VALUES ('neo', '<staff user id>', now() + interval '1 day');

@@ -2,6 +2,11 @@ import { createHmac, randomUUID } from "node:crypto";
 import { createMetaWhatsAppProviderFromEnv } from "../src/shared/whatsapp-provider";
 import { approvePersonalItem } from "./personal-approval-fixture";
 import assert from "node:assert/strict";
+import { adminSessionCookie, createAdminAuthChallenge, verifyAdminAuthChallenge } from "../src/commerce/admin-auth";
+import { createUser } from "../src/commerce/commerce";
+import { createSubmission, readSubmission, requestReview } from "../src/commerce/owner-publication";
+import { getPublicPersonalItem } from "../src/commerce/personal-items";
+import { canonicalEntryFromVerifiedRoute } from "../src/shared/identity";
 import { request } from "node:http";
 import type { Server } from "node:http";
 import test from "node:test";
@@ -399,4 +404,59 @@ test("owner sign-in stores nothing for an unlisted number and answers like a lis
   await settled();
   assert.equal(sent.length, 1);
   assert.equal(await challenges(db), 1);
+});
+
+test("a super admin gives and removes review access on the staging host", async (t) => {
+  const { db, browser, port } = await world(t);
+  const phone = "+2348000000003";
+  const admin = await createUser(db, { phoneNumber: phone, roles: ["super_admin"] });
+  const session = await verifyAdminAuthChallenge(db, (await createAdminAuthChallenge(db, phone)).token);
+  const [name, value] = adminSessionCookie(session, source.AUTH_SESSION_SECRET).split(";")[0]!.split("=") as [string, string];
+  const seller = canonicalEntryFromVerifiedRoute({ tenantId: "neo", domain: "commerce", routeId: "commerce-primary" }, OUTSIDER)!;
+  const reference = await db.transaction((tx) => createSubmission(tx, seller, "outsider", "grant-item", {
+    name: "Trainers", condition: "used", area: "Tanke", priceKobo: 2500000, quantity: 1, acceptsOffers: false,
+    fulfilment: "pickup", durationDays: 30,
+  }));
+  await requestReview(db, "outsider", reference, (await readSubmission(db, "outsider", reference)).revision, true);
+
+  const queuePath = "/admin/personal-items", access = "/admin/personal-items/access";
+  const jar = new Map([[name, value]]);
+  const staff = browser("stage.example.test", jar);
+  assert.equal((await browser().send(access)).status, 403);
+  assert.equal((await browser("other.example.test", jar).send(access)).status, 404);
+  const empty = (await staff.send(queuePath)).body;
+  assert.match(empty, /Nothing to review/);
+  assert.ok(empty.includes(`href="${access}"`));
+
+  const page = (await staff.send(access)).body;
+  assert.match(page, /ending 0003/);
+  assert.doesNotMatch(page, /8000000003/);
+  assert.equal((await staff.post(page, access, { csrf: "0".repeat(64) })).status, 403);
+  const crossSite = await new Promise<number>((resolve, reject) => {
+    const body = new URLSearchParams({ csrf: "0".repeat(64), userId: admin.id, action: "grant" }).toString();
+    const outgoing = request({ host: "127.0.0.1", port, path: access, method: "POST", headers: { host: "stage.example.test",
+      origin: "https://evil.example.test", cookie: `${name}=${value}`, "content-type": "application/x-www-form-urlencoded",
+      "content-length": Buffer.byteLength(body) } }, (response) => { response.resume(); resolve(response.statusCode!); });
+    outgoing.on("error", reject);
+    outgoing.end(body);
+  });
+  assert.equal(crossSite, 403);
+  assert.deepEqual(await db.query("SELECT * FROM personal_review_grants"), []);
+
+  assert.equal((await staff.post(page, access, {})).status, 303);
+  const queue = (await staff.send(queuePath)).body;
+  assert.match(queue, /Trainers/);
+  assert.equal(await getPublicPersonalItem(db, reference), undefined);
+
+  assert.equal((await staff.post((await staff.send(access)).body, access, {})).status, 303);
+  assert.match((await staff.send(queuePath)).body, /Nothing to review/);
+  assert.equal((await staff.post(queue, queuePath, { decision: "approved", reason: "" })).status, 403);
+
+  assert.equal((await staff.post((await staff.send(access)).body, access, {})).status, 303);
+  assert.equal((await staff.post((await staff.send(queuePath)).body, queuePath, { decision: "approved", reason: "" })).status, 303);
+  assert.equal((await readSubmission(db, "outsider", reference)).review!.decision, "approved");
+  assert.equal(await getPublicPersonalItem(db, reference), undefined);
+  assert.deepEqual((await db.query<{ action: string }>(
+    "SELECT action FROM audit_logs WHERE entity_type='personal_review_grant' ORDER BY id")).map((row) => row.action),
+  ["personal_review_grant.granted", "personal_review_grant.revoked", "personal_review_grant.granted"]);
 });

@@ -1,3 +1,4 @@
+import { changeReviewGrant, listReviewers, REVIEW_GRANT_HOURS, ReviewGrantError } from "../commerce/personal-review-grants";
 import { randomUUID } from "node:crypto";
 
 import { cardControls, cardSource } from "./item-card";
@@ -493,9 +494,52 @@ async function image(storage: UploadStorage, upload: { storageKey: string; conte
   return { status: 200, contentType: upload.contentType, body: object, headers: { ...HEADERS, "X-Content-Type-Options": "nosniff" } };
 }
 
+const REVIEW_ACCESS_PATH = "/admin/personal-items/access";
+
+/** A super admin gives or removes review access. The tenant is the configured route's, never the form's. */
+async function reviewAccessResponse(db: AppDatabase, input: {
+  method: "GET" | "POST"; secret: string; origin: string; tenantId: string; request: PageRequest; shell: Shell;
+}): Promise<PageResponse> {
+  const { shell, request, secret, tenantId } = input;
+  const operator = { cookie: request.cookie, secret };
+  const staff = await adminSessionContext(db, request.cookie, secret);
+  const denied = () => page(shell, 403, "Sign in required", `<h1>Sign in required</h1><p>Step up as a super admin first.</p>`);
+  if (!staff) return denied();
+  const proof = (userId: string, action: string) => neoProgrammeFormProof(secret, ["personal-review-grant", staff.session.id, userId, action]);
+  const list = async (status: number, error?: string) => {
+    const reviewers = await listReviewers(db, operator, tenantId);
+    if (!reviewers) return denied();
+    return page(shell, status, "Reviewer access", `<h1>Reviewer access</h1>
+      ${error ? `<p class="error" role="alert">${error}</p>` : ""}
+      <p>Access lets a super admin review personal items for ${REVIEW_GRANT_HOURS} hours. Nobody reviews their own item.</p>
+      ${reviewers.map((reviewer) => {
+        const action = reviewer.grantedUntil ? "revoke" : "grant";
+        return `<section class="summary"><h2>Number ending ${escape(reviewer.ending)}${reviewer.userId === staff.user.id ? " (you)" : ""}</h2>
+          <p>${reviewer.grantedUntil ? `Access until ${escape(reviewer.grantedUntil.toISOString().slice(0, 16).replace("T", " "))} UTC` : "No access"}</p>
+          <form method="post" action="${REVIEW_ACCESS_PATH}">${hidden("csrf", maskNeoWebCsrf(proof(reviewer.userId, action)))}
+          ${hidden("userId", reviewer.userId)}${hidden("action", action)}
+          <button class="primary submit" type="submit">${action === "grant" ? `Give access for ${REVIEW_GRANT_HOURS} hours` : "Remove access"}</button></form></section>`;
+      }).join("")}
+      <p><a href="/admin/personal-items">Back to reviews</a></p>`);
+  };
+  if (input.method === "GET") return list(200);
+  const sent = new URLSearchParams(request.body);
+  const userId = sent.get("userId") ?? "", action = sent.get("action");
+  if ((action !== "grant" && action !== "revoke") || crossSite(input.origin, request)
+    || !readForm(request, proof(userId, action), ["userId", "action"])) return list(403, "This page expired.");
+  try {
+    await changeReviewGrant(db, operator, { tenantId, userId, action });
+    return redirect(REVIEW_ACCESS_PATH);
+  } catch (error) {
+    if (!(error instanceof ReviewGrantError)) throw error;
+    return error.code === "denied" ? denied() : list(409, "That account or its access changed. Check the list.");
+  }
+}
+
 export async function staffReviewResponse(db: AppDatabase, input: {
-  method: "GET" | "POST"; path: string; secret: string; origin: string; images?: PersonalImages; request: PageRequest; shell: Shell;
+  method: "GET" | "POST"; path: string; secret: string; origin: string; tenantId: string; images?: PersonalImages; request: PageRequest; shell: Shell;
 }): Promise<PageResponse | undefined> {
+  if (input.path === REVIEW_ACCESS_PATH) return reviewAccessResponse(db, input);
   const photo = /^\/admin\/personal-items\/media\/([0-9a-f-]{36})$/.exec(input.path);
   const older = /^\/admin\/personal-items\/approved\/([1-9][0-9]{0,3})$/.exec(input.path);
   if (input.path !== "/admin/personal-items" && !((photo || older) && input.method === "GET")) return undefined;
@@ -516,6 +560,7 @@ export async function staffReviewResponse(db: AppDatabase, input: {
     const more = current.filter(entry => entry.decision === "approved").length === APPROVED_PAGE;
     return page(shell, status, "Personal item review", `<h1>Personal item review</h1>
       ${error ? `<p class="error" role="alert">${error}</p>` : ""}
+      <p><a href="${REVIEW_ACCESS_PATH}">Reviewer access</a></p>
       ${current.length ? "" : "<p>Nothing to review.</p>"}
       ${current.map(entry => `<section class="summary"><h2>${escape(entry.facts.name)} (${entry.decision})</h2>
         ${entry.publishedPriceKobo ? `<p>Price change. Published now at ${naira(entry.publishedPriceKobo)}.</p>` : ""}${summary(entry.facts)}
