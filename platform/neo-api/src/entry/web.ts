@@ -240,6 +240,7 @@ type WebRequestContext = {
   origin?: string;
   fetchSite?: string;
   formProof?: string;
+  withPhoto?: import("./personal-item-pages").WithOwnerPhoto;
 };
 
 export type WebResponse = {
@@ -525,7 +526,7 @@ export async function webResponseForRequest(
   if (request?.ownerSession && /^\/(sell|admin\/personal-items)(\/|$)/.test(url.pathname)) {
     const owner = await ownerSessionResponse(db, env, new URL(applicationUrl(env)).origin, method, url.pathname, request.ownerSession, {
       body: textBody, contentType: request.contentType, cookie: request.cookie, origin: request.origin, fetchSite: request.fetchSite,
-      formProof: request.formProof, rawBody: Buffer.isBuffer(rawBody) ? rawBody : undefined,
+      formProof: request.formProof, withPhoto: request.withPhoto,
     }, pageShell, request.publicItems);
     if (owner) return owner;
   }

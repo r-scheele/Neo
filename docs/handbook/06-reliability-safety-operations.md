@@ -52,6 +52,14 @@ PostgreSQL provides:
 
 Late conversation events are preserved but write-ineligible. A fresh confirmation is required when old context may no longer be valid.
 
+## Owner page request limits
+
+The owner pages at `/sell` exist only in the local and test composition. A photo is read only after the owner's session and the form proof are checked, so a refused upload is never held in memory. An accepted read is bounded to 6,000,000 bytes and 120 seconds. Each owner has at most two photo reads in hand and 45 a minute, and the server at most eight; beyond that the answer is HTTP 429 with `Retry-After`. These limits are keyed by the signed-in owner, never by a shared address. Owner forms are bounded to 64 KiB and 10 seconds. A read that times out is answered with HTTP 408 and can be sent again with the same proof.
+
+Sign-in posts have no per-address limit, because without a verified proxy setting every customer behind the proxy would share it. A code request is still limited per phone number.
+
+`test/owner-upload-bounds.test.ts` checks these against a local server.
+
 ## Requests that are sent once
 
 Node's `fetch` sends a request a second time by itself when a server answers HTTP 421, unless the body can be read only once. `shared/send-once.ts` sends the body that way and reports a 421 as an unknown outcome, so it is reconciled and never read as a refusal. Use it for any new provider request that sends, charges, refunds, books or pays.

@@ -82,6 +82,7 @@ import { createRuntimeWorkerHandlers, parseVerifiedPaymentCallback, receiveLogis
 import { consumeRateLimit, rateLimitClientAddress, type RateLimitRule } from "../shared/rate-limit";
 import { createUploadStorageFromEnv, type UploadStorage } from "../shared/uploads";
 import { webResponseForRequest } from "./web";
+import type { WithOwnerPhoto } from "./personal-item-pages";
 import { resolveNeoProgrammeSession, type NeoProgrammeSessionResolver } from "./neo-programme-session";
 import { createNeoRegistrationQueue, NEO_REGISTRATION_DOMAIN, parseNeoRegistrationProgrammes } from "../../../../whatsapp/neo-registration/src/registration";
 import { isNeoPublicRegistrationPath } from "./neo-public-registration";
@@ -124,6 +125,10 @@ function acceptsGzip(header?: string): boolean {
 const MAX_REQUEST_BODY_BYTES = 6_000_000;
 const AUTH_RATE_LIMIT = { max: 10, name: "auth", windowMs: 60_000 };
 const REGISTRATION_RATE_LIMIT = { max: 60, name: "registration", windowMs: 60_000 };
+// Owner pages at /sell. A photo is read only after its owner and form proof are checked.
+const OWNER_PHOTO_MAX_BYTES = 6_000_000;
+const OWNER_FORM_MAX_BYTES = 64 * 1024;
+const OWNER_PHOTO_READS = { perOwner: 2, total: 8 };
 const NEO_UPLOAD_RATE_LIMIT = { max: 45, name: "neo-document-upload", windowMs: 60_000 };
 const NEO_DOWNLOAD_RATE_LIMIT = { max: 30, name: "neo-document-download", windowMs: 60_000 };
 const NEO_REVIEW_RATE_LIMIT = { max: 120, name: "neo-application-review", windowMs: 60_000 };
@@ -164,7 +169,7 @@ export function personalSaleEntry(db: AppDatabase, env: RuntimeEnv, session?: im
   };
 }
 
-export function createAppServer(input: { db: AppDatabase; publicItems?: PublicItemSite; ownerSession?: import("./owner-publication").OwnerSessionComposition; itemInterest?: import("./item-interest").InterestSite; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; inspectNeoDocument?: NeoDocumentInspection; neoApplicationVerification?: NeoApplicationVerificationReaders; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; savedRequestsEnabled?: boolean; webLookupProvider?: WebLookupProvider; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; neoCampaignMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; neoApplicationMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void; neoApplicationMessageAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter> }) {
+export function createAppServer(input: { db: AppDatabase; publicItems?: PublicItemSite; ownerSession?: import("./owner-publication").OwnerSessionComposition; itemInterest?: import("./item-interest").InterestSite; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; inspectNeoDocument?: NeoDocumentInspection; neoApplicationVerification?: NeoApplicationVerificationReaders; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; savedRequestsEnabled?: boolean; webLookupProvider?: WebLookupProvider; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; neoCampaignMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; neoApplicationMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; ownerBodyTimeoutsMs?: { photo: number; form: number }; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void; neoApplicationMessageAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter> }) {
   const env = input.env ?? readEnv();
   if (input.env?.APP_ENV === "staging") {
     const violations = validateEnvironmentIsolation(env);
@@ -464,6 +469,8 @@ export function createAppServer(input: { db: AppDatabase; publicItems?: PublicIt
   let lastWorkflowDeadlineSweep = 0;
   let lastIdentityProofPurge = 0;
   let lastPersonalUploadSweep = 0;
+  const ownerBodyTimeoutsMs = input.ownerBodyTimeoutsMs ?? { photo: 120_000, form: 10_000 };
+  const ownerPhotoReads = new Map<string, number>();
   const checkpoint = () => {
     if (shuttingDown || input.workerEnabled?.() === false) return;
     telemetryWriter?.checkpoint(workerId, env.PROCESS_ROLE === "worker" ? "worker" : "all", new Date().toISOString());
@@ -1125,8 +1132,27 @@ export function createAppServer(input: { db: AppDatabase; publicItems?: PublicIt
       const sent = (name: string) => request.rawHeaders.filter((value, index) => index % 2 === 0 && value.toLowerCase() === name).length;
       const formProof = photo && !url.search && sent("content-type") === 1 && sent("x-neo-form-proof") === 1
         ? headerValue(request.headers["x-neo-form-proof"]) : undefined;
-      const webBody = request.method !== "POST" ? undefined
-        : photo ? await readBodyBuffer(request, 6_000_000) : await readWebBody(request, contentType);
+      const ownerForm = Boolean(input.ownerSession) && /^\/sell(\/|$)/.test(url.pathname);
+      const webBody = request.method !== "POST" || photo ? undefined
+        : ownerForm ? (await readBodyBuffer(request, OWNER_FORM_MAX_BYTES, ownerBodyTimeoutsMs.form)).toString("utf8")
+          : await readWebBody(request, contentType);
+      // Called by the owner page once it has verified who is uploading. The slot is held until the photo is stored.
+      const withPhoto: WithOwnerPhoto | undefined = photo ? async (ownerId, use) => {
+        const limit = await consumeRateLimit(db, `${NEO_UPLOAD_RATE_LIMIT.name}:owner-photo:${ownerId}`, NEO_UPLOAD_RATE_LIMIT);
+        const mine = ownerPhotoReads.get(ownerId) ?? 0;
+        const total = [...ownerPhotoReads.values()].reduce((sum, reads) => sum + reads, 0);
+        if (!limit.allowed || mine >= OWNER_PHOTO_READS.perOwner || total >= OWNER_PHOTO_READS.total) {
+          return { retryAfterSeconds: limit.allowed ? 5 : limit.retryAfterSeconds };
+        }
+        ownerPhotoReads.set(ownerId, mine + 1);
+        try {
+          return { value: await use(await readBodyBuffer(request, OWNER_PHOTO_MAX_BYTES, ownerBodyTimeoutsMs.photo)) };
+        } finally {
+          const left = ownerPhotoReads.get(ownerId)! - 1;
+          if (left) ownerPhotoReads.set(ownerId, left);
+          else ownerPhotoReads.delete(ownerId);
+        }
+      } : undefined;
       const webResponse = await webResponseForRequest(db, env, request.method, request.url, webBody, {
         hostname,
         authorization,
@@ -1138,6 +1164,7 @@ export function createAppServer(input: { db: AppDatabase; publicItems?: PublicIt
         publicItems: input.publicItems,
         itemInterest: input.itemInterest,
         formProof,
+        withPhoto,
         origin: headerValue(request.headers.origin),
         fetchSite: headerValue(request.headers["sec-fetch-site"]),
         programmeSandboxPayments,
@@ -1176,10 +1203,12 @@ export function createAppServer(input: { db: AppDatabase; publicItems?: PublicIt
 
       send(200, "text/plain; charset=utf-8", "Neo is running. Check /health or /stores/{store-slug}.\n");
     } catch (error) {
-      const status = error instanceof RequestBodyTooLargeError ? 413 : 500;
+      const status = error instanceof RequestBodyTooLargeError ? 413 : error instanceof RequestBodyTimeoutError ? 408 : 500;
       if (neoRequest) neoRequest.recordFailure(error);
       else observability.log({ event: "http.error", level: "error", path: logPath, requestId, status, ...operationErrorMetadata(error) });
-      send(status, "application/json", JSON.stringify({ ok: false, error: status === 413 ? "Request body too large." : "Request failed." }));
+      send(status, "application/json", JSON.stringify({ ok: false,
+        error: status === 413 ? "Request body too large." : status === 408 ? "Request body timed out." : "Request failed." }),
+      status === 408 ? { Connection: "close" } : {});
     }
   });
 
@@ -1291,8 +1320,13 @@ function readWebBody(request: IncomingMessage, contentType: string | undefined):
   return contentType?.toLowerCase().startsWith("multipart/form-data") ? readBodyBuffer(request) : readBody(request);
 }
 
-function readBodyBuffer(request: IncomingMessage, maxBytes = MAX_REQUEST_BODY_BYTES): Promise<Buffer> {
+function readBodyBuffer(request: IncomingMessage, maxBytes = MAX_REQUEST_BODY_BYTES, timeoutMs?: number): Promise<Buffer> {
   return new Promise((resolve, reject) => {
+    const timer = timeoutMs === undefined ? undefined : setTimeout(() => {
+      request.pause();
+      chunks.length = 0;
+      reject(new RequestBodyTimeoutError());
+    }, timeoutMs);
     const chunks: Buffer[] = [];
     let bytes = 0;
     let tooLarge = false;
@@ -1308,6 +1342,7 @@ function readBodyBuffer(request: IncomingMessage, maxBytes = MAX_REQUEST_BODY_BY
       chunks.push(buffer);
     });
     request.on("end", () => {
+      clearTimeout(timer);
       if (tooLarge) {
         reject(new RequestBodyTooLargeError());
         return;
@@ -1315,8 +1350,17 @@ function readBodyBuffer(request: IncomingMessage, maxBytes = MAX_REQUEST_BODY_BY
 
       resolve(Buffer.concat(chunks));
     });
-    request.on("error", reject);
+    request.on("error", (error) => {
+      clearTimeout(timer);
+      reject(error);
+    });
   });
+}
+
+class RequestBodyTimeoutError extends Error {
+  constructor() {
+    super("Request body timed out.");
+  }
 }
 
 class RequestBodyTooLargeError extends Error {
