@@ -54,6 +54,20 @@ export type AdminSessionContext = {
   user: UserRecord;
 };
 
+/** The only message that may carry an admin step-up link. */
+export const ADMIN_STEP_UP_CTA = { body: "Your secure Neo admin step-up link is ready.", buttonText: "Continue securely" } as const;
+
+/** Read only: the live, unused challenge this token belongs to, if it was issued to this phone's current, active admin. */
+export async function pendingAdminStepUpChallengeId(db: AppDatabase, token: string, phoneNumber: string): Promise<string | undefined> {
+  const challenge = await db.queryOne<AdminAuthChallengeRow>(
+    `SELECT c.* FROM admin_auth_challenges c JOIN users u ON u.id = c.user_id
+     WHERE c.token_hash = $1 AND c.consumed_at IS NULL AND c.expires_at > $2 AND c.phone_number = $3
+       AND u.phone_number = c.phone_number AND u.identity_state = 'active'`,
+    [hashToken(token), new Date().toISOString(), phoneNumber],
+  );
+  return challenge && isAdminUser(await getUser(db, challenge.user_id)) ? challenge.id : undefined;
+}
+
 export function isAdminUser(user: UserRecord): boolean {
   return Boolean(adminRoleForUser(user));
 }

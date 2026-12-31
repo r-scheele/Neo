@@ -560,7 +560,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
       issues.push("CLOSED_BETA_PROVIDER_WRITES_ENABLED requires AUTOMATED_COMMERCE_WRITES_ENABLED=true.");
     }
     const linkEnrollmentConfigured = Boolean(env.CLOSED_BETA_INVITE_TOKEN && env.PUBLIC_WHATSAPP_PHONE_NUMBER);
-    if ((env.CLOSED_BETA_PHONE_NUMBERS ?? []).length === 0 && !linkEnrollmentConfigured) {
+    if (!(appEnv === "staging" && stagingOpenAccessEnabled) && !env.CLOSED_BETA_PHONE_NUMBERS?.length && !linkEnrollmentConfigured) {
       issues.push("CLOSED_BETA_PROVIDER_WRITES_ENABLED requires a canonical CLOSED_BETA_PHONE_NUMBERS entry or both CLOSED_BETA_INVITE_TOKEN and PUBLIC_WHATSAPP_PHONE_NUMBER.");
     }
     if (env.CLOSED_BETA_INVITE_TOKEN && !/^[A-Za-z0-9_-]{24,128}$/.test(env.CLOSED_BETA_INVITE_TOKEN)) {
@@ -783,16 +783,16 @@ export function validateEnvironmentIsolation(env: RuntimeEnv): string[] {
     issues.add("PROVIDER_CERTIFICATION_ENVIRONMENT");
   }
   if (env.META_GRAPH_API_VERSION && !/^v[0-9]+\.[0-9]+$/.test(env.META_GRAPH_API_VERSION)) issues.add("META_GRAPH_API_VERSION");
-  if (env.STAGING_SAVED_REQUESTS_ENABLED && (env.STAGING_OPEN_ACCESS_ENABLED
-    || !env.CLOSED_BETA_PHONE_NUMBERS?.some(phone => env.STAGING_ALLOWED_RECIPIENT_PHONES?.includes(phone)))) {
+  if (env.STAGING_SAVED_REQUESTS_ENABLED && !env.STAGING_OPEN_ACCESS_ENABLED
+    && !env.CLOSED_BETA_PHONE_NUMBERS?.some(phone => env.STAGING_ALLOWED_RECIPIENT_PHONES?.includes(phone))) {
     issues.add("STAGING_SAVED_REQUESTS_ENABLED");
   }
-  if (!env.STAGING_ALLOWED_RECIPIENT_PHONES?.length
-    || env.STAGING_ALLOWED_RECIPIENT_PHONES.some((phone) => !/^\+[1-9]\d{7,14}$/.test(phone))) {
+  if ((!env.STAGING_OPEN_ACCESS_ENABLED && !env.STAGING_ALLOWED_RECIPIENT_PHONES?.length)
+    || env.STAGING_ALLOWED_RECIPIENT_PHONES?.some((phone) => !/^\+[1-9]\d{7,14}$/.test(phone))) {
     issues.add("STAGING_ALLOWED_RECIPIENT_PHONES");
   }
   if ((env.AUTH_SESSION_SECRET?.length ?? 0) < 32) issues.add("AUTH_SESSION_SECRET");
-  // Personal item pages are for listed testers only, and a sign-in code goes only by an authentication template.
+  if (env.STAGING_OPEN_ACCESS_ENABLED && env.WHATSAPP_DELIVERY_MODE === "direct") issues.add("WHATSAPP_DELIVERY_MODE");
   if (env.STAGING_PERSONAL_ITEMS_ENABLED) {
     if (env.STAGING_OPEN_ACCESS_ENABLED) issues.add("STAGING_OPEN_ACCESS_ENABLED");
     if (!/^[a-z0-9_]{1,512}:[a-z]{2,3}(_[A-Z]{2})?$/.test(env.STAGING_OWNER_AUTH_TEMPLATE ?? "")) issues.add("STAGING_OWNER_AUTH_TEMPLATE");

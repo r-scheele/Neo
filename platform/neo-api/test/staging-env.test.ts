@@ -222,12 +222,12 @@ test("staging startup refuses a missing enabled route token before PostgreSQL op
   }
 });
 
-test("saved shopping requests require a closed staging audience and an explicit opt-in", () => {
+test("closed staging saves still require an overlapping audience", () => {
   const stage = { ...source, APP_ENV: "staging", CLOSED_BETA_PHONE_NUMBERS: "+2348000000001" };
   assert.equal(readEnv(stage).STAGING_SAVED_REQUESTS_ENABLED, false);
   const enabled = { ...stage, STAGING_SAVED_REQUESTS_ENABLED: "true" };
   assert.equal(readEnv(enabled).STAGING_SAVED_REQUESTS_ENABLED, true);
-  assert.throws(() => readEnv({ ...enabled, STAGING_OPEN_ACCESS_ENABLED: "true" }), /STAGING_SAVED_REQUESTS_ENABLED/);
+
   assert.throws(() => readEnv({ ...enabled, CLOSED_BETA_PHONE_NUMBERS: "+2348000000002" }), /STAGING_SAVED_REQUESTS_ENABLED/);
   for (const APP_ENV of ["local", "test", "production"]) {
     assert.throws(() => readEnv({ APP_ENV, STAGING_SAVED_REQUESTS_ENABLED: "true" }), /staging/i);
@@ -247,4 +247,17 @@ test("only the approved staging buyer can use private saves on an enabled commer
   for (const other of [undefined, { ...route, environment: "production" }, { ...route, domain: "homes" }, { ...route, enabled: false }]) {
     assert.equal(stagingSaveAllowed(env, other, "+2348000000001"), false);
   }
+});
+
+test("open staging combines shopping and sandbox writes without enrolment", () => {
+  const open = { ...source, APP_ENV: "staging", STAGING_OPEN_ACCESS_ENABLED: "true",
+    STAGING_SAVED_REQUESTS_ENABLED: "true", STAGING_ALLOWED_RECIPIENT_PHONES: undefined,
+    AUTOMATED_COMMERCE_WRITES_ENABLED: "true", CLOSED_BETA_PROVIDER_WRITES_ENABLED: "true",
+    PAYSTACK_SECRET_KEY: "sk_test_synthetic" };
+  assert.equal(readEnv(open).WHATSAPP_DELIVERY_MODE, "outbox");
+  assert.throws(() => readEnv({ ...open, AUTOMATED_COMMERCE_WRITES_ENABLED: "false", CLOSED_BETA_PROVIDER_WRITES_ENABLED: "false", WHATSAPP_DELIVERY_MODE: "direct" }), /WHATSAPP_DELIVERY_MODE/);
+  assert.equal(readEnv({ ...open, STAGING_ALLOWED_RECIPIENT_PHONES: "" }).STAGING_SAVED_REQUESTS_ENABLED, true);
+  assert.throws(() => readEnv({ ...open, APP_ENV: "production" }), /staging/i);
+  assert.throws(() => readEnv({ ...open, STAGING_ALLOWED_RECIPIENT_PHONES: "bad" }), /STAGING_ALLOWED_RECIPIENT_PHONES/);
+  assert.throws(() => readEnv({ ...open, CLOSED_BETA_REAL_MONEY_ENABLED: "true" }), /REAL_MONEY/);
 });

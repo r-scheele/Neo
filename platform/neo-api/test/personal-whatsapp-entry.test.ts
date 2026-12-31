@@ -8,6 +8,8 @@ import { seedExistingSeller } from "./support/existing-seller";
 import { approvePersonalItem } from "./personal-approval-fixture";
 import { ingestWhatsAppWebhook, mockConversationPlanner } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
 import { openTestDatabase, runMigrations } from "../src/shared/db";
+import { readEnv } from "../src/shared/env";
+import { stagingSaveAllowed } from "../src/shared/provider-runtime";
 import type { ChannelRoute } from "../src/shared/platform/channel-routing";
 
 const db = openTestDatabase();
@@ -45,6 +47,23 @@ test("a product-start phrase without a shop stays a private sale", async () => {
   assert.ok(reply.includes(link), reply);
   assert.deepEqual(await db.query("SELECT id FROM merchants"), []);
   assert.deepEqual(await db.query("SELECT id FROM stores"), []);
+});
+
+test("open staging accepts unlisted shopping saves only on an enabled staging commerce route", () => {
+  const env = { ...readEnv({ DATABASE_URL: "postgresql://localhost/neo_test" }), APP_ENV: "staging" as const, STAGING_SAVED_REQUESTS_ENABLED: true,
+    STAGING_OPEN_ACCESS_ENABLED: true, STAGING_ALLOWED_RECIPIENT_PHONES: [], CLOSED_BETA_PHONE_NUMBERS: [] };
+  const route = { ...channelRoute, environment: "staging" as const };
+  const sender = "2348098000959";
+  assert.equal(stagingSaveAllowed(env, route, sender), true);
+  assert.equal(stagingSaveAllowed(env, route, "invalid"), false);
+  assert.equal(stagingSaveAllowed({ ...env, APP_ENV: "production" }, route, sender), false);
+  assert.equal(stagingSaveAllowed({ ...env, STAGING_SAVED_REQUESTS_ENABLED: false }, route, sender), false);
+  for (const other of [undefined, { ...route, environment: "production" }, { ...route, domain: "homes" }, { ...route, enabled: false }] as const) {
+    assert.equal(stagingSaveAllowed(env, other, sender), false);
+  }
+  const closed = { ...env, STAGING_OPEN_ACCESS_ENABLED: false, STAGING_ALLOWED_RECIPIENT_PHONES: ["+" + sender] };
+  assert.equal(stagingSaveAllowed(closed, route, sender), false);
+  assert.equal(stagingSaveAllowed({ ...closed, CLOSED_BETA_PHONE_NUMBERS: ["+" + sender] }, route, sender), true);
 });
 
 test("a sale interrupts saved request details without copying the item into a request", async () => {
