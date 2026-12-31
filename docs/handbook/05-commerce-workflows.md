@@ -444,3 +444,22 @@ Retention capabilities remain Commerce features behind independent flags.
 - Personalisation cannot override the current explicit request or infer sensitive traits.
 
 Next: [Reliability, safety, and operations](06-reliability-safety-operations.md).
+
+### Private item proposals (#960, local and test only)
+
+A signed-in buyer can ask to connect or propose a price on an approved item that allows offers.
+The private inbox checks up to 20 conversations at a time. Follow its next cursor even on an
+empty page, since newer items can become unavailable. Only the signed-in parties can page through
+their conversations. A failed confirmation leaves the existing review in place.
+The owner may agree to discuss, decline or counter. Agreement creates no order or payment.
+Each party enters a separate contact and verifies it with a test adapter. Both must review
+and approve the same pair of verified contacts before either can see the other’s detail.
+Changing a contact or revoking permission removes both approvals. Someone may keep a detail
+already seen. Blocking closes exchanges between the two people and suppresses their matches.
+Reporting is independent of blocking. Private outcomes do not change stock.
+
+In the local test site, open /interest and sign in separately from /sell. Choose a conversation
+to reply, verify a contact or review sharing. Confirm each decision on its review page. Reopen
+the conversation to see a mutually approved contact. An old conversation link still lets its
+participants report, block or revoke after a sale, without showing the item or contact.
+No public entry point or notification sender is enabled.

@@ -256,3 +256,28 @@ reported usage in the original plan period. A timeout, unknown usage, or a
 crash before settlement keeps the estimate charged against the budget. If a
 provider reports usage above the reserved bounds, Neo records that usage,
 discards the model result, and uses the resulting balance for future checks.
+
+### Local private item interest service (#960)
+
+Apply migrations 201 and 202 together before using the service. Use an isolated PostgreSQL 17
+test database and mock sign-in and contact verification only. From platform/neo-api, set
+NEO_TEST_POSTGRES_URL and run `node --test --import tsx test/item-interest.test.ts`.
+Run `node --test --import tsx test/neo-item-matching.test.ts` to check blocking after account erasure.
+The erasure test uses dedicated accounts so the shared buyer and seller remain available.
+Interest sessions and owner sessions have separate credentials and share issuance limits.
+Decisions expire after 15 minutes. Exchanges last at most seven days. Contact proofs last at
+most 15 minutes. Run `purgeItemInterests(db)` to remove expired proofs, close stale exchanges
+and purge closed exchanges and resolved reports after 30 days. Held reports are excluded.
+Repeat the transaction after a failed sweep. No automatic worker is connected.
+
+The optional `createAppServer` input `itemInterest` serves only the exact path `/interest` in
+local or test with mocked WhatsApp, one Commerce route, a session secret and mock code delivery.
+For a new proposal pass #968's lookupPublicReference and resolvePublicItem in `links` and open
+`/interest?alias=<public alias>&version=<version>`. Without the callbacks no new approach opens.
+The separate `mock` verifier is required for contact verification and disclosure. Leave these
+adapters out of deployed environments. To check both people on loopback with test data, run
+`NEO_BROWSER_FIXTURE_EVIDENCE=/tmp/interest-check node --test --import tsx test/item-interest-http.test.ts`
+with local Playwright Chromium installed. It uses fixture link callbacks and writes screenshots.
+The route does not handle `/interest/find-another`.
+Keep new approaches and disclosure disconnected during rollback. Preserve the tables and
+the ability to revoke, block, report and erase records.

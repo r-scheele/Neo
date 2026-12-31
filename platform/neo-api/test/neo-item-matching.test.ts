@@ -46,17 +46,18 @@ async function request(requirements = want, user = buyer) {
   return changeDemandRequest(db, user, request.id, "confirm", request.version);
 }
 
-async function publish(fields = facts, draft?: { reference: string; version: number }, action: "publish" | "price" = "publish") {
-  const item = draft ?? await savePersonalItemDraft(peer, seller, { name: "Private chat" });
+async function publish(fields = facts, draft?: { reference: string; version: number }, action: "publish" | "price" = "publish",
+  publisher = { seller, owner }) {
+  const item = draft ?? await savePersonalItemDraft(peer, publisher.seller, { name: "Private chat" });
   await approvePersonalItem(peer, item.reference, fields);
   const receipt = await issueScopedWebHandoff({
-    store: confirmationWebHandoffStore(peer, seller.tenantId),
-    claims: { route: "web.personal_item", purpose: "commerce.personal_item." + action, actorId: owner,
+    store: confirmationWebHandoffStore(peer, publisher.seller.tenantId),
+    claims: { route: "web.personal_item", purpose: "commerce.personal_item." + action, actorId: publisher.owner,
       subjectId: item.reference, subjectVersion: String(item.version), goalId: personalItemSubmissionDigest(fields),
       issuedAt: new Date().toISOString(), expiresAt: new Date(Date.now() + 600000).toISOString() },
   });
-  const { review } = await reviewPersonalItem(peer, seller, item.reference, action, { receipt, facts: fields });
-  return confirmPersonalItem(peer, seller, item.reference, review.token);
+  const { review } = await reviewPersonalItem(peer, publisher.seller, item.reference, action, { receipt, facts: fields });
+  return confirmPersonalItem(peer, publisher.seller, item.reference, review.token);
 }
 
 async function tick(connection = db, queue = itemMatchingQueue(approve), now = new Date().toISOString()) {
@@ -362,15 +363,18 @@ test("product-key indexes serve selective candidate lookups among unrelated reco
 
 test("erasing either side cascades without deleting the other side", async () => {
   const admin = await createUser(db, { phoneNumber: "+2348095900003", roles: ["ops_admin"] });
+  const erasureSeller = canonicalEntryFromVerifiedRoute({ tenantId: "neo", domain: "commerce", routeId: "shop" }, "+2348095900005")!;
+  const erasureOwner = (await resolveCanonicalParticipant(db, erasureSeller))!.userId;
   for (const eraseBuyer of [true, false]) {
     await clear();
-    if (!eraseBuyer) buyer = (await createUser(db, { phoneNumber: "+2348095900004", roles: ["buyer"] })).id;
-    await request();
-    await publish();
+    const buyerPhone = eraseBuyer ? "+2348095900004" : "+2348095900006";
+    const erasureBuyer = (await createUser(db, { phoneNumber: buyerPhone, roles: ["buyer"] })).id;
+    await request(want, erasureBuyer);
+    await publish(facts, undefined, "publish", { seller: erasureSeller, owner: erasureOwner });
     await run(2);
     assert.equal((await matches()).length, 1);
-    const userId = eraseBuyer ? buyer : owner;
-    const phoneNumber = eraseBuyer ? "+2348095900002" : seller.phoneNumber;
+    const userId = eraseBuyer ? erasureBuyer : erasureOwner;
+    const phoneNumber = eraseBuyer ? buyerPhone : erasureSeller.phoneNumber;
     const opened = await createPrivacyDeletionRequest(db, { userId, phoneNumber });
     const result = await reviewPrivacyRequest(db, { actor: { actorType: "admin", actorId: admin.id },
       requestId: opened.request.id, status: "completed", notes: "Match erasure test", executionEnabled: true,
@@ -378,5 +382,22 @@ test("erasing either side cascades without deleting the other side", async () =>
     assert.equal(result.status, "completed");
     assert.equal((await matches()).length, 0);
     assert.ok(await db.queryOne(eraseBuyer ? "SELECT 1 FROM neo_personal_items" : "SELECT 1 FROM neo_demand_requests"));
+  }
+});
+
+test("an interest block suppresses only the blocked pair in both directions", async () => {
+  const other = (await createUser(db, { phoneNumber: "+2348095900098", roles: ["buyer"] })).id;
+  await request();
+  await request(want, other);
+  await publish();
+  await run(3);
+  const pairs = await db.query<{ id: string; participant_id: string }>("SELECT id, participant_id FROM neo_item_matches");
+  assert.equal(pairs.length, 2);
+  for (const [from, to] of [[buyer, owner], [owner, buyer]]) {
+    await db.execute("INSERT INTO item_blocks(tenant_id,blocker_id,blocked_id) VALUES ('neo',$1,$2)", [from, to]);
+    for (const pair of pairs) {
+      assert.equal(Boolean(await readCurrentMatch(db, pair.participant_id, pair.id, isApprovedPublication)), pair.participant_id === other);
+    }
+    await db.execute("DELETE FROM item_blocks WHERE blocker_id=$1 AND blocked_id=$2", [from, to]);
   }
 });

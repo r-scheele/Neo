@@ -19,6 +19,7 @@ import { neoApplicationEditingResponse } from "./neo-application-editing";
 import { neoProgrammePageResponse, type NeoProgrammePageExport } from "./neo-programme-pages";
 import { resolveNeoProgrammeSession, type NeoProgrammeSessionResolver } from "./neo-programme-session";
 import { neoProgrammeReviewResponse } from "./neo-programme-reviews";
+import { interestResponse, type InterestSite } from "./item-interest";
 import { ownerSessionResponse, type OwnerSessionComposition } from "./owner-publication";
 import { isNeoPublicRegistrationPath, neoPublicRegistrationResponse } from "./neo-public-registration";
 import type { NeoDocumentInspection } from "../neo-core/document-collection";
@@ -234,6 +235,7 @@ type WebRequestContext = {
   /** Local and test only: owner sign-in with a mock code delivery. Absent means /sell does not exist. */
   ownerSession?: OwnerSessionComposition;
   publicItems?: PublicItemSite;
+  itemInterest?: InterestSite;
   origin?: string;
   fetchSite?: string;
   formProof?: string;
@@ -504,6 +506,12 @@ export async function webResponseForRequest(
     });
   }
   const textBody = bodyText(rawBody);
+  if (request?.itemInterest && url.pathname === "/interest") {
+    const response = await interestResponse(db, env, method, url.searchParams, request.itemInterest, {
+      body: textBody, contentType: request.contentType, cookie: request.cookie, origin: request.origin, fetchSite: request.fetchSite,
+    }, pageShell, new URL(applicationUrl(env)).origin);
+    if (response) return response;
+  }
   if (request?.ownerSession && /^\/(sell|admin\/personal-items)(\/|$)/.test(url.pathname)) {
     const owner = await ownerSessionResponse(db, env, new URL(applicationUrl(env)).origin, method, url.pathname, request.ownerSession, {
       body: textBody, contentType: request.contentType, cookie: request.cookie, origin: request.origin, fetchSite: request.fetchSite,
