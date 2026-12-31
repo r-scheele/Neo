@@ -298,6 +298,55 @@ async function advanceRule(tx: AppDatabase, scope: Scope, rule: RuleRow, now: st
   return queued;
 }
 
+// Mirrors the stored-owner refusals. A refused task would otherwise hold a page slot on every sweep.
+const SETTLEABLE_OWNER = `CASE WHEN task.tenant_id IS NULL
+  THEN EXISTS (SELECT 1 FROM users owner WHERE owner.id = task.participant_id AND owner.identity_state = 'active'
+    AND canonical_participant_phone_key(owner.phone_number) = owner.phone_number)
+  ELSE EXISTS (SELECT 1 FROM neo_workspaces workspace WHERE workspace.id = task.tenant_id AND workspace.status = 'active')
+END`;
+
+/**
+ * Ends tasks past their deadline that no wake rule will expire (#522). It starts no wake or effect.
+ * A timely receipt or completion anywhere in the tree is settled first.
+ */
+async function expireUnruledNeoTasks(db: AppDatabase, now: string) {
+  const due = await db.query<{ task_id: string }>(
+    `WITH candidates AS (
+      SELECT task.id AS task_id, task.deadline_at,
+        row_number() OVER (PARTITION BY task.origin_tenant_id ORDER BY task.deadline_at, task.id) AS tenant_rank
+      FROM neo_tasks task
+      WHERE task.deadline_at <= $1 AND NOT neo_task_terminal(task.state) AND NOT neo_task_erased_scope(task.id)
+        AND ${SETTLEABLE_OWNER}
+        AND NOT EXISTS (SELECT 1 FROM neo_task_wake_rules rule WHERE rule.task_id = task.id AND rule.status <> 'stopped')
+        AND NOT neo_task_has_pending_completion(task.id)
+        AND NOT neo_task_wake_signal_before_expiry(task.id, task.deadline_at)
+    )
+    SELECT task_id FROM candidates ORDER BY tenant_rank, deadline_at, task_id LIMIT 20`,
+    [now],
+  );
+  let failures = 0;
+  for (const { task_id } of due) {
+    try {
+      await withNeoTaskWakeScope(db, task_id, undefined, async (tx, scope) => {
+        const deadline = toIso(scope.task.deadline_at);
+        // Checked again under the graph lock: a rule, receipt or edit may have arrived since the page was read.
+        // Saving a rule takes the same lock, so the rule sweep and this one never both own a task.
+        if (await tx.queryOne("SELECT id FROM neo_task_wake_rules WHERE task_id = $1 AND status <> 'stopped'", [task_id])) return;
+        const open = await tx.queryOne<{ waiting: boolean }>(
+          `SELECT neo_task_has_pending_completion($1) OR neo_task_wake_signal_before_expiry($1, $2) AS waiting`,
+          [task_id, deadline],
+        );
+        if (terminal.has(scope.task.state) || !deadline || deadline > now || open?.waiting) return;
+        await scope.transition(`deadline-recovery:${scope.task.state_version}`, { operation: "expire" }, now);
+      }, { cascade: true, skipLocked: true, allowWorkspaceExpiry: true });
+    } catch (error) {
+      if (unavailable(error) || error instanceof NeoTaskError && error.code === "conflict") continue;
+      failures++;
+    }
+  }
+  return failures;
+}
+
 export async function sweepNeoTaskWakes(db: AppDatabase, at = new Date().toISOString()) {
   const now = wakeInstant(at);
   const due = await db.query<{ task_id: string }>(
@@ -319,12 +368,7 @@ export async function sweepNeoTaskWakes(db: AppDatabase, at = new Date().toISOSt
       JOIN neo_tasks task ON task.id = rule.task_id
       WHERE rule.status <> 'stopped' AND NOT neo_task_terminal(task.state)
         AND NOT neo_task_erased_scope(task.id)
-        -- Mirror the stored-owner refusals. A refused task would otherwise hold a page slot on every sweep.
-        AND CASE WHEN task.tenant_id IS NULL
-          THEN EXISTS (SELECT 1 FROM users owner WHERE owner.id = task.participant_id AND owner.identity_state = 'active'
-            AND canonical_participant_phone_key(owner.phone_number) = owner.phone_number)
-          ELSE EXISTS (SELECT 1 FROM neo_workspaces workspace WHERE workspace.id = task.tenant_id AND workspace.status = 'active')
-        END
+        AND ${SETTLEABLE_OWNER}
         AND NOT EXISTS (SELECT 1 FROM neo_task_wake_occurrences occurrence WHERE occurrence.rule_id = rule.id AND occurrence.status = 'queued')
         AND (
           (task.deadline_at <= $1 AND NOT neo_task_wake_signal_before_expiry(task.id, task.deadline_at)
@@ -364,7 +408,7 @@ export async function sweepNeoTaskWakes(db: AppDatabase, at = new Date().toISOSt
       failures++;
     }
   }
-  return { queued, failures };
+  return { queued, failures: failures + await expireUnruledNeoTasks(db, now) };
 }
 
 async function finishOccurrence(tx: AppDatabase, occurrence: Occurrence, rule: RuleRow, outcome: WakeOutcome) {

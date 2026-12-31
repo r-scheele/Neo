@@ -437,8 +437,8 @@ test("a dead-lettered wake or expiry does not leave its task live past the deadl
   });
 });
 
-// The parent has no wake rule, so nothing here expires it (#522). Its deadline still has to stop its child.
-test("a child cannot run or take a late signal past a parent deadline the sweep does not enforce", async () => {
+// The parent has no wake rule. Its deadline stops its children at once; expiry follows the timely receipt (#522).
+test("a child cannot run or take a late signal past a parent deadline, and the tree then expires", async () => {
   await withDb(async (db) => {
     const root = await task(db, { root: true, deadlineAt: deadline });
     const timer = await task(db, { parentId: root.id, wait: "scheduled" });
@@ -452,12 +452,13 @@ test("a child cannot run or take a late signal past a parent deadline the sweep 
     const timelyWake = await save(db, timely, timelyRule);
     const wake = await save(db, vendor, rule);
     assert.equal((await sweepNeoTaskWakes(db, monday)).queued, 1);
+    const { ingress, issue } = signalIngress();
+    assert.equal(await ingress(db, issue(await stamped(db, timely, timelyRule, timelyWake, monday))), "accepted");
 
     // Queued in time but handled at the parent's deadline: refused.
     assert.deepEqual((await worker(db, deadline)).outbox?.response, { outcome: "fenced" });
-    const { ingress, issue } = signalIngress();
     assert.equal(await ingress(db, issue(await stamped(db, vendor, rule, wake, deadline))), "late");
-    assert.equal((await sweepNeoTaskWakes(db, late)).queued, 0);
+    assert.equal((await sweepNeoTaskWakes(db, late)).queued, 1);
     await assert.rejects(change(db, vendor, { operation: "wait_timeout", evidence: { kind: "wait_timeout", id: "synthetic" } }, late));
     for (const [target, state] of [[timer, "waiting_timer"], [queued, "waiting_timer"], [vendor, "waiting_signal"]] as const) {
       const current = await getNeoTask(db, actor, target.id);
@@ -465,8 +466,6 @@ test("a child cannot run or take a late signal past a parent deadline the sweep 
     }
 
     // A receipt that arrived in time is still settled afterwards. It records the wait's end and permits no further step.
-    assert.equal(await ingress(db, issue(await stamped(db, timely, timelyRule, timelyWake, monday))), "accepted");
-    assert.equal((await sweepNeoTaskWakes(db, late)).queued, 1);
     assert.deepEqual((await worker(db, late)).outbox?.response, { outcome: "signal" });
     const settled = await getNeoTask(db, actor, timely.id);
     assert.equal(settled.state, "running");
@@ -474,6 +473,7 @@ test("a child cannot run or take a late signal past a parent deadline the sweep 
     await saveNeoTaskWake(db, actor, { taskId: timely.id, expectedTaskVersion: settled.version, expectedRevision: 1,
       rule: { kind: "immediate" } }, late);
     assert.equal((await sweepNeoTaskWakes(db, late)).queued, 0);
+    assert.deepEqual(await stateOf(db, root, timer, queued, vendor, timely), Array(5).fill("expired"));
   });
 });
 
@@ -489,10 +489,8 @@ test("a wait timeout due before a parent deadline is not delivered after it", as
     const unswept = await task(db, { parentId: root.id, wait: "vendor" });
     await save(db, unswept, { ...timeout, sourceId: "vendor-unswept" });
     assert.equal((await sweepNeoTaskWakes(db, late)).queued, 0);
-    for (const target of [queued, unswept]) {
-      const current = await getNeoTask(db, actor, target.id);
-      assert.deepEqual([current.state, current.version], ["waiting_signal", target.version]);
-    }
+    assert.deepEqual(await stateOf(db, root, queued, unswept), ["expired", "expired", "expired"]);
+    assert.equal((await db.query("SELECT 1 FROM neo_task_evidence WHERE kind = 'wait_timeout'")).length, 0);
   });
 });
 
@@ -511,6 +509,132 @@ test("a wait timeout handled after the task's own deadline expires the task inst
       assert.deepEqual(response.outbox?.response, { outcome: "expired" });
     }
     for (const target of [queued, unswept]) assert.equal((await getNeoTask(db, actor, target.id)).state, "expired");
+  });
+});
+
+/** A parent with a deadline and no wake rule, a child waiting for a vendor, and a tree with no deadline. */
+async function unruled(db: AppDatabase, sourceId: string) {
+  const root = await task(db, { root: true, deadlineAt: deadline });
+  const child = await task(db, { parentId: root.id, wait: "vendor" });
+  const unrelated = await task(db, { wait: "scheduled" });
+  const rule = { ...registration(sourceId), deadlineAt: "2025-06-02T12:00:00.000Z" } as unknown as ReturnType<typeof registration>;
+  const saved = await save(db, child, rule);
+  const { ingress, issue } = signalIngress();
+  const reply = async (at: string) => ingress(db, issue(await stamped(db, child, rule, saved, at)));
+  return { root, child, unrelated, reply };
+}
+
+async function stateOf(db: AppDatabase, ...targets: Task[]) {
+  const states: string[] = [];
+  for (const { id } of targets) {
+    states.push((await db.queryOne<{ state: string }>("SELECT state FROM neo_tasks WHERE id = $1", [id]))!.state);
+  }
+  return states;
+}
+
+test("a parent deadline without a rule expires its tree once, after the timely receipt", async () => {
+  await withDb(async (db) => {
+    const { root, child, unrelated, reply } = await unruled(db, "vendor-unruled");
+    assert.equal(await reply(monday), "accepted");
+    assert.equal((await sweepNeoTaskWakes(db, monday)).queued, 1);
+    // Queued but not settled: the receipt is timely, so expiry waits for it.
+    await sweepNeoTaskWakes(db, late);
+    assert.deepEqual(await stateOf(db, root, child), ["running", "waiting_signal"]);
+    assert.deepEqual((await worker(db, late)).outbox?.response, { outcome: "signal" });
+
+    await Promise.all([sweepNeoTaskWakes(db, deadline), sweepNeoTaskWakes(db, deadline)]);
+    await sweepNeoTaskWakes(db, late);
+    assert.deepEqual(await stateOf(db, root, child, unrelated), ["expired", "expired", "waiting_timer"]);
+    for (const { id } of [root, child]) {
+      assert.equal((await db.query("SELECT 1 FROM neo_task_events WHERE task_id = $1 AND operation IN ('expire', 'cascade_expire')", [id])).length, 1);
+    }
+    assert.equal((await db.query("SELECT id FROM neo_task_evidence WHERE task_id = $1 AND kind = 'signal'", [child.id])).length, 1);
+    assert.equal((await db.query("SELECT id FROM outbox_commands WHERE status IN ('pending', 'retry_wait')")).length, 0);
+  });
+});
+
+test("a dead-lettered receipt does not hold an expired parent open", async () => {
+  await withDb(async (db) => {
+    const { root, child, reply } = await unruled(db, "vendor-dead");
+    assert.equal(await reply(monday), "accepted");
+    assert.equal((await sweepNeoTaskWakes(db, monday)).queued, 1);
+    const claimed = await claimNextOutboxCommand(db, "crash", { now: monday, leaseMs: 1, includeTaskWakes: true });
+    await db.execute("UPDATE outbox_commands SET attempts = max_attempts WHERE id = $1", [claimed!.id]);
+    assert.equal((await worker(db, late)).outbox?.status, "dead_letter");
+    assert.equal((await getNeoTaskWake(db, actor, child.id))?.status, "failed");
+    await sweepNeoTaskWakes(db, late);
+    assert.deepEqual(await stateOf(db, root, child), ["expired", "expired"]);
+    // The receipt could not be settled. It is kept, and never turned into a step.
+    assert.equal((await db.query("SELECT 1 FROM neo_task_wake_signals")).length, 1);
+    assert.equal((await db.query("SELECT 1 FROM neo_task_evidence WHERE task_id = $1 AND kind = 'signal'", [child.id])).length, 0);
+  });
+});
+
+test("a suspended owner or archived workspace is expired only after it is restored", async () => {
+  await withDb(async (db) => {
+    const personal = await unruled(db, "vendor-suspended");
+    assert.equal(await personal.reply(monday), "accepted");
+    const lead = await createUser(db, { phoneNumber: "+2348019700023", roles: ["merchant_owner"] });
+    const owner = await workspaceOwner(db, lead.id, "Deadline Recovery");
+    const root = await task(db, { owner, root: true, deadlineAt: deadline });
+    const child = await task(db, { owner, parentId: root.id, wait: "scheduled" });
+    await saveAs(db, owner, child, { kind: "one_off", at: monday });
+    const suspend = "UPDATE users SET identity_state = $1 WHERE phone_number = $2";
+    await db.execute(suspend, ["suspended", phone]);
+    await setWorkspace(db, owner.workspaceId, "archived");
+
+    assert.deepEqual(await sweepNeoTaskWakes(db, late), { queued: 0, failures: 0 });
+    assert.deepEqual(await stateOf(db, personal.root, personal.child, root, child), ["running", "waiting_signal", "running", "waiting_timer"]);
+
+    await db.execute(suspend, ["active", phone]);
+    await setWorkspace(db, owner.workspaceId, "active");
+    await sweepNeoTaskWakes(db, late);
+    assert.deepEqual((await worker(db, late)).outbox?.response, { outcome: "signal" });
+    await sweepNeoTaskWakes(db, late);
+    assert.deepEqual(await stateOf(db, personal.root, personal.child, root, child), ["expired", "expired", "expired", "expired"]);
+  });
+});
+
+test("a rule saved after the recovery page was read keeps the task with the rule sweep", async () => {
+  await withDb(async (db) => {
+    const root = await task(db, { root: true, deadlineAt: deadline });
+    let saved = false;
+    const racing = new Proxy(db, {
+      get(target, property) {
+        const value = Reflect.get(target, property, target) as unknown;
+        if (property !== "query") return typeof value === "function" ? value.bind(target) : value;
+        return async (sql: string, params?: unknown[]) => {
+          const rows = await target.query(sql, params);
+          if (!saved && sql.includes("NOT EXISTS (SELECT 1 FROM neo_task_wake_rules")) {
+            saved = true;
+            await save(db, root, { kind: "immediate" });
+          }
+          return rows;
+        };
+      },
+    });
+    assert.deepEqual(await sweepNeoTaskWakes(racing, late), { queued: 0, failures: 0 });
+    assert.equal(saved, true);
+    assert.deepEqual(await stateOf(db, root), ["running"]);
+    assert.equal((await sweepNeoTaskWakes(db, late)).queued, 1);
+    assert.deepEqual((await worker(db, late)).outbox?.response, { outcome: "expired" });
+  });
+});
+
+test("deadline recovery waits for the deadline and refused tasks cannot fill its page", async () => {
+  await withDb(async (db) => {
+    const lead = await createUser(db, { phoneNumber: "+2348019700023", roles: ["merchant_owner"] });
+    for (let index = 0; index < 20; index++) {
+      const owner = await workspaceOwner(db, lead.id, `Archived Deadline ${index}`);
+      await task(db, { owner, deadlineAt: monday });
+      await setWorkspace(db, owner.workspaceId, "archived");
+    }
+    const healthy = await task(db, { deadlineAt: deadline });
+    const open = await task(db);
+    assert.deepEqual(await sweepNeoTaskWakes(db, monday), { queued: 0, failures: 0 });
+    assert.deepEqual(await stateOf(db, healthy, open), ["running", "running"]);
+    assert.deepEqual(await sweepNeoTaskWakes(db, deadline), { queued: 0, failures: 0 });
+    assert.deepEqual(await stateOf(db, healthy, open), ["expired", "running"]);
   });
 });
 
