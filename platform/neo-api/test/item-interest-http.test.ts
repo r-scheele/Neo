@@ -288,8 +288,9 @@ test("staging private review checks the recipient at start, verification and eve
     routes: itemInterest.routes.map(route => ({ ...route, environment: "staging" })) };
   const get = (config = staging, configSite = site, cookie = "") => interestResponse(db, config, "GET",
     new URLSearchParams(), configSite, { body: "", cookie }, (_, html) => html, origin);
-  for (const config of [{ ...staging, STAGING_PERSONAL_ITEMS_ENABLED: false }, { ...staging, STAGING_OPEN_ACCESS_ENABLED: true },
+  for (const config of [{ ...staging, STAGING_PERSONAL_ITEMS_ENABLED: false },
     { ...staging, MOCK_WHATSAPP_PROVIDER: true }, { ...staging, APP_URL: "http://staging.example.invalid" }]) assert.equal(await get(config), undefined);
+  assert.equal((await get({ ...staging, STAGING_OPEN_ACCESS_ENABLED: true }))?.status, 200);
   assert.equal(await get(staging, { ...site, mock: itemInterest.mock }), undefined);
   assert.equal(await get(staging, { ...site, staging: undefined }), undefined);
   const entry = (await get())!;

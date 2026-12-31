@@ -255,6 +255,9 @@ test("open staging combines shopping and sandbox writes without enrolment", () =
     AUTOMATED_COMMERCE_WRITES_ENABLED: "true", CLOSED_BETA_PROVIDER_WRITES_ENABLED: "true",
     PAYSTACK_SECRET_KEY: "sk_test_synthetic" };
   assert.equal(readEnv(open).WHATSAPP_DELIVERY_MODE, "outbox");
+  const selling = { ...open, STAGING_PERSONAL_ITEMS_ENABLED: "true", PUBLIC_WHATSAPP_PHONE_NUMBER: "+2348000000011" };
+  assert.equal(readEnv(selling).STAGING_PERSONAL_ITEMS_ENABLED, true);
+  assert.throws(() => readEnv({ ...selling, PUBLIC_WHATSAPP_PHONE_NUMBER: "" }), /PUBLIC_WHATSAPP_PHONE_NUMBER/);
   assert.throws(() => readEnv({ ...open, AUTOMATED_COMMERCE_WRITES_ENABLED: "false", CLOSED_BETA_PROVIDER_WRITES_ENABLED: "false", WHATSAPP_DELIVERY_MODE: "direct" }), /WHATSAPP_DELIVERY_MODE/);
   assert.equal(readEnv({ ...open, STAGING_ALLOWED_RECIPIENT_PHONES: "" }).STAGING_SAVED_REQUESTS_ENABLED, true);
   assert.throws(() => readEnv({ ...open, APP_ENV: "production" }), /staging/i);

@@ -147,6 +147,16 @@ The person enters a WhatsApp number, then a 6-digit code. Signing in uses the ex
 | Wrong, old, used or expired code (10 minutes), a sixth attempt, or a deletion request filed after the code was sent | One common "that code did not work" answer. |
 | Cross-site, unsigned, repeated, unknown or oversized form fields | Refused before anything changes. |
 
+#### Confirming sign-in through WhatsApp
+
+Open staging sends no sign-in code, because any browser could ask for one and each would cost money. `/sell` and `/interest` there work like this (`src/commerce/whatsapp-sign-in.ts`):
+
+1. The person enters their number. Nothing is sent. The page sets a cookie for that one attempt and offers a WhatsApp message, `Sign in to Neo: <id>`.
+2. The person sends it from that number. Neo replies once with a link that lasts up to 5 minutes. The message and the reply are not stored in chat.
+3. The person opens the link in the same browser and presses **Sign in**. It needs both the cookie and the link, so a forwarded link does nothing. Opening the link alone signs nobody in.
+
+A number with no eligible account, a forwarded message, another sender or an older attempt gets no reply. A first-time person sends Neo “hello” first. `PUBLIC_WHATSAPP_PHONE_NUMBER` must be the staging number; without it these pages stay off on open staging. Staging with a tester list keeps the code sign-in.
+
 A session lasts 12 hours, in a cookie limited to `/sell`. It ends on sign-out, on a new sign-in in the same browser, when the account's phone number or state changes and when the account is erased. It is also refused while a deletion request is open. It grants nothing in Homes or the seller pages, and their sessions grant nothing here.
 
 Erasure deletes both the codes and the sessions (migration 198). The identity purge removes expired codes after one day and expired sessions after seven.

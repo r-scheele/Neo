@@ -67,7 +67,9 @@ import {
   buyerOrderSessionCookie,
   buyerOrderVerifyPath,
   createBuyerOrderAuthChallenge,
+  buyerOrderSignInCta,
   hasRecentBuyerOrderAuthChallenge,
+  recentBuyerOrderAuthChallengeIds,
   verifyBuyerOrderAuthChallenge,
 } from "../commerce/buyer-auth";
 import {
@@ -178,10 +180,10 @@ import {
 } from "../shared/payout-verification";
 import { riskFlagsForMerchant, type RiskFlag } from "../shared/risk";
 import { createOrderReview, reviewForOrder, type PublicReview, type ReviewRecord, type ReviewSummary } from "../commerce/reviews";
-import { createSellerAuthChallenge, sellerAuthChallengeMerchantId, sellerSessionContext, sellerSessionCookie, sellerVerifyPath, verifySellerAuthChallenge, type SellerSessionContext } from "../commerce/seller-auth";
+import { SELLER_SIGN_IN_CTA, createSellerAuthChallenge, sellerAuthChallengeMerchantId, sellerSessionContext, sellerSessionCookie, sellerVerifyPath, verifySellerAuthChallenge, type SellerSessionContext } from "../commerce/seller-auth";
 import { SELLER_HANDOFF_LINK_PATH, sellerHandoffAccess, sellerHandoffSubject, submitSellerHandoff } from "../commerce/seller-handoff-link";
 import { ScopedWebHandoffError, verifyScopedWebHandoff, type ScopedWebHandoffErrorCode } from "../shared/presentation/web-handoff";
-import { createCreatorAuthChallenge, creatorSessionContext, creatorSessionCookie, creatorVerifyPath, verifyCreatorAuthChallenge } from "../shared/creator-auth";
+import { CREATOR_SIGN_IN_CTA, createCreatorAuthChallenge, recentCreatorAuthChallengeIds, creatorSessionContext, creatorSessionCookie, creatorVerifyPath, verifyCreatorAuthChallenge } from "../shared/creator-auth";
 import type { CreatorRecord } from "../commerce/creators";
 import { applySellerOrderAction, nextSellerOrderAction, sellerOrderNoActionCopy } from "../commerce/seller-orders";
 import {
@@ -526,10 +528,10 @@ export async function webResponseForRequest(
     }, personalShell, new URL(applicationUrl(env)).origin);
     if (response) return response;
   }
-  if (request?.itemInterest && url.pathname === "/interest") {
+  if (request?.itemInterest && (url.pathname === "/interest" || url.pathname === "/interest/continue")) {
     const response = await interestResponse(db, env, method, url.searchParams, request.itemInterest, {
       body: textBody, contentType: request.contentType, cookie: request.cookie, origin: request.origin, fetchSite: request.fetchSite,
-    }, personalShell, new URL(applicationUrl(env)).origin);
+    }, personalShell, new URL(applicationUrl(env)).origin, undefined, url.pathname === "/interest/continue" || undefined);
     if (response) return response;
   }
   if (request?.ownerSession && /^\/(sell|admin\/personal-items)(\/|$)/.test(url.pathname)) {
@@ -931,11 +933,16 @@ async function buyerOrderWebResponse(
       try {
         const form = parseBuyerOrderClaimForm(textBody);
         const continuation = buyerOrderContinuation(url);
-        const alreadySent = !continuation && await hasRecentBuyerOrderAuthChallenge(db, orderNumber, form.phoneNumber);
-        if (!alreadySent) {
-          const challenge = await createBuyerOrderAuthChallenge(db, orderNumber, form.phoneNumber);
-          await sendBuyerOrderMagicLink(db, env, challenge.phoneNumber, orderNumber, buyerOrderVerifyPathForContinuation(challenge, continuation), challenge.id, request?.whatsappProvider);
-        }
+        const alreadySent = await withSignInQueue(db, env, form.phoneNumber, async (tx, guard) => {
+          const pending = guard
+            ? await signInLinkOnItsWay(tx, "buyer-order-challenge", await recentBuyerOrderAuthChallengeIds(tx, orderNumber, form.phoneNumber),
+                continuation ? new URLSearchParams({ next: continuation.page, ...(continuation.issue ? { issue: continuation.issue } : {}) }).toString() : "")
+            : !continuation && await hasRecentBuyerOrderAuthChallenge(tx, orderNumber, form.phoneNumber);
+          if (pending) return true;
+          const challenge = await createBuyerOrderAuthChallenge(tx, orderNumber, form.phoneNumber);
+          await sendBuyerOrderMagicLink(tx, env, challenge.phoneNumber, orderNumber, buyerOrderVerifyPathForContinuation(challenge, continuation), challenge.id, request?.whatsappProvider);
+          return false;
+        });
         const notice = alreadySent ? "A secure link was already sent. Check the latest Neo message in WhatsApp." : "Check WhatsApp for your secure order link.";
         return { status: 202, contentType: "text/html; charset=utf-8", body: renderBuyerOrderClaimPage(orderNumber, undefined, notice) };
       } catch (error) {
@@ -2299,8 +2306,11 @@ async function creatorWebResponse(db: AppDatabase, env: RuntimeEnv, method: stri
     if (method === "GET") return htmlResponse(renderCreatorClaimPage());
     try {
       const phoneNumber = requiredPhone(new URLSearchParams(rawBody).get("phoneNumber") ?? undefined);
-      const challenge = await createCreatorAuthChallenge(db, phoneNumber);
-      await sendCreatorMagicLink(db, env, challenge.phoneNumber, creatorVerifyPath(challenge), challenge.id, request?.whatsappProvider);
+      await withSignInQueue(db, env, phoneNumber, async (tx, guard) => {
+        if (guard && await signInLinkOnItsWay(tx, "creator-challenge", await recentCreatorAuthChallengeIds(tx, phoneNumber), "")) return;
+        const challenge = await createCreatorAuthChallenge(tx, phoneNumber);
+        await sendCreatorMagicLink(tx, env, challenge.phoneNumber, creatorVerifyPath(challenge), challenge.id, request?.whatsappProvider);
+      });
       return { status: 202, contentType: "text/html; charset=utf-8", body: renderCreatorClaimAcceptedPage() };
     } catch (error) {
       if (isUnlinkedClaimError(error)) {
@@ -4403,6 +4413,29 @@ function notificationWhatsAppProvider(
     : provider;
 }
 
+// Serialize the check and enqueue for this normalized number. Never hold a lock across a direct provider send.
+function withSignInQueue<T>(db: AppDatabase, env: RuntimeEnv, phone: string, issue: (tx: AppDatabase, guard: boolean) => Promise<T>) {
+  if (env.APP_ENV !== "staging" || !env.STAGING_OPEN_ACCESS_ENABLED || env.WHATSAPP_DELIVERY_MODE !== "outbox") return issue(db, false);
+  return db.transaction(tx => tx.withAdvisoryLock(`sign-in-link:${phone}`, () => issue(tx, true)));
+}
+
+/**
+ * Whether a recent sign-in link with the same destination is queued or already sent. A failed or cancelled send does
+ * not count, so asking again after fixing the cause still works. Links already issued stay usable.
+ */
+async function signInLinkOnItsWay(db: AppDatabase, source: string, challengeIds: string[], destination: string): Promise<boolean> {
+  for (const id of challengeIds) {
+    const command = await db.queryOne<{ canonical_payload_json: string }>(
+      "SELECT canonical_payload_json FROM outbox_commands WHERE idempotency_key = $1 AND status NOT IN ('dead_letter', 'cancelled')",
+      [`${source}:${id}:whatsapp_response:0`]);
+    if (!command) continue;
+    const link = new URL((JSON.parse(command.canonical_payload_json) as { message: { interactive: { url: string } } }).message.interactive.url);
+    link.searchParams.delete("token");
+    if (link.searchParams.toString() === destination) return true;
+  }
+  return false;
+}
+
 function parseSellerClaimForm(rawBody: string): { phoneNumber: string } {
   const form = new URLSearchParams(rawBody);
   return {
@@ -4443,7 +4476,7 @@ async function sendBuyerOrderMagicLink(db: AppDatabase, env: RuntimeEnv, phoneNu
 
   await sendWhatsAppMessage(db, {
     toPhoneNumber: phoneNumber,
-    ...whatsAppCta(`Secure tracking for order ${orderNumber} is ready. This link expires in 15 minutes.`, "Track order", link),
+    ...whatsAppCta(buyerOrderSignInCta(orderNumber).body, buyerOrderSignInCta(orderNumber).buttonText, link),
     provider: notificationWhatsAppProvider(db, env, `buyer-order-challenge:${challengeId}`, orderNumber, injected),
   });
 }
@@ -4478,7 +4511,7 @@ async function sendSellerMagicLink(db: AppDatabase, env: RuntimeEnv, phoneNumber
   const link = new URL(verifyPath, applicationUrl(env)).toString();
   await sendWhatsAppMessage(db, {
     toPhoneNumber: phoneNumber,
-    ...whatsAppCta("Your secure Neo seller dashboard link is ready.", "Open dashboard", link),
+    ...whatsAppCta(SELLER_SIGN_IN_CTA.body, SELLER_SIGN_IN_CTA.buttonText, link),
     provider: notificationWhatsAppProvider(db, env, `seller-challenge:${challengeId}`, phoneNumber, injected),
   });
 }
@@ -4487,7 +4520,7 @@ async function sendCreatorMagicLink(db: AppDatabase, env: RuntimeEnv, phoneNumbe
   const link = new URL(verifyPath, applicationUrl(env)).toString();
   await sendWhatsAppMessage(db, {
     toPhoneNumber: phoneNumber,
-    ...whatsAppCta("Your secure Neo creator payout link is ready.", "Open payout setup", link),
+    ...whatsAppCta(CREATOR_SIGN_IN_CTA.body, CREATOR_SIGN_IN_CTA.buttonText, link),
     provider: notificationWhatsAppProvider(db, env, `creator-challenge:${challengeId}`, phoneNumber, injected),
   });
 }

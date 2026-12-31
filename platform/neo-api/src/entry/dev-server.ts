@@ -37,6 +37,7 @@ import { purgeExpiredNeoDocuments, type NeoDocumentInspection } from "../neo-cor
 import { purgeExpiredProfileMemory } from "../neo-core/profile-memory";
 import { interestServes } from "./item-interest";
 import { publicItemLink, servedItemSite, purgeClosedItemLinks, type PublicItemSite } from "../commerce/public-item";
+import { isWhatsAppSignInReply, isWhatsAppSignInText, whatsAppSignInReply, type WhatsAppSignInSite } from "../commerce/whatsapp-sign-in";
 import { stagingPersonalItems, stagingPersonalItemsOn } from "./staging-personal-items";
 import { runSandboxDeliveries } from "../commerce/personal-delivery-sandbox";
 import { purgeExpiredDemandReviews } from "../neo-core/demand-requests";
@@ -175,7 +176,7 @@ export function personalSaleEntry(db: AppDatabase, env: RuntimeEnv, session?: im
   };
 }
 
-export function createAppServer(input: import("../shared/provider-runtime").PersonalShoppingRuntime & { itemAlertPermission?: ItemAlertPermission; db: AppDatabase; publicItems?: PublicItemSite; ownerSession?: import("./owner-publication").OwnerSessionComposition; itemInterest?: import("./item-interest").InterestSite; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; inspectNeoDocument?: NeoDocumentInspection; neoApplicationVerification?: NeoApplicationVerificationReaders; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; savedRequestsEnabled?: boolean; webLookupProvider?: WebLookupProvider; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; neoCampaignMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; neoApplicationMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; ownerBodyTimeoutsMs?: { photo: number; form: number }; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void; neoApplicationMessageAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter> }) {
+export function createAppServer(input: import("../shared/provider-runtime").PersonalShoppingRuntime & { itemAlertPermission?: ItemAlertPermission; db: AppDatabase; whatsAppSignIn?: WhatsAppSignInSite; publicItems?: PublicItemSite; ownerSession?: import("./owner-publication").OwnerSessionComposition; itemInterest?: import("./item-interest").InterestSite; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; inspectNeoDocument?: NeoDocumentInspection; neoApplicationVerification?: NeoApplicationVerificationReaders; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; savedRequestsEnabled?: boolean; webLookupProvider?: WebLookupProvider; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; neoCampaignMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; neoApplicationMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; ownerBodyTimeoutsMs?: { photo: number; form: number }; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void; neoApplicationMessageAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter> }) {
   const env = input.env ?? readEnv();
   if (input.env?.APP_ENV === "staging") {
     const violations = validateEnvironmentIsolation(env);
@@ -291,6 +292,12 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
         observeWhatsAppProvider(provider),
         providerCertificationGate(env, whatsappCertificationTargetsByRouteId.get(routeId)!),
         closedBetaPolicyForDomain(route?.domain, { commerce: commerceAccessPolicy, homes: homesBetaPolicy }),
+        env.APP_ENV === "staging" && env.STAGING_OPEN_ACCESS_ENABLED && env.STAGING_PERSONAL_ITEMS_ENABLED
+          && route?.enabled && route.domain === "commerce" && route.environment === "staging"
+          ? async message => message.channelAddress?.routeId === routeId && message.channelAddress.phoneNumberId === route.addressId
+            && message.channelAddress.businessAccountId === route.accountId && isWhatsAppSignInReply(db, message, {
+              secret: env.AUTH_SESSION_SECRET!, origin: new URL(env.APP_URL).origin, tenantId: route.tenantId,
+            }) : undefined,
       ), route?.addressId),
     ];
   }));
@@ -300,6 +307,7 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
   });
   if (personalItems) input = { ...input, ...personalItems };
   // Advertise only the site actually served by this deployment. Staging never inherits caller-supplied links.
+  const signInSite = personalItems?.whatsAppSignIn ?? (env.APP_ENV === "test" || env.APP_ENV === "local" ? input.whatsAppSignIn : undefined);
   const site = personalItems?.publicItems;
   const buyer = personalItems?.itemInterest;
   const route = buyer?.routes[0];
@@ -994,6 +1002,28 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
             receiveApplicationStatuses: (receipts) => receiveVerifiedNeoWhatsAppMessageStatuses(db, receipts, whatsappChannelRoutes, env.APP_ENV, applicationMessageAdapters),
             closedBeta: betaPolicy,
             allowMockNotificationRoute: notificationsEnabled,
+            signIn: {
+              matches: isWhatsAppSignInText,
+              async receive(event) {
+                const route = event.channelRoute;
+                const provider = whatsappProvidersByRouteId.get(route.routeId);
+                if (!signInSite || !provider || !env.AUTH_SESSION_SECRET) return;
+                const reply = await whatsAppSignInReply(db, {
+                  secret: env.AUTH_SESSION_SECRET, environment: env.APP_ENV, site: signInSite, event,
+                });
+                if (!reply || reply.toPhoneNumber !== event.fromPhoneNumber) return;
+                const { idempotencyKey } = reply;
+                try {
+                  await provider.sendMessage({
+                    toPhoneNumber: reply.toPhoneNumber, messageType: "text", body: reply.text,
+                    channelAddress: { businessAccountId: route.accountId, phoneNumberId: route.addressId, routeId: route.routeId },
+                    commandContext: { commandId: idempotencyKey, idempotencyKey, attempt: 1, timeoutMs: 10000, traceId: randomUUID() },
+                  });
+                } catch {
+                  // Never queue or log a private link. The customer can start again in the browser.
+                }
+              },
+            },
             prepareSensitiveEvent: async (event) => {
               const isIdentityFlow = event.flowResponse && /^(?:seller_identity|verification)$/.test(event.flowResponse.flow_key ?? event.flowResponse.flow_type ?? "");
               if (env.COMMERCE_WHATSAPP_ENABLED === false || !isIdentityFlow) return event;

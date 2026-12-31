@@ -2,6 +2,7 @@ import { normalizeNigerianWhatsAppPhone } from "../shared/phone";
 import { servedItemSite, type PublicItemSite } from "../commerce/public-item";
 import { randomBytes, randomUUID } from "node:crypto";
 
+import { continueWhatsAppSignIn, startWhatsAppSignIn, type WhatsAppSignIn } from "./whatsapp-sign-in-pages";
 import {
   issueOwnerChallenge,
   OWNER_SESSION_TTL_MS,
@@ -29,6 +30,8 @@ import {
 export type OwnerSessionComposition = { delivery: OwnerChallengeDelivery; routes: readonly ChannelRoute[]; images?: PersonalImages;
   /** Set once a public item page serves approved versions; it shows the sold-status choice. */
   links?: boolean;
+  /** Set where no code template is available: sign-in is confirmed by the person's own WhatsApp message. */
+  whatsApp?: WhatsAppSignIn;
   /** Set only by the staging composition. Only these numbers may use the pages. */
   staging?: { allows(phone: string): boolean } };
 
@@ -55,7 +58,10 @@ export async function ownerSessionResponse(db: AppDatabase, env: RuntimeEnv, ori
   if (!open || !secret) return undefined;
   const items = path === "/sell/items" || path.startsWith("/sell/items/");
   const staff = path === "/admin/personal-items" || path.startsWith("/admin/personal-items/");
-  if (!items && !staff && !(method === "GET" ? ["/sell"] : ["/sell/start", "/sell/verify", "/sell/signout"]).includes(path)) return undefined;
+  // One way in at a time: where WhatsApp confirms sign-in, no typed code is accepted.
+  const signIn = composition.whatsApp ? "/sell/continue" : "/sell/verify";
+  if (!items && !staff && !(method === "GET" ? ["/sell", ...(composition.whatsApp ? [signIn] : [])]
+    : ["/sell/start", "/sell/signout", "/sell/verify", signIn]).includes(path)) return undefined;
   const route = await resolveOwnerRoute(db, composition.routes, env.APP_ENV);
   if (!route) return undefined;
 
@@ -80,13 +86,24 @@ export async function ownerSessionResponse(db: AppDatabase, env: RuntimeEnv, ori
     body: shell(title, `${STYLE}<main><section class="seller-auth"><div><p class="eyebrow">Sell an item</p>${content}</div></section></main>`),
     headers: { ...HEADERS, ...headers },
   });
+  const whatsApp: Parameters<typeof startWhatsAppSignIn>[0] = { db, secret, route, purpose: "personal_item_owner", request,
+    page: (status, title, content, held) => page(status, title, `</div><div>${content}`, held ? { "Set-Cookie": held } : {}) };
+  if (composition.whatsApp && path === "/sell/verify") {
+    return page(404, "Page not found", `<h1>Page not found</h1><p class="lede"><a href="/sell">Start again</a></p>`);
+  }
+  if (path === "/sell/continue") {
+    const done = await continueWhatsAppSignIn(whatsApp, { method, origin, previousToken: token });
+    if ("status" in done) return done;
+    return { status: 303, contentType: "text/plain; charset=utf-8", body: "",
+      headers: { ...HEADERS, Location: "/sell", "Set-Cookie": setCookie(SESSION_COOKIE, done.token, OWNER_SESSION_TTL_MS / 1000) } };
+  }
   const notice = (message?: string) => message ? `<p class="error" role="alert">${message}</p>` : "";
   const phonePage = (status = 200, error?: string) => page(status, "Sign in to sell", `
     <h1>Sign in to sell</h1>
     <p class="lede">Use the WhatsApp number you use with Neo. You do not need a shop.</p>
     </div><div><form class="checkout-form" method="post" action="/sell/start">${notice(error)}${csrf("start", nonce)}
     <label>WhatsApp number <input name="phoneNumber" type="tel" autocomplete="tel" inputmode="tel" maxlength="32" required></label>
-    <button class="primary submit" type="submit">Get a code</button></form>`,
+    <button class="primary submit" type="submit">${composition.whatsApp ? "Continue with WhatsApp" : "Get a code"}</button></form>`,
   existingNonce ? {} : { "Set-Cookie": setCookie(NONCE_COOKIE, nonce, NONCE_SECONDS) });
   const codePage = (challengeId: string, status = 200, error?: string) => page(status, "Enter your code", `
     <h1>Enter your code</h1>
@@ -121,6 +138,13 @@ export async function ownerSessionResponse(db: AppDatabase, env: RuntimeEnv, ori
       headers: { ...HEADERS, Location: "/sell", "Set-Cookie": setCookie(SESSION_COOKIE, "", 0) } };
   }
   if (path === "/sell/start") {
+    if (composition.whatsApp) {
+      const started = await startWhatsAppSignIn(whatsApp,
+        { whatsApp: composition.whatsApp, phoneNumber: read.form.get("phoneNumber")!, next: "", allows: staging?.allows });
+      if (typeof started !== "string") return started;
+      return started === "invalid_phone_number" ? phonePage(400, "Enter a valid WhatsApp number.")
+        : phonePage(429, "A sign-in was started recently. Wait a few minutes, then try again.");
+    }
     if (staging) {
       let phone: string;
       try { phone = normalizeNigerianWhatsAppPhone(read.form.get("phoneNumber")!); }

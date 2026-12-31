@@ -57,8 +57,16 @@ export type AdminSessionContext = {
 /** The only message that may carry an admin step-up link. */
 export const ADMIN_STEP_UP_CTA = { body: "Your secure Neo admin step-up link is ready.", buttonText: "Continue securely" } as const;
 
-/** Read only: the live, unused challenge this token belongs to, if it was issued to this phone's current, active admin. */
-export async function pendingAdminStepUpChallengeId(db: AppDatabase, token: string, phoneNumber: string): Promise<string | undefined> {
+/** A queued sign-in message as it is about to leave. */
+export type SignInCta = { body: string; buttonText: string; url: string };
+
+const linkToken = (url: string) => URL.canParse(url) ? new URL(url).searchParams.get("token") ?? "" : "";
+
+/** Read only: the live, unused challenge whose exact admin link this is, issued to this phone's current, active admin. */
+export async function pendingAdminSignInChallengeId(db: AppDatabase, cta: SignInCta, phoneNumber: string, origin: string): Promise<string | undefined> {
+  const token = linkToken(cta.url);
+  if (!token || cta.url !== origin + adminVerifyPath({ token })
+      || cta.body !== ADMIN_STEP_UP_CTA.body || cta.buttonText !== ADMIN_STEP_UP_CTA.buttonText) return;
   const challenge = await db.queryOne<AdminAuthChallengeRow>(
     `SELECT c.* FROM admin_auth_challenges c JOIN users u ON u.id = c.user_id
      WHERE c.token_hash = $1 AND c.consumed_at IS NULL AND c.expires_at > $2 AND c.phone_number = $3

@@ -41,15 +41,19 @@ export async function resolveOwnerRoute(db: AppDatabase, routes: readonly Channe
   return { routeId: route.routeId, tenantId: route.tenantId };
 }
 
-const proof = (secret: string, kind: "phone" | "code", ...values: string[]) => {
+const proof = (secret: string, kind: "phone" | "code" | "whatsapp-pending", ...values: string[]) => {
   if (!secret.trim()) throw new Error("Owner sign-in secret is unavailable.");
   return createHmac("sha256", secret).update(JSON.stringify(["neo-commerce-web-v1", kind, ...values])).digest("hex");
 };
 const sameProof = (left: string, right: string) => left.length === right.length && timingSafeEqual(Buffer.from(left), Buffer.from(right));
+/** Marks a challenge that waits for the person's WhatsApp message. No code or link matches it. */
+export const whatsAppPendingProof = (secret: string, id: string) => proof(secret, "whatsapp-pending", id);
+export const signInPhoneProof = (secret: string, phone: string) => proof(secret, "phone", phone);
+export const signInCodeProof = (secret: string, id: string, code: string) => proof(secret, "code", id, code);
 const tokenDigest = (token: string) => createHash("sha256").update(token).digest("hex");
 
 // An erased or deleting account is sent no code. The session loader applies the same rule.
-async function eligibleUser(tx: AppDatabase, phone: string): Promise<string | undefined> {
+export async function eligibleSignInUser(tx: AppDatabase, phone: string): Promise<string | undefined> {
   const [user, ...others] = await tx.query<{ id: string; phone_number: string; identity_state: string }>(
     `SELECT id, phone_number, identity_state FROM users
      WHERE canonical_participant_phone_key(phone_number) = $1 ORDER BY id LIMIT 2 FOR UPDATE`, [phone]);
@@ -72,7 +76,7 @@ function signInFor(purpose: "personal_item_owner" | "item_interest") {
    * answer as a known one, and nothing is delivered to it.
    */
   async function issueOwnerChallenge(db: AppDatabase, input: {
-    route: OwnerRoute; phoneNumber: string; secret: string; delivery: OwnerChallengeDelivery; now?: string;
+    route: OwnerRoute; phoneNumber: string; secret: string; delivery: OwnerChallengeDelivery | "whatsapp"; now?: string;
   }): Promise<{ challengeId: string }> {
     let phone: string;
     try {
@@ -93,16 +97,18 @@ function signInFor(purpose: "personal_item_owner" | "item_interest") {
       }
       const id = randomUUID();
       const code = String(randomInt(1_000_000)).padStart(6, "0");
-      const userId = await eligibleUser(tx, phone) ?? null;
+      const userId = await eligibleSignInUser(tx, phone) ?? null;
       await tx.execute(
         `INSERT INTO ${challenges} (id, tenant_id, route_id, purpose, user_id, phone_proof, code_proof, expires_at, created_at)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
         [id, input.route.tenantId, input.route.routeId, purpose, userId, phoneProof,
-          proof(input.secret, "code", id, code), at(CHALLENGE_TTL_MS), at(0)]);
+          input.delivery === "whatsapp" ? whatsAppPendingProof(input.secret, id) : proof(input.secret, "code", id, code),
+          at(CHALLENGE_TTL_MS), at(0)]);
       return { id, code, known: userId !== null };
     });
     // Outside the transaction. A delivery failure must not reveal that the number has an account.
-    if (issued.known) await input.delivery.deliver({ phoneNumber: phone, code: issued.code }).catch(() => undefined);
+    // A WhatsApp challenge sends nothing here. The person's own inbound message asks for the reply.
+    if (issued.known && input.delivery !== "whatsapp") await input.delivery.deliver({ phoneNumber: phone, code: issued.code }).catch(() => undefined);
     return { challengeId: issued.id };
   }
 
@@ -141,7 +147,7 @@ function signInFor(purpose: "personal_item_owner" | "item_interest") {
       }
       // The account and its number must still be the ones the code was issued for.
       const phone = peek.phone;
-      if (!phone || proof(input.secret, "phone", phone) !== row.phone_proof || await eligibleUser(tx, phone) !== row.user_id) return undefined;
+      if (!phone || proof(input.secret, "phone", phone) !== row.phone_proof || await eligibleSignInUser(tx, phone) !== row.user_id) return undefined;
       await tx.execute(`UPDATE ${challenges} SET consumed_at = $2 WHERE id = $1`, [input.challengeId, now]);
 
       const sessionId = randomUUID();

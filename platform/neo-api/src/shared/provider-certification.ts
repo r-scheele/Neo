@@ -2,7 +2,10 @@ import { createHash, randomUUID } from "node:crypto";
 
 import { insertAuditLogAsync, type AuditActor } from "./audit";
 import type { AppDatabase } from "./db";
-import { ADMIN_STEP_UP_CTA, adminVerifyPath, pendingAdminStepUpChallengeId } from "../commerce/admin-auth";
+import { pendingAdminSignInChallengeId } from "../commerce/admin-auth";
+import { pendingBuyerOrderSignInChallengeId } from "../commerce/buyer-auth";
+import { pendingSellerSignInChallengeId } from "../commerce/seller-auth";
+import { pendingCreatorSignInChallengeId } from "./creator-auth";
 import { canonicalParticipantPhoneKeyOf } from "./identity";
 import { apiUrl, isRemoteDeployedEnv, type RuntimeEnv } from "./env";
 import { isClosedBetaPhoneAuthorized, type ClosedBetaPolicy } from "./closed-beta";
@@ -367,17 +370,24 @@ async function isPublicStagingReply(db: AppDatabase, message: WhatsAppOutboundMe
     [context.commandId, context.idempotencyKey, conversation]);
 }
 
-// A staff sign-in link is queued by the web page, so it is not a reply. It passes only as the queued command of one
-// live challenge, to that admin, inside 24 hours of their own verified message to the same sending number.
-async function isAdminSignInDelivery(db: AppDatabase, message: WhatsAppOutboundMessage, signIn: { origin: string; phoneNumberId: string }) {
+// Web sign-in links are queued by their claim pages, so they are not replies. Each owning auth module confirms its
+// own live challenge and exact link; no other command, template or text passes this way.
+const SIGN_IN_CHALLENGES = new Map([
+  ["admin-challenge", pendingAdminSignInChallengeId],
+  ["seller-challenge", pendingSellerSignInChallengeId],
+  ["buyer-order-challenge", pendingBuyerOrderSignInChallengeId],
+  ["creator-challenge", pendingCreatorSignInChallengeId],
+]);
+
+async function isSignInDelivery(db: AppDatabase, message: WhatsAppOutboundMessage, signIn: { origin: string; phoneNumberId: string }) {
   const context = message.commandContext;
   const cta = message.interactive;
   if (!context || message.messageType !== "interactive" || cta?.type !== "cta_url" || message.channelAddress || message.template || message.mediaUrl) return false;
-  if (message.body !== ADMIN_STEP_UP_CTA.body || cta.body !== ADMIN_STEP_UP_CTA.body || cta.buttonText !== ADMIN_STEP_UP_CTA.buttonText) return false;
-  const token = URL.canParse(cta.url) ? new URL(cta.url).searchParams.get("token") : null;
-  if (!token || cta.url !== signIn.origin + adminVerifyPath({ token })) return false;
-  const challengeId = await pendingAdminStepUpChallengeId(db, token, message.toPhoneNumber);
-  if (!challengeId || context.idempotencyKey !== `admin-challenge:${challengeId}:whatsapp_response:0`) return false;
+  const source = context.idempotencyKey.split(":")[0]!;
+  const pending = SIGN_IN_CHALLENGES.get(source);
+  if (!pending || message.body !== cta.body) return false;
+  const challengeId = await pending(db, cta, message.toPhoneNumber, signIn.origin);
+  if (!challengeId || context.idempotencyKey !== `${source}:${challengeId}:whatsapp_response:0`) return false;
   if (!await db.queryOne(
     "SELECT 1 FROM outbox_commands WHERE id = $1 AND idempotency_key = $2 AND status = 'processing' AND command_type = 'whatsapp_send' AND domain = 'commerce'",
     [context.commandId, context.idempotencyKey])) return false;
@@ -394,12 +404,14 @@ async function isAdminSignInDelivery(db: AppDatabase, message: WhatsAppOutboundM
   });
 }
 
-export function createCertifiedWhatsAppProvider(db: AppDatabase, provider: WhatsAppProvider, gate: ProviderCertificationGate, closedBeta?: ClosedBetaPolicy): WhatsAppProvider {
+export function createCertifiedWhatsAppProvider(db: AppDatabase, provider: WhatsAppProvider, gate: ProviderCertificationGate, closedBeta?: ClosedBetaPolicy,
+  isSignInReply?: (message: WhatsAppOutboundMessage) => Promise<boolean>): WhatsAppProvider {
   const prepareMessageSend = async (message: WhatsAppOutboundMessage) => {
     const authorized = await isClosedBetaPhoneAuthorized(db, closedBeta, message.toPhoneNumber);
     const open = closedBeta?.openStaging;
     if (!authorized || (open && !await isPublicStagingReply(db, message)
-        && !(open.adminSignIn && await isAdminSignInDelivery(db, message, open.adminSignIn)))) {
+        && !await isSignInReply?.(message)
+        && !(open.signIn && await isSignInDelivery(db, message, open.signIn)))) {
       await assertProviderCertification(db, gate);
     }
     return provider.prepareMessageSend ? await provider.prepareMessageSend(message) : () => provider.sendMessage(message);
