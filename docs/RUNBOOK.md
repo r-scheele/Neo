@@ -350,6 +350,36 @@ Staging needs all of the following, and sends nothing if any is missing:
    message category before importing any replacement rate.
 4. `NEO_TASK_WAKE_PRODUCTION_ENABLED` so that due times wake.
 
+## WhatsApp pricing evidence
+
+Meta can attach a `pricing` block to a delivery receipt. For a signed receipt on a registered number, Neo
+keeps it as a completed `inbox_events` row with conversation key `<route>:pricing`, apart from the receipt's
+own row. Each entry holds a SHA-256 of the message reference, the receipt status, its time, and Meta's
+`billable`, `pricing_model`, `category`, `type` and `subtype`. Text values are limited to 40 letters,
+underscores and hyphens, and anything else is dropped. Meta documents `pricing` on the sent receipt and on one
+of delivered or read, so not every receipt has it, and says `billable` will be removed in a later version. A block without a usable `category` is ignored. No raw payload, phone number
+or message reference is stored.
+The reference hash is pseudonymous: anyone holding the original reference can match it. Account erasure
+matches phone numbers, so it leaves these rows in place.
+
+The rows are evidence only. They are not an amount or an invoice, they do not feed cost records, budgets or
+`STAGING_REMINDER_ZERO_CHARGE`, and a past receipt says nothing about the next message. The same message
+appears once for each receipt that carried pricing, so count distinct references, not rows. Capture starts
+when this build runs; earlier pricing blocks were not kept. If a write fails, receipt handling carries on
+and the log shows `whatsapp.pricing_evidence.unrecorded`.
+
+To check, on the target database:
+
+```sql
+SELECT item->>'category' AS category, item->>'type' AS type, item->>'billable' AS billable,
+  count(DISTINCT item->>'providerReferenceSha256') AS messages
+FROM inbox_events, jsonb_array_elements(payload_json::jsonb->'receipts') item
+WHERE event_type = 'whatsapp_status' AND conversation_key LIKE '%:pricing'
+GROUP BY 1, 2, 3;
+```
+
+Locally, run `node --import tsx --test test/whatsapp-pricing-evidence.test.ts` in `platform/neo-api`.
+
 ## Database facts
 
 - Migrations run automatically at server start and live in `platform/neo-api/db/migrations`.
