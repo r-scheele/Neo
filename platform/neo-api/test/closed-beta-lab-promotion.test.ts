@@ -51,11 +51,11 @@ test("rejects pull-request, wrong-commit, stale, and incomplete CI evidence", ()
 test("rejects a required CI job whose named Lab or regression step did not pass", () => {
   const base = fixture();
   const jobs = base.jobs.map((job) => job.name === "PostgreSQL tests"
-    ? { ...job, steps: job.steps?.filter((step) => step.name !== "Run migrations and the full test suite") }
+    ? { ...job, steps: job.steps?.filter((step) => step.name !== "Require every test shard") }
     : job);
   assert.throws(
     () => authorizeClosedBetaLabPromotion({ ...base, jobs }),
-    (error) => error instanceof ClosedBetaLabPromotionError && error.message.includes("full test suite"),
+    (error) => error instanceof ClosedBetaLabPromotionError && error.message.includes("test shard"),
   );
 });
 
@@ -75,7 +75,7 @@ function fixture(): Parameters<typeof authorizeClosedBetaLabPromotion>[0] {
   };
   const jobs: ClosedBetaLabPromotionJob[] = [
     job("Verify", ["Validate environment", "Check types", "Check documentation", "Audit production dependencies"]),
-    job("PostgreSQL tests", ["Validate canonical WhatsApp Flow assets", "Run migrations and the full test suite"]),
+    job("PostgreSQL tests", ["Require every test shard"]),
     job("WhatsApp Lab browser regression", ["Run browser regression"]),
   ];
   return {

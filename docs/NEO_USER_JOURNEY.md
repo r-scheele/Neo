@@ -14,7 +14,7 @@ This document is primarily the Commerce journey on the Neo Commerce WhatsApp num
 
 This journey is implemented for the dedicated Homes route. Its explicit open-conversation mode accepts public feedback testers, but it is not provider certification or a certified transactional launch.
 
-1. A greeting or `Help` shows exactly `Find an apartment`, `List an apartment`, and `Help`; a clear free-text request skips the menu. `List an apartment` covers a mover or an agent and creates or resumes one private free listing draft without registration or a role-selection detour. Neo asks for the most useful missing fact: shared/pinned location, apartment type, rent period/amount, disclosed fees, availability, safe area label, private interior/walkthrough media, and private exterior/surroundings media.
+1. A greeting, `Help` or a question about what Neo can do offers `Find an apartment` and `List an apartment` only once the owner has confirmed them in `CONFIRMED_FEATURES` (`platform/neo-api/src/shared/confirmed-features.ts`); until then Neo says it is still being tested and names no feature. A clear free-text request skips the menu. `List an apartment` covers a mover or an agent and creates or resumes one private free listing draft without registration or a role-selection detour. Neo asks for the most useful missing fact: shared/pinned location, apartment type, rent period/amount, disclosed fees, availability, safe area label, private interior/walkthrough media, and private exterior/surroundings media.
 2. Typed location is secondary. Publication remains blocked until canonical WhatsApp coordinates with source provenance exist. Chat and matched surfaces never show the exact coordinates.
 3. Neo shows the exact current listing review. Only its actor/owner/listing/conversation/state/version/digest-bound button publishes; corrections, return later, cancellation, withdrawal, stale input, and duplicate delivery remain safe.
 4. `Find an apartment` or a natural request creates or resumes a private search draft. Neo extracts apartment type, area or private reference location, and maximum rent from the message—including Pidgin budget phrases—then asks only for the next missing initial fact: apartment type, area/location, maximum rent, move timing, and explicit notification consent. Fee treatment, distance/provider-evidenced travel, and alert speed are optional later refinements rather than mandatory onboarding questions.
@@ -42,6 +42,7 @@ This journey is implemented for the dedicated Homes route. Its explicit open-con
 - **Wrapping up:** “Thanks”, “bye” or “I’ll let you know later” gets one short acknowledgement with no question, no suggestion and no buttons. Any unfinished task stays exactly where it was. A reply that only repeats the person’s message back is never sent, except a goodbye or a wish returned in the same words (“Merry Christmas”, “Amen”).
 - **Clarifying questions:** a question the planner wrote is asked only after the same two gates, run before the turn's transaction: word checks refuse any stock, availability, seller, order, payment or delivery fact, popularity or how-fast-it-sells claim, offer to hold or order something for the customer, unwired or switched-off ability, perk, maker, link or contact detail, any number the customer did not write themselves (“20k”, “20 thousand” and “₦20,000” count as the same number), any price or amount in words they did not use, any statement that something is available, and any currency unless they named one or gave an amount; a seller may still be asked about their own price and stock; then the grounding check judges it as a clarification. A refused, failed or slow check means Neo asks its own fixed question for that task instead. Neo's fixed questions skip the model check. The same applies to a question that becomes a clarification only through low planner confidence; a question the existing shape rules would discard (too long, not one question, Pidgin wording) is replaced without a model call. The outcome is recorded with the turn as `clarificationCheck`, with the judged question, Neo's fallback question and `asked` (whether the turn actually asked a question). Replay audits ask a candidate's question only when it is the question production asked or the exact question production's frozen check approved; any other planner question has no verdict offline and fails closed to Neo's recorded fallback question, or to the default question when the turn recorded no check (Neo's own question was asked, or the recording predates the check).
 - **No automatic menu:** a plain reply or clarification is plain text. Buttons appear only where a step builds them for a choice that is actually pending.
+- **Menu buttons elsewhere:** where Neo still shows a general menu (support updates, order-tracking recovery, the buyer workflow reminder and the Homes entry), it offers only the features the owner has confirmed in `CONFIRMED_FEATURES` (`platform/neo-api/src/shared/confirmed-features.ts`). With none confirmed the Homes entry is plain text. Answers about what Neo can do are built from the capabilities switched on for the chat, not from that list.
 
 ## 2. Describe a need
 
@@ -326,16 +327,16 @@ When the default-off hybrid-supply route is enabled and the native catalogue has
 
 # Seller journey
 
-## 1. Enter seller mode
+## 1. Use an existing shop
 
 - **Best response display:** One chat summary with up to three native quick actions. Never prefer the seller dashboard merely because an application URL is configured; web is an explicit persistent-workspace choice.
 - **What the seller sees:** Store name, setup progress, urgent work, and one recommendation
-- **How the seller interacts:** A new seller chooses `Connect shop` or `Start fresh`. `Connect shop` opens one owner-bound protected link; it never asks for a Meta token, phone number, or catalog details in chat. A returning seller instead receives the contextual current-work summary. Persistent multi-record work opens only when the chosen task needs it.
+- **How the seller interacts:** WhatsApp no longer opens shops. After a search, “I want to start selling” leaves the buyer’s results available. Personal listings are unavailable in chat. Existing owners can still use their shop. `Connect shop` opens one owner-bound protected link; it never asks for a Meta token, phone number, or catalog details in chat. A returning seller instead receives the contextual current-work summary. Persistent multi-record work opens only when the chosen task needs it.
 - **Existing-shop path:** `Connect shop` → protected Meta Embedded Signup → select one catalog returned by the authorized business → review every ready, needs-review, conflict, and rejected item → confirm the exact preview → import unpublished Neo drafts. `Disconnect Meta business` opens an exact second review; confirmation revokes remote access, cancels open previews, and purges Neo's encrypted token without deleting imported drafts. Neo never silently discovers a catalog, exposes the server token to the browser, publishes imported products, or enables an implied two-way sync.
-- **Merchant-system path:** A separately authorized merchant-system connection keeps the provider as the source of truth. Provider-backed catalogue, inventory, sales, unpaid-order, and low-stock reads use the existing seller read tools with source and freshness evidence. Creating a provider order or reminder starts with a read-only exact preview, then explicit confirmation and reconciliation; no Fisco or Bumpa route is available until its official API contract and safe environment are supplied.
+- **Merchant-system path:** A separately authorized merchant-system connection keeps the provider as the source of truth. Provider-backed catalogue, inventory, sales, unpaid-order, and low-stock reads use the existing seller read tools with source and freshness evidence. Creating a provider order or reminder starts with a read-only exact preview, then explicit confirmation and reconciliation; no live merchant-system route is available and no partner integration is planned.
 - **Forwarded-product rule:** A forwarded text or photo from a known seller enters the ordinary saved-draft review path. A structured forwarded product reference (`catalog_id` plus `product_retailer_id`) may open the protected catalog path, but cannot supply a complete listing or bypass Meta authorization.
-- **Recommended writing:** **Returning:** “Welcome back to {store}. You have {count} item(s) needing attention.” **New:** “Welcome. Bring in an authorized Meta catalog or start with a new Neo catalogue.”
-- **Primary action:** `Connect shop`, `Start fresh`, `View attention`, `Add a product`, or `Continue setup`
+- **Recommended writing:** **Returning:** “Welcome back to {store}. You have {count} item(s) needing attention.” **Personal sale:** Explain that no shop was opened and listing is unavailable. Suggest checking condition, faults and price privately. Do not ask for photos or send a link.
+- **Primary action:** `Connect shop`, `View attention`, `Add a product`, or `Continue setup`
 
 ## 2. Complete store setup
 
@@ -345,6 +346,7 @@ When the default-off hybrid-supply route is enabled and the native catalogue has
 - **Recommended writing:** **Prompt:** “Your shop is currently {generated_name}. Send the new name. You can change it only once.” **Review:** “Change your shop name from {old} to {new}? You can do this only once.” **Done:** “Your shop is now {new}. This was your one allowed name change.”
 - **Primary action:** `Name shop` until used; then only the highest-priority incomplete setup action
 - **Private handoff rule:** A seller does not need a public physical shop. Before delivery can be quoted, they add a private home, workspace, warehouse, agreed rider pickup point, or drop-off point. This address is never shown to buyers and never replaces that same user's buyer delivery addresses.
+- **Order-bound handoff link:** When a paid order cannot be accepted because no handoff point is saved, `Add handoff point` opens a page bound to that order. The WhatsApp button signs the seller in once, within 15 minutes. The page stays valid for 30 minutes and saves once; a newer link for the same order replaces it. Tapping the button again reaches the page only in a browser still signed in to that shop, otherwise a recovery page says how to get a new link. The page still needs the signed-in shop owner, and the order is checked when it loads and again, with the order held, when it saves. After a save the browser moves to the handoff page, and the used link says it has been used. A link that is expired, replaced, altered, someone else's, or for a changed order saves nothing and says so. Saving the point never accepts the order.
 
 ## 3. Verify identity
 
@@ -778,11 +780,11 @@ When the default-off hybrid-supply route is enabled and the native catalogue has
 
 ## Human support opens
 
-- **Best response display:** Show the case reference, current SLA state, affected subject, and exact automation scope. Ordinary user-requested support keeps relevant, usable `Shop products`, `Track order`, `Continue current task`, and `Support status` controls. A mandatory whole-conversation hold remains plain text and exposes no commerce controls.
+- **Best response display:** Show the case reference, current SLA state, affected subject, and exact automation scope. Ordinary user-requested support keeps `Continue current task`, `Support status` and tracking for the order in question; `Shop products` and general `Track order` appear once confirmed. A mandatory whole-conversation hold remains plain text and exposes no commerce controls.
 - **What the person sees:** Case reference, queue state, what is paused, what remains available, and whether support is reviewing in parallel or an assigned support person must release a whole-conversation hold
 - **How the person interacts:** Continue unrelated shopping, seller work, purchase-history reads, and tracking while support reviews the case; use `Support status` or an explicit support update to add information. Order-bound address, rescheduling, delay, and return subjects remain paused without freezing unrelated Neo activity. Only a risk, security, legal, system, or other explicitly mandatory whole-conversation hold blocks automation and requires an assigned support person to resume it.
 - **Recommended writing:** **Ordinary support:** “Support case {reference} is open. Support is reviewing it in parallel, and you can keep using Neo.” **Order subject:** “Your {request} for order {order_reference} is with support. That request is paused; other Neo activity remains available.” **Mandatory hold:** “Support case {reference} requires review before automated commerce can resume. An assigned Neo support person will update you by {time}.”
-- **Primary action:** `Shop products`, `Track order`, `Continue current task`, or `Support status` when available; no automated action only during an explicit whole-conversation hold
+- **Primary action:** `Continue current task`, `Support status`, or a confirmed feature when available; no automated action only during an explicit whole-conversation hold
 
 ## Work is genuinely complete
 
@@ -791,3 +793,19 @@ When the default-off hybrid-supply route is enabled and the native catalogue has
 - **How the person interacts:** Read the final result, open the reference if useful, then finish or take the next logical action.
 - **Recommended writing:** “{Outcome} is complete.” Add only the evidence or reference useful to the person.
 - **Primary action:** Contextual next step or `Done`
+
+## Checking job matches and reports in WhatsApp (#546)
+
+On the first-party Commerce WhatsApp route, send “Show my job matches” for up to three openings
+from the existing catalogue using confirmed preferences. Uncertain eligibility is labelled.
+“Show my job reports” returns dated counts from up to three tasks, with the latest report per task.
+Neither command submits an application. A new customer can ask “Abeg help me find work” to see
+the limits. Starting a search, confirming a CV, purchasing monitoring and scheduling submissions
+are still unavailable through this conversation.
+
+A buyer asking “Can you contact the seller?” gets a reply explaining that nobody was contacted.
+This request must not open a shop for the buyer (#951).
+
+From `platform/neo-api` with a dedicated local `NEO_TEST_POSTGRES_URL`, run
+`node --import tsx --test test/neo-job-report-tap.test.ts` to check the signed messages,
+two customers, eligible and uncertain openings, reports and absence of new tasks or merchants.

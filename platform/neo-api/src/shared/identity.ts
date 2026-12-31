@@ -8,7 +8,7 @@ import type { RuntimeEnv } from "./env";
 
 // The only way to build a context is one of the constructors below. Each starts from
 // a server-verified source: a signed inbound route binding, a consumed Homes challenge
-// loaded by ID, or a stored session row loaded by ID. Callers cannot assemble one from
+// loaded by ID, or a stored Homes or Commerce web session row loaded by ID. Callers cannot assemble one from
 // supplied fields, and a supplied participant or user ID is never part of it.
 declare const verifiedCanonicalContext: unique symbol;
 // Contexts are frozen and registered when a constructor issues them. A copy, a spread or a
@@ -16,7 +16,7 @@ declare const verifiedCanonicalContext: unique symbol;
 const issuedCanonicalContexts = new WeakSet<object>();
 
 type CanonicalDomain = "commerce" | "homes";
-type StoredOwnerBinding = { kind: "homes_mobile_session"; id: string };
+type StoredOwnerBinding = { kind: "homes_mobile_session" | "commerce_web_session" | "item_interest_session"; id: string };
 
 export type CanonicalParticipantContext = {
   readonly [verifiedCanonicalContext]: true;
@@ -113,6 +113,38 @@ export async function canonicalOwnerFromHomesSession(
   });
 }
 
+/** Resume from a live Commerce web session. Resolve-only: it never provisions or relinks. */
+export async function canonicalOwnerFromCommerceSession(
+  db: AppDatabase,
+  input: { tenantId: string; sessionId: string },
+): Promise<CanonicalParticipantContext | undefined> {
+  const row = await db.queryOne<{ tenant_id: string; route_id: string; canonical_phone: string }>(
+    "SELECT tenant_id, route_id, canonical_phone FROM commerce_web_sessions WHERE id = $1 AND tenant_id = $2 AND revoked_at IS NULL AND expires_at > $3",
+    [input.sessionId, input.tenantId, new Date().toISOString()],
+  );
+  if (!row) return undefined;
+  return canonicalContext({
+    tenantId: row.tenant_id, routeId: row.route_id, domain: "commerce", phoneNumber: row.canonical_phone,
+    claim: { kind: "stored_owner", binding: { kind: "commerce_web_session", id: input.sessionId } },
+  });
+}
+
+/** Resume from a live private interest session. Resolve-only: it never provisions or relinks. */
+export async function canonicalOwnerFromInterestSession(
+  db: AppDatabase,
+  input: { tenantId: string; sessionId: string },
+): Promise<CanonicalParticipantContext | undefined> {
+  const row = await db.queryOne<{ tenant_id: string; route_id: string; canonical_phone: string }>(
+    "SELECT tenant_id, route_id, canonical_phone FROM item_interest_sessions WHERE id = $1 AND tenant_id = $2 AND revoked_at IS NULL AND expires_at > $3",
+    [input.sessionId, input.tenantId, new Date().toISOString()],
+  );
+  if (!row) return undefined;
+  return canonicalContext({
+    tenantId: row.tenant_id, routeId: row.route_id, domain: "commerce", phoneNumber: row.canonical_phone,
+    claim: { kind: "stored_owner", binding: { kind: "item_interest_session", id: input.sessionId } },
+  });
+}
+
 type CanonicalUserRow = { id: string; phone_number: string; identity_state: string };
 type CanonicalHomesRow = {
   id: string;
@@ -131,6 +163,11 @@ export function canonicalParticipantPhoneKeyOf(value: string): string | undefine
   if (!/^[+0-9 ()-]+$/.test(value)) return undefined;
   const compact = value.replace(/[ ()-]/g, "");
   return /^(\+?234|0)?[789][0-9]{9}$/.test(compact) ? `+234${compact.slice(-10)}` : undefined;
+}
+
+/** How Homes erasure names a canonical number; the TypeScript twin of SQL homes_privacy_phone_key. */
+export function homesErasurePhoneKey(canonicalPhone: string): string {
+  return canonicalPhone.startsWith("+234") ? canonicalPhone.slice(-10) : canonicalPhone;
 }
 
 export function isCanonicalHomesPhone(phone: string): boolean {
@@ -165,7 +202,8 @@ export async function resolveCanonicalParticipant(
 ): Promise<CanonicalParticipant | undefined> {
   if (!isCanonicalParticipantContext(input) || !input.routeId.trim()) return undefined;
   const phone = await canonicalParticipantPhoneKey(db, input.phoneNumber);
-  if (!phone || (input.domain === "homes" && !isCanonicalHomesPhone(phone))) return undefined;
+  // Homes takes other countries' numbers; a +234 number must still be a Nigerian mobile.
+  if (!phone || (input.domain === "homes" && phone.startsWith("+234") && !isCanonicalHomesPhone(phone))) return undefined;
 
   return withCanonicalParticipantLock(db, phone, async (transaction, canonicalPhone) => {
     // Erasure holds this lock while it empties the number's inbox events: a turn whose message
@@ -233,6 +271,8 @@ async function loadStoredOwner(
   binding: StoredOwnerBinding,
   input: CanonicalParticipantContext,
 ): Promise<{ userId: string; participantId?: string } | undefined> {
+  if (binding.kind === "item_interest_session") return input.domain === "commerce" ? loadCommerceWebOwner(db, binding.id, input, true) : undefined;
+  if (binding.kind === "commerce_web_session") return input.domain === "commerce" ? loadCommerceWebOwner(db, binding.id, input) : undefined;
   if (binding.kind !== "homes_mobile_session" || input.domain !== "homes") return undefined;
   const row = await db.queryOne<{ tenant_id: string; route_id: string; participant_id: string; user_id: string | null; phone: string | null }>(
     `SELECT s.tenant_id, s.route_id, s.participant_id, p.user_id, canonical_participant_phone_key(s.canonical_phone) AS phone
@@ -246,14 +286,43 @@ async function loadStoredOwner(
   return { userId: row.user_id, participantId: row.participant_id };
 }
 
+// A web session also stops during a suspension or a deletion request, before erasure runs.
+async function loadCommerceWebOwner(
+  db: AppDatabase,
+  sessionId: string,
+  input: CanonicalParticipantContext,
+  interest = false,
+): Promise<{ userId: string } | undefined> {
+  const row = await db.queryOne<{ tenant_id: string; route_id: string; user_id: string; phone: string | null; current: string | null }>(
+    `SELECT s.tenant_id, s.route_id, s.user_id, canonical_participant_phone_key(s.canonical_phone) AS phone,
+       canonical_participant_phone_key(u.phone_number) AS current
+     FROM ${interest ? "item_interest_sessions" : "commerce_web_sessions"} s JOIN users u ON u.id = s.user_id
+     WHERE s.id = $1 AND s.revoked_at IS NULL AND s.expires_at > $2 AND u.identity_state = 'active'
+       AND NOT EXISTS (SELECT 1 FROM neo_task_erased_participants e WHERE e.participant_id = u.id)
+       AND NOT EXISTS (SELECT 1 FROM privacy_requests p WHERE p.user_id = u.id AND p.request_type = 'deletion'
+         AND p.status IN ('pending', 'in_review', 'fulfilment_blocked'))
+     FOR SHARE OF s`,
+    [sessionId, new Date().toISOString()],
+  );
+  if (!row || row.tenant_id !== input.tenantId || row.route_id !== input.routeId) return undefined;
+  const phone = await canonicalParticipantPhoneKey(db, input.phoneNumber);
+  if (row.phone !== phone || row.current !== phone) return undefined;
+  return { userId: row.user_id };
+}
+
 /**
  * Expiry purge declared by PLATFORM_IDENTITY_DATA_CLASSIFICATION: checkout proofs 7 days and
- * Homes staff authorizations 30 days after `expires_at`, consumed or not.
+ * Homes staff authorizations 30 days after `expires_at`, consumed or not. Commerce web
+ * challenges go after 1 day and web sessions after 7.
  */
 export async function purgeExpiredCanonicalIdentityProofs(db: AppDatabase, now: string = new Date().toISOString()): Promise<{ checkoutProofs: number; staffAuthorizations: number }> {
   const before = (days: number) => new Date(Date.parse(now) - days * 24 * 60 * 60 * 1000).toISOString();
   const checkoutProofs = Number((await db.execute("DELETE FROM web_checkout_identity_proofs WHERE expires_at < $1", [before(7)])).changes);
   const staffAuthorizations = Number((await db.execute("DELETE FROM homes_staff_authorizations WHERE expires_at < $1", [before(30)])).changes);
+  await db.execute("DELETE FROM commerce_web_challenges WHERE expires_at < $1", [before(1)]);
+  await db.execute("DELETE FROM commerce_web_sessions WHERE expires_at < $1", [before(7)]);
+  await db.execute("DELETE FROM item_interest_challenges WHERE expires_at < $1", [before(1)]);
+  await db.execute("DELETE FROM item_interest_sessions WHERE expires_at < $1", [before(7)]);
   return { checkoutProofs, staffAuthorizations };
 }
 
