@@ -1,0 +1,125 @@
+import { createHash, randomUUID } from "node:crypto";
+import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
+import type { ChannelRoute } from "../../../platform/neo-api/src/shared/platform/channel-routing";
+import type { HomesSearchSubscription } from "../../../platform/neo-api/src/homes/homes-searches";
+import { currentCommerceRentalMatch, evaluateHomesSearchMatches } from "../../../platform/neo-api/src/homes/homes-matching";
+import { getNotificationPermission, getNotificationPreferences, notificationParticipant, notificationRouteBinding,
+  syncNotificationInbox, withNotificationParticipant } from "../../../platform/neo-api/src/shared/notifications/preferences";
+import { decideNotificationDelivery } from "../../../platform/neo-api/src/shared/notifications/policy";
+import { notificationDay } from "../../../platform/neo-api/src/shared/notifications/time";
+import { propertyAlertsAllowed, propertyWatchIdentity } from "./property-watch";
+
+type Audience = { route: ChannelRoute; homesTenantId: string; userId: string };
+export function binding({ route, homesTenantId, userId }: Audience, version: number) {
+  if (!route.enabled || route.environment !== "test" || route.domain !== "commerce" || route.channel !== "whatsapp"
+      || route.provider !== "meta" || ![route.tenantId, route.routeId, route.accountId, route.addressId, homesTenantId, userId].every(v => v?.trim())) return;
+  return createHash("sha256").update(JSON.stringify([notificationRouteBinding(route), route.routeId, homesTenantId, userId, version])).digest("hex");
+}
+
+// Test-only handoff under the confirming transaction. Never grant or restore a revoked purpose here.
+export function simulatedWatchRegistration(audience: Audience) {
+  return async (tx: AppDatabase, watch: HomesSearchSubscription) => {
+    const key = binding(audience, watch.version);
+    const { route, userId } = audience;
+    const person = await notificationParticipant(tx, userId);
+    if (!key || !person || watch.tenantId !== audience.homesTenantId || watch.sourceRouteId !== route.routeId
+        || watch.conversationIdentity !== propertyWatchIdentity(route, userId) || !watch.notificationConsent || watch.status !== "active"
+        || !await propertyAlertsAllowed(tx, userId, person.phone))
+      throw new Error("Property watch unavailable.");
+    const registration = await tx.queryOne(`INSERT INTO homes_search_events
+      (id,tenant_id,subscription_id,participant_id,actor_id,event_type,subscription_version,source_event_id,trace_id,metadata_json,created_at)
+      VALUES ($1,$2,$3,$4,$5,'commerce_watch_registered',$6,$7,$8,'{}',$9)
+      ON CONFLICT (tenant_id,subscription_id,source_event_id,event_type) DO UPDATE SET trace_id=EXCLUDED.trace_id
+      WHERE homes_search_events.trace_id=EXCLUDED.trace_id RETURNING id`,
+      [randomUUID(), watch.tenantId, watch.id, watch.participantId, userId, watch.version, "watch:" + watch.version, key, watch.updatedAt]);
+    if (!registration) throw new Error("Property watch route changed.");
+  };
+}
+
+// Consume durable Homes matches. Capture a reference only, never a phone, address or provider command.
+export async function simulatePropertyAlert(db: AppDatabase, audience: Audience, matchId: string, now: string) {
+  const { route, userId, homesTenantId } = audience;
+  if (!binding(audience, 0) || !await notificationParticipant(db, userId)) return false;
+  return withNotificationParticipant(db, userId, async (tx, phone) => {
+    if (!await syncNotificationInbox(tx, userId, phone)) return false;
+    const match = await currentCommerceRentalMatch(tx, homesTenantId, matchId, now);
+    if (!match) return false;
+    const registered = await tx.queryOne(`SELECT e.id FROM homes_search_events e
+      JOIN homes_search_subscriptions s ON s.id=e.subscription_id AND s.tenant_id=e.tenant_id AND s.version=e.subscription_version
+      JOIN homes_participants p ON p.id=s.participant_id AND p.tenant_id=s.tenant_id
+      WHERE e.event_type='commerce_watch_registered' AND e.tenant_id=$1 AND e.subscription_id=$2 AND e.actor_id=$3
+        AND e.trace_id=$4 AND s.source_route_id=$5 AND s.conversation_identity=$6 AND p.canonical_phone=$7
+        AND p.erased_at IS NULL AND p.id=e.participant_id AND (p.user_id IS NULL OR p.user_id=$3)
+        AND NOT EXISTS (SELECT 1 FROM homes_mobile_notification_preferences WHERE tenant_id=$1 AND participant_id=p.id
+          AND kind='match_alert' AND enabled=FALSE) FOR SHARE OF p`,
+      [homesTenantId, match.subscriptionId, userId, binding(audience, match.subscriptionVersion), route.routeId,
+        propertyWatchIdentity(route, userId), phone]);
+    if (!registered) return false;
+    const grant = await getNotificationPermission(tx, userId, "purpose", "apartment_match_alerts");
+    const preferences = await getNotificationPreferences(tx, userId);
+    const window = await tx.queryOne<{ last: Date }>(`SELECT last_inbound_at AS last FROM neo_notification_windows
+      WHERE participant_id=$1 AND route_id=$2 AND route_binding=$3`, [userId, route.routeId, notificationRouteBinding(route)]);
+    const timezone = preferences.timezone ?? "Africa/Lagos";
+    const day = notificationDay(now, timezone);
+    const used = await tx.queryOne<{ n: number }>(`SELECT
+      (SELECT count(*) FROM homes_search_events WHERE actor_id=$1 AND event_type='commerce_watch_simulated'
+        AND created_at >= $2 AND created_at < $3)
+      + (SELECT count(*) FROM neo_notification_attempts a JOIN neo_notification_deliveries d ON d.id=a.delivery_id
+        WHERE d.participant_id=$1 AND a.started_at >= $2::timestamptz AND a.started_at < $3::timestamptz
+        AND a.state <> 'rejected') AS n`, [userId, day.start, day.end]);
+    // The unique event key already includes the subscription. Pausing or editing creates a new match for the same home.
+    const key = "property:" + match.listingId;
+    const decision = decideNotificationDelivery({
+      intents: [{ version: 1, eventType: "task_progress", data: { phase: "completed", count: 1 }, participantId: userId,
+        routeId: route.routeId, purpose: "apartment_match_alerts", priority: "normal", delivery: { mode: "immediate" },
+        timezone, deduplicationKey: key, expiresAt: day.end, sensitivity: "private", language: "en",
+        cost: { estimatedMinor: 0, currency: "NGN" }, correlationId: match.id }],
+      route, now, preferences, consent: grant?.granted === true, purposePausedUntil: grant?.pausedUntil,
+      purposeWeekendsOnly: grant?.weekendsOnly, identityValid: true, taskRelevant: true, entitled: false,
+      superseded: false, duplicate: false, lastInboundAt: window?.last.toISOString(), sentToday: Number(used?.n ?? 0),
+      providerEligible: true, budgetAvailable: true, templates: [], maxTemplateAgeMs: 0,
+    });
+    if (decision.eligibility.mode !== "in_session") return false;
+    return !!await tx.queryOne(`INSERT INTO homes_search_events
+      (id,tenant_id,subscription_id,participant_id,actor_id,event_type,subscription_version,source_event_id,trace_id,metadata_json,created_at)
+      VALUES ($1,$2,$3,$4,$5,'commerce_watch_simulated',$6,$7,$7,'{}',$8) ON CONFLICT DO NOTHING RETURNING id`,
+      [randomUUID(), homesTenantId, match.subscriptionId, match.seekerParticipantId, userId, match.subscriptionVersion, key, now]);
+  });
+}
+
+// A fresh worker starts from persisted matches and registration events, with no in-memory cursor.
+export async function simulatePropertyWatchPass(db: AppDatabase, audience: Audience, now: string) {
+  if (!binding(audience, 0)) return 0;
+  const { userId, route, homesTenantId } = audience;
+  const registrations = await db.query<{ id: string; version: number; trace_id: string }>(`SELECT s.id,s.version,e.trace_id
+    FROM homes_search_subscriptions s JOIN homes_search_events e ON e.subscription_id=s.id AND e.tenant_id=s.tenant_id
+      AND e.subscription_version=s.version AND e.event_type='commerce_watch_registered'
+    WHERE e.actor_id=$1 AND s.tenant_id=$2 AND s.source_route_id=$3 AND s.status='active' AND s.commerce_watch_step='watching'
+      AND s.notification_consent AND (s.expires_at IS NULL OR s.expires_at>$4) AND s.conversation_identity=$5
+      AND NOT EXISTS (SELECT 1 FROM homes_search_events r WHERE r.tenant_id=s.tenant_id AND r.subscription_id=s.id
+        AND r.event_type='commerce_watch_refreshed' AND r.subscription_version=s.version)`,
+    [userId, homesTenantId, route.routeId, now, propertyWatchIdentity(route, userId)]);
+  for (const search of registrations) {
+    if (search.trace_id !== binding(audience, search.version)) continue;
+    const key = "refresh:" + search.version;
+    await evaluateHomesSearchMatches(db, { tenantId: homesTenantId, subscriptionId: search.id, routeId: route.routeId,
+      channelAddress: { businessAccountId: route.accountId, phoneNumberId: route.addressId },
+      sourceEventId: "watch:" + search.id + ":" + search.version, traceId: search.trace_id, now });
+    await db.execute(`INSERT INTO homes_search_events
+      (id,tenant_id,subscription_id,participant_id,actor_id,event_type,subscription_version,source_event_id,trace_id,metadata_json,created_at)
+      SELECT $1,tenant_id,id,participant_id,$2,'commerce_watch_refreshed',version,$3,$3,'{}',$4
+      FROM homes_search_subscriptions WHERE id=$5 AND tenant_id=$6 AND version=$7 AND status='active'
+      ON CONFLICT DO NOTHING`, [randomUUID(), userId, key, now, search.id, homesTenantId, search.version]);
+  }
+  const matches = await db.query<{ id: string }>(`SELECT m.id FROM homes_matches m
+    JOIN homes_search_events e ON e.tenant_id=m.tenant_id AND e.subscription_id=m.subscription_id
+      AND e.subscription_version=m.subscription_version AND e.event_type='commerce_watch_registered'
+    JOIN homes_search_subscriptions s ON s.id=m.subscription_id AND s.tenant_id=m.tenant_id AND s.version=m.subscription_version
+    WHERE e.actor_id=$1 AND m.tenant_id=$2 AND s.source_route_id=$3 AND s.status='active' AND m.status='eligible'
+      AND NOT EXISTS (SELECT 1 FROM homes_search_events c WHERE c.tenant_id=m.tenant_id AND c.subscription_id=m.subscription_id
+        AND c.event_type='commerce_watch_simulated' AND c.source_event_id='property:'||m.listing_id)
+    ORDER BY m.created_at,m.id`, [audience.userId, audience.homesTenantId, audience.route.routeId]);
+  let captures = 0;
+  for (const { id } of matches) if (await simulatePropertyAlert(db, audience, id, now)) captures++;
+  return captures;
+}

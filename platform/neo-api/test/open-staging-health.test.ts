@@ -29,8 +29,9 @@ test("staging health reports effective public access independently of the produc
       await once(server, "listening");
       const response = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/health`);
       assert.equal(response.status, 200);
-      const health = await response.json() as { publicTesting: unknown; capabilityTruth: { profile: string }; closedBeta: { enabled: boolean; testerCount: number } };
-      assert.deepEqual(health.publicTesting, { commerce: open, homes: open });
+      const health = await response.json() as { whatsappMocked: boolean; publicTesting: unknown; capabilityTruth: { profile: string }; closedBeta: { enabled: boolean; testerCount: number } };
+      assert.equal(health.whatsappMocked, true);
+      assert.deepEqual(health.publicTesting, { commerce: open, homes: open, stagingOpenAccess: open });
       assert.equal(health.capabilityTruth.profile, open ? "public_beta" : "closed_beta");
       assert.equal(health.closedBeta.enabled, !open);
       assert.equal(health.closedBeta.testerCount, open ? 0 : 1);

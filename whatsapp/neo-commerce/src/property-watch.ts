@@ -1,0 +1,399 @@
+import { createHash } from "node:crypto";
+import { isCanonicalParticipantContext, type CanonicalParticipantContext } from "../../../platform/neo-api/src/shared/identity";
+import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
+import { getNotificationPermission, getNotificationPreferences, notificationParticipant, syncNotificationInbox } from "../../../platform/neo-api/src/shared/notifications/preferences";
+import {
+  cancelDomainConfirmation, claimDomainConfirmation, completeDomainConfirmation,
+  createDomainConfirmation, defineDomainConfirmationRegistration, findOpenDomainConfirmation,
+} from "../../../platform/neo-api/src/shared/platform/domain-confirmation";
+import { extractHomesFollowUpDemandCriteria, isHomesDemandIntent, isHomesSupplyIntent } from "../../../platform/neo-api/src/homes/homes-language";
+import { publicHomesAreaLabel, publicHomesApartmentReference } from "../../../platform/neo-api/src/homes/homes-listings";
+import { formatNaira } from "../../../platform/neo-api/src/homes/homes-costs";
+import { findHomesRequestedListings } from "../../../platform/neo-api/src/homes/homes-matching";
+import { getHomesMobilePublishedListing } from "../../../platform/neo-api/src/homes/mobile-listings/service";
+import {
+  confirmHomesSearchAction, createOrResumeHomesSearchDraft, getHomesSearchOwned,
+  stageHomesSearchAction, updateHomesSearch, type HomesSearchSubscription,
+} from "../../../platform/neo-api/src/homes/homes-searches";
+
+type Turn = {
+  context?: CanonicalParticipantContext;
+  registerWatch?: (tx: AppDatabase, watch: HomesSearchSubscription) => Promise<void>;
+  tenantId: string; routeId: string; homesBrowseTenantId?: string; userId: string; eventId: string; now: string;
+  text?: string; choiceId?: string; deliveryAvailable?: boolean;
+};
+type Intent = Omit<Turn, "userId" | "eventId" | "now"> & { phone: string; userId?: string; now?: string };
+type Reply = { body: string; choices?: { id: string; title: string }[] };
+type Step = "kind" | "details" | "results" | "move" | "review" | "watching";
+const hash = (...parts: string[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
+export const propertyWatchIdentity = (input: Pick<Turn, "tenantId" | "routeId">, userId: string) => "pw:" + hash(input.tenantId, input.routeId, userId);
+const watch = /\b(?:watch out|notify me|let me know|keep looking|alert me)\b/i;
+const cancel = /^(?:stop looking for (?:the |an? )?apartment\b.*|(?:stop|cancel|delete) (?:my |the )?(?:property|apartment) watch)[.!]?$/i;
+const catalogue = /^are there any properties listed on neo(?: yet)?[?.!]*$/i;
+const updates = /^(?:any updates on (?:the |my )?apartment|show (?:my )?property watch)[?.!]?$/i;
+const pause = /^pause (?:my |the )?(?:property|apartment) alerts[.!]?$/i;
+const resume = /^resume (?:my |the )?(?:property|apartment) alerts[.!]?$/i;
+const promptCodec = {
+  payloadSchemaVersion: "property-prompt-v1" as const,
+  validate({ version }: { version: number }) {
+    if (!Number.isSafeInteger(version) || version < 0) throw new Error("Invalid property prompt.");
+  },
+};
+const prompts = defineDomainConfirmationRegistration<"homes", "property_kind" | "property_watch", { version: number; askPermission?: true }>({
+  schemaVersion: "neo-domain-confirmation-registration-v1", domain: "homes", actionContractVersion: "property-prompt-v1",
+  codecs: { property_kind: promptCodec, property_watch: promptCodec },
+});
+function kindScope(input: Intent | Turn, userId: string) {
+  return { tenantId: input.homesBrowseTenantId!, actorId: userId, sessionId: propertyWatchIdentity(input, userId),
+    subjectId: input.routeId, actionType: "property_kind" as const };
+}
+const editRent = /^actually[ ,]+make it\s+(₦\s*\d[\d,]*(?:\.\d+)?\s*(?:m|k|million)?)\s*[.!]?$/i;
+const rentAnswer = /^(confirm rent|keep old rent)[.!]?$/i;
+const rentChange = defineDomainConfirmationRegistration<"homes", "change_rent", { version: number; amount: number }>({
+  schemaVersion: "neo-domain-confirmation-registration-v1", domain: "homes", actionContractVersion: "property-rent-v1",
+  codecs: { change_rent: { payloadSchemaVersion: "property-rent-change-v1", validate({ version, amount }) {
+    if (!Number.isSafeInteger(amount) || amount <= 0 || !Number.isSafeInteger(version) || version < 1)
+      throw new Error("Invalid property rent change.");
+  } } },
+});
+const rentButtons = (token: string) => ["Confirm rent", "Keep old rent"].map(title => ({
+  title, id: "pw:rent:" + hash(token, title).slice(0, 32),
+}));
+const resumeWatch = (text: string) => resume.test(text) || /^notify me[.!]?$/i.test(text);
+const isHousing = (text: string) => /\b(?:apartment|duplex|bungalow|bedroom)\b/i.test(text)
+  || /\b(?:flat|studio)\b/i.test(text) && /\b(?:rent|renting|lease|yearly|annual|per year|(?:flat|studio)\s+(?:to let\s+)?(?:in|around|at)\s+\p{L}+)/iu.test(text);
+const kindAnswer = /^(rent|buy|short stay)$/i;
+const detailsAnswer = (text: string) => isHousing(text) && !updates.test(text) && !cancel.test(text) && !pause.test(text) && !resume.test(text);
+// Without a request verb, require a rental type, location and explicit budget together.
+const rentalBrief = /^(?:\d{1,2}[ -]bed(?:room)?\s+)?(?:flat|studio|apartment)\s+(?:around|at|in)\s+\p{L}[\p{L}\d .'’-]{0,70},\s*(?:my\s+)?budget\s+(?:is\s+)?₦?\s*\d[\d,.]*\s*(?:k|m|million)?[.!]?$/iu;
+const supply = (text: string) => isHomesSupplyIntent(text)
+  || /\b(?:for sale|for rent by owner|rent out|(?:looking for|need|find) (?:a |an )?(?:[a-z-]+ ){0,2}tenants?|(?:want|need) to let(?! you know)|offering (?:a |an |my )?(?:\d+ bed(?:room)? )?(?:flat|studio|apartment)|i (?:have|own) (?:a |an )?(?:\d+ bed(?:room)? )?(?:flat|studio|apartment))\b/i.test(text)
+  || (!isHomesDemandIntent(text) && /\b(?:to let|offering|available (?:now|for rent))\b/i.test(text))
+  || /\bavailable\s*,\s*budget\b/i.test(text);
+const begins = (text: string) => !cancel.test(text) && isHousing(text) && (isHomesDemandIntent(text) || watch.test(text) || rentalBrief.test(text));
+const stale = { body: "That option is no longer current. Send your home search again." };
+
+async function current(db: AppDatabase, input: Intent) {
+  return db.queryOne<{ id: string; participant_id: string; step: Step; user_id: string }>(
+    `SELECT s.id,s.participant_id,s.commerce_watch_step AS step,u.id AS user_id
+     FROM users u JOIN homes_participants p ON p.canonical_phone=u.phone_number
+     JOIN homes_search_subscriptions s ON s.participant_id=p.id AND s.tenant_id=p.tenant_id
+     WHERE u.identity_state='active' AND u.phone_number=$1 AND s.tenant_id=$2 AND s.source_route_id=$3
+       AND s.conversation_identity=$4 AND s.status IN ('draft','active','paused') AND s.commerce_watch_step IS NOT NULL
+       AND (s.expires_at IS NULL OR s.expires_at>$5) ORDER BY s.updated_at DESC LIMIT 1`,
+    [input.phone, input.homesBrowseTenantId, input.routeId, propertyWatchIdentity(input, input.userId!), input.now ?? new Date().toISOString()]);
+}
+
+function follows(step: Step, text: string) {
+  if (cancel.test(text) || updates.test(text)) return true;
+  if (step === "results" || step === "watching") {
+    if (pause.test(text) || editRent.test(text) || rentAnswer.test(text)) return true;
+  }
+  if (step === "watching") return resumeWatch(text);
+  if (step === "kind") return false;
+  if (step === "results") return /^(?:notify me|(?:okay,? )?(?:can you )?(?:please )?watch out\b.*|let me know when it.s available)[.!?]?$/i.test(text) || /^(edit search|nearby areas)$/i.test(text);
+  if (step === "move") return /^(flexible|\d{4}-\d{2}-\d{2})$/i.test(text);
+  if (step === "review") return /^(confirm watch|allow alerts|cancel watch|edit search)$/i.test(text);
+  return step === "details" && (isHousing(text) || /\b(?:rent|budget)\b/i.test(text));
+}
+
+export async function propertyWatchIntent(db: AppDatabase, input: Intent): Promise<boolean> {
+  if (input.choiceId) return input.choiceId.startsWith("pw:");
+  const text = input.text?.trim() ?? "";
+  if (supply(text) && isHousing(text)) return false;
+  if (begins(text) || catalogue.test(text)) return true;
+  if (!input.homesBrowseTenantId || !text || ![watch, cancel, updates, pause, resume, editRent, rentAnswer, /^(rent|buy|short stay|edit search|nearby areas|flexible|confirm watch|allow alerts|cancel watch|\d{4}-\d{2}-\d{2})$|\b(?:bedroom|flat|apartment|rent|budget)\b/i].some(r => r.test(text))) return false;
+  const userId = input.userId ?? (await db.queryOne<{id:string}>("SELECT id FROM users WHERE phone_number=$1 AND identity_state='active'", [input.phone]))?.id;
+  if (userId && (kindAnswer.test(text) || isHousing(text)) && !cancel.test(text) && !updates.test(text)) {
+    const pending = await findOpenDomainConfirmation(db, prompts, kindScope(input, userId));
+    if (pending && pending.confirmation.expiresAt > (input.now ?? new Date().toISOString())
+        && (pending.confirmation.payload.version === 0 ? kindAnswer.test(text) : detailsAnswer(text))) return true;
+  }
+  const row = userId && await current(db, { ...input, userId });
+  return !!row && follows(row.step, text);
+}
+
+const actions: Record<Step, string[]> = {
+  kind: ["Rent", "Buy", "Short stay"], details: [], results: ["Notify me", "Edit search", "Nearby areas"],
+  move: ["Flexible"], review: ["Confirm watch", "Edit search", "Cancel watch"], watching: ["Stop apartment watch"],
+};
+function buttons(search: Pick<HomesSearchSubscription, "id" | "version">, step: Step) {
+  return actions[step].map(title => ({ title, id: "pw:" + hash(search.id, String(search.version), step, title).slice(0, 32) }));
+}
+
+function summary(search: Partial<HomesSearchSubscription>) {
+  return `${search.apartmentType} in ${search.areaLabel}, up to ${formatNaira(search.maxRentMinorUnits!)} a year`
+    + (search.preferences ? `, preferably ${search.preferences}` : "") + ". Extra fees aren’t included.";
+}
+
+async function browse(db: AppDatabase, search: Partial<HomesSearchSubscription> & { tenantId: string }, now: string) {
+  const ids = await findHomesRequestedListings(db, { tenantId: search.tenantId, criteria: search, now, limit: 3, sort: "rent_asc" });
+  const lines: string[] = [];
+  for (const listingId of ids) {
+    const listing = await getHomesMobilePublishedListing(db, { tenantId: search.tenantId, listingId });
+    if (listing?.rentMinorUnits && listing.rentPeriod && listing.apartmentType && listing.areaLabel) {
+      lines.push(`${publicHomesApartmentReference(listingId)} · ${listing.apartmentType}, ${listing.areaLabel} · ${formatNaira(listing.rentMinorUnits)} ${listing.rentPeriod}`);
+    }
+  }
+  return (lines.length ? lines.join("\n") + "\nRent search: " : "I couldn’t verify an available ") + summary(search);
+}
+
+// Only a missing grant can be offered for the first time. Never reverse an explicit stop.
+async function propertyPermission(tx: AppDatabase, userId: string, phone: string) {
+  if (!await syncNotificationInbox(tx, userId, phone)) return false;
+  const preferences = await getNotificationPreferences(tx, userId);
+  if (preferences.optedOut || preferences.marketingOptedOut) return false;
+  return (await getNotificationPermission(tx, userId, "purpose", "apartment_match_alerts"))?.granted;
+}
+
+export async function propertyAlertsAllowed(tx: AppDatabase, userId: string, phone: string) {
+  return await propertyPermission(tx, userId, phone) === true;
+}
+
+// The private router already resolved this sender under the participant lock.
+async function verifiedWatchTurn(db: AppDatabase, input: Turn, phone: string) {
+  const context = input.context;
+  if (!isCanonicalParticipantContext(context) || context.claim.kind !== "verified_entry" || !context.inboundEventId
+    || context.domain !== "commerce" || context.tenantId !== input.tenantId || context.routeId !== input.routeId
+    || context.phoneNumber !== phone) return false;
+  return Boolean(await db.queryOne(
+    `SELECT 1 FROM inbox_events e
+     WHERE e.id=$1 AND e.privacy_erased_at IS NULL AND e.tenant_id=$2 AND e.domain='commerce' AND e.event_type='whatsapp_message'
+       AND e.provider_event_id=$3 || ':' || $4 AND e.payload_json::jsonb->>'eventId'=$4
+       AND e.payload_json::jsonb->'channelRoute'->>'routeId'=$3
+       AND e.conversation_key=$3 || ':' || (e.payload_json::jsonb->>'fromPhoneNumber')
+       AND canonical_participant_phone_key(e.payload_json::jsonb->>'fromPhoneNumber')=$5
+       AND e.payload_json::jsonb->>'body'=$6 AND e.payload_json::jsonb->>'messageType'=$7
+       AND NOT EXISTS (SELECT 1 FROM neo_notification_permissions p WHERE p.participant_id=$8
+         AND p.scope='purpose' AND p.scope_key IN ('task_updates','apartment_match_alerts')
+         AND p.stopped_receipt_order > e.receipt_order)`,
+    [context.inboundEventId, input.tenantId, input.routeId, input.eventId, phone,
+      input.choiceId ?? input.text, input.choiceId ? "interactive" : "text", input.userId]));
+}
+
+const allowButton = (token: string) => ({ title: "Allow alerts", id: "pw:allow:" + hash(token).slice(0, 32) });
+
+// Called inside the verified private inbound transaction. The sender cannot supply a catalogue or actor.
+export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply | undefined> {
+  let text = input.text?.trim() ?? "";
+  const tenantId = input.homesBrowseTenantId;
+  if (!tenantId) return begins(text) || catalogue.test(text) ? { body: "I can’t check rentals on this number yet. Nothing was saved." } : undefined;
+  const person = await notificationParticipant(db, input.userId);
+  if (!person || (!input.choiceId && supply(text) && isHousing(text))) return;
+  text = text.replace(/\b(flat|studio)\s+at\s+(?=\p{L})/iu, "$1 in ");
+  const row = await current(db, { ...input, phone: person.phone });
+  if (!input.choiceId && catalogue.test(text)) {
+    const listings = await findHomesRequestedListings(db, { tenantId, criteria: {}, now: input.now, limit: 1 });
+    const status = listings.length ? "Yes, Neo has published rentals." : "I couldn’t verify a published rental on Neo right now.";
+    if (!row) return { body: status };
+    const saved = await getHomesSearchOwned(db, { tenantId, actorId: input.userId, participantId: row.participant_id,
+      subscriptionId: row.id, conversationIdentity: propertyWatchIdentity(input, input.userId) });
+    if (!saved.maxRentMinorUnits) return { body: status };
+    return { body: status + "\n" + await browse(db, saved, input.now) };
+  }
+  const expiresAt = new Date(Date.parse(input.now) + 15 * 60000).toISOString();
+  const permission = input.deliveryAvailable && input.registerWatch
+    ? await propertyPermission(db, input.userId, person.phone) : false;
+  const delivery = permission === true || (permission === undefined && (!row || row.step !== "watching"))
+    ? input.registerWatch : undefined;
+  const kind = kindScope(input, input.userId);
+  const criteria = extractHomesFollowUpDemandCriteria(text, input.now).criteria;
+  if (!input.choiceId && begins(text) && !criteria.areaLabel && !criteria.maxRentMinorUnits && !criteria.unresolvedBudgetMinorUnits) {
+    const body = "Are you looking to rent, buy or book a short stay?";
+    const pending = await createDomainConfirmation(db, prompts, { ...kind, payload: { version: 0 }, displayedSummary: body,
+      expiresAt, now: input.now, idempotencyKey: kind.sessionId + ":" + input.eventId });
+    return { body, choices: buttons({ id: pending.confirmation.id, version: 0 }, "kind") };
+  }
+  let newSearch = !input.choiceId && begins(text);
+  if (input.choiceId || /^(rent|buy|short stay)$/i.test(text) || isHousing(text)) {
+    const pending = await findOpenDomainConfirmation(db, prompts, kind);
+    if (pending && pending.confirmation.expiresAt > input.now) {
+      const details = pending.confirmation.payload.version === 1;
+      if (details && !input.choiceId && detailsAnswer(text)) newSearch = true;
+      const choices = details ? [] : buttons({ id: pending.confirmation.id, version: 0 }, "kind");
+      const selection = choices.find(c => input.choiceId ? c.id === input.choiceId : c.title.toLowerCase() === text.toLowerCase());
+      if (selection && selection.title !== "Rent") return { body: "I can only check long-term rentals here. Would you like to rent?", choices };
+      if (selection) {
+        const body = "Send the area, number of bedrooms and yearly rent limit together.";
+        await createDomainConfirmation(db, prompts, { ...kind, payload: { version: 1 }, displayedSummary: body,
+          expiresAt, now: input.now, idempotencyKey: kind.sessionId + ":" + input.eventId });
+        return { body };
+      }
+      if (newSearch) {
+        await cancelDomainConfirmation(db, prompts, { ...kind, token: pending.token, now: input.now });
+      }
+    }
+  }
+  if (!row && input.choiceId) return stale;
+  if (!newSearch && !input.choiceId && (!row || !follows(row.step, text))) return;
+  const conversationIdentity = propertyWatchIdentity(input, input.userId);
+  const event = { tenantId, conversationIdentity, actorId: input.userId, sourceEventId: input.eventId, traceId: input.eventId, now: input.now };
+  const created = row ? undefined : await createOrResumeHomesSearchDraft(db, { ...event, phoneNumber: person.phone, sourceRouteId: input.routeId });
+  const scope = { ...event, participantId: row ? row.participant_id : created!.participant.id,
+    subscriptionId: row ? row.id : created!.subscription.id };
+  let search = await getHomesSearchOwned(db, scope);
+  const rentScope = { tenantId, actorId: input.userId, subjectId: search.id, sessionId: conversationIdentity, now: input.now };
+  const applyAction = async (action: "activate_search" | "pause_search" | "resume_search" | "delete_search") => {
+    const review = await stageHomesSearchAction(db, { ...scope, action, expectedVersion: search.version, expiresAt });
+    search = await confirmHomesSearchAction(db, { ...scope, action, token: review.token, confirmationEventId: input.eventId });
+  };
+  if (input.choiceId?.startsWith("pw:rent:") || (!input.choiceId && rentAnswer.test(text))) {
+    const pending = await findOpenDomainConfirmation(db, rentChange, { ...rentScope, actionType: "change_rent" });
+    if (!pending || pending.confirmation.expiresAt <= input.now || pending.confirmation.payload.version !== search.version) return stale;
+    const choice = rentButtons(pending.token).find(c => input.choiceId ? c.id === input.choiceId : text.toLowerCase().startsWith(c.title.toLowerCase()));
+    if (!choice) return stale;
+    const bound = { ...rentScope, token: pending.token };
+    if (choice.title === "Keep old rent") {
+      await cancelDomainConfirmation(db, rentChange, bound);
+      return { body: "I kept the original rent limit. " + summary(search) };
+    }
+    const claimed = await claimDomainConfirmation(db, rentChange, { ...bound, confirmationEventId: input.eventId });
+    const wasActive = search.status === "active";
+    search = await updateHomesSearch(db, { ...scope, expectedVersion: claimed.payload.version,
+      maxRentMinorUnits: claimed.payload.amount, maxRentPeriod: "annual" });
+    // Editing pauses active searches. Only restore monitoring when the reviewed search was already active.
+    if (wasActive && delivery && permission === true && await verifiedWatchTurn(db, input, person.phone)) {
+      await applyAction("resume_search");
+      await delivery(db, search);
+    }
+    await completeDomainConfirmation(db, rentChange, { tenantId, id: claimed.id, now: input.now, result: { version: search.version } });
+    return { body: "I updated your rent limit. " + summary(search) + (search.status === "paused" ? " Alerts remain paused." : "") };
+  }
+  if (input.choiceId?.startsWith("pw:allow:") && row?.step === "review") {
+    text = "Allow alerts";
+  } else if (input.choiceId && row) {
+    const action = buttons(search, row.step).find(c => c.id === input.choiceId);
+    if (!action) return stale;
+    text = action.title;
+  }
+  const step = async (value: Step, body: string): Promise<Reply> => {
+    await db.execute("UPDATE homes_search_subscriptions SET commerce_watch_step=$2 WHERE id=$1", [search.id, value]);
+    const choices = buttons(search, value);
+    if (value === "results" && !delivery) {
+      return { body: body + " WhatsApp alerts aren’t available here yet. I saved your search. Ask “Any updates on the apartment?” to check again.",
+        choices: choices.filter(choice => choice.title !== "Notify me") };
+    }
+    return { body, choices };
+  };
+  if (cancel.test(text) || /^cancel watch$/i.test(text)) {
+    await applyAction("delete_search");
+    return { body: "I stopped looking for that apartment. You won’t get more alerts for this watch." };
+  }
+  if (pause.test(text)) {
+    if (search.status === "draft") return { body: "Your search is saved. No property alerts are active." };
+    if (search.status === "active") await applyAction("pause_search");
+    return { body: "Property alerts are paused. Your search is still saved. " + summary(search) };
+  }
+  const amountText = editRent.exec(text)?.[1];
+  if (amountText && search.maxRentMinorUnits) {
+    const competing = await db.queryOne(`SELECT id FROM platform_pending_confirmations WHERE domain='reminder-chat'
+      AND tenant_id=$1 AND actor_id=$2 AND subject_id=$3 AND status='awaiting_confirmation' AND expires_at>$4`,
+      [input.tenantId, input.userId, input.routeId, input.now]);
+    if (competing) return { body: "Do you mean the apartment rent or your reminder? Nothing changed." };
+    const amount = extractHomesFollowUpDemandCriteria("budget " + amountText + " per year", input.now).criteria.maxRentMinorUnits;
+    if (!amount) return { body: "Please send a yearly rent limit in naira. Nothing changed." };
+    const body = "Change your search from " + formatNaira(search.maxRentMinorUnits) + " a year to "
+      + summary({ ...search, maxRentMinorUnits: amount }) + " Reply “Confirm rent” or “Keep old rent”.";
+    const pending = await createDomainConfirmation(db, rentChange, { ...rentScope, actionType: "change_rent", subjectType: "homes_search",
+      payload: { version: search.version, amount }, displayedSummary: body, expiresAt,
+      idempotencyKey: "property-rent:" + search.id + ":" + input.eventId });
+    return { body, choices: rentButtons(pending.token) };
+  }
+  if (search.status !== "draft" && newSearch) {
+    const area = publicHomesAreaLabel(criteria.areaLabel?.split(/,?\s+preferably\b/i)[0].trim());
+    const amount = criteria.maxRentMinorUnits ?? criteria.unresolvedBudgetMinorUnits;
+    const keep = " Your " + search.areaLabel + " search is unchanged. Cancel that watch before saving another.";
+    if (!area || !criteria.apartmentType || !amount || criteria.hardRequirements || criteria.maxUpfrontMinorUnits
+        || criteria.maxRentPeriod === "monthly" || criteria.unconfirmedBudgetPeriod === "monthly")
+      return { body: "Please include the new area, apartment type and yearly rent limit." + keep };
+    const other = { tenantId, areaLabel: area, apartmentType: criteria.apartmentType, preferences: criteria.preferences,
+      maxRentMinorUnits: amount, maxRentPeriod: "annual" as const, feeTreatment: "rent_only" as const };
+    return { body: await browse(db, other, input.now) + keep };
+  }
+  if (search.status === "paused" && (resumeWatch(text))) {
+    if (!delivery || permission !== true || !search.notificationConsent || !await verifiedWatchTurn(db, input, person.phone)) return { body: "Alerts are unavailable. Your search remains paused." };
+    await applyAction("resume_search");
+    await delivery(db, search);
+    return { body: "Property alerts resumed for " + summary(search) };
+  }
+  if (search.status === "paused") {
+    return { body: "Property alerts are paused. " + (updates.test(text) ? await browse(db, search, input.now) : summary(search)) };
+  }
+  if (search.status === "active") {
+    if (!delivery || permission !== true || !search.notificationConsent) return { body: "WhatsApp alerts are unavailable. " + await browse(db, search, input.now) };
+    return { body: (updates.test(text) ? await browse(db, search, input.now) : "I’m watching for " + summary(search))
+      + " Say “Cancel property watch” to stop.", choices: buttons(search, "watching") };
+  }
+  if (row?.step === "review" && /^(confirm watch|allow alerts)$/i.test(text)) {
+    if (!delivery) return { body: "WhatsApp alerts aren’t available here yet. The watch is not active." };
+    const pending = await findOpenDomainConfirmation(db, prompts, { ...rentScope, actionType: "property_watch" });
+    if (!pending || pending.confirmation.expiresAt <= input.now || pending.confirmation.payload.version !== search.version) return stale;
+    const ask = pending.confirmation.payload.askPermission === true;
+    if (ask && !input.choiceId && /^confirm watch$/i.test(text)) {
+      return { body: "To turn on apartment alerts and start this watch, choose “Allow alerts”. Nothing has changed yet.",
+        choices: [allowButton(pending.token), ...buttons(search, "review").slice(1)] };
+    }
+    if (ask !== /^allow alerts$/i.test(text) || (!ask && permission !== true)
+        || (ask && input.choiceId && allowButton(pending.token).id !== input.choiceId)) return stale;
+    if (!await verifiedWatchTurn(db, input, person.phone))
+      return { body: "I couldn’t verify this confirmation. Your search is saved and alerts are off." };
+    if (ask && permission === undefined) {
+      // Insert only, under the verified participant lock. A queued STOP or prior refusal always wins.
+      const granted = await db.queryOne(`INSERT INTO neo_notification_permissions (participant_id, scope, scope_key, granted)
+        SELECT $1,'purpose','apartment_match_alerts',TRUE
+        WHERE NOT EXISTS (SELECT 1 FROM neo_notification_preferences WHERE participant_id=$1
+          AND (opted_out OR marketing_opted_out OR opted_out_at >= $2))
+        ON CONFLICT DO NOTHING RETURNING participant_id`, [input.userId, pending.confirmation.createdAt]);
+      if (!granted) return { body: "WhatsApp alerts aren’t available for this review. Your search is still saved." };
+    }
+    const claimed = await claimDomainConfirmation(db, prompts, { ...rentScope, token: pending.token, confirmationEventId: input.eventId });
+    search = await updateHomesSearch(db, { ...scope, expectedVersion: search.version, notificationPreference: "standard", notificationConsent: true });
+    await applyAction("activate_search");
+    await delivery(db, search);
+    await completeDomainConfirmation(db, prompts, { tenantId, id: claimed.id, now: input.now, result: { version: search.version } });
+    // STOP can reach the inbox on another connection while registration holds the participant lock.
+    if (!await propertyAlertsAllowed(db, input.userId, person.phone)) {
+      await applyAction("pause_search");
+      return step("watching", "Your search is saved. Apartment alerts are paused.");
+    }
+    return step("watching", "I’m watching for " + summary(search) + " Say “Any updates on the apartment?” or “Cancel property watch”.");
+  }
+  if (row?.step === "move" && /^(flexible|\d{4}-\d{2}-\d{2})$/i.test(text)) {
+    if (!delivery) return step("results", "No watch was activated.");
+    const flexible = /^flexible$/i.test(text);
+    if (!flexible && (text < new Intl.DateTimeFormat("sv-SE", { timeZone: "Africa/Lagos" }).format(new Date(input.now)) || !Number.isFinite(Date.parse(text)) || new Date(text).toISOString().slice(0, 10) !== text))
+      return { body: "Send a future move-in date as YYYY-MM-DD or say Flexible." };
+    await db.execute("UPDATE homes_search_subscriptions SET flexible_move_in=$2,move_in_start=NULL WHERE id=$1", [search.id, flexible]);
+    search = await updateHomesSearch(db, { ...scope, expectedVersion: search.version, moveInStart: flexible ? undefined : text,
+      notificationConsent: false });
+    const body = "Watch for " + summary(search) + " Move-in: " + (flexible ? "flexible" : text)
+      + (permission === undefined
+        ? ". Allow apartment alerts on WhatsApp? Reply “Allow alerts” to turn them on and start this watch, or “Cancel watch” to decline. “Cancel property watch” ends only this search. “Stop apartment alerts” turns off all apartment alerts."
+        : ". Notify you here on WhatsApp when a match appears? Reply “Confirm watch” or “Cancel watch”.");
+    const review = await createDomainConfirmation(db, prompts, { ...rentScope, actionType: "property_watch", subjectType: "homes_search",
+      payload: { version: search.version, ...(permission === undefined ? { askPermission: true as const } : {}) }, displayedSummary: body, expiresAt, idempotencyKey: "watch:" + search.id + ":" + input.eventId });
+    const reply = await step("review", body);
+    if (permission === undefined) reply.choices![0] = allowButton(review.token);
+    return reply;
+  }
+  if (row?.step === "results" && !newSearch && (updates.test(text) || (!delivery && watch.test(text)))) {
+    const result = await browse(db, search, input.now);
+    return step("results", result);
+  }
+  if (row?.step === "results" && watch.test(text) && !newSearch)
+    return step("move", "When would you like to move in? Send YYYY-MM-DD or choose Flexible.");
+  if (/^(rent|edit search|nearby areas)$/i.test(text)) return step("details", "Send the area, number of bedrooms and yearly rent limit together.");
+  const c = criteria;
+  if (!c.areaLabel && !c.maxRentMinorUnits && !c.unresolvedBudgetMinorUnits)
+    return step("details", "Send the area, apartment type and yearly rent limit together.");
+  const area = publicHomesAreaLabel(c.areaLabel?.split(/,?\s+preferably\b/i)[0].trim());
+  const amount = c.maxRentMinorUnits ?? c.unresolvedBudgetMinorUnits;
+  if (!area || !c.apartmentType || !amount || c.hardRequirements || c.maxUpfrontMinorUnits || c.maxRentPeriod === "monthly" || c.unconfirmedBudgetPeriod === "monthly")
+    return step("details", "What area, apartment type and yearly rent limit should I check?");
+  search = await updateHomesSearch(db, { ...scope, expectedVersion: search.version, apartmentType: c.apartmentType, areaLabel: area,
+    preferences: c.preferences ?? "", maxRentMinorUnits: amount, maxRentPeriod: "annual", feeTreatment: "rent_only", notificationConsent: false });
+  const result = await browse(db, search, input.now);
+  if (!delivery) return step("results", result);
+  return watch.test(text) ? step("move", result + " When would you like to move in? Send YYYY-MM-DD or choose Flexible.")
+    : step("results", result + " Should I keep looking? Say “Notify me” to start a watch.");
+}

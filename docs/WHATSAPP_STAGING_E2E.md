@@ -288,6 +288,10 @@ Manual logistics qualification signs diagnostic evidence for the staging signed-
 
 A shared WABA requires the exact `STAGING_ACKNOWLEDGED_SHARED_WABA_ID`. The staging phone and Flow IDs must still differ from production, and the protected promotion job needs the production IDs for comparison. For device qualification, configure the pinned backend attestation key ID and public key, and use the dialable number Meta reports for the attested staging phone ID.
 
+### Customer conversation controls
+
+Keep `STAGING_PRIVATE_TURNS_ENABLED=false` until isolation is verified. This switch is independent of private shopping saves. Enable it on Neo Test with `STAGING_OPEN_ACCESS_ENABLED=true` and both tester lists empty. Only closed staging needs a common tester on both lists. It grants no notification consent, provider access or spending permission. Verify startup refusal with `node --import tsx --test test/staging-env.test.ts` in the API workspace. Disable the switch and restart to roll back.
+
 ### Private shopping requests on staging
 
 Keep `STAGING_SAVED_REQUESTS_ENABLED` off until the staging isolation checks above pass. Under the [standing direction](RUNBOOK.md#neo-test-is-open-to-everyone-standing-direction), Neo Test enables private saves with open access on and both tester lists empty, once the #1012 build is deployed. A build before #1012 rejects that: it needs open access off and the buyer on both `CLOSED_BETA_PHONE_NUMBERS` and `STAGING_ALLOWED_RECIPIENT_PHONES`.
@@ -318,3 +322,28 @@ fails, start again in the browser. Never copy the proof or link into logs or tes
 
 Run `node --import tsx --test test/staging-signin-inbound.test.ts` in `platform/neo-api` against an
 isolated test database. Include an ordinary message in the same batch and check it still reaches chat.
+
+For private property watches, leave `STAGING_PRIVATE_HOMES_ROUTE` empty until the operator verifies the catalogue.
+Set it only for private turns to a JSON object with exactly `routeId`, `tenantId`, `accountId`, `addressId` and `homesTenantId`.
+The first four must match the approved Commerce route, tenant, WhatsApp business account and phone number ID and the last must match an enabled staging Homes tenant
+in `WHATSAPP_NUMBER_ROUTES`. An invalid mapping fails startup. Removing the mapping disables private property writes.
+
+A property watch can start or resume only from a stored WhatsApp message matching the verified Commerce sender,
+tenant, route and reply. A later STOP takes precedence even if notifications were restarted. Without approved
+delivery, customers can check saved searches manually. The local simulation sends no messages.
+
+Leave `STAGING_REMINDER_ZERO_CHARGE` empty to keep reminder delivery off. Only after confirming zero cost for
+the account and permitted use, record the exact `routeId`, `accountId`, `phoneNumberId`, `verifiedAt` and
+`expiresAt` as a JSON object. Use UTC timestamps with seconds or milliseconds ending in Z, at most seven days apart. The enabled primary
+Commerce route must match. Clear the setting and restart web and worker to withdraw approval. It cannot add
+recipients, enable paid templates or override consent, certification or the customer service window.
+
+Reminder eligibility no longer depends on a tester list (#1012). Startup still needs `STAGING_PRIVATE_TURNS_ENABLED=true`
+to accept `STAGING_REMINDER_ZERO_CHARGE`. Public access alone does not enable delivery.
+
+The approval does not replace the rate. A reminder also needs a current service rate of zero when it is prepared,
+and the rate is read again just before transport. A positive, missing or unreadable rate holds it as
+`budget_unavailable` without retrying.
+One last check follows that read. A STOP, a pause or a cancelled reminder committed meanwhile stops the send. Any
+message still waiting to be processed, even an ordinary one, delays the reminder until it has been processed. What
+arrives after that check can still be overtaken by the send. See the reminder cost row in [`STAGING_READINESS.md`](STAGING_READINESS.md).

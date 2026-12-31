@@ -1,3 +1,4 @@
+import { listReminders } from "../../../platform/neo-api/src/neo-core/reminders";
 import { getPublicPersonalItem, eligibleOwner } from "../../../platform/neo-api/src/commerce/personal-items";
 import { listHomesSearches } from "../../../platform/neo-api/src/homes/homes-searches";
 import { listDemandRequests } from "../../../platform/neo-api/src/neo-core/demand-requests";
@@ -6,7 +7,7 @@ import { canonicalEntryFromVerifiedRoute, canonicalParticipantPhoneKeyOf, resolv
 import type { WhatsAppInboundWebhookEvent } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
 
 // Whole messages only, so a sentence that merely mentions activity stays with its own workflow.
-const INTENT = /^(?:what are you (?:(?:currently )?doing|working on|tracking|monitoring) for me|(?:show )?my activity)[\s?.!]*$/i;
+const INTENT = /^(?:what are you (?:(?:currently )?doing|working on|tracking|monitoring) for me|what are you monitoring|(?:show )?my activity)[\s?.!]*$/i;
 
 export function activityIntent(event: WhatsAppInboundWebhookEvent): boolean {
   return event.messageType === "text" && !event.forwarded && INTENT.test(event.body?.trim() ?? "");
@@ -25,7 +26,7 @@ function section(title: string, lines: string[]): string | undefined {
 }
 
 /** Read-only. Every line comes from a stored record the sender owns or takes part in. */
-export async function activityReply(tx: AppDatabase, event: WhatsAppInboundWebhookEvent, userId: string, now: string): Promise<string> {
+export async function activityReply(tx: AppDatabase, event: WhatsAppInboundWebhookEvent, userId: string, now: string, remindersEnabled = false): Promise<string> {
   const route = event.channelRoute;
   if (!activityIntent(event) || !route?.enabled || route.domain !== "commerce" || route.channel !== "whatsapp") return unavailable;
   const context = canonicalEntryFromVerifiedRoute(route, event.fromPhoneNumber, event.eventId);
@@ -95,7 +96,14 @@ export async function activityReply(tx: AppDatabase, event: WhatsAppInboundWebho
     offers.agreed && `${offers.agreed} agreed to discuss`,
   ].filter(Boolean);
 
+  const reminders = remindersEnabled && ["local", "test", "staging"].includes(route.environment)
+    ? (await listReminders(tx, { context, routeId: route.routeId, now }))
+      .filter(r => r.state !== "done" && r.state !== "cancelled")
+      .map(r => clean(r.text, "Reminder") + " · " + (r.state === "sent" || r.state === "unconfirmed" ? "delivery unconfirmed"
+        : r.state === "scheduled" && r.lastSend === "unconfirmed" ? "scheduled, last delivery unconfirmed" : r.state))
+    : [];
   const sections = [
+    section("Reminders", reminders),
     section("Saved requests", requests),
     section("Your personal listings", listings),
     section("Home searches", homesSearches),

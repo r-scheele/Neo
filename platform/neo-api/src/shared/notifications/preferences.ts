@@ -100,6 +100,32 @@ async function writePreferences(db: AppDatabase, participantId: string, patch: P
   }
 }
 
+/**
+ * Records the permission given by confirming a reminder. Call inside the confirming transaction, naming the
+ * turn that carried the confirmation. False means a stop applies (STOP, or a stop of task updates received
+ * after that turn): nothing was granted, so delivery must not be promised.
+ */
+export async function grantReminderPermission(
+  tx: AppDatabase, participantId: string, confirmation: { routeId: string; eventId: string },
+): Promise<boolean> {
+  return await withNotificationChoice(tx, participantId, async (held) => {
+    if ((await getNotificationPreferences(held, participantId)).optedOut) return false;
+    // After a stop, only a stored turn received later may grant. A turn that cannot be found proves nothing.
+    const later = await held.queryOne(
+      `SELECT 1 FROM neo_notification_permissions permission
+       LEFT JOIN inbox_events event ON event.id = $2 OR event.provider_event_id IN ($2, $3)
+       WHERE permission.participant_id = $1 AND permission.scope = 'purpose' AND permission.scope_key = 'task_updates'
+         AND permission.stopped_receipt_order IS NOT NULL
+         AND (event.receipt_order IS NULL OR permission.stopped_receipt_order > event.receipt_order) LIMIT 1`,
+      [participantId, confirmation.eventId, `${confirmation.routeId}:${confirmation.eventId}`],
+    );
+    if (later) return false;
+    // Do not drain again after checking receipt order. A newer STOP must remain queued for the next sync.
+    await writeConsent(held, participantId, "task_updates", true);
+    return true;
+  });
+}
+
 export async function setNotificationPurposeConsent(
   db: AppDatabase, participantId: string, purpose: NotificationPurpose, granted: boolean,
 ) {
@@ -323,13 +349,13 @@ export async function applyNotificationIngressForEvent(db: AppDatabase, inboxEve
 export async function syncNotificationInbox(tx: AppDatabase, participantId: string, phone: string) {
   const pending = await tx.query<{
     id: string; routeId: string; routeBinding: string; windowAt: Date | null;
-    command: IngressCommand["kind"] | null; purpose: NotificationPurpose | null;
+    command: IngressCommand["kind"] | null; purpose: NotificationPurpose | null; receiptOrder: string;
   }>(
-    `SELECT inbox_event_id AS id, route_id AS "routeId", route_binding AS "routeBinding", window_at AS "windowAt", command, purpose
+    `SELECT inbox_event_id AS id, route_id AS "routeId", route_binding AS "routeBinding", window_at AS "windowAt", command, purpose, receipt_order AS "receiptOrder"
      FROM neo_notification_ingress WHERE phone = $1 ORDER BY receipt_order LIMIT 101`, [phone],
   );
   const batch = pending.slice(0, 100);
-  for (const { routeId, routeBinding, windowAt, command, purpose } of batch) {
+  for (const { routeId, routeBinding, windowAt, command, purpose, receiptOrder } of batch) {
     if (windowAt) {
       await tx.execute(
         `INSERT INTO neo_notification_windows (participant_id, route_id, route_binding, last_inbound_at) VALUES ($1, $2, $3, $4)
@@ -348,6 +374,13 @@ export async function syncNotificationInbox(tx: AppDatabase, participantId: stri
     }
     if (command === "stop_marketing") await stopMarketing(tx, participantId);
     if (command === "stop_purpose" && purpose) await writeConsent(tx, participantId, purpose, false);
+    const stopped = command === "stop_all" ? "task_updates" : command === "stop_purpose" ? purpose : null;
+    if (stopped) await tx.execute(
+      `INSERT INTO neo_notification_permissions (participant_id, scope, scope_key, granted, stopped_receipt_order)
+       VALUES ($1, 'purpose', $2, FALSE, $3) ON CONFLICT (participant_id, scope, scope_key)
+       DO UPDATE SET stopped_receipt_order = GREATEST(neo_notification_permissions.stopped_receipt_order, EXCLUDED.stopped_receipt_order)`,
+      [participantId, stopped, receiptOrder],
+    );
   }
   if (batch.length) await tx.execute("DELETE FROM neo_notification_ingress WHERE inbox_event_id = ANY($1::text[])", [batch.map((row) => row.id)]);
   return pending.length <= 100;

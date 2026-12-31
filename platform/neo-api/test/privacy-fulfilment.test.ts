@@ -82,6 +82,11 @@ test("local privacy handlers converge idempotently and prove every postcondition
       ) VALUES ($1, $2, $2, 'seller_waitlist', 'Contact me about Neo.', 'joined', $3, $3)`,
       ["privacy-waitlist-local-complete", buyer.phoneNumber, "2026-07-28T00:00:00.000Z"],
     );
+    const { propertyWatch } = await import("../../../whatsapp/neo-commerce/src/property-watch");
+    await propertyWatch(db, { tenantId: "neo", homesBrowseTenantId: "neo-homes", routeId: "commerce-primary",
+      userId: buyer.id, eventId: "privacy-property", text: "I'm looking for an apartment.", now: "2026-07-28T00:00:00.000Z" });
+    const prompts = () => db.query("SELECT id FROM platform_pending_confirmations WHERE actor_id=$1 AND action_type='property_kind'", [buyer.id]);
+    assert.equal((await prompts()).length, 1);
     const enrolledFrom = await receiveInboxEvent(db, {
       provider: "meta",
       eventType: "whatsapp_message",
@@ -148,6 +153,7 @@ test("local privacy handlers converge idempotently and prove every postcondition
     assert.equal(replay.status, "completed");
     assert.equal(completed.fulfilmentAssessment?.outcome, "complete");
     assert.ok(completed.fulfilmentAssessment?.categoryResults.every((result) => result.outcome === "fulfilled"));
+    assert.deepEqual(await prompts(), []);
     const anonymised = await getUser(db, buyer.id);
     assert.match(anonymised.phoneNumber, /^deleted:/);
     assert.equal(anonymised.email, null);

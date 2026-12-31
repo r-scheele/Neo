@@ -166,7 +166,7 @@ const identityHandler = defineHandler({
         + (SELECT COUNT(*) FROM neo_demand_reviews WHERE participant_id = $1)
         + (SELECT COUNT(*) FROM personal_delivery_arrangements WHERE buyer_id = $1 OR owner_id = $1)
         + (SELECT COUNT(*) FROM platform_pending_confirmations WHERE domain = 'personal-delivery' AND actor_id = $1)
-        + (SELECT COUNT(*) FROM platform_pending_confirmations WHERE domain = 'web-handoff' AND actor_id = $1)
+        + (SELECT COUNT(*) FROM platform_pending_confirmations WHERE actor_id = $1 AND (domain IN ('web-handoff', 'reminder-chat') OR (domain = 'homes' AND action_type = 'property_kind')))
         + (SELECT COUNT(*) FROM item_interest_challenges WHERE user_id=$1)
         + (SELECT COUNT(*) FROM item_interest_sessions WHERE user_id=$1)
         + (SELECT COUNT(*) FROM item_interests WHERE $1 IN (buyer_id,owner_id))
@@ -199,7 +199,7 @@ const identityHandler = defineHandler({
     await db.execute("DELETE FROM neo_job_daily_reports WHERE participant_id = $1", [subject.userId]);
     await eraseParticipantDemandRequests(db, subject.userId);
     await eraseParticipantDeliveries(db, subject.userId);
-    await db.execute("DELETE FROM platform_pending_confirmations WHERE domain = 'web-handoff' AND actor_id = $1", [subject.userId]);
+    await db.execute("DELETE FROM platform_pending_confirmations WHERE actor_id = $1 AND (domain IN ('web-handoff', 'reminder-chat') OR (domain = 'homes' AND action_type = 'property_kind'))", [subject.userId]);
     await db.execute("DELETE FROM item_interest_challenges WHERE user_id=$1", [subject.userId]);
     await db.execute("DELETE FROM item_interest_sessions WHERE user_id=$1", [subject.userId]);
     await db.execute("DELETE FROM item_interests WHERE $1 IN (buyer_id,owner_id)", [subject.userId]);
@@ -283,7 +283,7 @@ const identityHandler = defineHandler({
         + (SELECT COUNT(*) FROM neo_demand_reviews WHERE participant_id = $1)
         + (SELECT COUNT(*) FROM personal_delivery_arrangements WHERE buyer_id = $1 OR owner_id = $1)
         + (SELECT COUNT(*) FROM platform_pending_confirmations WHERE domain = 'personal-delivery' AND actor_id = $1)
-        + (SELECT COUNT(*) FROM platform_pending_confirmations WHERE domain = 'web-handoff' AND actor_id = $1)
+        + (SELECT COUNT(*) FROM platform_pending_confirmations WHERE actor_id = $1 AND (domain IN ('web-handoff', 'reminder-chat') OR (domain = 'homes' AND action_type = 'property_kind')))
         + (SELECT COUNT(*) FROM item_interest_challenges WHERE user_id=$1)
         + (SELECT COUNT(*) FROM item_interest_sessions WHERE user_id=$1)
         + (SELECT COUNT(*) FROM item_interests WHERE $1 IN (buyer_id,owner_id))

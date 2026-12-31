@@ -206,7 +206,7 @@ test("health identifies the exact release and provider environment used by stagi
       assert.equal(health.applicationRelease, "neo-app@staging-candidate");
       assert.equal(health.applicationImageDigest, `sha256:${"a".repeat(64)}`);
       assert.equal(health.providerEnvironment, "staging-lagos-1");
-      assert.deepEqual(health.publicTesting, { commerce: true, homes: true });
+      assert.deepEqual(health.publicTesting, { commerce: true, homes: true, stagingOpenAccess: false });
     } finally {
       await close(server);
     }

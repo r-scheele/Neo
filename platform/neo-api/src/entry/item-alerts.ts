@@ -2,10 +2,10 @@ import { itemMatchRelevance } from "../commerce/item-matching";
 import { isApprovedPublication } from "../commerce/publication-approval";
 import { publicItemLink, type PublicItemSite } from "../commerce/public-item";
 import type { AppDatabase } from "../shared/db";
-import type { RuntimeEnv } from "../shared/env";
+import { stagingCertificationEnvironment, type RuntimeEnv } from "../shared/env";
 import { canonicalParticipantPhoneKeyOf } from "../shared/identity";
 import { estimateNotificationCost } from "../shared/notifications/cost";
-import type { NotificationRuntime } from "../shared/notifications/dispatch";
+import type { NotificationReservation, NotificationRuntime } from "../shared/notifications/dispatch";
 import { notificationParticipant, notificationRouteBinding } from "../shared/notifications/preferences";
 import { currentNotificationTemplates, loadNotificationTemplates } from "../shared/notifications/templates";
 import { createNotificationWhatsAppAdapter } from "../shared/notifications/whatsapp";
@@ -15,32 +15,35 @@ import type { WhatsAppProvider } from "../shared/whatsapp-contracts";
 
 export type ItemAlertPermission = {
   routeId: string;
+  /** When set, the route must still be exactly the approved provider, account and number. */
+  routeBinding?: string;
   /** A missing decision or unknown price never authorizes a send. */
   allowsCost: (tx: AppDatabase, phone: string, ngnMinor: number) => Promise<boolean>;
+  /** Holds the estimate for one attempt. Without it the check above is the only gate, which suits fixtures only. */
+  reserve?: (tx: AppDatabase, phone: string, send: NotificationReservation) => Promise<boolean>;
 };
 
 export function composeItemAlerts(db: AppDatabase, env: RuntimeEnv, site: PublicItemSite | undefined,
   routes: ReadonlyMap<string, ChannelRoute>, providers: ReadonlyMap<string, WhatsAppProvider>,
   targets: ReadonlyMap<string, ProviderCertificationTarget>, permission?: ItemAlertPermission) {
-  if (!permission || !site || !site.origin.startsWith("https://") || env.STAGING_OPEN_ACCESS_ENABLED) return;
+  if (!permission || !site || !site.origin.startsWith("https://")) return;
   const route = routes.get(permission.routeId);
   const link = publicItemLink(site);
+  if (permission.routeBinding !== undefined && route && permission.routeBinding !== notificationRouteBinding(route)) return;
   if (!link || !route?.enabled || route.environment !== env.APP_ENV || route.domain !== "commerce"
     || route.provider !== "meta" || route.channel !== "whatsapp" || route.tenantId !== site.tenantId) return;
   const provider = providers.get(route.routeId);
   const target = targets.get(route.routeId);
   const fixture = env.APP_ENV === "test" && env.MOCK_WHATSAPP_PROVIDER && provider?.name === "mock";
-  if (!provider || (!fixture && !(env.APP_ENV === "staging" && env.STAGING_SAVED_REQUESTS_ENABLED
+  if (!provider || (!fixture && !permission.reserve) || (!fixture && !(env.APP_ENV === "staging" && env.STAGING_SAVED_REQUESTS_ENABLED
     && env.STAGING_PERSONAL_ITEMS_ENABLED && site.deployed && !env.MOCK_WHATSAPP_PROVIDER
     && provider.name === "meta" && target?.provider === "meta" && target.capability === "whatsapp"
-    && target.environment === "staging" && target.credentialVersion === route.operationalProfile.credentialVersion
+    && target.environment === stagingCertificationEnvironment(env) && target.credentialVersion === route.operationalProfile.credentialVersion
     && route.addressId === env.META_WHATSAPP_PHONE_NUMBER_ID && route.accountId === env.META_WHATSAPP_BUSINESS_ACCOUNT_ID
     && !env.PRODUCTION_FORBIDDEN_PHONE_NUMBER_IDS?.includes(route.addressId)))) return;
-  const recipients = new Set(env.STAGING_ALLOWED_RECIPIENT_PHONES?.filter(phone => env.CLOSED_BETA_PHONE_NUMBERS?.includes(phone)));
-  if (!recipients.size) return;
   const qualified = async (tx: AppDatabase) => fixture || Boolean(target && await validProviderCertification(tx, target));
   const maxTemplateAgeMs = (env.NEO_NOTIFICATION_TEMPLATE_MAX_AGE_HOURS ?? 24) * 3_600_000;
-  const matching = { environment: route.environment, routes: new Map([[route.routeId, route]]), recipients, publicItemLink: link };
+  const matching = { environment: route.environment, routes: new Map([[route.routeId, route]]), publicItemLink: link };
   const runtime: NotificationRuntime = {
     enabled: true, environment: route.environment, routes: matching.routes, maxTemplateAgeMs,
     whatsappAccountTimeZone: env.NEO_WHATSAPP_ACCOUNT_TIMEZONE,
@@ -52,15 +55,22 @@ export function composeItemAlerts(db: AppDatabase, env: RuntimeEnv, site: Public
         !intents.every(i => i.eventType === "item_match" && i.purpose === "item_match_alerts"
           && i.routeId === route.routeId && i.participantId === first.participantId)) return false;
       const person = await notificationParticipant(tx, first.participantId);
-      return !!person && recipients.has(person.phone) && await qualified(tx)
+      return !!person && await qualified(tx)
         && await permission.allowsCost(tx, person.phone, cost.estimatedMinor) === true;
+    },
+    async reserve(tx, send) {
+      const first = send.intents[0];
+      // Other notices sharing this runtime are not paid from the item-alert budget.
+      if (first?.eventType !== "item_match" || !permission.reserve) return true;
+      const person = await notificationParticipant(tx, first.participantId);
+      return !!person && await permission.reserve(tx, person.phone, send) === true;
     },
   };
   return {
-    matching, runtime, scope: { routeId: route.routeId, recipients: [...recipients] },
+    matching, runtime, scope: { routeId: route.routeId },
     async available(candidate: ChannelRoute, sender: string) {
       const phone = canonicalParticipantPhoneKeyOf(sender);
-      if (!phone || !recipients.has(phone) || !candidate.enabled || candidate.channel !== "whatsapp"
+      if (!phone || !candidate.enabled || candidate.channel !== "whatsapp"
         || candidate.routeId !== route.routeId || notificationRouteBinding(candidate) !== notificationRouteBinding(route)) return false;
       return db.transaction(async tx => {
         if (!await qualified(tx)) return false;

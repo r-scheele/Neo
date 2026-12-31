@@ -4,6 +4,46 @@ Conversation helps a person move through a workflow. Domain services decide whet
 
 This chapter explains the main commerce lifecycles and why their boundaries exist.
 
+## Private reminder reviews
+
+On an enabled private test route, send “Remind me in 2 minutes to drink water.”
+Check the time in the saved notification time zone (Africa/Lagos by default).
+Choose **Confirm reminder**, **Change time** or **Cancel**. The current review accepts
+the same words in text. Changing the time replaces the previous buttons. Reviews
+expire after 15 minutes and belong to one participant, tenant and route.
+
+Confirmation saves the task and its schedule together and allows WhatsApp task updates.
+A prior STOP remains in effect. A delivery warning means the reminder can be saved
+but messaging is unavailable for that time. A saved reminder does not prove delivery.
+The worker checks permission again when it runs. If the provider times out,
+**Show my reminders** and **My activity** say “delivery unconfirmed”.
+When changing the time in a review, a clock reply such as “9 am” keeps the
+original day and repeat schedule, including when rescheduling a saved repeat.
+A later “stop task updates” takes precedence over a queued confirmation.
+Snoozing and resuming do not grant notification permission.
+
+“Remind me on Tuesday at 8pm to watch the match” runs once. If today is
+Tuesday, Neo uses today’s 8pm if still ahead, otherwise next Tuesday’s.
+You can also reply “Tuesday at 8pm” when Neo asks for a time.
+Use a full weekday name or an ISO date such as “2027-01-12”. Neo does not
+guess a date from “Tue at 8pm”, “Tuesday the 12th” or “Tuesday 12 January”.
+
+“Remind me tomorrow at 8pm to check the next match” uses the time you give.
+“In an hour” and “in a minute” count from when Neo receives the message.
+Use “in 90 minutes” for an hour and a half.
+Neo does not guess kick-off times for reminders before or after a match.
+
+For repeats, try “Every Friday at 6pm, remind me to send my report.” If the day
+is known but the time is missing, supply it in the next reply. **Show my reminders**
+lists reminders. Choose one to pause, resume, reschedule, snooze, finish or cancel.
+**Forget this** discards the open reminder review without cancelling saved tasks.
+**My activity** includes reminders only on eligible routes. These commands do not
+grant permanent profile memory or cancel unrelated searches.
+
+With an isolated PostgreSQL test database and the reminder scheduler and notification
+changes applied, run `node --import tsx --test test/task-conversation.test.ts test/activity-turn.test.ts`
+from `platform/neo-api`. Use captured messages only.
+
 ## Private saved requests
 
 In the local WhatsApp Lab a buyer can keep a private request for something nobody is selling yet: it is shown back,
@@ -258,6 +298,30 @@ flowchart LR
 ```
 
 An external selection never creates a Neo cart, order, payment, reservation, shipment, or delivery promise. The handoff URL is generated from a fresh persisted offer, accepts only its approved HTTPS provider host, records the click, and expires with the offer. The default configuration has no live external adapter. The current external-supplier adapter is a non-networked fixture only; see [Hybrid supply routing](../NEO_HYBRID_SUPPLY_ROUTING.md) for the controls and approval gate.
+
+## Adding an outside shop's item to a cart
+
+Neo has no cart or checkout at Jumia or any other shop. When a chat that named another shop (Jumia, Konga, Jiji,
+Temu, AliExpress, Amazon or SHEIN) asks to add the item to a cart, `outside-shop-turn.ts` answers from the last
+24 hours of that person's own chat, without a model or a catalogue search:
+
+- nothing has been added to any cart;
+- what they asked for, quoted, with any price limit, and that the photo they sent is in the chat;
+- the last step they can do on the shop's site, with the quantity they gave. One Jumia address ending `.html` is
+  passed on as the item page; category and search pages are not.
+- for footwear with no size given, a list of sizes 38 to 45. A tap, or a typed “size 43”, is answered with the size
+  and quantity to choose. Sizes are not checked against stock.
+
+The search is used only while it is still the topic. A later message naming something the search does not
+have, or a new photo, ends it; delivery questions and remarks about “it” do not. When unsure, the usual replies answer.
+A typed size counts only while Neo's size question is its last message, and a question about a cart is not a request.
+
+It only reads. A tap from another person or from an older request does nothing. A request that says “Neo”, a
+forwarded message and a chat that named no other shop are left to the usual replies. No price or stock watch exists,
+so none is offered.
+
+The router registers it through `outsideShopIntent` and `outsideShopTurn`. To check it, send “Find black shoes on
+Jumia” and then “Please add two to my cart” on a test number, or run `test/outside-shop-turn.test.ts`.
 
 ## Cart and checkout
 
@@ -530,6 +594,18 @@ to reply, verify a contact or review sharing. Confirm each decision on its revie
 the conversation to see a mutually approved contact. An old conversation link still lets its
 participants report, block or revoke after a sale, without showing the item or contact.
 Staging sign-in is restricted to approved test participants. Contact sharing is unavailable there.
+
+## Football fixture questions
+
+No fixtures source is approved ([#688](https://github.com/r-scheele/Neo/issues/688)), so `fixture-turn.ts` answers a question
+such as “When is the next Champions League match?” by saying so. It gives no date or kickoff time, offers no View fixtures,
+Follow a team or postponement alerts, and, only where reminders work, shows how to set one with the person's own date and
+time. That reminder does not move if the match does. This reply is available only on enabled private routes. A message that opens with a
+reminder request stays with reminders; a later “remind me” gets this reply only when the time still depends on the fixture,
+and nothing is scheduled. “Can you remind me” followed
+directly by a time (“in 2 hours”, “tomorrow”, “at 8pm”) opens the ordinary reminder review, saved only on confirmation. The suggestion says times are Lagos time unless the person saved another zone. Video game and
+shopping messages are not fixture questions. To check it, run
+`test/fixture-turn.test.ts`.
 
 ## "What are you currently doing for me?"
 

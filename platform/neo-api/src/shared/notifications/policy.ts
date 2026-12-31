@@ -63,8 +63,11 @@ export function decideNotificationDelivery(input: {
   })).find(Boolean);
   if (suppression) return block({ disposition: "suppress", reasonCode: suppression });
   if (input.duplicate) return block({ disposition: "suppress", reasonCode: "duplicate" });
-  if (preferences.deliveryPreference === "on_demand"
-    || (preferences.deliveryPreference === "action_required" && !intents.some((intent) => intent.priority === "action_required"))) {
+  // Someone who asked to be told at this time is told then: summaries, quiet hours, weekends and the daily
+  // count are choices about unprompted updates. STOP, consent, pauses, the route and the budget still apply.
+  const reminder = intents.every((intent) => intent.eventType === "reminder");
+  if (!reminder && (preferences.deliveryPreference === "on_demand"
+    || (preferences.deliveryPreference === "action_required" && !intents.some((intent) => intent.priority === "action_required")))) {
     return block({ disposition: "hold_in_history", reasonCode: "delivery_preference" });
   }
   if (!route?.enabled || !input.providerEligible) return block({ disposition: "hold_in_history", reasonCode: "provider_unavailable" });
@@ -77,15 +80,16 @@ export function decideNotificationDelivery(input: {
   if (input.taskPaused && !intents.some((intent) => intent.aboutPause)) {
     return defer(new Date(Date.parse(now) + TASK_PAUSE_RECHECK_MS).toISOString(), "task_paused");
   }
-  const weekend = input.purposeWeekendsOnly ? weekendHold(now) : undefined;
+  const weekend = !reminder && input.purposeWeekendsOnly ? weekendHold(now) : undefined;
   if (weekend) return defer(weekend, "weekends_only");
   const timezone = preferences.timezone ?? first.timezone;
-  const quiet = quietUntil(now, timezone, preferences.quietFrom, preferences.quietTo);
+  const quiet = reminder ? undefined : quietUntil(now, timezone, preferences.quietFrom, preferences.quietTo);
   if (quiet) return defer(quiet, "quiet_hours");
-  if (preferences.dailyCap === 0) return block({ disposition: "hold_in_history", reasonCode: "daily_cap" });
-  if (input.sentToday >= preferences.dailyCap) return defer(notificationDay(now, timezone).end, "daily_cap");
+  if (!reminder && preferences.dailyCap === 0) return block({ disposition: "hold_in_history", reasonCode: "daily_cap" });
+  if (!reminder && input.sentToday >= preferences.dailyCap) return defer(notificationDay(now, timezone).end, "daily_cap");
   if (!intents.some(intent => intent.eventType === "item_match") && isNotificationWindowOpen(input.lastInboundAt, now)) return { eligibility: { mode: "in_session" } };
-  if (intents.some((intent) => intent.sensitivity === "private")) {
+  // A reminder's template carries none of its words, so private text never leaves the window.
+  if (!reminder && intents.some((intent) => intent.sensitivity === "private")) {
     return block({ disposition: "hold_in_history", reasonCode: "private_outside_window" });
   }
   const template = selectNotificationTemplate(input.templates, route, intents, now, input.maxTemplateAgeMs, input.report);

@@ -341,6 +341,14 @@ Use test Paystack or Flutterwave credentials. Sendbox uses its [documented stagi
 
 To roll back, pause staging ingress and workers, reconcile any accepted provider work, then restore the previous isolated image and its matching environment configuration as a pair. Verify the release, staging destinations and queue state before resuming.
 
+### Checking public staging after deployment
+
+Keep both tester lists empty. Match the public WhatsApp number to the staging sender before enabling
+personal items. Check the pinned commit in Coolify alongside the manually configured release label.
+Run the [staging checks](STAGING_READINESS.md) against the staging URL. Confirm that
+`publicTesting.stagingOpenAccess` is true, then check the worker heartbeat and verify a real customer
+reply. The two product beta flags alone cannot establish public staging access.
+
 ## WhatsApp assistant: what it remembers and sees
 
 With `ASSISTANT_TOOLS_ENABLED=true` the model reads this person's first message, the last 30 messages of the chat

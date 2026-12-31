@@ -883,9 +883,12 @@ test("item alert composition restricts matching, claims, delivery and receipts t
   assert.equal(composeItemAlerts(db, env, site, directory, providers, new Map()), undefined);
   assert.equal(compose({ ...env, APP_ENV: "production" }), undefined);
   assert.equal(compose({ ...env, APP_ENV: "staging" }), undefined);
-  assert.equal(compose({ ...env, STAGING_OPEN_ACCESS_ENABLED: true }), undefined);
-  assert.equal(compose({ ...env, CLOSED_BETA_PHONE_NUMBERS: [] }), undefined);
-  const alerts = compose()!;
+  // Tester lists and open access no longer decide who may be alerted. Consent, budget and qualification do.
+  const unlisted = { ...env, STAGING_OPEN_ACCESS_ENABLED: true, STAGING_ALLOWED_RECIPIENT_PHONES: undefined, CLOSED_BETA_PHONE_NUMBERS: [] };
+  assert.equal(composeItemAlerts(db, unlisted, site, directory, providers, new Map()), undefined, "no approval, no alerts");
+  assert.ok(compose(unlisted));
+  assert.equal("recipients" in compose(unlisted)!.scope, false);
+  const alerts = compose(unlisted)!;
   assert.equal(await alerts.available(alertRoute, phone), false);
   await proposeNotificationTemplate(db, alertRoute, { name: "fixture_scoped", language: "en", version: 1, purpose, category: "marketing",
     eventTypes: ["item_match"], variables: [{ field: "count", maxLength: 3, sensitivity: "public" }], quickReplies: [] });
@@ -926,10 +929,8 @@ test("item alert composition restricts matching, claims, delivery and receipts t
   };
   const alias = await publish();
   assert.equal((await intents()).length, 1);
-  const other = { ...alerts, scope: { ...alerts.scope, recipients: ["+2348095920001"] } };
-  assert.equal(await worker(other), undefined);
   assert.equal(await worker({ ...alerts, scope: { ...alerts.scope, routeId: route.routeId } }), undefined);
-  assert.equal((await worker(compose()!))?.status, "completed");
+  assert.equal((await worker(compose(unlisted)!))?.status, "completed");
   assert.equal(messages.length, 1);
   assert.equal(messages[0].toPhoneNumber, phone);
   assert.ok(JSON.stringify(messages[0].template).includes(site.origin + "/i/" + alias + "/v/1"));
@@ -962,7 +963,7 @@ test("item alert composition restricts matching, claims, delivery and receipts t
 
 test("item alert composition leaves unrelated digests and queued messages untouched", async () => {
   const { publishNotificationIntent, sweepNotificationDigests } = await import("../src/shared/notifications/store");
-  const scope = { routeId: route.routeId, recipients: [phone] };
+  const scope = { routeId: route.routeId };
   await consent();
   await item();
   const target = await request();
@@ -980,7 +981,6 @@ test("item alert composition leaves unrelated digests and queued messages untouc
   }
   const due = later(1440);
   assert.equal(await sweepNotificationDigests(db, due, 20, { ...scope, routeId: alertRoute.routeId }), 0);
-  assert.equal(await sweepNotificationDigests(db, due, 20, { ...scope, recipients: [] }), 0);
   assert.equal(await sweepNotificationDigests(db, due, 20, scope), 1);
   assert.equal(await sweepNotificationDigests(db, due, 20, scope), 0);
   assert.ok(await db.queryOne("SELECT 1 FROM neo_notification_intents WHERE purpose='task_updates' AND delivery_id IS NULL AND digest_due_at <= $1", [due]));
@@ -1042,7 +1042,7 @@ test("item alert composition runs through the server worker with generic dispatc
 test("item alert composition blocks missing and revoked certification before spending", async () => {
   const { composeItemAlerts } = await import("../src/entry/item-alerts");
   const candidate = defineChannelRoute({ ...alertRoute, environment: "staging" });
-  const env = { APP_ENV: "staging", MOCK_WHATSAPP_PROVIDER: false, STAGING_SAVED_REQUESTS_ENABLED: true,
+  const env = { APP_ENV: "staging", PROVIDER_CERTIFICATION_ENVIRONMENT: "staging-fixture", MOCK_WHATSAPP_PROVIDER: false, STAGING_SAVED_REQUESTS_ENABLED: true,
     STAGING_PERSONAL_ITEMS_ENABLED: true, META_WHATSAPP_BUSINESS_ACCOUNT_ID: candidate.accountId,
     META_WHATSAPP_PHONE_NUMBER_ID: candidate.addressId, STAGING_ALLOWED_RECIPIENT_PHONES: [phone],
     CLOSED_BETA_PHONE_NUMBERS: [phone] } as import("../src/shared/env").RuntimeEnv;
@@ -1051,9 +1051,13 @@ test("item alert composition blocks missing and revoked certification before spe
     sendMessage() { return assert.fail("Unexpected provider call"); } }]]);
   const routes = new Map([[candidate.routeId, candidate]]);
   let checks = 0;
-  const permission = { routeId: candidate.routeId, allowsCost: async () => { checks++; return true; } };
+  const permission = { routeId: candidate.routeId, allowsCost: async () => { checks++; return true; }, reserve: async () => true };
+  assert.equal(composeItemAlerts(db, env, site, routes, providers, new Map([[candidate.routeId, { provider: "meta",
+    capability: "whatsapp" as const, environment: "staging-fixture", adapterVersion: "fixture", callbackUrl: "https://example.invalid/webhooks/whatsapp",
+    credentialVersion: candidate.operationalProfile.credentialVersion }]]), { routeId: candidate.routeId, allowsCost: async () => true }),
+  undefined, "staging needs a reservation, not only a check");
   assert.equal(composeItemAlerts(db, env, site, routes, providers, new Map(), permission), undefined);
-  const targets = new Map([[candidate.routeId, { provider: "meta", capability: "whatsapp" as const, environment: "staging",
+  const targets = new Map([[candidate.routeId, { provider: "meta", capability: "whatsapp" as const, environment: "staging-fixture",
     adapterVersion: "fixture", callbackUrl: "https://example.invalid/webhooks/whatsapp",
     credentialVersion: candidate.operationalProfile.credentialVersion }]]);
   const alerts = composeItemAlerts(db, env, site, routes, providers, targets, permission);
@@ -1105,4 +1109,324 @@ test("the buyer's tap records no consent while the older search being replaced i
   const result = await approveDemandAlert(db, buyer, review.id, binding, { available: true, grantConsent: true });
   assert.equal(result.status, "send_in_progress");
   assert.equal(await getNotificationPermission(db, buyer, "purpose", purpose), undefined);
+});
+
+/** One recipient, one payer and a capped approval, ready to dispatch through the real queue. */
+async function budgetedAlerts(name: string, capMinor = 14) {
+  const { composeItemAlerts } = await import("../src/entry/item-alerts");
+  const { itemAlertBudgetPermission, recordItemAlertBudget, revokeItemAlertBudget } = await import("../src/entry/item-alert-budget");
+  const { notificationQueue } = await import("../src/shared/notifications/dispatch");
+  const { isApprovedPublication } = await import("../src/commerce/publication-approval");
+  const { createNeoWorkspace } = await import("../src/neo-core/workspaces");
+  const site = { tenantId: "neo", origin: "https://localhost" };
+  const env = { APP_ENV: "test", MOCK_WHATSAPP_PROVIDER: true, STAGING_ALLOWED_RECIPIENT_PHONES: [phone],
+    CLOSED_BETA_PHONE_NUMBERS: [phone] } as import("../src/shared/env").RuntimeEnv;
+  let fail = false, refuse = false;
+  const providers = new Map([[alertRoute.routeId, { ...mockWhatsAppProvider, sendMessage(message: WhatsAppOutboundMessage) {
+    if (fail) throw new AmbiguousProviderError("timed out after accepting");
+    if (refuse) throw new ProviderResponseError("rejected", {}, 400);
+    messages.push(message);
+    return { providerMessageId: "wamid.budget" + messages.length, rawPayload: {} };
+  } }]]);
+  const payer = (await createNeoWorkspace(db, { actorUserId: owner, name: "Alert payer", environment: "test" })).id;
+  const budget = { reference: "fixture-approval", approvedByUserId: owner, routeBinding: notificationRouteBinding(alertRoute), payerWorkspaceId: payer, environment: "test" as const, routeId: alertRoute.routeId,
+    recipients: [phone], categories: ["marketing" as const], period: "month" as const, capMinor,
+    // The approval is judged by the real clock, which this suite runs a day behind.
+    effectiveAt: new Date(Date.now() - 60000).toISOString(), expiresAt: new Date(Date.now() + 3 * 86400000).toISOString() };
+  for (const bad of [{ capMinor: 0 }, { capMinor: 1.5 }, { recipients: [] }, { categories: [] }, { expiresAt: budget.effectiveAt }, { reference: "" }]) {
+    assert.throws(() => itemAlertBudgetPermission({ ...budget, ...bad }));
+  }
+  const permission = itemAlertBudgetPermission(budget);
+  const alerts = composeItemAlerts(db, env, site, new Map([[alertRoute.routeId, alertRoute]]), providers, new Map(), permission)!;
+  messages.length = 0;
+  await proposeNotificationTemplate(db, alertRoute, { name, language: "en", version: 1, purpose, category: "marketing",
+    eventTypes: ["item_match"], variables: [{ field: "count", maxLength: 3, sensitivity: "public" }], quickReplies: [] });
+  await saveNotificationTemplateSnapshot(db, alertRoute, [{ name, language: "en", version: 1,
+    status: "approved", category: "marketing", bodyVariableCount: 1, quickReplyIndices: [] }], new Date().toISOString());
+  await allowFixtureRate();
+  assert.equal(await alerts.available(alertRoute, phone), false, "no recorded budget");
+  assert.equal(await recordItemAlertBudget(db, budget), true);
+  assert.equal(await recordItemAlertBudget(db, budget), false);
+  assert.equal(await alerts.available(alertRoute, phone), true);
+  const holds = () => db.query<{ workspace: string; amount: string; settled: boolean; reason: string | null }>(
+    `SELECT workspace_id AS workspace, reserved_ngn_minor::float8::text AS amount, settled_at IS NOT NULL AS settled,
+       release_reason AS reason FROM neo_cost_reservations WHERE workspace_id=$1 ORDER BY reserved_at`, [payer]);
+  assert.equal((await holds()).length, 0, "asking holds nothing");
+  // Dispatch runs on the suite's clock, so the template check must be dated on it.
+  await saveNotificationTemplateSnapshot(db, alertRoute, [{ name, language: "en", version: 1,
+    status: "approved", category: "marketing", bodyVariableCount: 1, quickReplyIndices: [] }], later(-1));
+  await db.execute("UPDATE neo_notification_windows SET route_id=$1,route_binding=$2 WHERE participant_id=$3",
+    [alertRoute.routeId, notificationRouteBinding(alertRoute), buyer]);
+  const worker = (stillAuthorised?: () => boolean) => {
+    const queues = createDomainQueueDirectory(itemMatchingQueue(isApprovedPublication, alerts.matching),
+      notificationQueue({ ...alerts.runtime, clock, ...(stillAuthorised && { stillAuthorised }) }));
+    return runDurableWorkerOnce(db, { notificationsEnabled: alerts.scope, inbox: () => assert.fail("unexpected inbox"),
+      outbox: async job => { await dispatchDomainOutbox(db, queues, job); } }, { workerId: randomUUID(), now, clock }).then(r => r.outbox);
+  };
+  await consent();
+  await turnOn(await request());
+  for (let i = 0; i < 2; i++) assert.equal((await worker())?.commandType, "match_demand");
+  const publish = async () => {
+    const reference = await item();
+    await db.execute("INSERT INTO personal_item_links(alias,tenant_id,reference) VALUES ($1,'neo',$2)", [randomUUID().replaceAll("-", ""), reference]);
+    assert.equal((await worker())?.status, "completed");
+  };
+
+  // The template is now dated on the suite's clock, so ask the budget itself from here on.
+  const fits = () => db.transaction(tx => permission.allowsCost(tx, phone, 7));
+
+  return { permission, alerts, payer, budget, holds, fits, worker, publish, itemAlertBudgetPermission, revokeItemAlertBudget, recordItemAlertBudget,
+    fail: (value: boolean) => { fail = value; }, refuse: (value: boolean) => { refuse = value; } };
+}
+
+test("item alerts spend only inside a recorded budget, and every hold ends as a charge, a release or an open question", async () => {
+  const { alerts, payer, budget, holds, fits, worker, publish, itemAlertBudgetPermission, revokeItemAlertBudget, recordItemAlertBudget,
+    fail, refuse } = await budgetedAlerts("fixture_budget");
+  // Never sent: the hold is returned, so it cannot starve a later send.
+  await publish();
+  await worker(() => false);
+  assert.equal(messages.length, 0);
+  assert.deepEqual(await holds(), [{ workspace: payer, amount: "7", settled: true, reason: "not_sent" }]);
+  assert.equal((await worker())?.status, "completed");
+  assert.equal(messages.length, 1);
+  assert.equal((await holds())[1]!.settled, false, "accepted is not yet charged");
+  await receipt(db, messages[0]!, { reference: "wamid.budget1" });
+  await receipt(db, messages[0]!, { reference: "wamid.budget1" });
+  assert.equal((await holds())[1]!.settled, true);
+  const charged = await db.query<{ total: string }>("SELECT sum(ngn_minor)::float8::text AS total FROM neo_current_cost_events WHERE workspace_id=$1", [payer]);
+  assert.equal(charged[0]!.total, "7");
+
+  // A refused send costs nothing and returns its hold.
+  refuse(true);
+  await publish();
+  await worker();
+  refuse(false);
+  assert.equal((await holds()).filter(hold => !hold.settled).length, 0);
+  assert.equal(await fits(), true);
+
+  // An unknown outcome keeps its money held, and counts against the cap.
+  fail(true);
+  await publish();
+  await worker();
+  fail(false);
+  assert.equal((await holds()).filter(hold => !hold.settled).length, 1);
+  assert.equal(await fits(), false, "7 charged + 7 unknown leaves nothing of 14");
+  await publish();
+  await worker();
+  assert.equal(messages.length, 1);
+  assert.equal((await holds()).length, 4);
+
+  // Only the existing billing decision frees an unresolved hold; the evidence stays.
+  const open = (await db.queryOne<{ operation: string; attempt: string }>(
+    "SELECT source_operation_id AS operation, attempt_id AS attempt FROM neo_cost_reservations WHERE settled_at IS NULL"))!;
+  const { releaseOperatingReservation } = await import("../src/shared/costs/budgets");
+  assert.equal(await releaseOperatingReservation(db, { workspaceId: payer, environment: "test", actorUserId: owner,
+    sourceOperationId: open.operation, attemptId: open.attempt, category: "marketing", reason: "provider_confirmed" }), true);
+  assert.equal(await fits(), true);
+
+  assert.equal(await revokeItemAlertBudget(db, budget, owner), true);
+  assert.equal(await recordItemAlertBudget(db, budget), false);
+  assert.equal(await fits(), false);
+});
+
+test("concurrent sends cannot share the last kobo, and nothing outside the approval is held", async () => {
+  const { itemAlertBudgetPermission, recordItemAlertBudget, revokeItemAlertBudget } = await import("../src/entry/item-alert-budget");
+  const { createNeoWorkspace } = await import("../src/neo-core/workspaces");
+  const payer = (await createNeoWorkspace(db, { actorUserId: owner, name: "Small payer", environment: "test" })).id;
+  const budget = { reference: "fixture-approval", approvedByUserId: owner, routeBinding: notificationRouteBinding(alertRoute), payerWorkspaceId: payer, environment: "test" as const, routeId: alertRoute.routeId,
+    recipients: [phone], categories: ["marketing" as const], period: "day" as const, capMinor: 7,
+    effectiveAt: new Date(Date.now() - 60000).toISOString(), expiresAt: new Date(Date.now() + 3600000).toISOString() };
+  const permission = itemAlertBudgetPermission(budget);
+  const send = (patch: Record<string, unknown> = {}, to = permission, recipient = phone) => db.transaction(tx => to.reserve!(tx, recipient, {
+    deliveryId: randomUUID(), attemptId: randomUUID(), category: "marketing", estimatedMinor: 7, provider: "meta",
+    routeId: alertRoute.routeId, routeBinding: notificationRouteBinding(alertRoute), environment: "test", at: new Date().toISOString(),
+    intents: [{ participantId: buyer }] as never, ...patch,
+  }));
+  assert.equal(await send(), false, "no limit is not permission");
+  await recordItemAlertBudget(db, budget);
+  for (const patch of [{ category: "service" }, { category: "utility" }, { estimatedMinor: null }, { estimatedMinor: 8 },
+    { routeId: "other" }, { routeBinding: "other" }, { environment: "staging" }, { provider: "other" }]) assert.equal(await send(patch), false, JSON.stringify(patch));
+  assert.equal(await send({}, permission, "+2348095920001"), false);
+  assert.equal(await send({}, itemAlertBudgetPermission({ ...budget, capMinor: 700 })), false, "config and record disagree");
+  assert.equal(await send({}, itemAlertBudgetPermission({ ...budget, expiresAt: new Date(Date.now() + 7200000).toISOString() })), false);
+  const other = connect();
+  try {
+    const both = await Promise.all([db, other].map(connection => connection.transaction(tx => permission.reserve!(tx, phone, {
+      deliveryId: randomUUID(), attemptId: randomUUID(), category: "marketing", estimatedMinor: 7, provider: "meta",
+      routeId: alertRoute.routeId, routeBinding: notificationRouteBinding(alertRoute), environment: "test", at: new Date().toISOString(), intents: [{ participantId: buyer }] as never,
+    }))));
+    assert.deepEqual(both.sort(), [false, true]);
+  } finally { await other.close(); }
+  await revokeItemAlertBudget(db, budget, owner);
+  assert.equal(await send({ estimatedMinor: 0 }), false, "revocation stops free sends too");
+});
+
+test("an approval is a billing manager's audited decision, and altered settings cannot reuse it", async () => {
+  const { itemAlertBudgetPermission, recordItemAlertBudget, revokeItemAlertBudget } = await import("../src/entry/item-alert-budget");
+  const { composeItemAlerts } = await import("../src/entry/item-alerts");
+  const { createNeoWorkspace } = await import("../src/neo-core/workspaces");
+  const payer = (await createNeoWorkspace(db, { actorUserId: owner, name: "Audited payer", environment: "test" })).id;
+  const budget = { reference: "approval-42", approvedByUserId: owner, routeBinding: notificationRouteBinding(alertRoute),
+    payerWorkspaceId: payer, environment: "test" as const, routeId: alertRoute.routeId, recipients: [phone],
+    categories: ["marketing" as const], period: "day" as const, capMinor: 70,
+    effectiveAt: new Date(Date.now() - 60000).toISOString(), expiresAt: new Date(Date.now() + 3600000).toISOString() };
+  const fits = (patch: Partial<typeof budget> = {}) => db.transaction(tx =>
+    itemAlertBudgetPermission({ ...budget, ...patch }).allowsCost(tx, patch.recipients?.[0] ?? phone, 7));
+  const limits = () => db.query<{ id: string }>("SELECT id FROM neo_cost_budget_limits WHERE workspace_id=$1", [payer]);
+
+  await assert.rejects(recordItemAlertBudget(db, { ...budget, approvedByUserId: buyer }), "not a member of the payer");
+  await assert.rejects(recordItemAlertBudget(db, { ...budget, environment: "staging" }), "workspace is a test workspace");
+  await assert.rejects(recordItemAlertBudget(db, { ...budget, recipients: ["+2348095929999"] }), "no such customer");
+  assert.throws(() => itemAlertBudgetPermission({ ...budget, reference: "call +234 809 592 0002" }));
+  assert.equal((await limits()).length, 0);
+  assert.equal(await recordItemAlertBudget(db, budget), true);
+  assert.equal(await fits(), true);
+  for (const patch of [{ reference: "approval-43" }, { approvedByUserId: buyer }, { routeId: "other" }, { routeBinding: "other" },
+    { recipients: [phone, "+2348095920001"] }, { recipients: ["+2348095920001"] }, { categories: ["marketing" as const, "service" as never] }]) {
+    assert.equal(await fits(patch), false, JSON.stringify(patch));
+  }
+  assert.equal(composeItemAlerts(db, { APP_ENV: "test", MOCK_WHATSAPP_PROVIDER: true, STAGING_ALLOWED_RECIPIENT_PHONES: [phone],
+    CLOSED_BETA_PHONE_NUMBERS: [phone] } as import("../src/shared/env").RuntimeEnv, { tenantId: "neo", origin: "https://localhost" },
+    new Map([[alertRoute.routeId, alertRoute]]), new Map([[alertRoute.routeId, mockWhatsAppProvider]]), new Map(),
+    itemAlertBudgetPermission({ ...budget, routeBinding: "other" })), undefined, "the route changed since approval");
+
+  const audit = await db.query<{ actor: string; action: string; snapshot: string }>(`SELECT a.actor_id AS actor, a.action,
+    a.after_snapshot AS snapshot FROM audit_logs a JOIN neo_cost_budget_limits l ON l.id::text=a.entity_id WHERE l.workspace_id=$1`, [payer]);
+  assert.deepEqual(audit.map(row => [row.actor, row.action]), [[owner, "item_alert_budget.recorded"]]);
+  assert.ok(!audit[0]!.snapshot.includes(phone.slice(1)) && !audit[0]!.snapshot.includes(buyer), "no recipient is written down");
+
+  await assert.rejects(revokeItemAlertBudget(db, budget, buyer));
+  assert.equal(await fits(), true);
+  assert.equal(await revokeItemAlertBudget(db, budget, owner), true);
+  assert.equal(await fits(), false);
+  assert.equal((await db.query("SELECT 1 FROM audit_logs WHERE action='item_alert_budget.revoked' AND actor_id=$1", [owner])).length > 0, true);
+  // A limit row written around the audited path approves nothing.
+  await db.execute(`INSERT INTO neo_cost_budget_limits (id,workspace_id,environment,capability,budget_category,provider,period,
+    effective_at,expires_at,hard_ngn_minor) VALUES ($1,$2,'test','notifications','item_match_alerts','meta','day',$3,$4,70)`,
+  [randomUUID(), payer, new Date().toISOString(), budget.expiresAt]);
+  assert.equal(await fits(), false);
+});
+
+test("emergency stop acts only on the exact live approval, and says so only when it did", async () => {
+  const { itemAlertBudgetPermission, recordItemAlertBudget, revokeItemAlertBudget } = await import("../src/entry/item-alert-budget");
+  const { createNeoWorkspace } = await import("../src/neo-core/workspaces");
+  const manager = (await createUser(db, { phoneNumber: "+2348095920003", roles: ["buyer"] })).id;
+  // Each case has its own payer, because a zero limit in one period also blocks the payer's other period.
+  const payerWithManager = async () => {
+    const id = (await createNeoWorkspace(db, { actorUserId: owner, name: "Stop payer", environment: "test" })).id;
+    const role = (await db.queryOne<{ id: string }>("SELECT id FROM neo_workspace_roles WHERE workspace_id=$1 AND key='administrator'", [id]))!.id;
+    const member = randomUUID(), joined = new Date().toISOString();
+    await db.execute(`INSERT INTO neo_workspace_members (id,workspace_id,user_id,role_id,status,invited_by_user_id,joined_at,updated_at)
+      VALUES ($1,$2,$3,$4,'active',NULL,$5,$5)`, [member, id, manager, role, joined]);
+    await db.execute("INSERT INTO neo_workspace_member_scopes (member_id,scope_type,scope_ref) VALUES ($1,'workspace',$2)", [member, id]);
+    return id;
+  };
+  let payer = await payerWithManager();
+  const start = Date.now() - 120000;
+  const day = { reference: "stop-day", approvedByUserId: owner, routeBinding: notificationRouteBinding(alertRoute),
+    payerWorkspaceId: payer, environment: "test" as const, routeId: alertRoute.routeId, recipients: [phone],
+    categories: ["marketing" as const], period: "day" as "day" | "month", capMinor: 70,
+    effectiveAt: new Date(start).toISOString(), expiresAt: new Date(start + 3600000).toISOString() };
+  const month = { ...day, reference: "stop-month", period: "month" as const };
+  const fits = (budget: typeof day) => db.transaction(tx => itemAlertBudgetPermission(budget).allowsCost(tx, phone, 7));
+  const limits = (id = day.payerWorkspaceId) => db.query("SELECT period, hard_ngn_minor::float8 AS cap, effective_at FROM neo_cost_budget_limits WHERE workspace_id=$1 ORDER BY period, effective_at", [id]);
+  await recordItemAlertBudget(db, day);
+  await recordItemAlertBudget(db, month);
+  await assert.rejects(recordItemAlertBudget(db, { ...month, reference: "stop-day" }), "one reference names one approval");
+  const before = await limits();
+  const monthRows = before.filter(row => (row as { period: string }).period === "month");
+
+  for (const wrong of [{ ...day, period: "month" as const }, { ...month, period: "day" as const }, { ...day, reference: "never-recorded" },
+    { ...day, capMinor: 71 }, { ...day, expiresAt: new Date(start + 7200000).toISOString() }]) {
+    assert.equal(await revokeItemAlertBudget(db, wrong, manager), false, JSON.stringify(wrong));
+  }
+  assert.deepEqual(await limits(), before, "nothing was changed");
+  assert.equal(await fits(day), true);
+  assert.equal(await revokeItemAlertBudget(db, day, manager), true, "another billing manager can stop it");
+  assert.equal(await fits(day), false);
+  assert.deepEqual((await limits()).filter(row => (row as { period: string }).period === "month"), monthRows, "the other period's rows are untouched");
+  assert.equal(await revokeItemAlertBudget(db, day, owner), false, "already replaced by the stop");
+
+  // A newer approval replaces the old one: stopping the old must not take the new one with it.
+  payer = await payerWithManager();
+  const old = { ...month, payerWorkspaceId: payer };
+  const newer = { ...old, reference: "stop-month-2", effectiveAt: new Date(start + 1000).toISOString() };
+  await recordItemAlertBudget(db, old);
+  await recordItemAlertBudget(db, newer);
+  assert.equal(await revokeItemAlertBudget(db, old, owner), false);
+  assert.equal(await fits(newer), true);
+  assert.equal(await revokeItemAlertBudget(db, newer, owner), true);
+  assert.equal(await fits(newer), false);
+
+  payer = await payerWithManager();
+  const ended = { ...day, payerWorkspaceId: payer, reference: "stop-ended", expiresAt: new Date(start + 3000).toISOString() };
+  await recordItemAlertBudget(db, ended);
+  const settled = await limits(payer);
+  assert.equal(await revokeItemAlertBudget(db, ended, owner), false, "an expired approval has nothing to stop");
+  assert.deepEqual(await limits(payer), settled);
+  assert.equal(settled.length, 1);
+});
+
+test("erasing a recipient never returns spending capacity, and the retained money rows name nobody", async () => {
+  const { eraseParticipantNotifications } = await import("../src/shared/notifications/store");
+  const { releaseOperatingReservation } = await import("../src/shared/costs/budgets");
+  const { budget, payer, holds, fits, worker, publish, fail, itemAlertBudgetPermission, recordItemAlertBudget, revokeItemAlertBudget } = await budgetedAlerts("fixture_erasure", 21);
+  await publish();
+  await worker();
+  await receipt(db, messages[0]!, { reference: "wamid.budget1" });
+  await publish();
+  await worker();
+  fail(true);
+  await publish();
+  await worker();
+  fail(false);
+  assert.deepEqual((await holds()).map(hold => hold.settled), [true, false, false], "one charged, one accepted, one unknown");
+  assert.equal(await fits(), false, "at the cap");
+
+  const sends = (await db.query<{ id: string }>("SELECT id FROM neo_notification_deliveries WHERE participant_id=$1", [buyer])).map(row => row.id);
+  assert.equal(sends.length, 3);
+  await eraseParticipantNotifications(db, buyer, new Date().toISOString());
+  await db.execute("UPDATE users SET identity_state='erased' WHERE id=$1", [buyer]);
+
+  assert.equal(await fits(), false, "erasure is not a refund");
+  const retained = await db.query<Record<string, unknown>>(
+    `SELECT to_jsonb(r) AS hold FROM neo_cost_reservations r WHERE workspace_id=$1
+     UNION ALL SELECT to_jsonb(e) FROM neo_cost_events e WHERE workspace_id=$1`, [payer]);
+  assert.equal((await holds()).length, 3);
+  // Its receipt can no longer be matched to anything, so an accepted send stays held like an unknown one.
+  await receipt(db, messages[1]!, { reference: "wamid.budget2" });
+  assert.equal((await holds()).filter(hold => !hold.settled).length, 2);
+  assert.ok(retained.length >= 3);
+  for (const { hold } of retained as { hold: Record<string, unknown> }[]) {
+    assert.deepEqual([hold.participant_id, hold.task_id, hold.correlation_id, hold.conversation_id], [null, null, null, hold.conversation_id === undefined ? undefined : null]);
+  }
+  const text = JSON.stringify(retained);
+  assert.ok(!text.includes(buyer) && !text.includes(phone.slice(1)), "no identity survives");
+  assert.equal(await db.queryOne("SELECT 1 FROM neo_notification_deliveries WHERE participant_id=$1", [buyer]), undefined);
+
+  // Outside the money rows, no record anywhere still carries those send ids.
+  const tables = await db.query<{ name: string }>(`SELECT table_name AS name FROM information_schema.tables
+    WHERE table_schema=current_schema() AND table_type='BASE TABLE' AND table_name NOT LIKE 'neo_cost_%'`);
+  const linked: string[] = [];
+  for (const { name } of tables) {
+    if (await db.queryOne(`SELECT 1 FROM "${name}" t WHERE to_jsonb(t)::text LIKE ANY($1::text[])`,
+      [sends.map(id => "%" + id + "%")])) linked.push(name);
+  }
+  assert.deepEqual(linked, []);
+
+  assert.equal(await revokeItemAlertBudget(db, budget, owner), true, "the stop does not need the recipient");
+  // Someone else can be approved, but what was spent and held for the erased person still fills the cap.
+  const other = "+2348095920001";
+  const next = { ...budget, reference: "fixture-after-erasure", recipients: [other], effectiveAt: new Date(Date.now() + 5).toISOString() };
+  assert.equal(await recordItemAlertBudget(db, next), true);
+  const room = (amount: number) => db.transaction(tx => itemAlertBudgetPermission(next).allowsCost(tx, other, amount));
+  assert.equal(await room(1), false, "erasure is not a refund");
+  const open = await db.query<{ operation: string; attempt: string }>(`SELECT source_operation_id AS operation,
+    attempt_id AS attempt FROM neo_cost_reservations WHERE workspace_id=$1 AND settled_at IS NULL`, [payer]);
+  for (const hold of open) {
+    assert.equal(await releaseOperatingReservation(db, { workspaceId: payer, environment: "test", actorUserId: owner,
+      sourceOperationId: hold.operation, attemptId: hold.attempt, category: "marketing", reason: "recipient_erased" }), true);
+  }
+  assert.equal(await room(14), true);
+  assert.equal(await room(15), false, "the delivered 7 still counts");
 });

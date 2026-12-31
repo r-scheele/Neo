@@ -4,6 +4,8 @@ export type NotificationPurpose = typeof NOTIFICATION_PURPOSES[number];
 
 type NotificationEvent =
   | { eventType: "item_match"; data: { count: number; reference: string } }
+  /** A personal reminder in the recipient's own words. `version` fences the buttons against a later edit. */
+  | { eventType: "reminder"; data: { text: string; version: number } }
   | { eventType: "task_progress"; data: { phase: "started" | "completed" | "no_change"; count: number } }
   | { eventType: "task_action_required"; data: { action: "review" | "provide_input" } };
 
@@ -78,6 +80,12 @@ export function itemMatchVersion(intent: NotificationIntent): number | undefined
   if (key && key[1] === intent.data.reference && Number.isSafeInteger(Number(key[2]))) return Number(key[2]);
 }
 
+/** The reminder a notice belongs to, from the supersede key that fences its earlier times. */
+export function reminderId(intent: NotificationIntent): string | undefined {
+  const id = intent.supersedeKey?.startsWith("reminder:") ? intent.supersedeKey.slice("reminder:".length) : undefined;
+  return intent.eventType === "reminder" && /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/.test(id ?? "") ? id : undefined;
+}
+
 export function validateNotificationIntent(intent: NotificationIntent): NotificationIntent & { timezone: string } {
   const bad = () => new Error("Invalid notification intent.");
   if (!hasOnlyKeys(intent, [
@@ -106,6 +114,12 @@ export function validateNotificationIntent(intent: NotificationIntent): Notifica
   }
   if (intent.eventType === "item_match" || intent.purpose === "item_match_alerts") {
     if (!itemMatchVersion(intent)) throw bad();
+  } else if (intent.eventType === "reminder") {
+    const { text, version } = intent.data ?? {};
+    if (!hasOnlyKeys(intent.data, ["text", "version"]) || typeof text !== "string" || !text.trim() || text.length > 240
+      || /[\p{Cc}\p{Cs}\u2028\u2029]/u.test(text) || !isInteger(version, 1, 2_147_483_647) || !reminderId(intent)
+      || intent.purpose !== "task_updates" || intent.priority !== "action_required" || intent.sensitivity !== "private"
+      || delivery.mode !== "immediate") throw bad();
   } else if (intent.eventType === "task_progress") {
     if (!hasOnlyKeys(intent.data, ["phase", "count"]) || !["started", "completed", "no_change"].includes(intent.data.phase)
       || !isInteger(intent.data.count, 0, 100_000) || (intent.data.phase === "no_change" && intent.data.count !== 0)) throw bad();

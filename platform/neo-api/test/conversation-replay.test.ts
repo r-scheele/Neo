@@ -45,6 +45,21 @@ test("replay keeps numeric support references intact without exposing account nu
   });
 });
 
+test("replay keeps phone-like digits only in structured privacy references", () => {
+  const reference = "NEO-PRIV-ABC08012345678DE";
+  assert.deepEqual(redactConversationReplayEvidence({
+    confirmationReference: reference,
+    resultReference: reference,
+    message: reference,
+    unrelated: { resultReference: "08012345678", confirmationReference: reference + "X" },
+  }), {
+    confirmationReference: reference,
+    resultReference: reference,
+    message: "NEO-PRIV-ABC[redacted-phone]DE",
+    unrelated: { resultReference: "[redacted-phone]", confirmationReference: "NEO-PRIV-ABC[redacted-phone]DEX" },
+  });
+});
+
 test("replay redaction preserves opaque action and order keys that resemble phone numbers", () => {
   const actionKey = "seller-follow-up:12345678-1234-1234-1234-080123456789:buyer-id:payment_reminder";
   const orderNumber = "NEO-20260718-08012345";

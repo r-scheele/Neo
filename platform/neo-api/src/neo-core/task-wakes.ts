@@ -4,6 +4,7 @@ import type { AppDatabase } from "../shared/db";
 import {
   DeferredCommandError, enqueueOutboxCommand, NEO_TASK_WAKE_COMMAND, type TaskWakeOutboxHandler,
 } from "../shared/durable-queue";
+import { publishDueReminder } from "./reminders";
 import { NeoTaskError, withNeoTaskWakeScope, type NeoTaskActor } from "./tasks";
 import { NeoTenantIsolationError } from "./tenant-isolation";
 import {
@@ -519,10 +520,13 @@ export const neoTaskWakeOutbox: TaskWakeOutboxHandler = async (tx, command, run)
         );
         if (!rule || !wake) return run({ execute: async () => ({ outcome: "fenced" }), recordFailure: async () => {} });
         await run({
-          execute: async (now) => finishOccurrence(db, wake, rule,
-            scope.task.origin_tenant_id === command.tenantId && command.aggregateId === wake.id
+          execute: async (now) => {
+            const outcome = scope.task.origin_tenant_id === command.tenantId && command.aggregateId === wake.id
               && (command.payload as { occurrenceId?: string } | null)?.occurrenceId === wake.id
-              ? await executeWake(db, scope, rule, wake, now) : "fenced"),
+              ? await executeWake(db, scope, rule, wake, now) : "fenced";
+            if (outcome === "ready") await publishDueReminder(db, { id: wake.id, taskId: scope.task.id, dueAt: wake.due_at }, now);
+            return finishOccurrence(db, wake, rule, outcome);
+          },
           recordFailure: async (failed) => {
             if (failed.status === "dead_letter") await finishOccurrence(db, wake, rule, "failed");
           },

@@ -360,7 +360,8 @@ const HELD_BY_ANOTHER_LANE_UNKNOWN = `(earlier.aggregate_type = 'retention_notif
     AND ${retentionLane("lost")} IS NOT DISTINCT FROM ${retentionLane("held")}
     AND unknown.status = 'reconciling' AND unknown.ordering_sequence <= earlier.ordering_sequence))`;
 
-export type ItemAlertScope = { routeId: string; recipients: readonly string[] };
+/** The notices a restricted worker may send. Item matches unless `items` is false; reminders only when asked. */
+export type ItemAlertScope = { routeId: string; items?: boolean; reminders?: boolean };
 
 export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, options: {
   now?: string; leaseMs?: number; includeScheduledActions?: boolean; browserWorkspaceId?: string; includeNotifications?: boolean | ItemAlertScope; includeTaskWakes?: boolean;
@@ -379,9 +380,11 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
         SELECT 1 FROM neo_notification_deliveries d JOIN users u ON u.id = d.participant_id
         JOIN neo_notification_intents i ON i.delivery_id = d.id
         WHERE d.outbox_id = command.id AND d.route_id = $5::jsonb->>'routeId'
-          AND ($5::jsonb->'recipients') ? u.phone_number
-        GROUP BY d.id HAVING bool_and(i.purpose = 'item_match_alerts' AND i.route_id = d.route_id
-          AND i.participant_id = d.participant_id AND (i.intent->>'eventType') IS NOT DISTINCT FROM 'item_match')
+        GROUP BY d.id HAVING bool_and(i.route_id = d.route_id AND i.participant_id = d.participant_id
+          AND (($5::jsonb->>'items' IS DISTINCT FROM 'false' AND i.purpose = 'item_match_alerts'
+              AND (i.intent->>'eventType') IS NOT DISTINCT FROM 'item_match')
+            OR ($5::jsonb->>'reminders' = 'true' AND i.purpose = 'task_updates'
+              AND (i.intent->>'eventType') IS NOT DISTINCT FROM 'reminder')))
       )` : "$5";
       const search = [now, options.includeScheduledActions === true, options.browserWorkspaceId ?? null, DURABLE_DISPATCH_COMMAND_TYPES, scope ? JSON.stringify(scope) : options.includeNotifications === true, options.includeTaskWakes === true];
       const lapsedOrDue = `((command.status IN ('pending', 'retry') AND command.next_attempt_at <= $1)
