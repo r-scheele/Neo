@@ -1,0 +1,199 @@
+import { createHash } from "node:crypto";
+import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
+import type { WhatsAppInboundWebhookEvent } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
+
+/**
+ * "Add it to my cart" about another shop's item. Neo has no cart at any other shop, so the reply says
+ * so, keeps what the person asked for, and hands the last step back to them. Read-only.
+ */
+
+export type OutsideShopReply = { body: string; choices?: { id: string; title: string; description?: string }[] };
+
+const SHOPS: Record<string, string> = { jumia: "Jumia", konga: "Konga", jiji: "Jiji", temu: "Temu", aliexpress: "AliExpress", amazon: "Amazon", shein: "SHEIN" };
+const SHOP = new RegExp(`\\b(${Object.keys(SHOPS).join("|")})\\b`, "i");
+// The verb must open a sentence or clause, after politeness only: “what did I add to my cart?” is a question.
+const CART_REQUEST = /(?:^|[.!;,]\s*|\b(?:and|then)\s+)(?:(?:please|pls|plz|abeg|kindly|ok(?:ay)?|yes|oya|now|also|just|can you|could you|would you|will you|help me|great|so|alright|all right|sure|fine|cool|nice|good|then|hi|hello|i want(?: you)? to|i(?:'|’)?d (?:like|love)(?: you)? to|i would (?:like|love)(?: you)? to)[\s,]+)*(?:add|put)\b(?!\s+together\b)[^.?!]{0,60}\b(?:cart|basket)\b/i;
+const QUESTION = /^\s*(?:(?:ok(?:ay)?|so|and|but|please|abeg)[\s,]+)*(?:did|do|does|why|what|how|when|where|who|have|has|had|is|are|was|were)\b/i;
+// “it” or “them” points back at the searched item only when the new word describes it: a colour, size or fit.
+const REFERS_BACK = /\b(?:it|its|them|they|that one|this one|the one|ones)\b/i;
+const DESCRIBES = new Set(("white black blue red green brown grey gray pink yellow purple orange navy beige gold silver colour color "
+  + "big bigger small smaller large medium wide narrow fit loose long half").split(" "));
+const CART_OBJECT = /\b(?:add|put)\b([^.?!]{0,60}?)\b(?:to|in|into|inside)\b[^.?!]{0,20}\b(?:cart|basket)\b/i;
+// Words that name no item, so a message made only of these is still about the current search.
+const FILLER = new Set(("a an the my your this that these those it its them they one ones two three four five six seven eight nine ten pair pairs of for to in on into inside and or "
+  + "please pls abeg kindly ok okay yes yeah thanks thank you nice cool great good now also just same add put cart basket size under below less than not more at most max maximum "
+  + "budget is are do does have has any some which what how much price cheapest cheaper available show me i want like can could would help find search look looking get buy need with from "
+  + "jumia konga jiji temu aliexpress amazon shein naira ngn am dey wan make "
+  // Delivery and chat words: they name no item.
+  + "delivery deliver shipping arrive long take time day today tomorrow send original authentic fake quality warranty return refund pay payment link "
+  + "when where why will so then hi hello hmm alright sir ma bro boss dear").split(" "));
+const REFUSAL = /\b(?:don'?t|don’t|do not|never)\b[^.?!]{0,20}\b(?:add|put)\b/i;
+const QUANTITIES = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
+const QUANTITY = new RegExp(`\\b(?:add|put)\\s+(?:the\\s+)?(\\d{1,2}|${QUANTITIES.join("|")})\\b`, "i");
+const FOOTWEAR = /\b(?:shoes?|sneakers?|trainers?|boots?|sandals?|loafers?|slippers?|heels?)\b/i;
+const PRICE_LIMIT = /\b(?:under|below|less than|not more than|at most|max(?:imum)?|budget(?: is| of)?)\s*(?:₦|ngn\s*|n)?\d[\d,.]*\s*k?\b/i;
+const SIZE_GIVEN = /\bsize\s*(\d{2}(?:\.5)?)\b/i;
+const TYPED_SIZE = /^\s*size\s*(\d{2}(?:\.5)?)\s*[.!]?\s*$/i;
+const SIZES = ["38", "39", "40", "41", "42", "43", "44", "45"];
+const ID = "shop:size:";
+const SIZE_PROMPT = /Which size do you wear\? Choose below|^Size [\d.]+ noted\. I can’t add items/;
+const HISTORY_MS = 24 * 60 * 60 * 1000;
+
+type Row = { direction: string; message_type: string; body: string | null; provider_message_id: string };
+
+const isCartRequest = (text: string) => CART_REQUEST.test(text) && !REFUSAL.test(text) && !QUESTION.test(text) && !/\bneo\b/i.test(text);
+
+/** Cheap routing test, no I/O. True does not mean this module will answer. */
+export function outsideShopIntent(event: WhatsAppInboundWebhookEvent): boolean {
+  if (event.forwarded) return false;
+  const body = event.body ?? "";
+  if (event.messageType === "interactive") return body.startsWith(ID);
+  return isCartRequest(body) || TYPED_SIZE.test(body);
+}
+
+const choiceId = (sender: string, requestId: string, size: string) =>
+  `${ID}${createHash("sha256").update(JSON.stringify([sender, requestId, size])).digest("hex").slice(0, 32)}`;
+
+const words = (text: string) => (text.toLowerCase().match(/\p{L}{2,}/gu) ?? []).map(word => word.replace(/(?<=..)s$/, ""));
+const itemWords = (text: string) => words(text.replace(/https?:\/\/\S+/g, " ")).filter(word => !FILLER.has(word) && !FILLER.has(`${word}s`));
+
+/** Item words here that the search does not have. */
+function otherWords(text: string, topic: string[]): string[] {
+  const known = new Set(topic.flatMap(words));
+  const shoes = topic.some(line => FOOTWEAR.test(line));
+  return itemWords(text).filter(word => !known.has(word) && !(shoes && FOOTWEAR.test(word)));
+}
+
+/**
+ * Whether a later message may have moved to something else. Unsure counts as moved: a missed cart reply costs
+ * little, and quoting the wrong item costs a lot.
+ */
+function movedOn(text: string, topic: string[]): boolean {
+  if (text.startsWith(ID)) return false;
+  if (CART_REQUEST.test(text)) return otherWords(CART_OBJECT.exec(text)?.[1] ?? "", topic).length > 0;
+  const other = otherWords(text, topic);
+  if (!other.length) return false;
+  return !(REFERS_BACK.test(text) && other.every(word => DESCRIBES.has(word)));
+}
+
+/**
+ * The search a cart request is still about: the latest message naming a shop and an item, with nothing
+ * about another item since. Rows are newest first, all older than the request.
+ */
+function currentSearch(request: string, before: Row[]): { search: string; rows: Row[] } | undefined {
+  const object = CART_OBJECT.exec(request)?.[1] ?? "";
+  const searched = (text: string) => SHOP.test(text) && itemWords(text.replace(CART_OBJECT, " ")).length > 0;
+  let at = -1;
+  let search = request;
+  if (!searched(request) && !(SHOP.test(request) && itemWords(object).length)) {
+    at = before.findIndex(row => row.direction === "inbound" && searched(row.body ?? ""));
+    if (at < 0) return undefined;
+    search = before[at].body!;
+    const shop = SHOP.exec(request)?.[1].toLowerCase();
+    if (shop && shop !== SHOP.exec(search)![1].toLowerCase()) return undefined;
+  }
+  const since = before.slice(0, at + 1);
+  // A photo sent just before the search belongs to it, with Neo's answer to that photo.
+  const earlier = before.slice(at + 1);
+  const previous = earlier.findIndex(row => row.direction === "inbound");
+  const rows = [...since, ...(previous >= 0 && earlier[previous].message_type === "image" ? earlier.slice(0, previous + 1) : [])];
+  // Judged against the search, Neo's answer to a photo before it and Neo's answer to the search itself. A later
+  // reply may be about another item, so it never widens the topic.
+  const later = since.slice(0, at < 0 ? 0 : at);
+  let answered = later.length;
+  while (answered > 0 && later[answered - 1].direction === "outbound") answered--;
+  const topic = [search, ...[...later.slice(answered), ...rows.slice(since.length)].map(row => row.body ?? "")];
+  const moved = later.some(row => row.direction === "inbound" && (row.message_type === "image" || movedOn(row.body ?? "", topic)));
+  return moved || otherWords(object, topic).length ? undefined : { search, rows };
+}
+
+const short = (text: string) => {
+  const line = text.replace(/\s+/g, " ").trim();
+  return line.length > 120 ? `${line.slice(0, 119)}…` : line;
+};
+
+/** Only a Jumia address ending ".html" is one item; its category and search pages are lists. */
+function itemPages(shop: string, rows: Row[]): string[] {
+  if (shop !== "Jumia") return [];
+  const links = rows.filter(row => row.direction === "outbound")
+    .flatMap(row => row.body?.match(/https:\/\/(?:www\.)?jumia\.com\.ng\/[^\s?#)]+\.html\b/gi) ?? []);
+  return [...new Set(links)];
+}
+
+export async function outsideShopTurn(
+  db: AppDatabase,
+  event: WhatsAppInboundWebhookEvent,
+  actor: { userId: string; chatSessionId: string },
+  now: string,
+): Promise<OutsideShopReply | undefined> {
+  if (!outsideShopIntent(event)) return undefined;
+  const owned = await db.queryOne(
+    "SELECT 1 FROM chat_sessions WHERE id = $1 AND user_id = $2 AND phone_number = $3",
+    [actor.chatSessionId, actor.userId, event.fromPhoneNumber],
+  );
+  if (!owned) return undefined;
+  // Newest first. The message being answered may already be stored, so it is left out.
+  const rows = await db.query<Row>(
+    `SELECT direction, message_type, body, provider_message_id FROM message_events
+     WHERE chat_session_id = $1 AND created_at >= $2 AND created_at <= $3 AND provider_message_id <> $4
+     ORDER BY created_at DESC, id DESC LIMIT 16`,
+    [actor.chatSessionId, new Date(Date.parse(now) - HISTORY_MS).toISOString(), now, event.providerMessageId],
+  );
+
+  const typed = event.body ?? "";
+  // A typed size answers Neo's own size question only while that question is the last thing Neo said.
+  if (TYPED_SIZE.test(typed) && !SIZE_PROMPT.test(rows.find(row => row.direction === "outbound")?.body ?? "")) return undefined;
+  const answering = event.messageType === "interactive" || TYPED_SIZE.test(typed);
+  let request = { text: typed, id: event.providerMessageId };
+  let before = rows;
+  if (answering) {
+    const at = rows.findIndex(row => row.direction === "inbound" && CART_REQUEST.test(row.body ?? ""));
+    if (at < 0 || !isCartRequest(rows[at].body!)) return undefined;
+    request = { text: rows[at].body!, id: rows[at].provider_message_id };
+    before = rows.slice(at + 1);
+  }
+  const chosen = event.messageType === "interactive"
+    ? SIZES.find(size => choiceId(event.fromPhoneNumber, request.id, size) === typed)
+    : TYPED_SIZE.exec(typed)?.[1];
+  if (answering && !chosen) return undefined;
+
+  const current = currentSearch(request.text, before);
+  if (!current) return undefined;
+  const said = current.rows.filter(row => row.direction === "inbound");
+  const texts = [request.text, current.search, ...said.map(row => row.body ?? "")];
+  const named = current.search;
+  const shop = SHOPS[SHOP.exec(named)![1].toLowerCase()];
+
+  const word = QUANTITY.exec(request.text)?.[1]?.toLowerCase();
+  const quantity = word ? (QUANTITIES.indexOf(word) + 1 || Number(word)) : undefined;
+  const set = quantity ? `set the quantity to ${quantity}` : "choose how many";
+  const cannot = `I can’t add items to a ${shop} cart, and nothing has been added to any cart.`;
+  const pages = itemPages(shop, current.rows);
+  const where = pages.length === 1
+    ? `Open this item page: ${pages[0]}`
+    : pages.length
+      ? `Open the one item you want from the ${shop} links above`
+      : `Open the exact item you want on ${shop} (a page that lists several items is not one item yet)`;
+
+  if (chosen) {
+    return { body: [`Size ${chosen} noted. ${cannot}`, `${where}, then choose size ${chosen}, ${set} and add it there.`,
+      "Check that your size is in stock on that page."].join("\n\n") };
+  }
+
+  const price = texts.map(text => PRICE_LIMIT.exec(text)?.[0]).find(Boolean);
+  const photo = said.some(row => row.message_type === "image");
+  const kept = [`You asked: “${short(named)}”.`, photo ? "I also have the photo you sent in this chat." : "",
+    price && !named.includes(price) ? `Price limit you gave: ${price}.` : ""].filter(Boolean).join(" ");
+  const size = texts.map(text => SIZE_GIVEN.exec(text)?.[1]).find(Boolean);
+  // Neo's own reply to a photo is often the only place the item is put into words.
+  const footwear = [...texts, ...current.rows.map(row => row.body ?? "")].some(text => FOOTWEAR.test(text));
+  const listSizes = footwear && !size;
+  const next = listSizes
+    ? `${where}. Which size do you wear? Choose below, or type “size 43”.`
+    : `${where}, ${size ? `choose size ${size}` : "choose your size or option"}, ${set} and add it there.`;
+
+  return {
+    body: [cannot, kept, next, listSizes ? "" : "Or tell me the size or option you want and I can search for it again."].filter(Boolean).join("\n\n"),
+    ...(listSizes ? { choices: SIZES.map(value => ({ id: choiceId(event.fromPhoneNumber, request.id, value), title: `Size ${value}` })) } : {}),
+  };
+}

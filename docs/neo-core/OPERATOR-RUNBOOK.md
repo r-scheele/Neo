@@ -230,3 +230,20 @@ Inspect queue status and the corresponding `neo_task_wake_occurrences` row by ou
    A listed reply stays pending while its task cannot take it, for example while paused, before the matching wait, behind a parent or prerequisite, or after its owner loses authority. Resolve each through the owner-bound task service: restore the condition and let the worker consume it, or cancel the task. Do not roll back while rows remain. The query leaves out archived workspaces: nothing can resume or cancel their tasks, and their replies stay unconsumed on either build.
 3. Then set `NEO_TASK_WAKE_PRODUCTION_ENABLED=false` on all producers and restart them on the compatible build. Keep its workers running to drain existing wakes. Confirm that there are no pending, retrying, processing or reconciling `neo_task_wake` commands and no orphaned queued occurrences, and run the query again. Turning production off stops the sweep, so re-enable it on the compatible build if rows returned. Investigate existing dead letters before rolling back. Leave migration 177 in place. Keep the wake-compatible build on every process that can erase task data, including the API and fulfilment workers. A drained queue can still contain completed wake data that must be cleared when a held task is erased. If erasure cannot stay on a compatible build, keep that build with wake production off and roll forward with a fix.
 4. To stop one task, use its owner-bound pause or cancel. Those actions fence existing wakes. The phase A task truncation procedure applies only before migration 177. After 177, use the owner-bound erasure procedure to remove task content and its dependent wakes. Archiving a workspace refuses its queued wakes and keeps the rules, which resume if it is reactivated. Deleting a workspace row removes its rules, replies and occurrences, clears their commands and cancels the unfinished ones. PostgreSQL refuses to delete a workspace that has audit events, which includes every workspace created through the service.
+
+## Personal reminders
+
+`src/neo-core/reminders.ts` stores a reminder as a personal task, one saved wake rule and a `neo_reminders` row (migration 214). A person can create, move, pause, resume, snooze, finish, cancel and list their own reminders. A reminder is one-time, daily, weekly or monthly. A monthly day that a month lacks runs on that month's last day, and returns to the chosen day afterwards. Times default to the stored time zone.
+
+The task wake worker publishes the notice when a wake is due, so nothing is sent unless `NEO_TASK_WAKE_PRODUCTION_ENABLED=true` and notification delivery is composed for the route. A queued notice is not a delivery: the reminder reads `sending`, then `sent`, `delivered` or `unable` from the notification records.
+
+- A wake found more than 24 hours late publishes nothing. A one-time reminder then reads `missed`; a repeating one moves to its next time.
+- A notice expires 24 hours after it was due, or at the next occurrence if that is sooner.
+- Changing, pausing, cancelling or finishing a reminder withdraws a notice that has not reached the provider. One already handed to the provider cannot be recalled.
+- A repeat of the same confirmation returns the same reminder. The same request with a different time is refused.
+- Pausing, cancelling or finishing also stops a snoozed copy. Resuming does not bring it back. A paused reminder must be resumed before it can be snoozed.
+- A button belongs to one round: once the next round is due, WhatsApp rejects the earlier delivery’s buttons even if the worker is still catching up. Each round can be snoozed once.
+- A person can hold 50 open reminders. A daily or weekly rule runs at most 366 times, and a monthly rule 120 times.
+- Text is kept to one line of at most 240 characters.
+
+To check locally: `node --import tsx --test --test-force-exit --test-concurrency=1 test/neo-reminders.test.ts` with `NEO_TEST_POSTGRES_URL` set to a loopback database.

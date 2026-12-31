@@ -1,3 +1,4 @@
+import { verifiedPrivateHomesRoute } from "../../../../whatsapp/neo-commerce/src/private-turn";
 import { applyNotificationIngressForEvent, applyVerifiedNotificationIngress, recordNotificationIngress, verifiedNotificationIngress, withLegacyNotificationPolicy, type VerifiedNotificationIngress } from "./notifications/preferences";
 import { claimRetentionSend, isCheckoutReminder, receiveVerifiedRetentionStatuses, releaseRetentionSend, retentionCallbackData, retentionSendUnproven } from "./retention-notifications";
 import { receiveVerifiedNotificationStatuses } from "./notifications/whatsapp";
@@ -773,6 +774,8 @@ async function receiveRegistrationReceipts(db: AppDatabase, input: {
   return first;
 }
 
+export { verifiedPrivateHomesRoute };
+
 export function stagingSaveAllowed(env: RuntimeEnv, route: Pick<ChannelRoute, "environment" | "domain" | "enabled"> | undefined, sender: string): boolean {
   const phone = canonicalParticipantPhoneKeyOf(sender);
   return env.APP_ENV === "staging" && env.STAGING_SAVED_REQUESTS_ENABLED === true
@@ -902,6 +905,10 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
       if (lateEvent) await db.execute("UPDATE inbox_events SET write_eligible = 0 WHERE id = $1", [event.id]);
       const result = await ingestWhatsAppWebhook(db, {
         verifiedEvent: inbound,
+        privateTurnsEnabled: dependencies.privateTurnsEnabled,
+        privateHomesRoute: verifiedPrivateHomesRoute(dependencies.privateHomesRoute, inbound.channelRoute),
+        reminderDeliveryAvailable: dependencies.reminderDeliveryAvailable,
+        propertyDeliveryAvailable: dependencies.propertyDeliveryAvailable,
         homesBrowseTenantId: dependencies.stagingCommerceEnv ? HOMES_MOBILE_DEFAULT_TENANT_ID : dependencies.homesBrowseTenantId,
         publicItemLink: dependencies.publicItemLink,
         interestSite: dependencies.interestSite,

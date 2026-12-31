@@ -371,7 +371,9 @@ test("migration 177 upgrades existing task data once and preserves adjacent migr
   try {
     const migration = "177_neo_task_wakes.sql";
     const files = await readdir("db/migrations");
-    for (const file of files.filter((name) => name.endsWith(".sql") && name !== migration)) {
+    for (const file of files.filter((name) => name.endsWith(".sql") && name !== migration
+      // 214 alters the wake rules that 177 creates, so it waits with it.
+      && name !== "214_neo_reminders.sql")) {
       await copyFile(join("db/migrations", file), join(previous, file));
     }
     await runMigrations(db, previous);

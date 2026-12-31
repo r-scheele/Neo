@@ -81,6 +81,7 @@ type ListingRow = {
   version: number; expires_at: string | null; published_at: string | null; created_at: string; updated_at: string;
 };
 type SearchRow = {
+  commerce_watch_step?: string | null; flexible_move_in?: boolean;
   id: string; tenant_id: string; participant_id: string; conversation_identity: string; source_route_id: string; status: string;
   apartment_type: string | null; area_label: string | null; reference_latitude: string | number | null; reference_longitude: string | number | null;
   hard_requirements: string | null; preferences: string | null; max_upfront_minor_units: string | number | null; allow_incomplete_costs: boolean;
@@ -737,7 +738,7 @@ async function matchDecision(db: AppDatabase, listing: ListingRow, fees: HomesCo
 
   if (!browsing && annualMaximum === undefined && packageMaximum === undefined) return reject;
   const availableBy = search.move_in_end ?? search.move_in_start;
-  if (!listing.availability_date || (!browsing && !availableBy) || (availableBy && listing.availability_date > availableBy)) return { eligible: false, reasons: [], annualTotal };
+  if (!listing.availability_date || (!browsing && !availableBy && !search.flexible_move_in) || (availableBy && listing.availability_date > availableBy)) return { eligible: false, reasons: [], annualTotal };
   let distanceKm: number | undefined;
   if (search.reference_latitude !== null && search.reference_longitude !== null && listing.latitude !== null && listing.longitude !== null) {
     distanceKm = haversine(Number(listing.latitude), Number(listing.longitude), Number(search.reference_latitude), Number(search.reference_longitude));
@@ -821,6 +822,8 @@ async function alertsDue(db: AppDatabase, entries: MatchedEntry[]): Promise<(Mat
   const keyOf = (match: HomesMatch) => `homes-match-alert:${match.id}:${match.eligibilityDigest}`;
   const existing = new Map((await db.query<{ id: string; idempotency_key: string; outbox_command_id: string | null }>("SELECT id, idempotency_key, outbox_command_id FROM homes_match_alerts WHERE idempotency_key = ANY($1::text[])", [entries.map(({ match }) => keyOf(match))])).map((row) => [row.idempotency_key, row]));
   return entries.flatMap(({ match, search }) => {
+    // Commerce watches must never use the listing publisher’s Homes number.
+    if (search.commerce_watch_step) return [];
     const key = keyOf(match);
     const known = existing.get(key);
     const home = homeOf(search.participant_id, match.listingId, match.listingVersion);
@@ -861,6 +864,17 @@ async function queueMatchAlerts(db: AppDatabase, entries: MatchedEntry[], phones
     [now, due.map(({ id }) => id), queued.map(({ command }) => command.id)]);
   await connectionEvent(db, { tenantId: input.tenantId, subjectType: "alert", subjectId: due.map(({ id }) => id), actorId: "homes-matcher", eventType: "match_alert_queued", sourceEventId: input.sourceEventId, traceId: input.traceId, metadata: { relevant: true }, now });
   return due.length;
+}
+
+/** Recheck current costs and availability, including corrections made without a version change. */
+export async function currentCommerceRentalMatch(db: AppDatabase, tenantId: string, matchId: string, now: string) {
+  const match = await currentMatchEligibility(db, matchId, now);
+  if (!match || match.tenantId !== tenantId || match.seekerParticipantId === match.listerParticipantId) return;
+  const listing = await db.queryOne<ListingRow>("SELECT * FROM homes_listings WHERE tenant_id=$1 AND id=$2 FOR SHARE", [tenantId, match.listingId]);
+  const search = await db.queryOne<SearchRow>("SELECT * FROM homes_search_subscriptions WHERE tenant_id=$1 AND id=$2 FOR SHARE", [tenantId, match.subscriptionId]);
+  if (!listing?.published_at || listing.owner_participant_id !== match.listerParticipantId || search?.commerce_watch_step !== "watching"
+      || search.participant_id !== match.seekerParticipantId || !await currentMatchEligibility(db, matchId, now)) return;
+  if ((await matchDecision(db, listing, await matchCostFees(db, tenantId, listing.id), search, now)).eligible) return match;
 }
 
 export async function currentMatchEligibility(db: AppDatabase, matchId: string, now: string, allowInterested = false): Promise<HomesMatch | undefined> {

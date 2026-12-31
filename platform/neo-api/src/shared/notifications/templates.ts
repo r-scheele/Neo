@@ -37,7 +37,10 @@ function validDefinition(definition: TemplateDefinition) {
       ? definition.eventTypes.length === 1 && definition.eventTypes[0] === "item_match"
         && definition.variables?.length === 1 && definition.variables[0]?.field === "count"
         && definition.variables[0].sensitivity === "public" && definition.quickReplies?.length === 0
-      : definition.eventTypes.every((event) => event === "task_progress" || event === "task_action_required"))
+      : definition.eventTypes.includes("reminder")
+        // A reminder template says only that one is due, so it takes no values.
+        ? definition.purpose === "task_updates" && definition.eventTypes.length === 1 && definition.variables?.length === 0
+        : definition.eventTypes.every((event) => event === "task_progress" || event === "task_action_required"))
     && new Set(definition.eventTypes).size === definition.eventTypes.length
     && Array.isArray(definition.variables) && definition.variables.length <= 10
     && definition.variables.every((variable) => hasOnlyKeys(variable, ["field", "maxLength", "sensitivity"])
@@ -139,7 +142,7 @@ export function selectNotificationTemplate(
   templates: readonly NotificationTemplate[], route: ChannelRoute, intents: readonly NotificationIntent[], now: string, maxAgeMs: number, report?: JobReportCopy,
 ): NotificationTemplateSelection | undefined {
   const [first] = intents;
-  if (!first || intents.some((intent) => intent.sensitivity !== "public")) return;
+  if (!first || intents.some((intent) => intent.sensitivity !== "public" && intent.eventType !== "reminder")) return;
   const scoped = currentNotificationTemplates(templates, route, first.language, first.purpose, now, maxAgeMs);
   for (const template of scoped.sort((a, b) => a.name.localeCompare(b.name, "en") || b.version - a.version)) {
     // A job report is only ever told through its own template.

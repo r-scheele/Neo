@@ -1,0 +1,565 @@
+import assert from "node:assert/strict";
+import { AsyncResource } from "node:async_hooks";
+import { randomUUID } from "node:crypto";
+import test from "node:test";
+import { composeReminderDelivery, type ReminderDeliveryPermission } from "../src/entry/reminder-delivery";
+import { openDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
+import { receiveInboxEvent, runDurableWorkerOnce } from "../src/shared/durable-queue";
+import type { RuntimeEnv } from "../src/shared/env";
+import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant } from "../src/shared/identity";
+import type { NotificationIntent } from "../src/shared/notifications/contract";
+import { dispatchNotification } from "../src/shared/notifications/dispatch";
+import {
+  applyNotificationCommand, getNotificationPermission, notificationRouteBinding, parseNotificationCommand, setNotificationPurposeConsent, recordNotificationIngress,
+  setNotificationPause, setNotificationPreferences, syncNotificationInbox,
+} from "../src/shared/notifications/preferences";
+import { cancelReminderNotifications, grantReminderPermission, reminderDeliveryStatus } from "../src/shared/notifications/reminders";
+import { publishNotificationIntent } from "../src/shared/notifications/store";
+import { proposeNotificationTemplate, saveNotificationTemplateSnapshot } from "../src/shared/notifications/templates";
+import { defineChannelRoute } from "../src/shared/platform/channel-routing";
+import type { WhatsAppOutboundMessage, WhatsAppProvider } from "../src/shared/whatsapp-contracts";
+
+const hour = 3_600_000;
+const phone = "+2348019700011";
+const route = defineChannelRoute({
+  schemaVersion: "neo-channel-route-v1", routeId: "commerce-reminder", channel: "whatsapp", provider: "meta",
+  accountId: "test-business", addressId: "test-number", tenantId: "neo", domain: "commerce", environment: "test",
+  eventContractVersion: "neo-commerce-provider-events-v1", turnContractVersion: "neo-commerce-whatsapp-turn-v1", enabled: true,
+  operationalProfile: {
+    displayAddress: "+2348019700001", credentialProfileId: "fake", credentialVersion: "v1", featureProfileId: "test",
+    templateProfileId: "test", flowProfileId: "test", evidenceProfileId: "test",
+  },
+});
+
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+
+async function withDb(action: (f: Fixture) => Promise<void>, options: Partial<Options> = {}) {
+  const db = openDatabase(testPostgresDatabaseUrl(), { schema: `neo_test_${randomUUID().replaceAll("-", "")}`, dropSchemaOnClose: true });
+  try {
+    await runMigrations(db);
+    await action(await fixture(db, options));
+  } finally {
+    await db.close();
+  }
+}
+
+type Options = { env: Partial<RuntimeEnv>; permission: ReminderDeliveryPermission; providerName: string };
+
+async function fixture(db: AppDatabase, options: Partial<Options>) {
+  const participantId = (await resolveCanonicalParticipant(db, canonicalEntryFromVerifiedRoute(route, phone)!))!.userId;
+  const sends: WhatsAppOutboundMessage[] = [];
+  let fail: Error | undefined;
+  const provider = {
+    name: options.providerName ?? "mock",
+    async sendMessage(message: WhatsAppOutboundMessage) {
+      sends.push(message);
+      if (fail) throw fail;
+      return { providerMessageId: `wamid.${randomUUID()}` };
+    },
+  } as unknown as WhatsAppProvider;
+  const env = { APP_ENV: "test", MOCK_WHATSAPP_PROVIDER: true, ...options.env } as RuntimeEnv;
+  const delivery = composeReminderDelivery(db, env, new Map([[route.routeId, route]]), new Map([[route.routeId, provider]]),
+    new Map(), options.permission ?? { routeId: route.routeId });
+  const inbound = (at = new Date().toISOString()) => db.execute(
+    `INSERT INTO neo_notification_windows (participant_id, route_id, route_binding, last_inbound_at) VALUES ($1, $2, $3, $4)
+     ON CONFLICT (participant_id, route_id, route_binding) DO UPDATE SET last_inbound_at = EXCLUDED.last_inbound_at`,
+    [participantId, route.routeId, notificationRouteBinding(route), at]);
+  const publish = (overrides: Partial<Record<string, unknown>> = {}) => {
+    const reminderId = (overrides.reminderId as string) ?? randomUUID();
+    const occurrenceId = (overrides.occurrenceId as string) ?? randomUUID();
+    const intent = {
+      version: 1, eventType: "reminder", data: { text: "Drink water", version: 2 }, participantId, routeId: route.routeId,
+      purpose: "task_updates", priority: "action_required", sensitivity: "private", delivery: { mode: "immediate" }, language: "en",
+      cost: (overrides.cost as NotificationIntent["cost"]) ?? { estimatedMinor: null, currency: "NGN" }, deduplicationKey: `reminder:${occurrenceId}`,
+      supersedeKey: `reminder:${reminderId}`, correlationId: randomUUID(), expiresAt: new Date(Date.now() + 12 * hour).toISOString(),
+    } as NotificationIntent;
+    return publishNotificationIntent(db, intent).then(() => ({ reminderId, occurrenceId }));
+  };
+  const tick = (now?: string) => runDurableWorkerOnce(db, {
+    inbox: () => ({}), notificationsEnabled: delivery!.scope,
+    outbox: (command) => dispatchNotification(db, command, delivery!.runtime),
+  }, { now });
+  const turn = () => ({ routeId: route.routeId, eventId: randomUUID() });
+  /** A message as the webhook stores it: the inbox event and, in the same transaction, its notification facts. */
+  const receive = async (body: string) => {
+    const eventId = randomUUID();
+    await db.transaction(async (tx) => {
+      const { event } = await receiveInboxEvent(tx, {
+        provider: "mock", eventType: "whatsapp_message", providerEventId: `${route.routeId}:${eventId}`,
+        conversationKey: `whatsapp:${phone}`, occurredAt: new Date().toISOString(), payload: { body },
+      });
+      await recordNotificationIngress(tx, event, { phone, routeId: route.routeId, routeBinding: notificationRouteBinding(route),
+        occurredAt: event.createdAt, command: parseNotificationCommand(body) as never });
+    });
+    return { routeId: route.routeId, eventId };
+  };
+  const drain = () => db.transaction((tx) => syncNotificationInbox(tx, participantId, phone));
+  const granted = async () => (await getNotificationPermission(db, participantId, "purpose", "task_updates"))?.granted === true;
+  const status = (occurrenceId: string) => reminderDeliveryStatus(db, { participantId, occurrenceId });
+  const available = (dueAt?: string) => delivery!.available(route, phone, dueAt);
+  return { db, participantId, sends, delivery, inbound, publish, tick, status, available, turn, receive, drain, granted,
+    fail(error: Error) { fail = error; } };
+}
+
+test("a confirmed reminder is sent once inside the window with its own words and three buttons, even in quiet hours", () => withDb(async (f) => {
+  // Quiet all day and a used-up daily cap: a reminder asked for at this time still goes.
+  await setNotificationPreferences(f.db, f.participantId, { quietFrom: 0, quietTo: 1439, dailyCap: 0, deliveryPreference: "on_demand" });
+  await f.db.transaction((tx) => grantReminderPermission(tx, f.participantId, f.turn()));
+  await f.inbound();
+  const { reminderId, occurrenceId } = await f.publish();
+  assert.equal((await f.status(occurrenceId))?.state, "queued");
+  await f.publish({ reminderId, occurrenceId }).catch(() => undefined);
+  await f.tick();
+  await f.tick();
+  assert.equal(f.sends.length, 1);
+  const [message] = f.sends;
+  assert.equal(message!.messageType, "interactive");
+  assert.equal(message!.body, "Reminder: Drink water");
+  assert.deepEqual(message!.interactive, { type: "button", body: "Reminder: Drink water", buttons: [
+    { id: `rt:due:done:${reminderId}:2`, title: "Done" },
+    { id: `rt:due:snooze:${reminderId}:2`, title: "Snooze 15 mins" },
+    { id: `rt:due:reschedule:${reminderId}:2`, title: "Reschedule" },
+  ] });
+  assert.equal((await f.status(occurrenceId))?.state, "accepted");
+}));
+
+test("nothing is sent without permission, after STOP, while paused, or once the reminder is cancelled", () => withDb(async (f) => {
+  await f.inbound();
+  const unasked = await f.publish();
+  await f.tick();
+  assert.deepEqual(await f.status(unasked.occurrenceId), { state: "suppressed", reasonCode: "consent_required" });
+
+  await grantReminderPermission(f.db, f.participantId, f.turn());
+  const cancelled = await f.publish();
+  await cancelReminderNotifications(f.db, f.participantId, cancelled.reminderId);
+  await f.tick();
+  assert.equal((await f.status(cancelled.occurrenceId))?.state, "suppressed");
+
+  await setNotificationPause(f.db, f.participantId, { purpose: "task_updates" }, new Date(Date.now() + hour).toISOString());
+  const paused = await f.publish();
+  await f.tick();
+  assert.deepEqual(await f.status(paused.occurrenceId), { state: "deferred", reasonCode: "paused" });
+
+  await applyNotificationCommand(f.db, f.participantId, { kind: "stop_all" }, new Date().toISOString());
+  const stopped = await f.publish();
+  await f.tick();
+  assert.equal((await f.status(stopped.occurrenceId))?.state, "suppressed");
+  assert.equal(await grantReminderPermission(f.db, f.participantId, f.turn()), false);
+  assert.equal((await getNotificationPermission(f.db, f.participantId, "purpose", "task_updates"))?.granted, false);
+  assert.equal(f.sends.length, 0);
+}));
+
+test("outside the 24 hour window a reminder is held, not sent as free text", () => withDb(async (f) => {
+  await grantReminderPermission(f.db, f.participantId, f.turn());
+  await f.inbound(new Date(Date.now() - 25 * hour).toISOString());
+  const { occurrenceId } = await f.publish();
+  await f.tick();
+  assert.deepEqual(await f.status(occurrenceId), { state: "held", reasonCode: "template_unavailable" });
+  assert.equal(f.sends.length, 0);
+}));
+
+test("past the window only an approved template goes, and it carries none of the reminder's words", () => withDb(async (f) => {
+  const scope = { provider: "meta", accountId: route.accountId, environment: "test" };
+  const definition = {
+    name: "neo_reminder_due", language: "en", version: 1, purpose: "task_updates" as const, category: "utility" as const,
+    eventTypes: ["reminder" as const], variables: [], quickReplies: [{ index: 0, choiceKey: "done" }, { index: 1, choiceKey: "snooze" }],
+  };
+  await assert.rejects(proposeNotificationTemplate(f.db, scope,
+    { ...definition, variables: [{ field: "count", maxLength: 8, sensitivity: "public" }] }), /Invalid notification template/);
+  await proposeNotificationTemplate(f.db, scope, definition);
+  await saveNotificationTemplateSnapshot(f.db, scope, [{ name: definition.name, language: "en", version: 1, status: "approved",
+    category: "utility", bodyVariableCount: 0, quickReplyIndices: [0, 1] }], new Date().toISOString());
+  await grantReminderPermission(f.db, f.participantId, f.turn());
+  await f.inbound(new Date(Date.now() - 25 * hour).toISOString());
+  const { reminderId, occurrenceId } = await f.publish();
+  await f.tick();
+  assert.equal((await f.status(occurrenceId))?.state, "accepted");
+  const [message] = f.sends;
+  assert.equal(message!.messageType, "template");
+  assert.equal(JSON.stringify(message).includes("Drink water"), false);
+  assert.deepEqual(message!.template!.components!.map((part) => (part.parameters as { payload: string }[])[0]!.payload),
+    [`rt:due:done:${reminderId}:2`, `rt:due:snooze:${reminderId}:2`]);
+}));
+
+test("the reminder exemption lets no other private notice out of the window, even with an approved template", () => withDb(async (f) => {
+  const scope = { provider: "meta", accountId: route.accountId, environment: "test" };
+  const definition = {
+    name: "neo_task_update", language: "en", version: 1, purpose: "task_updates" as const, category: "utility" as const,
+    eventTypes: ["task_progress" as const], variables: [{ field: "count" as const, maxLength: 6, sensitivity: "public" as const }],
+    quickReplies: [],
+  };
+  await proposeNotificationTemplate(f.db, scope, definition);
+  await saveNotificationTemplateSnapshot(f.db, scope, [{ name: definition.name, language: "en", version: 1, status: "approved",
+    category: "utility", bodyVariableCount: 1, quickReplyIndices: [] }], new Date().toISOString());
+  await grantReminderPermission(f.db, f.participantId, f.turn());
+  await f.inbound(new Date(Date.now() - 25 * hour).toISOString());
+  const { id } = await publishNotificationIntent(f.db, {
+    version: 1, eventType: "task_progress", data: { phase: "completed", count: 7 }, participantId: f.participantId,
+    routeId: route.routeId, purpose: "task_updates", priority: "action_required", sensitivity: "private",
+    delivery: { mode: "immediate" }, language: "en", cost: { estimatedMinor: 0, currency: "NGN" },
+    deduplicationKey: "task:private", correlationId: randomUUID(), expiresAt: new Date(Date.now() + hour).toISOString(),
+  } as NotificationIntent);
+  await runDurableWorkerOnce(f.db, {
+    inbox: () => ({}), notificationsEnabled: true,
+    outbox: (command) => dispatchNotification(f.db, command, { ...f.delivery!.runtime, hasBudget: async () => true }),
+  });
+  assert.equal(f.sends.length, 0);
+  assert.deepEqual(await f.db.queryOne(
+    `SELECT delivery.state, delivery.reason_code AS reason FROM neo_notification_intents intent
+     JOIN neo_notification_deliveries delivery ON delivery.id = intent.delivery_id WHERE intent.id = $1`, [id],
+  ), { state: "held", reason: "private_outside_window" });
+}));
+
+test("a provider timeout is reported unknown and never resent", () => withDb(async (f) => {
+  await grantReminderPermission(f.db, f.participantId, f.turn());
+  await f.inbound();
+  f.fail(new Error("socket timeout"));
+  const { occurrenceId } = await f.publish();
+  await f.tick();
+  await f.tick();
+  assert.equal((await f.status(occurrenceId))?.state, "unknown");
+  assert.equal(f.sends.length, 1);
+}));
+
+test("only reminder shaped notices are accepted", () => withDb(async (f) => {
+  const base = {
+    version: 1, eventType: "reminder", data: { text: "Drink water", version: 1 }, participantId: f.participantId,
+    routeId: route.routeId, purpose: "task_updates", priority: "action_required", sensitivity: "private",
+    delivery: { mode: "immediate" }, language: "en", cost: { estimatedMinor: null, currency: "NGN" },
+    deduplicationKey: "reminder:a", supersedeKey: "reminder:b", correlationId: "c",
+    expiresAt: new Date(Date.now() + hour).toISOString(),
+  };
+  for (const change of [
+    { data: { text: "", version: 1 } }, { data: { text: "x".repeat(241), version: 1 } }, { data: { text: "a\nb", version: 1 } },
+    { data: { text: "ok", version: 0 } }, { data: { text: "ok" } }, { purpose: "item_match_alerts" }, { sensitivity: "public" },
+    { delivery: { mode: "daily_digest" } }, { supersedeKey: undefined }, { supersedeKey: "other:b" },
+  ]) {
+    await assert.rejects(publishNotificationIntent(f.db, { ...base, ...change } as NotificationIntent), /Invalid notification/, JSON.stringify(change));
+  }
+}));
+
+test("availability is off unless this person, this route and the due time can be served", () => withDb(async (f) => {
+  assert.equal(await f.available(), true);
+  assert.equal(await f.available(new Date(Date.now() + hour).toISOString()), true);
+  assert.equal(await f.available(new Date(Date.now() + 25 * hour).toISOString()), false);
+  assert.equal(await f.available("tomorrow"), false);
+  assert.equal(await f.db.transaction((tx) => f.delivery!.available(route, phone, undefined, tx)), true);
+  // No tester list (#1012): a number still without an account can be offered a reminder; sending needs one.
+  assert.equal(await f.delivery!.available(route, "+2348019700099"), true);
+  assert.equal(await f.delivery!.available({ ...route, addressId: "other" }, phone), false);
+  await applyNotificationCommand(f.db, f.participantId, { kind: "stop_all" }, new Date().toISOString());
+  assert.equal(await f.available(), false);
+}));
+
+test("a deployment without a current no-charge confirmation composes nothing that can send", () => withDb(async (f) => {
+  const env = {
+    APP_ENV: "staging", PROVIDER_CERTIFICATION_ENVIRONMENT: "staging-fixture", NEO_TASK_WAKE_PRODUCTION_ENABLED: true, MOCK_WHATSAPP_PROVIDER: false, STAGING_OPEN_ACCESS_ENABLED: false,
+    STAGING_ALLOWED_RECIPIENT_PHONES: [phone], CLOSED_BETA_PHONE_NUMBERS: [phone],
+    META_WHATSAPP_PHONE_NUMBER_ID: route.addressId, META_WHATSAPP_BUSINESS_ACCOUNT_ID: route.accountId,
+  } as RuntimeEnv;
+  const staging = defineChannelRoute({ ...route, environment: "staging" });
+  const provider = { name: "meta" } as WhatsAppProvider;
+  const target = { provider: "meta", capability: "whatsapp", environment: "staging-fixture",
+    adapterVersion: "fixture", callbackUrl: "https://example.invalid/webhooks/whatsapp",
+    credentialVersion: route.operationalProfile.credentialVersion } as const;
+  const compose = (zeroCharge?: ReminderDeliveryPermission["zeroCharge"], overrides: Partial<RuntimeEnv> = {}) => composeReminderDelivery(
+    f.db, { ...env, ...overrides }, new Map([[route.routeId, staging]]), new Map([[route.routeId, provider]]),
+    new Map([[route.routeId, target]]), { routeId: route.routeId, zeroCharge });
+  const now = Date.now();
+  const good = { use: "due_reminder_service_message" as const, routeId: route.routeId, addressId: route.addressId, accountId: route.accountId, verifiedAt: new Date(now - hour).toISOString(), expiresAt: new Date(now + 24 * hour).toISOString() };
+  assert.equal(compose(undefined), undefined);
+  assert.equal(compose({ ...good, accountId: "other" }), undefined);
+  // The check covers one use on one number of one route, and nothing else.
+  assert.equal(compose({ ...good, routeId: "other" }), undefined);
+  assert.equal(compose({ ...good, addressId: "other" }), undefined);
+  assert.equal(compose({ ...good, use: "item_match" as never }), undefined);
+  assert.equal(compose({ ...good, verifiedAt: new Date(now + hour).toISOString() }), undefined);
+  assert.equal(compose({ ...good, expiresAt: new Date(now - 1).toISOString() }), undefined);
+  assert.equal(compose({ ...good, expiresAt: new Date(now + 30 * 24 * hour).toISOString() }), undefined);
+  // Tester lists and open access no longer decide who may be reminded.
+  const unlisted = { STAGING_OPEN_ACCESS_ENABLED: true, STAGING_ALLOWED_RECIPIENT_PHONES: undefined, CLOSED_BETA_PHONE_NUMBERS: [] };
+  assert.ok(compose(good, unlisted));
+  assert.equal(compose(undefined, unlisted), undefined);
+  assert.equal(compose(good, { NEO_TASK_WAKE_PRODUCTION_ENABLED: false }), undefined);
+  assert.equal(compose(good, { NEO_TASK_WAKE_PRODUCTION_ENABLED: undefined }), undefined);
+  const composed = compose(good)!;
+  const reminder = [{ eventType: "reminder" } as NotificationIntent];
+  assert.equal(composed.runtime.stillAuthorised?.(reminder, new Date(now).toISOString()), true);
+  assert.equal(composed.runtime.stillAuthorised?.(reminder, good.expiresAt), false);
+  assert.deepEqual(composed.scope, { routeId: route.routeId, reminders: true, items: false });
+  // Paid templates are never chosen for a staging reminder.
+  assert.equal(composed.runtime.sessionOnly?.({ eventType: "reminder" } as NotificationIntent), true);
+  // Without provider certification this person still cannot be promised anything.
+  assert.equal(await composed.available(staging, phone), false);
+  const { recordProviderCertification, requiredCertificationChecks } = await import("../src/shared/provider-certification");
+  const at = new Date(now).toISOString();
+  await recordProviderCertification(f.db, {
+    actor: { actorType: "system", actorId: "fixture" }, target, idempotencyKey: randomUUID(),
+    startedAt: at, completedAt: at, expiresAt: new Date(now + hour).toISOString(),
+    checks: requiredCertificationChecks("whatsapp").map(name => ({ name, status: "passed", observedAt: at, evidence: { drill: name } })),
+  });
+  const due = new Date(now + 120000).toISOString();
+  const budget = (estimatedMinor: number | null) => f.db.transaction(tx => composed.runtime.hasBudget!(tx,
+    [{ eventType: "reminder", participantId: f.participantId, routeId: route.routeId } as NotificationIntent],
+    { estimatedMinor, currency: "NGN" }, at));
+  assert.equal(await budget(null), false);
+  assert.equal(await budget(7), false);
+  assert.equal(await composed.available(staging, phone, due), false);
+  await f.db.execute(
+    `INSERT INTO neo_cost_rates (id, provider, product, model, operation, market, category, unit, currency, effective_at,
+       tiers, monthly_free_units, source_url, verified_on, confidence, expires_at)
+     VALUES ($1,'meta','whatsapp','','send','NG','service','message','NGN',$2,$3::jsonb,0,
+       'https://pricing.example.test/rates',$4,'verified',$5)`,
+    [randomUUID(), at, JSON.stringify([{ from: "0", minorPerUnit: "0" }]), at.slice(0, 10), new Date(now + 300000).toISOString()]);
+  assert.equal(await composed.available(staging, phone, due), true);
+  assert.equal(await budget(0), true);
+  assert.equal(await composed.available(staging, phone, new Date(now + 360000).toISOString()), false);
+}));
+
+for (const stop of ["STOP", "stop task updates"]) {
+  test(`${stop} committed just before the reminder attempt prevents transport`, () => withDb(async (f) => {
+    await grantReminderPermission(f.db, f.participantId, f.turn());
+    await f.inbound();
+    const { occurrenceId } = await f.publish();
+    const receiveStop = AsyncResource.bind(() => f.receive(stop));
+    const execute = f.db.execute.bind(f.db);
+    let received = false;
+    f.db.execute = async (sql, params) => {
+      if (!received && sql.includes("INSERT INTO neo_notification_attempts")) {
+        received = true;
+        await receiveStop();
+      }
+      return execute(sql, params);
+    };
+    await f.tick();
+    assert.equal(received, true);
+    assert.equal(f.sends.length, 0);
+    assert.deepEqual(await f.status(occurrenceId), { state: "deferred", reasonCode: "inbox_pending" });
+    const later = new Date(Date.now() + 2000).toISOString();
+    await f.tick(later); // process the new inbox event
+    await f.tick(later); // retry the deferred notice
+    assert.equal((await f.status(occurrenceId))?.state, "suppressed");
+    assert.equal(f.sends.length, 0);
+  }));
+
+  test(`${stop} committed between the receipt check and the grant wins`, () => withDb(async (f) => {
+    const confirm = await f.receive("Confirm reminder");
+    // The webhook uses a separate transaction, outside the confirmation's async context.
+    const receiveStop = AsyncResource.bind(() => f.receive(stop));
+    const read = f.db.queryOne.bind(f.db);
+    let received = false;
+    f.db.queryOne = async <T extends Record<string, unknown>>(sql: string, params?: unknown[]) => {
+      const result = await read<T>(sql, params);
+      if (!received && sql.includes("permission.stopped_receipt_order > event.receipt_order")) {
+        received = true;
+        await receiveStop();
+      }
+      return result;
+    };
+    await grantReminderPermission(f.db, f.participantId, confirm);
+    assert.equal(received, true);
+    await f.drain();
+    assert.equal(await f.granted(), false);
+  }));
+
+  test(`${stop} received after the confirmation wins, whether or not it was applied first`, () => withDb(async (f) => {
+    assert.ok(parseNotificationCommand(stop), stop);
+    for (const applied of [false, true]) {
+      const confirm = await f.receive("Confirm reminder");
+      await f.receive(stop);
+      if (applied) await f.drain();
+      assert.equal(await grantReminderPermission(f.db, f.participantId, confirm), false, `applied=${applied}`);
+      assert.equal(await f.granted(), false);
+      await f.receive("START NOTIFICATIONS");
+      // Starting again afterwards does not revive the older confirmation.
+      assert.equal(await grantReminderPermission(f.db, f.participantId, confirm), false);
+      assert.equal(await f.granted(), false);
+    }
+  }));
+}
+
+test("a confirmation given after an earlier stop of task updates grants them again", () => withDb(async (f) => {
+  await f.receive("stop task updates");
+  const confirm = await f.receive("Confirm reminder");
+  assert.equal(await grantReminderPermission(f.db, f.participantId, confirm), true);
+  assert.equal(await f.granted(), true);
+}));
+
+test("after a stop, a confirmation that names no stored turn cannot grant again", () => withDb(async (f) => {
+  await f.receive("STOP");
+  await f.receive("START NOTIFICATIONS");
+  assert.equal(await grantReminderPermission(f.db, f.participantId, f.turn()), false);
+  assert.equal(await f.granted(), false);
+}));
+
+test("any positive rate is refused, and the check is read again at the send", () => withDb(async (f) => {
+  const runtime = f.delivery!.runtime;
+  const intents = [{ eventType: "reminder", participantId: f.participantId, routeId: route.routeId } as NotificationIntent];
+  const now = new Date().toISOString();
+  const budget = (estimatedMinor: number | null) => f.db.transaction((tx) => runtime.hasBudget!(tx, intents, { estimatedMinor, currency: "NGN" }, now));
+  assert.equal(await budget(null), true);
+  assert.equal(await budget(0), true);
+  assert.equal(await budget(7), false);
+  await grantReminderPermission(f.db, f.participantId, f.turn());
+  await f.inbound();
+  const { occurrenceId } = await f.publish();
+  runtime.stillAuthorised = () => false;
+  await f.tick();
+  assert.equal(f.sends.length, 0);
+  assert.deepEqual(await f.status(occurrenceId), { state: "deferred", reasonCode: "policy_changed" });
+}));
+
+/** A certified staging composition with a sourced zero service rate, sending to a stub. */
+async function pricedStaging(f: Fixture) {
+  const staging = defineChannelRoute({ ...route, environment: "staging" });
+  const target = { environment: "staging-fixture", provider: "meta" as const, capability: "whatsapp" as const,
+    adapterVersion: "test", callbackUrl: "https://example.invalid/webhooks/whatsapp",
+    credentialVersion: route.operationalProfile.credentialVersion };
+  const now = Date.now();
+  const at = new Date(now).toISOString();
+  const { recordProviderCertification, requiredCertificationChecks } = await import("../src/shared/provider-certification");
+  await recordProviderCertification(f.db, {
+    actor: { actorType: "system", actorId: "fixture" }, target, idempotencyKey: randomUUID(),
+    startedAt: at, completedAt: at, expiresAt: new Date(now + hour).toISOString(),
+    checks: requiredCertificationChecks("whatsapp").map(name => ({ name, status: "passed", observedAt: at, evidence: { drill: name } })),
+  });
+  const rate = (minorPerUnit: string, effectiveAt: string) => f.db.execute(
+    `INSERT INTO neo_cost_rates (id, provider, product, model, operation, market, category, unit, currency, effective_at,
+       tiers, monthly_free_units, source_url, verified_on, confidence, expires_at)
+     VALUES ($1,'meta','whatsapp','','send','NG','service','message','NGN',$2,$3::jsonb,0,
+       'https://pricing.example.test/rates',$4,'verified',$5)`,
+    [randomUUID(), effectiveAt, JSON.stringify([{ from: "0", minorPerUnit }]), at.slice(0, 10), new Date(now + hour).toISOString()]);
+  await rate("0", new Date(now - hour).toISOString());
+  const sends: unknown[] = [];
+  const provider = { name: "meta", async sendMessage(message: unknown) {
+    sends.push(message);
+    return { providerMessageId: `wamid.${randomUUID()}` };
+  } } as unknown as WhatsAppProvider;
+  const delivery = composeReminderDelivery(f.db, {
+    APP_ENV: "staging", PROVIDER_CERTIFICATION_ENVIRONMENT: target.environment, MOCK_WHATSAPP_PROVIDER: false, NEO_TASK_WAKE_PRODUCTION_ENABLED: true,
+    STAGING_OPEN_ACCESS_ENABLED: true,
+    META_WHATSAPP_PHONE_NUMBER_ID: route.addressId, META_WHATSAPP_BUSINESS_ACCOUNT_ID: route.accountId,
+  } as RuntimeEnv, new Map([[route.routeId, staging]]), new Map([[route.routeId, provider]]), new Map([[route.routeId, target]]),
+  { routeId: route.routeId, zeroCharge: { use: "due_reminder_service_message", routeId: route.routeId, addressId: route.addressId,
+    accountId: route.accountId, verifiedAt: new Date(now - hour).toISOString(), expiresAt: new Date(now + 24 * hour).toISOString() } })!;
+  await f.db.execute(
+    `INSERT INTO neo_notification_windows (participant_id, route_id, route_binding, last_inbound_at) VALUES ($1, $2, $3, $4)`,
+    [f.participantId, route.routeId, notificationRouteBinding(staging), at]);
+  await grantReminderPermission(f.db, f.participantId, f.turn());
+  const tick = () => runDurableWorkerOnce(f.db, {
+    inbox: () => ({}), notificationsEnabled: delivery.scope,
+    outbox: (command) => dispatchNotification(f.db, command, delivery.runtime),
+  });
+  return { delivery, sends, rate, tick };
+}
+
+/** Runs `change` as the attempt is reserved: after the send was prepared and priced, before transport. */
+function whenReserving(f: Fixture, change: (execute: AppDatabase["execute"]) => Promise<unknown>) {
+  const execute = f.db.execute.bind(f.db);
+  let changed = false;
+  f.db.execute = async (sql, params) => {
+    if (!changed && sql.includes("INSERT INTO neo_notification_attempts")) {
+      changed = true;
+      await change(execute);
+    }
+    return execute(sql, params);
+  };
+  return () => changed;
+}
+
+test("an unchanged zero rate lets the staging reminder go", () => withDb(async (f) => {
+  const staged = await pricedStaging(f);
+  const { occurrenceId } = await f.publish();
+  await staged.tick();
+  assert.equal(staged.sends.length, 1);
+  assert.equal((await f.status(occurrenceId))?.state, "accepted");
+}));
+
+for (const [name, change] of [
+  ["turns positive", (staged: Awaited<ReturnType<typeof pricedStaging>>) => () => staged.rate("7", new Date(Date.now() - 1000).toISOString())],
+  ["is no longer known", () => async (execute: AppDatabase["execute"]) => {
+    // Rate records are append-only in the application, so the test lifts that guard to take this one away.
+    await execute("ALTER TABLE neo_cost_rates DISABLE TRIGGER USER");
+    await execute("DELETE FROM neo_cost_rates");
+  }],
+  ["cannot be read", () => (execute: AppDatabase["execute"]) => execute("ALTER TABLE neo_cost_rates RENAME TO neo_cost_rates_gone")],
+] as const) {
+  test(`a service rate that ${name} before transport stops the reminder`, () => withDb(async (f) => {
+    const staged = await pricedStaging(f);
+    const { occurrenceId } = await f.publish();
+    const changed = whenReserving(f, change(staged));
+    await staged.tick();
+    await staged.tick();
+    assert.equal(changed(), true);
+    assert.equal(staged.sends.length, 0);
+    assert.deepEqual(await f.status(occurrenceId), { state: "held", reasonCode: "budget_unavailable" });
+    assert.deepEqual(await f.db.query("SELECT state FROM neo_notification_attempts"), [{ state: "rejected" }]);
+  }));
+}
+
+test("a publisher estimate of zero does not stand in for the current rate", () => withDb(async (f) => {
+  const staged = await pricedStaging(f);
+  await staged.rate("7", new Date(Date.now() - 1000).toISOString());
+  const { occurrenceId } = await f.publish({ cost: { estimatedMinor: 0, currency: "NGN" } });
+  await staged.tick();
+  assert.equal(staged.sends.length, 0);
+  assert.deepEqual(await f.status(occurrenceId), { state: "held", reasonCode: "budget_unavailable" });
+}));
+
+test("the lease is checked after the rate is read", () => withDb(async (f) => {
+  const staged = await pricedStaging(f);
+  const read = staged.delivery.runtime.sendStillFree!;
+  let late = 0;
+  staged.delivery.runtime.clock = () => new Date(Date.now() + late).toISOString();
+  staged.delivery.runtime.sendStillFree = async (db, intents, at) => {
+    const free = await read(db, intents, at);
+    late = hour;
+    return free;
+  };
+  const { occurrenceId } = await f.publish();
+  await staged.tick();
+  assert.equal(staged.sends.length, 0);
+  assert.deepEqual(await f.status(occurrenceId), { state: "deferred", reasonCode: "lease_expired_before_send" });
+}));
+
+// Each message is stored through the pool, on a connection of its own, while the rate is being read.
+for (const stop of ["STOP", "stop task updates"]) {
+  for (const applied of [false, true]) {
+    test(`${stop} ${applied ? "applied" : "stored"} during the last rate read prevents transport`, () => withDb(async (f) => {
+      await grantReminderPermission(f.db, f.participantId, f.turn());
+      await f.inbound();
+      const { occurrenceId } = await f.publish();
+      const arrive = AsyncResource.bind(async () => {
+        await f.receive(stop);
+        if (applied) await f.drain();
+      });
+      const read = f.delivery!.runtime.sendStillFree!;
+      let arrived = false;
+      f.delivery!.runtime.sendStillFree = async (db, intents, at) => {
+        const free = await read(db, intents, at);
+        if (!arrived) {
+          arrived = true;
+          await arrive();
+        }
+        return free;
+      };
+      await f.tick();
+      assert.equal(arrived, true);
+      assert.equal(f.sends.length, 0);
+      const later = new Date(Date.now() + 2000).toISOString();
+      await f.tick(later);
+      await f.tick(later);
+      assert.equal((await f.status(occurrenceId))?.state, "suppressed");
+      assert.equal(f.sends.length, 0);
+    }));
+  }
+}
+
+test("on public staging a person on no list still needs their own permission", () => withDb(async (f) => {
+  const staged = await pricedStaging(f);
+  await setNotificationPurposeConsent(f.db, f.participantId, "task_updates", false);
+  const { occurrenceId } = await f.publish();
+  await staged.tick();
+  assert.equal(staged.sends.length, 0);
+  assert.deepEqual(await f.status(occurrenceId), { state: "suppressed", reasonCode: "consent_required" });
+}));

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { releaseUnsentCostReservation } from "../costs/budgets";
 import { insertAuditLogAsync, type AuditActor } from "../audit";
 import type { AppDatabase } from "../db";
 import {
@@ -10,7 +11,7 @@ import type { ChannelRoute } from "../platform/channel-routing";
 import { defineDomainQueueRegistration } from "../platform/domain-queue";
 import { itemMatchVersion, notificationCategory, type NotificationIntent } from "./contract";
 import { estimateNotificationCost, recordNotificationCost } from "./cost";
-import { guardNotificationContent } from "./disclosure";
+import { guardNotificationContent, notificationBody } from "./disclosure";
 import { loadJobReportCopy, type JobReportCopy } from "./job-report";
 import { decideNotificationDelivery, notificationSuppression, type DeliveryEligibility } from "./policy";
 import { getNotificationPermission, getNotificationPreferences, notificationParticipant, notificationRouteBinding, recordProviderMarketingOptOut, syncNotificationInbox } from "./preferences";
@@ -55,6 +56,8 @@ type SendObservation = {
 };
 
 export type NotificationRuntime = {
+  /** Holds money for one attempt in the preparing transaction. False means nothing may be sent. */
+  reserve?: (tx: AppDatabase, send: NotificationReservation) => Promise<boolean>;
   enabled: boolean;
   environment: string;
   routes: ReadonlyMap<string, ChannelRoute>;
@@ -63,11 +66,26 @@ export type NotificationRuntime = {
   maxTemplateAgeMs?: number;
   /** Under the buyer lock. Undefined means stale, null means no current public link. */
   stillRelevant?: (tx: AppDatabase, buyer: string, reference: string, version: number) => Promise<string | null | undefined>;
+  /** A send that must not use a paid template: it goes inside the service window or is held. */
+  sessionOnly?: (intent: NotificationIntent) => boolean;
+  /** Read again at the last moment before the provider call: a time-limited approval may have run out. */
+  stillAuthorised?: (intents: readonly NotificationIntent[], at: string) => boolean;
+  /**
+   * Asked for a reminder after its attempt is reserved, just before the provider call: does the current rate and
+   * approval still make this send free? A reminder is not sent without a yes.
+   */
+  sendStillFree?: (db: AppDatabase, intents: readonly NotificationIntent[], at: string) => Promise<boolean>;
   hasEntitlement?: (db: AppDatabase, intent: NotificationIntent, now: string) => Promise<boolean>;
   hasBudget?: (db: AppDatabase, intents: readonly NotificationIntent[], cost: Cost, now: string) => Promise<boolean>;
   onSendOutcome?: (observation: SendObservation) => void | Promise<void>;
   /** The Meta account billing time zone. Without it, delivered service messages stay unpriced. */
   whatsappAccountTimeZone?: string;
+};
+
+export type NotificationReservation = {
+  deliveryId: string; attemptId: string; intents: readonly NotificationIntent[];
+  category: "service" | "utility" | "marketing"; estimatedMinor: number | null; at: string;
+  provider: string; routeId: string; routeBinding: string; environment: string;
 };
 
 export function notificationQueue(runtime: NotificationRuntime) {
@@ -180,17 +198,42 @@ export async function dispatchNotification(db: AppDatabase, command: OutboxComma
     }, { requireTopLevel: true }));
   });
   if (!prepared) return;
+  // Read before the lease and time checks below, so a slow read cannot carry the send past them.
+  const free = !prepared.reminder || await runtime.sendStillFree?.(db, prepared.reminder, clock()).catch(() => false) === true;
+  // That read took time with no lock held. One last statement sees what arrived since the attempt was reserved:
+  // a waiting message, a stop, a pause, or a cancelled reminder. This send then waits and is decided again.
+  const stopped = prepared.reminder !== undefined && await db.queryOne(
+    `SELECT 1 WHERE EXISTS (SELECT 1 FROM neo_notification_ingress WHERE phone = $2)
+       OR EXISTS (SELECT 1 FROM neo_notification_preferences WHERE participant_id = $1 AND (opted_out OR paused_until > $3))
+       OR NOT EXISTS (SELECT 1 FROM neo_notification_permissions
+         WHERE participant_id = $1 AND scope = 'purpose' AND scope_key = 'task_updates' AND granted)
+       OR EXISTS (SELECT 1 FROM neo_notification_permissions WHERE participant_id = $1 AND paused_until > $3
+         AND (scope = 'purpose' AND scope_key = 'task_updates' OR scope = 'task' AND scope_key = $4))
+       OR EXISTS (SELECT 1 FROM neo_tasks WHERE id = $4 AND participant_id = $1 AND state = 'paused')
+       OR NOT EXISTS (SELECT 1 FROM neo_notification_intents WHERE delivery_id = $5 AND suppressed_reason IS NULL)`,
+    [delivery.participant_id, participant.phone, clock(), prepared.taskId ?? null, delivery.id]).then(Boolean, () => true);
   const dispatchAt = clock();
   const leaseExpired = dispatchAt >= (command.leaseExpiresAt ?? "");
-  if (leaseExpired || !prepared.stillEligible(dispatchAt)) {
+  if (leaseExpired || stopped || !prepared.stillEligible(dispatchAt)) {
     await db.withAdvisoryLock(participantLock, () => db.transaction(async (tx) => {
       // This worker never invoked transport. A matching fence may abandon its own unused marker.
       if (!await lockMessageClaim(tx, command)) return;
       await tx.execute("UPDATE neo_notification_attempts SET state = 'rejected', updated_at = $2 WHERE id = $1",
         [prepared.attemptId, dispatchAt]);
+      await releaseUnsentCostReservation(tx, delivery.id, prepared.attemptId);
       const reason = leaseExpired ? "lease_expired_before_send" : "policy_changed";
       await updateDelivery(tx, delivery.id, "deferred", reason, dispatchAt, true);
       await deferOutboxCommand(tx, command as OutboxCommand, dispatchAt, dispatchAt, { reasonCode: reason });
+    }));
+    return;
+  }
+  if (!free) {
+    await db.withAdvisoryLock(participantLock, () => db.transaction(async (tx) => {
+      if (!await lockMessageClaim(tx, command)) return;
+      await tx.execute("UPDATE neo_notification_attempts SET state = 'rejected', updated_at = $2 WHERE id = $1",
+        [prepared.attemptId, dispatchAt]);
+      // Held rather than retried: the next preparation may read the same stale publisher estimate.
+      await finishWithoutSend(tx, command, delivery.id, "held", "budget_unavailable", dispatchAt);
     }));
     return;
   }
@@ -325,7 +368,7 @@ async function prepareAttempt(
     `SELECT last_inbound_at AS last FROM neo_notification_windows
      WHERE participant_id = $1 AND route_id = $2 AND route_binding = $3`, [first.participantId, route.routeId, notificationRouteBinding(route)],
   );
-  const templates = route ? await loadNotificationTemplates(tx, route, true) : [];
+  const templates = route && !runtime.sessionOnly?.(first) ? await loadNotificationTemplates(tx, route, true) : [];
   const now = clock();
   const taskRelevant = !first.taskId || Boolean(task && !["cancelled", "expired"].includes(task.state)
     && (!task.deadline || task.deadline.getTime() > Date.parse(now))
@@ -343,7 +386,8 @@ async function prepareAttempt(
     if (!reason && item.seen_at) reason = "already_seen";
     if (!reason && !preferences.includeNoChange && item.intent.eventType === "task_progress"
       && item.intent.data.phase === "no_change") reason = "no_change";
-    if (!reason && preferences.deliveryPreference === "action_required" && item.intent.priority !== "action_required") {
+    if (!reason && preferences.deliveryPreference === "action_required" && item.intent.priority !== "action_required"
+      && item.intent.eventType !== "reminder") {
       // In a mixed digest keep the normal items in history without putting them in the send.
       reason = "delivery_preference";
     }
@@ -424,6 +468,7 @@ async function prepareAttempt(
   const prepared = adapter.prepare({ attemptId, deliveryId: delivery.id, toPhoneNumber: phone, route, intents: allowed, eligibility, report, ...(itemLink && { itemLink }) });
   const disclosure = await guardNotificationContent(tx, {
     eventId: delivery.id, tenantId: route.tenantId, participantId: first.participantId, ...prepared.content,
+    ...(first.eventType === "reminder" && allowed.length === 1 && { ownReminder: notificationBody(allowed) }),
   });
   if (!disclosure.allowed) return await finishWithoutSend(tx, command, delivery.id, "suppressed", "disclosure_blocked", decisionTime);
   const offer = prepared.offer === undefined ? null : JSON.stringify(prepared.offer);
@@ -435,17 +480,27 @@ async function prepareAttempt(
      SELECT $1, $2, $3, $4, $5, $6, $7, $8, 'started', $9, $10, $11, $11
      WHERE $12::text IS NULL OR NOT EXISTS (SELECT 1 FROM neo_notification_ingress WHERE phone=$12)`,
     [attemptId, delivery.id, command.leaseOwner, route.provider, route.accountId, route.addressId, route.environment,
-      eligibility.mode, cost.estimatedMinor, cost.currency, decisionTime, itemLink ? phone : null],
+      eligibility.mode, cost.estimatedMinor, cost.currency, decisionTime, itemLink || first.eventType === "reminder" ? phone : null],
   );
   if (!marker.changes) {
     await updateDelivery(tx, delivery.id, "deferred", "inbox_pending", decisionTime);
     await deferOutboxCommand(tx, command as OutboxCommand, new Date(Date.parse(decisionTime) + 1_000).toISOString(), decisionTime);
     return;
   }
+  if (runtime.reserve && !await runtime.reserve(tx, {
+    deliveryId: delivery.id, attemptId, intents: allowed, estimatedMinor: cost.estimatedMinor, at: decisionTime,
+    provider: route.provider, routeId: route.routeId, routeBinding: notificationRouteBinding(route), environment: route.environment,
+    category: eligibility.mode === "in_session" ? "service" : notificationCategory(first.purpose),
+  })) {
+    await tx.execute("UPDATE neo_notification_attempts SET state = 'rejected', updated_at = $2 WHERE id = $1", [attemptId, decisionTime]);
+    return await finishWithoutSend(tx, command, delivery.id, "held", "budget_unavailable", decisionTime);
+  }
   await tx.execute("UPDATE neo_notification_deliveries SET offer = $2 WHERE id = $1", [delivery.id, offer]);
   return {
     ...prepared, attemptId, taskId: first.taskId, category: notificationCategory(first.purpose), windowOpen: eligibility.mode === "in_session",
+    reminder: first.eventType === "reminder" ? allowed : undefined,
     stillEligible(at: string) {
+      if (runtime.stillAuthorised && !runtime.stillAuthorised(allowed, at)) return false;
       if (at === decisionTime) return true;
       return JSON.stringify(decideAt(at).eligibility) === JSON.stringify(eligibility);
     },

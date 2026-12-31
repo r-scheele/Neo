@@ -16,6 +16,7 @@ import { formatNaira, rentalBudgetLimits } from "./homes-costs";
 
 export type HomesSearchStatus = "draft" | "active" | "paused" | "expired" | "deleted" | "completed";
 export type HomesSearchSubscription = {
+  flexibleMoveIn?: boolean;
   id: string;
   tenantId: string;
   participantId: string;
@@ -76,6 +77,7 @@ type HomesSearchActionPayload = {
 };
 
 type SearchRow = {
+  flexible_move_in?: boolean;
   id: string; tenant_id: string; participant_id: string; conversation_identity: string; source_route_id: string; source_event_id: string;
   hard_requirements: string | null; preferences: string | null; status: HomesSearchStatus; apartment_type: string | null; area_label: string | null; reference_latitude: string | number | null;
   reference_longitude: string | number | null; reference_location_source: HomesSearchSubscription["referenceLocationSource"] | null;
@@ -259,7 +261,7 @@ export async function homesSearchMissingFields(db: AppDatabase, scope: HomesSear
   if (!search.apartmentType) missing.push("apartment type");
   if (!search.areaLabel && (search.referenceLatitude === undefined || search.referenceLongitude === undefined)) missing.push("desired area or reference location");
   if (search.unresolvedBudgetMinorUnits || (!search.maxUpfrontMinorUnits && (!search.maxRentMinorUnits || !search.maxRentPeriod))) missing.push("maximum rent");
-  if (!search.moveInStart) missing.push("move-in date");
+  if (!search.moveInStart && !search.flexibleMoveIn) missing.push("move-in date");
   if (!search.notificationConsent) missing.push("notification consent");
   return missing;
 }
@@ -384,7 +386,7 @@ export function searchReviewSummary(search: HomesSearchSubscription, action: Hom
     ...(rentMaximum !== undefined ? [`Maximum rent: ${formatNaira(rentMaximum)} ${search.maxRentPeriod}`] : []),
     ...(packageLimit ? [`Maximum Total package: ${formatNaira(packageLimit)}`] : []),
     `Fees: ${search.maxUpfrontMinorUnits ? "rent and included charges must fit Maximum Total package; separately paid charges are excluded" : search.feeTreatment === "rent_plus_disclosed_fees" ? "rent and included charges must fit the Total package limit" : "disclosed separately; Total package limit not specified"}`,
-    `Move-in: ${search.moveInStart ?? "not set"}${search.moveInEnd ? ` to ${search.moveInEnd}` : ""}`,
+    `Move-in: ${search.moveInStart ?? (search.flexibleMoveIn ? "flexible" : "not set")}${search.moveInEnd ? ` to ${search.moveInEnd}` : ""}`,
     `Notifications: ${search.notificationPreference ?? "standard"}; consent ${search.notificationConsent ? "given" : "not given"}`,
     ...(search.maxDistanceKm ? [`Maximum distance: ${search.maxDistanceKm} km straight-line boundary`] : []),
     ...(search.desiredTravelMinutes ? [`Travel preference: ${search.desiredTravelMinutes} minutes ${search.travelMode}; used only with supported provider evidence`] : []),
@@ -444,6 +446,7 @@ function searchDigest(search: HomesSearchSubscription, targetStatus: string): st
 }
 function mapSearch(row: SearchRow): HomesSearchSubscription {
   return {
+    ...(row.flexible_move_in ? { flexibleMoveIn: true } : {}),
     allowIncompleteCosts: Boolean(row.allow_incomplete_costs),
     id: row.id, tenantId: row.tenant_id, participantId: row.participant_id, conversationIdentity: row.conversation_identity,
     sourceRouteId: row.source_route_id, sourceEventId: row.source_event_id, status: row.status,

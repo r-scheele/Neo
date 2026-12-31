@@ -87,7 +87,9 @@ async function queueNotificationDelivery(
     const { intent } = item;
     const disclosure = await guardNotificationContent(tx, {
       eventId: item.id, tenantId: intent.workspaceId ?? "neo", participantId: intent.participantId,
-      parameters: intent.eventType === "item_match" ? [String(intent.data.count)] : Object.values(intent.data).map(String),
+      parameters: intent.eventType === "item_match" ? [String(intent.data.count)]
+        // A reminder's words are checked against the body when the message is built.
+        : intent.eventType === "reminder" ? [] : Object.values(intent.data).map(String),
     });
     if (disclosure.allowed) allowed.push(item);
     else await tx.execute("UPDATE neo_notification_intents SET suppressed_reason = 'disclosure_blocked' WHERE id = $1", [item.id]);
@@ -127,8 +129,8 @@ type DigestScope = {
 export async function sweepNotificationDigests(db: AppDatabase, now: string, limit = 20, alerts?: ItemAlertScope) {
   if (!instant(now) || !isInteger(limit, 1, 100)) throw new Error("Invalid notification sweep.");
   const filter = (param: number) => alerts ? `AND purpose = 'item_match_alerts' AND intent->>'eventType' = 'item_match'
-    AND route_id = $${param} AND participant_id IN (SELECT id FROM users WHERE phone_number = ANY($${param + 1}::text[]))` : "";
-  const audience = alerts ? [alerts.routeId, alerts.recipients] : [];
+    AND route_id = $${param}` : "";
+  const audience = alerts ? [alerts.routeId] : [];
   await db.execute(
     `UPDATE neo_notification_intents SET suppressed_reason = 'expired'
      WHERE delivery_id IS NULL AND suppressed_reason IS NULL AND expires_at <= $1 ${filter(2)}`, [now, ...audience],
@@ -155,7 +157,7 @@ async function queueDueDigest(db: AppDatabase, scope: DigestScope, now: string, 
   const bucket = JSON.stringify([scope.task_id, scope.purpose, scope.delivery_mode, scope.language]);
   return await db.transaction(async (tx) => {
     const participant = await notificationParticipant(tx, scope.participant_id);
-    if (alerts && (!participant || !alerts.recipients.includes(participant.phone))) return false;
+    if (alerts && !participant) return false;
     if (!participant) {
       // Suspension can be lifted, so keep the items and look again tomorrow instead of on every sweep.
       await tx.execute(

@@ -19,7 +19,7 @@ export type NeoTaskWakeRule =
   | { kind: "immediate"; zone?: string }
   | { kind: "one_off" | "deadline"; at: string; zone?: string }
   | { kind: "scheduled"; local: string; zone?: string }
-  | ({ kind: "daily" | "weekly"; local: string; zone?: string } & Bounds)
+  | ({ kind: "daily" | "weekly" | "monthly"; local: string; zone?: string } & Bounds)
   | ({ kind: "continuous"; at: string; cadenceMinutes: number; zone?: string } & Bounds)
   | ({ kind: "event"; deadlineAt: string; zone?: string } & NeoTaskSignalSource);
 
@@ -52,6 +52,13 @@ function wallTime(local: string): number {
     invalidWake("Invalid local task wake time.");
   }
   return instant;
+}
+
+/** The anchor's day each month, or the last day of a shorter month. Every month counts from the anchor, so days do not drift. */
+function monthsAfter(local: string, months: number): string {
+  const [year, month, day] = local.slice(0, 10).split("-").map(Number) as [number, number, number];
+  const last = new Date(Date.UTC(year, month + months, 0)).getUTCDate();
+  return new Date(Date.UTC(year, month - 1 + months, Math.min(day, last))).toISOString().slice(0, 10) + local.slice(10);
 }
 
 function zoneFormatter(zone: string) {
@@ -108,6 +115,7 @@ export function normaliseNeoTaskWakeRule(input: NeoTaskWakeRule): NeoTaskWakeRul
         sourceId: wakeReference(input.sourceId), deadlineAt: wakeInstant(input.deadlineAt) };
     case "daily":
     case "weekly":
+    case "monthly":
     case "continuous": {
       const endsAt = wakeInstant(input.endsAt);
       const { maxOccurrences, missed = "coalesce" } = input;
@@ -134,8 +142,8 @@ export function neoTaskNominalAt(rule: NeoTaskWakeRule, index: number, effective
     if (index >= rule.maxOccurrences) return;
     const due = rule.kind === "continuous"
       ? new Date(Date.parse(rule.at) + index * rule.cadenceMinutes * MINUTE).toISOString()
-      : resolveNeoTaskWallTime(new Date(wallTime(rule.local) + index * (rule.kind === "weekly" ? 7 : 1) * DAY)
-        .toISOString().slice(0, 16), rule.zone);
+      : resolveNeoTaskWallTime(rule.kind === "monthly" ? monthsAfter(rule.local, index)
+        : new Date(wallTime(rule.local) + index * (rule.kind === "weekly" ? 7 : 1) * DAY).toISOString().slice(0, 16), rule.zone);
     return due < rule.endsAt ? due : undefined;
   }
   if (index !== 0) return;

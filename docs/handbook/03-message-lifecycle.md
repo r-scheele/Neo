@@ -64,6 +64,12 @@ A tap on a notification template's button is answered by `platform/neo-api/src/s
 
 A notification kind can register its own reply where the runtime worker is composed. `job_updates` does: the tap replies with that daily job report, looked up for its owner only and passed through the outbound disclosure guard. A tap with no matching report keeps the default behaviour. `platform/neo-api/test/neo-job-report-tap.test.ts` checks this with mock providers.
 
+### Due reminders
+
+A due reminder is a proactive notice, not a reply. It carries the person's own words to that person only, with Done,
+Snooze 15 mins and Reschedule buttons whose ids (`rt:due:...`) are checked again by the reminder conversation. See the
+RUNBOOK, "Due reminders", for when it is sent or held.
+
 ## 4. Restore current context
 
 Neo loads the durable chat session and relevant Commerce state:

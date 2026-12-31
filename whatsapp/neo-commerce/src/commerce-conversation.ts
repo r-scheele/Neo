@@ -68,6 +68,9 @@ import { commerceChatCapabilities } from "./commerce-capabilities";
 import type { WhatsAppInboundWebhookEvent, WhatsAppProvider, WhatsAppOutboundMessage, WhatsAppOutboundDelivery, WhatsAppOutboundMessagePayload } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
 import { DEFAULT_PRESENTATION_ROUTE_CAPABILITIES, offerIdFromControlId, renderPresentation, resolveOfferReply, type Interaction, type InteractionChoice, type InteractionScope, type PresentationOffer } from "../../../platform/neo-api/src/shared/presentation";
 import { withoutBoundChoiceState } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
+import { outsideShopIntent, outsideShopTurn } from "./outside-shop-turn";
+import { presentPrivateReply } from "./private-presentation";
+import { expired as expiredPrivateReply, preparePrivateTurn, privateRouteAllowed, type PrivateTurnOptions } from "./private-turn";
 import { activityIntent, activityReply } from "./activity-turn";
 import { itemDeliveryIntent, itemDeliveryTurn } from "./item-delivery-turn";
 import { itemInterestIntent, itemInterestReply, type InterestDestination } from "./item-interest-turn";
@@ -411,7 +414,7 @@ export const mockCatalogueAiProvider: CatalogueAiProvider = {
   },
 };
 
-export type PersonalShoppingOptions = {
+export type PersonalShoppingOptions = PrivateTurnOptions & {
   homesBrowseTenantId?: string;
   interestSite?: InterestDestination;
   deliveryUrl?: string;
@@ -721,8 +724,35 @@ export async function ingestWhatsAppWebhook(
   const clarifyItem = personalRoute && event.messageType === "text" && /^i fit get am (?:in|around|near) .+[?!.]*$/i.test(event.body?.trim() ?? "");
   const deliveryTurn = personalRoute && input.savedRequestsEnabled && itemDeliveryIntent(event) && (event.messageType === "text"
     || (boundChoice.kind === "matched" && boundChoice.tapped));
-  const activityTurn = personalRoute && input.savedRequestsEnabled && activityIntent(event);
-  const navigation = activityTurn || stop || clarifyCancel || clarifyItem || homesSearch || interestTurn || deliveryTurn;
+  const privateEnabled = Boolean(personalRoute && input.privateTurnsEnabled
+    && privateRouteAllowed(channel, event.fromPhoneNumber, input.stagingCommerceEnv));
+  const activityTurn = personalRoute && (input.savedRequestsEnabled || privateEnabled) && activityIntent(event);
+  const canRoutePrivateTurn = personalRoute && !activityTurn && !command && !interestTurn && !deliveryTurn
+    && !activeShopNameChange && !requestedPostPurchaseOperation && !savedRequestControl
+    && categoryResolution.kind === "none" && boundChoice.kind === "none";
+  // A size tap cannot answer another workflow or supersede its pending reply.
+  if (commerceEnabled && existingSession && event.messageType === "interactive" && event.body?.startsWith("shop:size:")
+      && (!canRoutePrivateTurn || savedRequestPrompt || !leavesWorkflowsAlone(existingSession, undefined, now))) {
+    return answerTapWithoutTurn(db, {
+      event: { ...event, body: "An earlier size option" }, provider, now, routeConversationIdentity,
+      respond: async () => ({ supersedes: false }),
+    });
+  }
+  const canStartPrivateTurn = canRoutePrivateTurn && privateEnabled;
+  let privateTurn = canStartPrivateTurn ? await preparePrivateTurn(db, event, now, input) : undefined;
+  if (canStartPrivateTurn && !privateTurn && existingSession?.userId && !savedRequestPrompt && outsideShopIntent(event)
+      && leavesWorkflowsAlone(existingSession, undefined, now)
+      && !parseBuyerProductReference(event.body) && !parseBuyerGoalTerminalRequest(event.body)
+      && !parseBuyerWorkflowReference(event.body) && !parseSellerWorkflowReference(event.body)) {
+    const shop = await outsideShopTurn(db, event, { userId: existingSession.userId, chatSessionId: existingSession.id }, now);
+    if (shop) privateTurn = async (_tx, userId) => userId === existingSession.userId
+      ? presentPrivateReply("shopping", shop) : expiredPrivateReply("shopping");
+  }
+  // An old tap must not become a catalogue query when private shopping is switched off.
+  if (canRoutePrivateTurn && !privateTurn && event.messageType === "interactive" && event.body?.startsWith("shop:")) {
+    privateTurn = async () => expiredPrivateReply("shopping");
+  }
+  const navigation = Boolean(privateTurn) || activityTurn || stop || clarifyCancel || clarifyItem || homesSearch || interestTurn || deliveryTurn;
   const want = siteMatches && !navigation && event.messageType === "text" && input.savedRequestsEnabled
     && input.publicItemLink && event.body ? buyerWant(event.body) : undefined;
   // Leave ordinary catalogue searches with the shop when it has the requested product.
@@ -746,10 +776,25 @@ export async function ingestWhatsAppWebhook(
     && !lexicalSupportRequested && !explicitSupportInteraction && !notificationControl && !hasSensitiveIdentityEvent(event)
     && (!existingUserIdentity || existingUserIdentity.identity_state === "active");
   const savedRequest = savedRequestsOpen && savedRequestOwned;
-  const privateReply = !navigation && commerceEnabled && !input.lateEvent && !conversationSupportHold && !savedRequest
+  const photoChoice = privateEnabled && boundChoice.kind === "matched" && boundChoice.reply.startsWith("photo:")
+    ? boundChoice.reply.slice("photo:".length) : undefined;
+  let privateReply = !navigation && commerceEnabled && !input.lateEvent && !conversationSupportHold && !savedRequest
     && !lexicalSupportRequested && !explicitSupportInteraction && !notificationControl && !savedIntentChoice
     && (!existingUserIdentity || existingUserIdentity.identity_state === "active")
-    ? await personalSaleGuidance(db, event, existingSession, now, listingIntent, input.ownerEntry) : undefined;
+    ? await personalSaleGuidance(db, photoChoice ? { ...event, messageType: "text", body: photoChoice } : event,
+        existingSession, now, listingIntent, input.ownerEntry) : undefined;
+  if (photoChoice === "Find similar" || photoChoice === "Identify item") {
+    const pending = existingSession && readChatMetadata(existingSession).pendingItemPhoto;
+    const allowed = pending && channel && pending.tenantId === channel.tenantId && pending.routeId === channel.routeId
+      && pending.userId === existingSession.userId && pending.userId === existingUserIdentity?.id
+      && pending.expiresAt > Date.parse(now) && input.assistantToolsEnabled && conversationPlanner.assist;
+    const image = allowed ? await downloadPhoto(provider, { id: pending.mediaId, kind: "image" }) : undefined;
+    const answer = image && conversationPlanner.assist && await answerWithAssistant(db, conversationPlanner.assist, {
+      event: { ...event, body: photoChoice }, commerceEnabled, now, chatSessionId: existingSession?.id, image,
+      webLookupProvider: photoChoice === "Find similar" && webLookupLive ? input.webLookupProvider : undefined,
+    });
+    privateReply = { body: answer?.reply ?? "I can’t read that photo now. Send it again with your question." };
+  }
   let plannerRecovery: { planner: string } | undefined;
   let planned: ConversationPlan;
   const plannerStartedAt = performance.now();
@@ -1032,7 +1077,8 @@ export async function ingestWhatsAppWebhook(
     : undefined;
   const preparedConversationalReply: PreparedConversationalReply | undefined = directReply
     ? { kind: "chat", knownHelpPhrase: false, source: "fallback",
-        body: stop ? notificationCommandReply(stop)
+        body: privateTurn ? "That option is no longer available. Please ask again."
+          : stop ? notificationCommandReply(stop)
           : clarifyCancel ? "Which would you like to cancel? For a saved request, type My requests. For a listing, type My listings. Nothing has changed."
           : clarifyItem ? "Which item do you mean? Send the item name and neighbourhood together so I can check."
           : homesSearch ? await publicHousingSearch(db, personalRoute && input.savedRequestsEnabled ? input.homesBrowseTenantId : undefined, event.body ?? "", now)
@@ -1746,9 +1792,10 @@ export async function ingestWhatsAppWebhook(
                 : isBuyerDiscovery
                   ? "buyer_discovery_search"
                   : route.state;
-    if (!activityTurn && !clarifyCancel && (metadata.personalSalePrompt || metadata.savedRequestPrompt)) {
+    if (!privateTurn && !activityTurn && !clarifyCancel && (metadata.personalSalePrompt || metadata.savedRequestPrompt)) {
       metadata = { ...metadata };
       delete metadata.personalSalePrompt;
+      delete metadata.pendingItemPhoto;
       delete metadata.savedRequestPrompt;
     }
     let nextMetadata = metadata;
@@ -2514,6 +2561,15 @@ export async function ingestWhatsAppWebhook(
       state = "identified";
       outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, textInputPrompt(conversationalReply.body), now);
       conversationalReplySent = true;
+    } else if (isConversationalTurn && privateTurn) {
+      currentIntent = chatIntentValue(session.currentIntent) ?? "unknown";
+      roleContext = session.roleContext;
+      state = session.state;
+      nextMetadata = metadata;
+      commerceState = previousCommerceState;
+      outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider,
+        await privateTurn(transaction, user.id), now);
+      conversationalReplySent = true;
     } else if (isConversationalTurn && deliveryTurn) {
       currentIntent = chatIntentValue(session.currentIntent) ?? "unknown";
       roleContext = session.roleContext;
@@ -2549,7 +2605,7 @@ export async function ingestWhatsAppWebhook(
       if (privateReply?.prompt) nextMetadata = { ...metadata, personalSalePrompt: privateReply.prompt };
       // Routed inbox events already record STOP in receipt order. Direct verified turns apply it here.
       let reply = stop && !input.inboxEvent ? await applyNotificationCommand(transaction, user.id, stop, now)
-        : activityTurn ? await activityReply(transaction, event, user.id, now)
+        : activityTurn ? await activityReply(transaction, event, user.id, now, privateEnabled)
         : interestTurn ? await itemInterestReply(transaction, event, user.id, now, input.interestSite) : conversationalReply.body;
       if ((jobTurn === "reports" || jobTurn === "matches") && event.channelRoute) {
         const context = await isCanonicalParticipantTenant(transaction, event.channelRoute.tenantId)
@@ -2559,7 +2615,22 @@ export async function ingestWhatsAppWebhook(
           ? await (jobTurn === "matches" ? jobMatchesReply : latestJobReportReply)(transaction, user.id)
           : "I couldn’t verify access to your job information here.";
       }
-      outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, textInputPrompt(reply), now);
+      let content = textInputPrompt(reply);
+      if (privateEnabled && channel && privateReply?.prompt === "intent" && event.messageType === "image") {
+        if (event.media?.kind === "image" && event.media.id && input.assistantToolsEnabled && conversationPlanner.assist && provider.downloadMedia) {
+          nextMetadata = { ...nextMetadata, pendingItemPhoto: {
+            mediaId: event.media.id, userId: user.id, tenantId: channel.tenantId, routeId: channel.routeId,
+            expiresAt: Date.parse(now) + ACTIVE_CONVERSATION_TTL_MS,
+          } };
+          content = interactiveButtons("What would you like to do with this photo?", [
+            { id: "photo:Find similar", title: "Find similar" }, { id: "photo:Sell", title: "Sell this" },
+            { id: "photo:Identify item", title: "Identify item" },
+          ]);
+        } else {
+          content = interactiveButtons("Do you want to buy or sell this item?", [{ id: "photo:Buy", title: "Buy" }, { id: "photo:Sell", title: "Sell" }]);
+        }
+      }
+      outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, content, now);
       conversationalReplySent = true;
     } else if (!commerceEnabled) {
       currentIntent = "unknown";
@@ -13081,6 +13152,8 @@ async function resolveTurnChoice(
     ? offers.find((item) => item.offerId === offerIdFromControlId(body))
     : await isLatestReply(db, session!.id, presentation?.choiceMessageId) ? current : undefined;
   const choice = session && metadata && offer ? resolveBoundChoice(offer, { sessionId: session.id, metadata, body, now }) : undefined;
+  if (choice?.status === "resolved" && choice.reply.startsWith("photo:")
+      && (event.forwarded || (choice.tapped && event.messageType !== "interactive"))) return { kind: "stale_tap", label };
   // Delivery and saved request controls act on the chat's own tap only: typed titles stay ordinary words and commands, and a
   // forwarded tap changes nothing.
   if (choice?.status === "resolved" && /^(?:saved-request|delivery):/.test(choice.reply)) {

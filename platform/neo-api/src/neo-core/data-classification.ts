@@ -165,7 +165,7 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
   },
   {
     table: "neo_notification_permissions", category: "workspace_metadata",
-    privacySensitiveFields: fields("participant_id scope_key granted paused_until weekends_only"),
+    privacySensitiveFields: fields("participant_id scope_key granted paused_until weekends_only stopped_receipt_order"),
     nonSensitiveFields: fields("scope"),
     retention: { kind: "while_active", note: "Keep current consent and pauses while the participant uses Neo." },
     deletion: { method: "participant_erase", note: "Delete the participant’s grants and pauses." },
@@ -310,6 +310,14 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     nonSensitiveFields: ["occurrence_key", "revision", "task_epoch", "wait_version", "due_at", "missed_count", "kind", "status"],
     retention: { kind: "while_active", note: "Keep wake and ancestor references with the owning task. The outbox carries only the opaque occurrence ID and a local outcome." },
     deletion: { method: "participant_erase", note: "Fence outstanding wakes and scrub the outbox payload and outcome at erasure, even under hold. Cascade occurrence history with its erased rule." },
+    legalHold: "supported",
+  },
+  {
+    table: "neo_reminders", category: "workspace_metadata",
+    privacySensitiveFields: ["task_id", "participant_id", "route_id", "request", "snoozed_from"],
+    nonSensitiveFields: ["done_at", "created_at"],
+    retention: { kind: "while_active", note: "Keep a reminder's timing with its owning task." },
+    deletion: { method: "participant_erase", note: "Cascade with the erased task." },
     legalHold: "supported",
   },
   {
@@ -1355,7 +1363,7 @@ export const HOMES_PARTICIPANT_ERASURE_CLASSIFICATION: readonly ParticipantErasu
   { table: "homes_reward_policies", participantErasure: { notPersonal: cols("eligibility_milestone fraud_review_rules cancellation_rule reversal_rule dispute_rule payout_eligibility_rule"), structured: cols("version tenant_id environment currency effective_at settlement_policy_version") } },
   { table: "homes_reward_provider_events", participantErasure: { structured: cols("provider event_id reward_id payload_digest journal_id created_at") } },
   { table: "homes_search_events", participantErasure: { erasedByStep: cols("actor_id trace_id metadata_json"), structured: cols("id tenant_id subscription_id participant_id event_type from_status to_status source_event_id created_at") } },
-  { table: "homes_search_subscriptions", participantErasure: { erasedByStep: cols("conversation_identity apartment_type area_label hard_requirements preferences"), structured: cols("id tenant_id participant_id source_route_id source_event_id status reference_location_source reference_location_event_id currency max_rent_period fee_treatment move_in_start move_in_end travel_mode notification_preference notification_consent_at notification_consent_event_id review_digest activated_at paused_at expires_at deleted_at created_at updated_at") } },
+  { table: "homes_search_subscriptions", participantErasure: { erasedByStep: cols("conversation_identity apartment_type area_label hard_requirements preferences"), structured: cols("id tenant_id participant_id source_route_id source_event_id status commerce_watch_step reference_location_source reference_location_event_id currency max_rent_period fee_treatment move_in_start move_in_end travel_mode notification_preference notification_consent_at notification_consent_event_id review_digest activated_at paused_at expires_at deleted_at created_at updated_at") } },
   { table: "homes_self_visits", participantErasure: { owner: ["participant_id = $2"], party: ["match_id IN (SELECT id FROM homes_matches WHERE tenant_id = $1 AND seeker_participant_id = $2)", "match_id IN (SELECT id FROM homes_matches WHERE tenant_id = $1 AND lister_participant_id = $2)"], redact: cols("access_evidence outcome charges_text meeting_details preferred_slots"), structured: cols("id tenant_id participant_id match_id status slot_at created_at updated_at") } },
   { table: "homes_shortlist", participantErasure: { owner: ["participant_id = $2"], party: ["match_id IN (SELECT id FROM homes_matches WHERE tenant_id = $1 AND seeker_participant_id = $2)", "match_id IN (SELECT id FROM homes_matches WHERE tenant_id = $1 AND lister_participant_id = $2)"], redact: cols("note"), structured: cols("tenant_id participant_id match_id updated_at") } },
   { table: "homes_staff_action_events", participantErasure: { erasedByStep: cols("metadata_json reason"), deferred: cols("outcome trace_id"), structured: cols("id tenant_id actor_user_id actor_role action_type subject_type subject_id source_event_id created_at") } },

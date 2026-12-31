@@ -90,7 +90,7 @@ To switch it off, stop supplying the composition. Keep the two tables and their 
 
 Owner decision of 31 December 2026 ([#1012](https://github.com/r-scheele/Neo/issues/1012)): everyone who messages Neo Test (staging) may use customer features, with no invitation, phone enrolment, allow list or staff approval. This replaces the tester limits set for #1009 and #1010. It is for staging only.
 
-Still required: sign-in and account ownership, staff roles and permissions, moderation, consent and STOP, spending limits, provider certification and templates, and separation from production. Real money, real courier bookings and provider writes are not opened by this.
+Still required: sign-in and account ownership, staff roles and permissions, moderation, consent and STOP, spending limits, provider certification and templates, and separation from production. Public staging allows replies tied to incoming WhatsApp messages even when checkout is off. Sandbox checkout requires both `CLOSED_BETA_PROVIDER_WRITES_ENABLED` and `AUTOMATED_COMMERCE_WRITES_ENABLED`. Payment and shipment callbacks do not count as customer messages. Keep real money and real courier bookings off.
 
 **Web sign-in links** (`/admin/claim`, `/seller/claim`, `/creator/claim` and the order page's tracking link). These are not replies, so open access does not cover them. One is sent without provider certification only when all of these hold at the moment of sending: it is the queued message (`WHATSAPP_DELIVERY_MODE=outbox`) of one unused, unexpired sign-in request; the phone still belongs to that active admin, shop owner, creator or order buyer; the button, text and `APP_URL` link are exactly Neo's (an order link may carry only the dispute continuation); and that phone messaged the number in `META_WHATSAPP_PHONE_NUMBER_ID` in the last 24 hours. Templates and any other message still need certification. No role or access is created. To use one, send Neo Test a message, then request the link. Asking again within two minutes for the same order or creator link sends nothing while the first is queued or sent; a failed send does not block another try, and earlier links stay usable until they expire. This is a resend window, not a daily limit. Check with `node --import tsx --test test/open-staging-customers.test.ts`.
 
@@ -132,7 +132,7 @@ Open access in Neo does not lift Meta's own limits. A Meta test sender still del
 
 ### Rollback
 
-Restore the previous commit, image and labels **together with** the saved environment, because the old build rejects the settings above. Stop the new worker first. To close access while keeping the new build, set the three `STAGING_*_ENABLED` switches above to `false` and restore both phone lists, then restart. Keep database tables, consent records, delivery history and privacy handling; do not reverse migrations.
+Stop the new worker first. Restore the previous public staging commit, image and release labels with their matching environment. Keep public access on and both tester lists empty. To roll back only the private conversation features, unset `STAGING_PRIVATE_HOMES_ROUTE` and `STAGING_REMINDER_ZERO_CHARGE` together with setting `STAGING_PRIVATE_TURNS_ENABLED=false` before restarting. Leaving either dependent setting populated prevents startup. Keep the database tables, consent records, delivery history and privacy handling. Do not reverse migrations.
 
 ## Personal item pages on staging
 
@@ -270,6 +270,63 @@ calling the turn belong to the conversation router, which does not do either in 
 Check with `NEO_TEST_POSTGRES_URL=<private database> node --test --import tsx test/personal-delivery-booking.test.ts
 test/item-delivery-turn.test.ts test/personal-delivery-http.test.ts` from `platform/neo-api`.
 
+## Due reminders
+
+A reminder confirmed in WhatsApp is delivered through the notification records, as a `reminder` notice
+(`platform/neo-api/src/shared/notifications`). The scheduler publishes it when due; the composition in
+`platform/neo-api/src/entry/reminder-delivery.ts` decides whether this server can send it. Without that composition,
+nothing is sent. It does not switch `NEO_NOTIFICATION_DISPATCH_ENABLED` on.
+
+Who can be sent to is decided by each person's own records, not by a tester list (#1012): the permission given by
+confirming the reminder, no later STOP, an account, the route and the no-charge record. The reminder and item match
+alert compositions do not read `STAGING_ALLOWED_RECIPIENT_PHONES` or `CLOSED_BETA_PHONE_NUMBERS`, and open access does
+not turn them off. A composition without its approval (`reminderDeliveryPermission` or `itemAlertPermission`) still
+sends nothing. Item match alerts are still limited to the recipients named in their spending approval (below), so
+opening access does not make anyone else eligible for a paid alert. Startup checks and the staging provider's own
+recipient guard are separate: see [`WHATSAPP_STAGING_E2E.md`](WHATSAPP_STAGING_E2E.md).
+
+What is sent:
+
+- Inside 24 hours of the person's last message: `Reminder: <their words>` with the buttons Done, Snooze 15 mins and
+  Reschedule.
+- Later than that: only an approved utility template that carries none of the words. Otherwise the notice is held as
+  `template_unavailable`. A deployment currently never uses a template for reminders.
+
+Quiet hours, the daily count, weekends-only and summary preferences do not delay a reminder, because the person chose the
+time. STOP, permission (given by confirming the reminder), a pause, the route and the no-charge check still apply.
+
+Permission is granted with `grantReminderPermission`, naming the turn that carried the confirmation. A STOP, or a
+stop of task updates, received after that turn wins, even if a START follows (migration 217 keeps the stop's receipt
+order). After a stop, only a later stored confirmation can restore permission. If the confirmation is missing
+or predates the stop, the grant returns false and the reply must not promise delivery.
+A stop arriving during the write stays queued for the next permission check before dispatch. Run the
+“committed between” cases in `test/neo-reminder-delivery.test.ts` to check both forms of STOP.
+If a message arrives after this check but before the send attempt is recorded, the worker defers the reminder
+until it processes the new message. The “just before the reminder attempt” cases verify that a STOP then blocks the send.
+
+To see what happened to one occurrence use `reminderDeliveryStatus`. `accepted` means the provider took the message,
+not that the phone received it. `unknown` (a timeout) is never resent.
+
+Local and test: give the server a `reminderDeliveryPermission` with the route; the mock provider sends.
+
+Staging needs all of the following, and sends nothing if any is missing:
+
+1. Enable `STAGING_PRIVATE_TURNS_ENABLED` for customer conversations. Neo Test accepts new WhatsApp senders
+   without a tester list. Each customer must still confirm their own reminder.
+2. The configured Meta number and business account, with a current provider certification.
+   Staging records that certification under `PROVIDER_CERTIFICATION_ENVIRONMENT`, a name such as `staging-lagos-1`.
+   Reminder and item alert delivery are composed only for that exact name; a certification recorded under another
+   name, including plain `staging`, does not count. Check with `test/neo-staging-certification-name.test.ts`.
+3. Verify that reminders on the exact route, business account and sending number incur no charge. Set `STAGING_REMINDER_ZERO_CHARGE`
+   as described in [staging checks](WHATSAPP_STAGING_E2E.md). The confirmation lasts at most seven days.
+   A current rate record must also price the service message at zero for the recipient’s market at the due time
+   and at dispatch. A missing or positive rate blocks delivery. Withdraw approval before changing billing.
+   Paid reminder sends are disabled. The [recorded Nigerian service rate](neo-core/0517-provider-pricing.md)
+   is positive, so reminders stay off with that rate even if a monthly allowance remains. This check does
+   not reserve free units. Never enter a zero rate to represent unused allowance. Verify pricing for the
+   actual account and message category before importing any replacement rate.
+4. `NEO_TASK_WAKE_PRODUCTION_ENABLED` so that due times wake.
+
 ## Database facts
 
 - Migrations run automatically at server start and live in `platform/neo-api/db/migrations`.
@@ -321,6 +378,50 @@ refuse it, and `replay-outbox` returns it to `reconciling` without sending. Afte
 `dead_letter`, and `replay-outbox` then makes one new attempt. A dead letter from before this change is brought
 back to `reconciling` with `replay-outbox`; it has no receipt token and stays there.
 Rules: [turning alerts on](neo-core/PRIVATE-DEMAND-REQUESTS.md#turning-alerts-on).
+
+### Item match alert spending limit (#959)
+
+Item match alerts spend only inside a recorded approval (`ItemAlertBudget` in `platform/neo-api/src/entry/item-alert-budget.ts`):
+an approval reference code, the approving user, the paying workspace, environment, WhatsApp route and its binding
+(`notificationRouteBinding`: provider, account, number), approved recipients, billing categories (`service`, `marketing`), period (`day` or `month`, UTC), a hard cap in whole kobo, and effective and expiry times. Nothing has a default,
+and **no server composes one yet**: no amount has been approved, so item alerts stay off outside fixtures.
+
+Recording and revoking need `workspace.manage_billing` on the paying workspace (the permission that releases held costs),
+in the workspace's own environment, and each writes an `audit_logs` row (`item_alert_budget.recorded` / `.revoked`) against
+the limit row. The recorded row keeps a digest of the whole decision, with recipients as account ids inside the digest; no
+phone number is written. Changing any field, the approver included, stops the approval matching: record a new one with a
+later effective time. A limit row inserted by hand approves nothing. If an approved recipient or the approver is erased, the
+whole approval stops matching and a new one is needed; what was already spent or held stays counted. Permission is checked
+when the decision is recorded, not on every send: to end a departed manager's approval, revoke it.
+
+`recordItemAlertBudget` writes the cap as a `neo_cost_budget_limits` row (capability `notifications`, budget category
+`item_match_alerts`, provider `meta`). `itemAlertBudgetPermission(approval)` is the `itemAlertPermission` to pass to the server;
+staging refuses a permission that cannot reserve. A send needs all of: the stored limit still equal to the approval, a live
+approval, an approved recipient, route and category, a verified rate, and room under the cap.
+
+| Outcome | Effect on the cap |
+| --- | --- |
+| Accepted, not yet delivered | Estimate stays held |
+| Delivery receipt | Settled at the recorded cost (`neo_cost_events`, under the paying workspace) |
+| Refused or failed | Settled at no charge |
+| Never sent (lease lost, policy changed) | Released, `release_reason = 'not_sent'` |
+| Unknown | Stays held, in every period, until a signed receipt or `releaseOperatingReservation` by a workspace billing manager |
+
+**Emergency stop:** pass the approval exactly as recorded (reference, period, cap, times). Only `true` means this call
+stopped it; `false` changed nothing (no such approval, expired, or already replaced by a later limit of that period), so
+check what is live before assuming alerts are off. A reference is used for one approval per paying workspace. Stop each
+approval separately, including one recorded to begin later. A stop's zero limit also blocks priced item alerts of that
+payer in the other period until the stopped approval would have expired. `revokeItemAlertBudget(db, approval, userId)` adds a zero limit from now. Recording the same approval again does not
+undo it; a new approval needs a later effective time. A message already past reservation may still be sent. Deliveries show
+`budget_unavailable` when the limit refused them; `SELECT * FROM neo_cost_reservations WHERE settled_at IS NULL` lists open holds.
+**Erasure.** Holds and cost lines for these alerts name the paying workspace only: no recipient, task or correlation id. So
+erasing a recipient deletes their notifications and identity but never returns spending capacity. What remains is amounts, times,
+the route's provider and market, and random send ids that no remaining record resolves. An unknown send of an erased recipient
+can no longer get a receipt, and neither can one Meta accepted but had not yet confirmed delivered: the record a receipt
+matches is gone. Both stay held at their estimate, in every period, until `releaseOperatingReservation` (reason code, billing
+manager). Releasing gives that room back although Meta may still bill the message, so check the Meta invoice first.
+Consequences: cost reports attribute item alerts to the workspace, not the recipient, and a recipient-scoped
+`neo_cost_budget_limits` row does not apply to them.
 
 ## Canonical participant cutover (migrations 172 and 173)
 
@@ -424,3 +525,7 @@ review, then discard or confirm. Run `NEO_BROWSER_FIXTURE_EVIDENCE=/tmp/item-che
 to check both notices, blank fields, cancellation, silent confirmation and repeat submissions.
 Keep new approaches and disclosure disconnected during rollback. Preserve the tables and
 the ability to revoke, block, report and erase records.
+
+## Property watch sweep (simulation only)
+
+`whatsapp/neo-commerce/src/property-watch-sweep.ts` runs the property watch pass for one page of registered people (20 by default, at most 100) on an enabled `test` route; any other route returns zeros without reading registrations. It records `commerce_watch_simulated` events and sends nothing. No running service calls it, and live chat does not yet register watches. A watch registered under another account, address or tenant is left out of the page, the counts and the cursor; one call can then read every registration on the route, so `limit` bounds the people served, not the rows read. Pass the returned `after` to the next call until it is empty. A person whose pass fails is counted in `failed`, does not hold back the others and is tried again next round. Check it with `node --import tsx --test --test-force-exit --test-concurrency=1 test/property-watch-sweep.test.ts` from `platform/neo-api`.

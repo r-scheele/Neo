@@ -113,6 +113,9 @@ export type RuntimeEnv = {
   STAGING_ALLOWED_RECIPIENT_PHONES?: string[];
   STAGING_OPEN_ACCESS_ENABLED?: boolean;
   STAGING_SAVED_REQUESTS_ENABLED?: boolean;
+  STAGING_PRIVATE_TURNS_ENABLED?: boolean;
+  STAGING_PRIVATE_HOMES_ROUTE?: string;
+  STAGING_REMINDER_ZERO_CHARGE?: string;
   /** Owner sign-in, review and item pages on staging. */
   STAGING_PERSONAL_ITEMS_ENABLED?: boolean;
   /** An approved WhatsApp authentication template, as name:language. */
@@ -203,6 +206,8 @@ const OPTIONAL_STRING_FIELDS = [
   "HOMES_ACCESS_SANDBOX_SECRET",
   "HOMES_INSPECTION_SANDBOX_SECRET",
   "STAGING_ACKNOWLEDGED_SHARED_WABA_ID",
+  "STAGING_PRIVATE_HOMES_ROUTE",
+  "STAGING_REMINDER_ZERO_CHARGE",
   "STAGING_OWNER_AUTH_TEMPLATE",
   "NEO_DOCUMENT_SCANNER_PATH",
   "NEO_PUBLIC_REGISTRATION_COPY",
@@ -452,6 +457,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     CLOSED_BETA_PROVIDER_WRITES_ENABLED: closedBetaProviderWritesEnabled,
     STAGING_OPEN_ACCESS_ENABLED: stagingOpenAccessEnabled,
     STAGING_SAVED_REQUESTS_ENABLED: readBoolean(source.STAGING_SAVED_REQUESTS_ENABLED, false, "STAGING_SAVED_REQUESTS_ENABLED", issues),
+    STAGING_PRIVATE_TURNS_ENABLED: readBoolean(source.STAGING_PRIVATE_TURNS_ENABLED, false, "STAGING_PRIVATE_TURNS_ENABLED", issues),
     STAGING_PERSONAL_ITEMS_ENABLED: stagingPersonalItemsEnabled,
     COMMERCE_OPEN_BETA_ENABLED: commerceOpenBetaEnabled,
     CLOSED_BETA_PHONE_NUMBERS: closedBetaPhoneNumbers,
@@ -749,8 +755,11 @@ export function hasStagingEnvironmentMarkers(source: EnvSource): boolean {
     || source.STAGING_ALLOWED_RECIPIENT_PHONES?.trim()
     || source.STAGING_ACKNOWLEDGED_SHARED_WABA_ID?.trim()
     || source.STAGING_SAVED_REQUESTS_ENABLED?.trim().toLowerCase() === "true"
+    || readBoolean(source.STAGING_PRIVATE_TURNS_ENABLED, false, "STAGING_PRIVATE_TURNS_ENABLED", [])
     || source.STAGING_OPEN_ACCESS_ENABLED?.trim().toLowerCase() === "true"
     || source.STAGING_PERSONAL_ITEMS_ENABLED?.trim().toLowerCase() === "true"
+    || source.STAGING_PRIVATE_HOMES_ROUTE?.trim()
+    || source.STAGING_REMINDER_ZERO_CHARGE?.trim()
     || source.STAGING_OWNER_AUTH_TEMPLATE?.trim()) return true;
   try {
     const routes: unknown = JSON.parse(source.WHATSAPP_NUMBER_ROUTES ?? "null");
@@ -760,12 +769,66 @@ export function hasStagingEnvironmentMarkers(source: EnvSource): boolean {
   }
 }
 
+function privateStagingRoutes(env: RuntimeEnv, routeId: unknown) {
+  if (env.APP_ENV !== "staging" || !env.STAGING_PRIVATE_TURNS_ENABLED) return;
+  const routes = parseWhatsAppNumberRoutes(env.WHATSAPP_NUMBER_ROUTES);
+  const commerce = routes?.find(r => r.enabled && r.environment === "staging" && r.domain === "commerce"
+    && r.routeId === routeId && r.businessAccountId === env.META_WHATSAPP_BUSINESS_ACCOUNT_ID
+    && r.phoneNumberId === env.META_WHATSAPP_PHONE_NUMBER_ID);
+  if (commerce && routes) return { commerce, routes };
+}
+
+export function privateHomesRoute(env: RuntimeEnv) {
+  if (!env.STAGING_PRIVATE_HOMES_ROUTE) return;
+  try {
+    const binding = JSON.parse(env.STAGING_PRIVATE_HOMES_ROUTE);
+    if (!binding || Object.keys(binding).length !== 5) return;
+    const pair = privateStagingRoutes(env, binding.routeId);
+    if (!pair || pair.commerce.tenantId !== binding.tenantId || pair.commerce.businessAccountId !== binding.accountId
+      || pair.commerce.phoneNumberId !== binding.addressId) return;
+    const homes = pair.routes.find(r => r.enabled && r.environment === "staging" && r.domain === "homes" && r.tenantId === binding.homesTenantId);
+    if (homes) return { routeId: pair.commerce.routeId, tenantId: pair.commerce.tenantId, homesTenantId: homes.tenantId,
+      provider: "meta" as const, accountId: pair.commerce.businessAccountId, addressId: pair.commerce.phoneNumberId };
+  } catch { return undefined; }
+}
+
+function isUtcTimestamp(value: unknown): value is string {
+  return typeof value === "string" && Number.isFinite(Date.parse(value))
+    && new Date(value).toISOString() === value.replace(/(T\d{2}:\d{2}:\d{2})Z$/, "$1.000Z");
+}
+
+export function stagingReminderPermission(env: RuntimeEnv) {
+  if (!env.STAGING_REMINDER_ZERO_CHARGE) return;
+  try {
+    const evidence = JSON.parse(env.STAGING_REMINDER_ZERO_CHARGE);
+    if (!evidence || Object.keys(evidence).length !== 5) return;
+    const route = privateStagingRoutes(env, evidence.routeId)?.commerce;
+    const { verifiedAt, expiresAt } = evidence;
+    if (!route || route.businessAccountId !== evidence.accountId || route.phoneNumberId !== evidence.phoneNumberId
+      || !isUtcTimestamp(verifiedAt) || !isUtcTimestamp(expiresAt) || Date.parse(verifiedAt) >= Date.parse(expiresAt)) return;
+    // Expiry and the maximum lifetime are enforced at delivery, so expiry cannot take the server down.
+    return { routeId: route.routeId, zeroCharge: {
+      use: "due_reminder_service_message" as const, routeId: route.routeId, addressId: route.phoneNumberId,
+      accountId: route.businessAccountId, verifiedAt, expiresAt,
+    } };
+  } catch { return undefined; }
+}
+
+/** The configured staging certification name, when startup accepts it. Provider evidence is recorded under it. */
+export function stagingCertificationEnvironment(env: RuntimeEnv) {
+  const name = env.PROVIDER_CERTIFICATION_ENVIRONMENT;
+  return name && /^staging-[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(name) ? name : undefined;
+}
+
 export function validateEnvironmentIsolation(env: RuntimeEnv): string[] {
   const issues = new Set<string>();
+  if (env.STAGING_REMINDER_ZERO_CHARGE && !stagingReminderPermission(env)) issues.add("STAGING_REMINDER_ZERO_CHARGE");
+  if (env.STAGING_PRIVATE_HOMES_ROUTE && !privateHomesRoute(env)) issues.add("STAGING_PRIVATE_HOMES_ROUTE");
   if (env.APP_ENV !== "staging") {
     if (env.STAGING_ALLOWED_RECIPIENT_PHONES?.length) issues.add("STAGING_ALLOWED_RECIPIENT_PHONES");
     if (env.STAGING_ACKNOWLEDGED_SHARED_WABA_ID) issues.add("STAGING_ACKNOWLEDGED_SHARED_WABA_ID");
     if (env.STAGING_SAVED_REQUESTS_ENABLED) issues.add("STAGING_SAVED_REQUESTS_ENABLED");
+    if (env.STAGING_PRIVATE_TURNS_ENABLED) issues.add("STAGING_PRIVATE_TURNS_ENABLED");
     if (env.STAGING_OPEN_ACCESS_ENABLED) issues.add("STAGING_OPEN_ACCESS_ENABLED");
     if (env.STAGING_PERSONAL_ITEMS_ENABLED) issues.add("STAGING_PERSONAL_ITEMS_ENABLED");
     if (env.STAGING_OWNER_AUTH_TEMPLATE) issues.add("STAGING_OWNER_AUTH_TEMPLATE");
@@ -779,13 +842,14 @@ export function validateEnvironmentIsolation(env: RuntimeEnv): string[] {
     return [...issues];
   }
 
-  if (!/^staging-[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(env.PROVIDER_CERTIFICATION_ENVIRONMENT ?? "")) {
+  if (!stagingCertificationEnvironment(env)) {
     issues.add("PROVIDER_CERTIFICATION_ENVIRONMENT");
   }
   if (env.META_GRAPH_API_VERSION && !/^v[0-9]+\.[0-9]+$/.test(env.META_GRAPH_API_VERSION)) issues.add("META_GRAPH_API_VERSION");
-  if (env.STAGING_SAVED_REQUESTS_ENABLED && !env.STAGING_OPEN_ACCESS_ENABLED
+  if (!env.STAGING_OPEN_ACCESS_ENABLED
     && !env.CLOSED_BETA_PHONE_NUMBERS?.some(phone => env.STAGING_ALLOWED_RECIPIENT_PHONES?.includes(phone))) {
-    issues.add("STAGING_SAVED_REQUESTS_ENABLED");
+    if (env.STAGING_SAVED_REQUESTS_ENABLED) issues.add("STAGING_SAVED_REQUESTS_ENABLED");
+    if (env.STAGING_PRIVATE_TURNS_ENABLED) issues.add("STAGING_PRIVATE_TURNS_ENABLED");
   }
   if ((!env.STAGING_OPEN_ACCESS_ENABLED && !env.STAGING_ALLOWED_RECIPIENT_PHONES?.length)
     || env.STAGING_ALLOWED_RECIPIENT_PHONES?.some((phone) => !/^\+[1-9]\d{7,14}$/.test(phone))) {

@@ -441,6 +441,7 @@ function isStructuralReplayString(key: string, value: string): boolean {
     || normalized === "ordernumber"
     || normalized === "orderreference"
     || ((normalized === "supportreference" || normalized === "resultreference") && /^NEO-SUP-[A-F0-9]{10}$/.test(value))
+    || ((normalized === "confirmationreference" || normalized === "resultreference") && /^NEO-PRIV-[A-F0-9]{16}$/.test(value))
     || normalized === "actionkey"
     || normalized === "commandkey"
     || normalized === "idempotencykey"
