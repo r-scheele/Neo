@@ -82,6 +82,38 @@ function customerServer(env: ReturnType<typeof readEnv>) {
   };
 }
 
+test("signed help shows reminders and apartment search only where enabled", async t => {
+  const db = openTestDatabase();
+  t.after(() => db.close());
+  await runMigrations(db);
+  const mapping = {
+    routeId: "commerce-primary", tenantId: "neo", homesTenantId: "neo-homes", catalogue: "local",
+    accountId: source.META_WHATSAPP_BUSINESS_ACCOUNT_ID, addressId: source.META_WHATSAPP_PHONE_NUMBER_ID,
+  };
+  const enabled = { ...source, STAGING_PRIVATE_TURNS_ENABLED: "true" };
+  const mapped = { ...enabled, STAGING_PRIVATE_HOMES_ROUTE: JSON.stringify(mapping) };
+  for (const key of ["addressId", "accountId", "routeId"]) {
+    assert.throws(() => readEnv({ ...mapped, STAGING_PRIVATE_HOMES_ROUTE: JSON.stringify({ ...mapping, [key]: "99999" }) }),
+      /STAGING_PRIVATE_HOMES_ROUTE/);
+  }
+  const shopOnly = { ...enabled, STAGING_PERSONAL_ITEMS_ENABLED: "false" };
+  for (const config of [source, enabled, mapped, shopOnly]) {
+    const app = await customerServer(readEnv(config))(db);
+    try {
+      const { text } = await app.send("+2348100101295", "What can you do?");
+      assert.equal(/reminders/i.test(text), config !== source);
+      assert.equal(/apartments/i.test(text), config === mapped);
+      if (config !== source) {
+        assert.match(text, /shop for products/i);
+        assert.equal(/list an item you want to sell/i.test(text), config !== shopOnly);
+        assert.match(text, /WhatsApp delivery.*not guaranteed/i);
+      }
+    } finally {
+      await app.close();
+    }
+  }
+});
+
 test("signed private follow-ups take precedence over order tracking", async t => {
   const db = openTestDatabase();
   const start = customerServer(readEnv({ ...source, STAGING_PRIVATE_TURNS_ENABLED: "true" }));

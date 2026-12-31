@@ -104,7 +104,7 @@ Still required: sign-in and account ownership, staff roles and permissions, mode
 
 **Answers from other queues (#1012).** A registration reply and the photo of a Homes match are also sent without provider certification in open staging, only when stored ids lead back to the signed message that asked: same tenant, route and number, within 24 hours. For a registration it is the message the queued reply names; for a photo it is the message that confirmed that seeker's interest in that match. Templates, proactive alerts and other queued notices still need certification. In open staging an enabled staging registration number takes the same access rule, for these replies only; its confirmation notice and its templates still need certification. Closed staging and other environments are unchanged.
 
-**Files sent in chat (#1012).** While staging is open, the WhatsApp worker stores what customers send without object-storage certification, only on staging's own disk or a bucket absent from `PRODUCTION_FORBIDDEN_STORAGE_BUCKETS`, with provider writes enabled. The same rule covers the photos a signed-in owner adds to their own listing on `/sell`: sign-in, ownership, type, size and count limits are unchanged, and until staff approve the item only the owner and a reviewer with review access can open them. Those photos need real storage (`MOCK_UPLOAD_PROVIDER=false`); local disk must be on a volume that survives a redeploy. Other web and staff uploads still need certification. Check with `node --import tsx --test --test-force-exit --test-name-pattern="listing photo" test/staging-personal-items.test.ts`.
+**Files sent in chat (#1012).** While staging is open, the WhatsApp worker stores what customers send without object-storage certification, only on staging's own disk or a bucket absent from `PRODUCTION_FORBIDDEN_STORAGE_BUCKETS`, with provider writes enabled. The same rule covers the photos a signed-in owner adds to their own listing on `/sell`: sign-in, ownership, type, size and count limits are unchanged, and until staff approve the item only the owner and a reviewer with review access can open them. Those photos need real storage (`MOCK_UPLOAD_PROVIDER=false`); local disk must be on a volume that survives a redeploy. When a required storage certification is missing or no longer valid, an upload answers 503 “Photos cannot be added right now”, stores nothing and leaves the item unchanged; it is not a fault in the seller’s photo. Other web and staff uploads still need certification. Check with `node --import tsx --test --test-force-exit --test-name-pattern="listing photo" test/staging-personal-items.test.ts`.
 
 That covers the files the worker itself keeps, such as a shop owner's product photo. A personal seller who sends a photo and chooses to sell has nothing fetched or kept from the chat: they add photos on `/sell`, under the rule above. Check both through the signed webhook, with a mocked Meta download and temporary disk storage, with `node --import tsx --test test/open-staging-chat-photo.test.ts`.
 
@@ -238,6 +238,9 @@ curl -s -X POST http://127.0.0.1:9090/api/homes/access-passes/webhook \
 Then refresh the checkout screen in the app and tap Activate.
 
 ## Personal delivery quotes (test only)
+
+The quote and booking privacy tests check complete fixture phone numbers, contact labels, addresses and
+directions. A delivery ID can contain `0800` without containing a phone number.
 
 Migration `203_personal_delivery_quotes.sql` adds four private tables and is additive. No route, worker or
 environment setting enables the feature. Check it with `NEO_TEST_POSTGRES_URL=<private database>

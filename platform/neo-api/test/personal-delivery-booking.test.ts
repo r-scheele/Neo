@@ -150,10 +150,10 @@ test("approving, confirming and running twice books once", async () => {
   assert.equal(view.trackingStatus, "booked");
   assert.equal(view.simulated, true);
   assert.equal(view.feeKobo, 250_000);
-  assert.doesNotMatch(JSON.stringify(view), /Street|Close|0800|gate|door/);
+  assert.doesNotMatch(JSON.stringify(view), /Street|Close|0800-(?:OWNER|BUYER)|234809596710[1-4]|gate|door/);
   await assert.rejects(viewDeliveryBooking(db, stranger, booking), DeliveryUnavailableError);
   const stored = JSON.stringify([await db.query("SELECT * FROM personal_delivery_attempts"), await db.query("SELECT * FROM audit_logs")]);
-  assert.doesNotMatch(stored, /Owner Street|Buyer Close|0800/);
+  assert.doesNotMatch(stored, /Owner Street|Buyer Close|0800-(?:OWNER|BUYER)|234809596710[1-4]|gate|door/);
 });
 
 test("a lost reply stays counted and is reconciled by the same reference, never rebooked", async () => {

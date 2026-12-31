@@ -71,7 +71,9 @@ For an existing shop owner, “abeg i wan sell product now now” starts a produ
 
 With private saves, a matching route and public links configured, try “Find me a fairly used iPhone 13, 128GB, under 370k around Tanke.” Neo checks up to two pages of twelve candidates and shows one eligible listing with its price and versioned public link. If more candidates remain, Neo says the check was partial. A search never authorizes alerts. “Tell me when you find one” opens a private review. “Can the owner accept 330k?” directs the buyer to the private offer page when available. The owner receives nothing from this message alone.
 
-“Can you deliver it to me?” can open a separate delivery page only on a configured local or test site that matches the private conversation site. The chat never books a courier. “Test delivery status” shows a test booking when available. Only the current booking’s Cancel test delivery button can request cancellation.
+On staging with personal items and saved requests enabled, either the buyer or owner can ask “Can you deliver it to me?” after accepting a price. For one current delivery-eligible conversation, open the private conversation link and choose **Simulate delivery quote**. If signed out, use the sign-in link first. With multiple accepted conversations, choose one from the inbox. Chat never asks for an address or starts a booking.
+
+On a configured local or test site the question can open a separate test delivery page. The chat never books a courier. “Test delivery status” shows a test booking when available. Only the current booking’s Cancel test delivery button can request cancellation.
 
 “Find me a self-contained apartment around Tanke” checks only the configured public rental catalogue in the same chat. “Save request: apartment, Tanke only, under ₦500k” keeps Tanke as the neighbourhood. Without a catalogue Neo names the area and says it cannot check. With a catalogue, include the rent period to filter by price. Neither path saves a home search or shares contact details. Run `node --import tsx --test test/personal-whatsapp-entry.test.ts` from `platform/neo-api` with a private test database and mock providers.
 

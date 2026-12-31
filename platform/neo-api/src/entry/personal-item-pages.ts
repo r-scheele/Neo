@@ -17,6 +17,7 @@ import { canonicalOwnerFromCommerceSession, type CanonicalParticipantContext } f
 import { findPrivateUpload, type UploadStorage } from "../shared/uploads";
 import { maskNeoWebCsrf } from "./neo-web-csrf";
 import { neoProgrammeFormProof, readNeoProgrammeForm } from "./neo-programme-session";
+import { ProviderCertificationRequiredError } from "../shared/provider-certification";
 
 // Owner item pages under /sell and staff review under /admin/personal-items. Both exist only in
 // the local or test composition that serves /sell. Nothing here sends anything: publishing makes an
@@ -54,6 +55,9 @@ const MESSAGES: Record<string, string> = {
   approval: "Staff need to approve this first. Send it for review.",
   busy: "Someone else is working on this. Open the queue and try again.",
 };
+// Storage that may not be written to is not the seller's mistake, and the reason stays in the server's configuration.
+const PHOTOS_OFF = "Photos cannot be added right now. Your item is saved. Try again later, or continue without photos.";
+const PHOTOS_BUSY = "Too many photo uploads. Please retry shortly.";
 // The item service reports these as plain errors.
 function errorCode(error: unknown): string | undefined {
   if (error instanceof PublicationError) return error.code;
@@ -242,7 +246,8 @@ function itemPage(input: View) {
         const response = await fetch(${JSON.stringify(base + "/media")}, { method: "POST", body: file,
           headers: { "content-type": file.type, "x-neo-form-proof": ${JSON.stringify(maskNeoWebCsrf(itemProof(input, "media")))} } }).catch(() => undefined);
         if (response && response.ok) return location.reload();
-        const message = response && response.status === 400 ? await response.text() : ${JSON.stringify(MESSAGES.image)};
+        const message = response && response.status === 400 ? await response.text()
+          : { 429: ${JSON.stringify(PHOTOS_BUSY)}, 503: ${JSON.stringify(PHOTOS_OFF)} }[response?.status] || ${JSON.stringify(MESSAGES.image)};
         const notice = document.getElementById("photo-error"); notice.hidden = false; notice.textContent = message;
       });</script>` : ""}</section>
     ${draft ? `<section class="summary"><h2>Faults</h2><ul>${(item.facts.faults ?? []).map((fault, index) =>
@@ -442,7 +447,7 @@ export async function ownerItemResponse(db: AppDatabase, input: {
         file: { data, contentType: request.contentType ?? "" } },
       async work => Boolean(await run(work))));
       if ("retryAfterSeconds" in upload) {
-        return { status: 429, contentType: "text/plain; charset=utf-8", body: "Too many photo uploads. Please retry shortly.",
+        return { status: 429, contentType: "text/plain; charset=utf-8", body: PHOTOS_BUSY,
           headers: { ...HEADERS, "Retry-After": String(upload.retryAfterSeconds) } };
       }
       return upload.value ? { status: 204, contentType: "text/plain; charset=utf-8", body: "", headers: HEADERS } : refused();
@@ -480,6 +485,10 @@ export async function ownerItemResponse(db: AppDatabase, input: {
     });
     return done ? redirect(`/sell/items/${reference}${action === "prepare" ? "/confirm" : ""}`) : refused();
   } catch (error) {
+    // The upload's transaction has rolled back and its reserved rows are swept.
+    if (action === "media" && error instanceof ProviderCertificationRequiredError) {
+      return { status: 503, contentType: "text/plain; charset=utf-8", body: PHOTOS_OFF, headers: HEADERS };
+    }
     const code = errorCode(error);
     if (!code) throw error;
     if (action === "media") return { status: 400, contentType: "text/plain; charset=utf-8", body: MESSAGES[code]!, headers: HEADERS };
