@@ -221,3 +221,30 @@ test("staging startup refuses a missing enabled route token before PostgreSQL op
     rmSync(cwd, { recursive: true, force: true });
   }
 });
+
+test("saved shopping requests require a closed staging audience and an explicit opt-in", () => {
+  const stage = { ...source, APP_ENV: "staging", CLOSED_BETA_PHONE_NUMBERS: "+2348000000001" };
+  assert.equal(readEnv(stage).STAGING_SAVED_REQUESTS_ENABLED, false);
+  const enabled = { ...stage, STAGING_SAVED_REQUESTS_ENABLED: "true" };
+  assert.equal(readEnv(enabled).STAGING_SAVED_REQUESTS_ENABLED, true);
+  assert.throws(() => readEnv({ ...enabled, STAGING_OPEN_ACCESS_ENABLED: "true" }), /STAGING_SAVED_REQUESTS_ENABLED/);
+  assert.throws(() => readEnv({ ...enabled, CLOSED_BETA_PHONE_NUMBERS: "+2348000000002" }), /STAGING_SAVED_REQUESTS_ENABLED/);
+  for (const APP_ENV of ["local", "test", "production"]) {
+    assert.throws(() => readEnv({ APP_ENV, STAGING_SAVED_REQUESTS_ENABLED: "true" }), /staging/i);
+  }
+});
+
+test("only the approved staging buyer can use private saves on an enabled commerce route", async () => {
+  const { stagingSaveAllowed } = await import("../src/shared/provider-runtime");
+  const env = readEnv({ ...source, APP_ENV: "staging", STAGING_SAVED_REQUESTS_ENABLED: "true",
+    CLOSED_BETA_PHONE_NUMBERS: "+2348000000001,+2348000000002",
+    STAGING_ALLOWED_RECIPIENT_PHONES: "+2348000000001,+2348000000003" });
+  const route = { environment: "staging", domain: "commerce", enabled: true };
+  assert.equal(stagingSaveAllowed(env, route, "2348000000001"), true);
+  for (const phone of ["+2348000000002", "+2348000000003", "invalid"]) {
+    assert.equal(stagingSaveAllowed(env, route, phone), false);
+  }
+  for (const other of [undefined, { ...route, environment: "production" }, { ...route, domain: "homes" }, { ...route, enabled: false }]) {
+    assert.equal(stagingSaveAllowed(env, other, "+2348000000001"), false);
+  }
+});

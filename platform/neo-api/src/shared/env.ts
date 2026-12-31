@@ -112,6 +112,7 @@ export type RuntimeEnv = {
   HOMES_INSPECTION_SANDBOX_SECRET?: string;
   STAGING_ALLOWED_RECIPIENT_PHONES?: string[];
   STAGING_OPEN_ACCESS_ENABLED?: boolean;
+  STAGING_SAVED_REQUESTS_ENABLED?: boolean;
   STAGING_ACKNOWLEDGED_SHARED_WABA_ID?: string;
   PRODUCTION_FORBIDDEN_WABA_IDS?: string[];
   PRODUCTION_FORBIDDEN_PHONE_NUMBER_IDS?: string[];
@@ -444,6 +445,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     FIRECRAWL_API_KEY: source.FIRECRAWL_API_KEY?.trim() || undefined,
     CLOSED_BETA_PROVIDER_WRITES_ENABLED: closedBetaProviderWritesEnabled,
     STAGING_OPEN_ACCESS_ENABLED: stagingOpenAccessEnabled,
+    STAGING_SAVED_REQUESTS_ENABLED: readBoolean(source.STAGING_SAVED_REQUESTS_ENABLED, false, "STAGING_SAVED_REQUESTS_ENABLED", issues),
     COMMERCE_OPEN_BETA_ENABLED: commerceOpenBetaEnabled,
     CLOSED_BETA_PHONE_NUMBERS: closedBetaPhoneNumbers,
     CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED: closedBetaSandboxLogisticsEnabled,
@@ -739,6 +741,7 @@ export function hasStagingEnvironmentMarkers(source: EnvSource): boolean {
   if (source.PROVIDER_CERTIFICATION_ENVIRONMENT?.trim().toLowerCase().startsWith("staging")
     || source.STAGING_ALLOWED_RECIPIENT_PHONES?.trim()
     || source.STAGING_ACKNOWLEDGED_SHARED_WABA_ID?.trim()
+    || source.STAGING_SAVED_REQUESTS_ENABLED?.trim().toLowerCase() === "true"
     || source.STAGING_OPEN_ACCESS_ENABLED?.trim().toLowerCase() === "true") return true;
   try {
     const routes: unknown = JSON.parse(source.WHATSAPP_NUMBER_ROUTES ?? "null");
@@ -753,6 +756,7 @@ export function validateEnvironmentIsolation(env: RuntimeEnv): string[] {
   if (env.APP_ENV !== "staging") {
     if (env.STAGING_ALLOWED_RECIPIENT_PHONES?.length) issues.add("STAGING_ALLOWED_RECIPIENT_PHONES");
     if (env.STAGING_ACKNOWLEDGED_SHARED_WABA_ID) issues.add("STAGING_ACKNOWLEDGED_SHARED_WABA_ID");
+    if (env.STAGING_SAVED_REQUESTS_ENABLED) issues.add("STAGING_SAVED_REQUESTS_ENABLED");
     if (env.STAGING_OPEN_ACCESS_ENABLED) issues.add("STAGING_OPEN_ACCESS_ENABLED");
     if (isProductionEnv(env)) {
       for (const field of BOOLEAN_FIELDS) if (env[field]) issues.add(field);
@@ -768,6 +772,10 @@ export function validateEnvironmentIsolation(env: RuntimeEnv): string[] {
     issues.add("PROVIDER_CERTIFICATION_ENVIRONMENT");
   }
   if (env.META_GRAPH_API_VERSION && !/^v[0-9]+\.[0-9]+$/.test(env.META_GRAPH_API_VERSION)) issues.add("META_GRAPH_API_VERSION");
+  if (env.STAGING_SAVED_REQUESTS_ENABLED && (env.STAGING_OPEN_ACCESS_ENABLED
+    || !env.CLOSED_BETA_PHONE_NUMBERS?.some(phone => env.STAGING_ALLOWED_RECIPIENT_PHONES?.includes(phone)))) {
+    issues.add("STAGING_SAVED_REQUESTS_ENABLED");
+  }
   if (!env.STAGING_ALLOWED_RECIPIENT_PHONES?.length
     || env.STAGING_ALLOWED_RECIPIENT_PHONES.some((phone) => !/^\+[1-9]\d{7,14}$/.test(phone))) {
     issues.add("STAGING_ALLOWED_RECIPIENT_PHONES");
