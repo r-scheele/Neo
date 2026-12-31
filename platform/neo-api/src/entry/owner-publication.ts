@@ -60,7 +60,7 @@ export async function ownerSessionResponse(db: AppDatabase, env: RuntimeEnv, ori
   if (!route) return undefined;
 
   const shared = { method, path, secret, origin, images: composition.images, request, shell };
-  if (staff) return staffReviewResponse(db, shared);
+  if (staff) return staffReviewResponse(db, { ...shared, tenantId: route.tenantId });
   let token = cookie(request.cookie, SESSION_COOKIE);
   if (staging && token) {
     const signedIn = await withCommerceOwner(db, { route, token }, async (_tx, owner) => owner.canonicalPhone);
