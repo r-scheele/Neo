@@ -8,7 +8,7 @@ import { issueScopedWebHandoff } from "../src/shared/presentation/web-handoff";
 import { personalItemSubmissionDigest, confirmPersonalItem, readPersonalItem, reviewPersonalItem, savePersonalItemDraft,
   type PersonalItemFacts } from "../src/commerce/personal-items";
 import { webResponseForRequest } from "../src/entry/web";
-import { publicItemLink, resolvePublicItem, purgeClosedItemLinks } from "../src/commerce/public-item";
+import { lookupPublicReference, publicItemLink, resolvePublicItem, purgeClosedItemLinks } from "../src/commerce/public-item";
 import { createPrivacyDeletionRequest } from "../src/shared/privacy";
 import type { RuntimeEnv } from "../src/shared/env";
 import { approvePersonalItem } from "./personal-approval-fixture";
@@ -108,6 +108,36 @@ test("only confirmed, current, approved versions resolve, without owner or draft
   assert.deepEqual(await get(), missing);
 });
 
+test("Ask to connect requires the same site, tenant, enabled sign-in and current version", async t => {
+  const { db } = await setup(t);
+  const item = await listing(db, true);
+  const config = { ...env, MOCK_WHATSAPP_PROVIDER: true, AUTH_SESSION_SECRET: randomUUID() };
+  const route = { routeId: "shop", tenantId: site.tenantId, domain: "commerce", channel: "whatsapp",
+    environment: "test", enabled: true } as import("../src/shared/platform/channel-routing").ChannelRoute;
+  const interest = { routes: [route], delivery: { deliver: async () => assert.fail("GET sent a code") },
+    links: { lookupPublicReference, resolvePublicItem } };
+  const read = async (itemInterest: import("../src/entry/item-interest").InterestSite | undefined, runtime = config, path = item.path) => {
+    const response = await webResponseForRequest(db, runtime, "GET", path, "", { publicItems: site, itemInterest });
+    assert.equal(response?.status, 200);
+    return String(response?.body);
+  };
+  assert.ok((await read(interest)).includes(`href="/interest?alias=${item.alias}&amp;version=${item.version}">Ask to connect`));
+  for (const hidden of [undefined, { ...interest, links: undefined }, { ...interest, routes: [{ ...route, tenantId: "other" }] },
+    { ...interest, routes: [{ ...route, enabled: false }] }, { ...interest, routes: [route, route] }]) {
+    assert.doesNotMatch(await read(hidden), /Ask to connect/);
+  }
+  assert.doesNotMatch(await read(interest, { ...config, MOCK_WHATSAPP_PROVIDER: false }), /Ask to connect/);
+  assert.doesNotMatch(await read(interest, { ...config, APP_URL: "http://localhost:9999" }), /Ask to connect/);
+  await item.act("price");
+  assert.doesNotMatch(await read(interest, config, item.path + "/v/" + item.version), /Ask to connect/);
+  await item.act("sold");
+  assert.doesNotMatch(await read(interest), /Ask to connect/);
+  assert.match(await read(interest), /href="\/interest\/find-another">Find another/);
+  assert.doesNotMatch(await read(undefined), /Find another/);
+  assert.equal(await webResponseForRequest(db, config, "GET", "/interest/find-another?alias=" + item.alias,
+    "", { publicItems: site, itemInterest: interest }), undefined);
+});
+
 test("status needs explicit permission, expires and never discloses the old offer", async t => {
   const { db } = await setup(t);
   const hidden = await listing(db);
@@ -205,4 +235,122 @@ test("the public listing clears on navigation and rechecks on return", {
     await page.getByText("Listing unavailable").waitFor();
   }
   await capture("unavailable");
+});
+
+test("Find another signs the buyer in separately and starts a fresh, silent review", {
+  skip: !process.env.NEO_BROWSER_FIXTURE_EVIDENCE && "Set NEO_BROWSER_FIXTURE_EVIDENCE to run Chromium.",
+}, async t => {
+  const { createAppServer } = await import("../src/entry/dev-server");
+  const { insertFixtureUser } = await import("./canonical-participant-fixture");
+  const { chromium } = await import("@playwright/test");
+  const { mkdir } = await import("node:fs/promises");
+  const { db } = await setup(t);
+  const phone = "+2348000000301";
+  await insertFixtureUser(db, "buyer", phone);
+  const sold = await listing(db, true);
+  const expired = await listing(db, true);
+  await sold.act("sold");
+  await db.execute("UPDATE neo_personal_items SET expires_at=now()-interval '1 hour' WHERE reference=$1", [expired.reference]);
+  assert.doesNotMatch(String((await sold.get()).body), /Find another/);
+  const local = { ...site };
+  const runtime: RuntimeEnv = {
+    APP_ENV: "test", APP_URL: local.origin, DATABASE_URL: testPostgresDatabaseUrl(), PROCESS_ROLE: "web",
+    RUN_LIVE_INTEGRATION_TESTS: false, MOCK_WHATSAPP_PROVIDER: true, MOCK_PAYMENT_PROVIDER: true,
+    MOCK_LOGISTICS_PROVIDER: true, MOCK_AI_PROVIDER: true, MOCK_IDENTITY_PROVIDER: true, MOCK_UPLOAD_PROVIDER: true,
+    AUTH_SESSION_SECRET: randomUUID(),
+  };
+  let code = "";
+  const server = createAppServer({ db, publicItems: local, env: runtime, itemInterest: {
+    links: { lookupPublicReference, resolvePublicItem },
+    routes: [{ routeId: "shop", tenantId: "neo", domain: "commerce", channel: "whatsapp", environment: "test", enabled: true } as import("../src/shared/platform/channel-routing").ChannelRoute],
+    delivery: { deliver: async message => { code = message.code; } },
+  } });
+  await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
+  t.after(() => { server.closeAllConnections(); server.close(); });
+  const address = server.address();
+  assert.ok(address && typeof address !== "string");
+  const base = local.origin = runtime.APP_URL = "http://127.0.0.1:" + address.port;
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+  page.setDefaultTimeout(7000);
+  await page.route("**/*", r => r.request().url().startsWith(base + "/") ? r.continue() : r.abort());
+  const dir = process.env.NEO_BROWSER_FIXTURE_EVIDENCE! + "/another";
+  await mkdir(dir, { recursive: true });
+  const shot = async (name: string) => {
+    assert.ok(await page.evaluate("document.documentElement.scrollWidth <= innerWidth"));
+    await page.screenshot({ path: dir + "/" + name + ".png", fullPage: true });
+  };
+  const click = (name: string) => page.getByRole("button", { name, exact: true }).click();
+  const rows = () => db.query<{ participant_id: string; state: string; requirements: unknown }>(
+    "SELECT participant_id,state,requirements FROM neo_demand_requests ORDER BY created_at");
+  const start = async (path: string) => {
+    await page.goto(base + path);
+    const link = page.getByRole("link", { name: "Find another" });
+    assert.equal(await link.getAttribute("href"), "/interest/find-another");
+    await shot(path === sold.path ? "sold" : "expired");
+    await link.click();
+    await page.waitForURL(base + "/interest/find-another");
+    assert.doesNotMatch(await page.content(), /iPhone|Tanke|234801|350,000/);
+  };
+  await start(sold.path);
+  await page.getByLabel("WhatsApp number").fill(phone);
+  await click("Get a code");
+  await page.getByLabel("6-digit code").fill(code);
+  await click("Sign in");
+  const review = async () => {
+    const product = page.getByLabel("Item", { exact: true });
+    await product.waitFor();
+    assert.equal(page.url(), base + "/interest/find-another");
+    assert.equal(await product.inputValue(), "");
+    assert.equal(await page.getByLabel("Maximum price").inputValue(), "");
+    assert.equal(await page.getByLabel("Area only").inputValue(), "");
+    assert.equal(await page.getByLabel("Condition").inputValue(), "");
+    await shot(page.viewportSize()!.width === 390 ? "blank" : "blank-desktop");
+    await product.fill("Bicycle");
+    await page.getByLabel("Condition").selectOption("used");
+    await page.getByLabel("Area only").fill("Wuse");
+    await page.getByLabel("Maximum price").fill("75000");
+    const submitted = page.waitForRequest(r => r.method() === "POST");
+    await click("Review request");
+    return (await submitted).postData()!;
+  };
+  assert.deepEqual(await rows(), []);
+  const submitted = await review();
+  await page.getByText("Review your request", { exact: true }).waitFor();
+  assert.equal((await rows())[0].state, "draft");
+  await shot("review");
+  const retry = await page.evaluate(async body => (await fetch("/interest/find-another", {
+    method: "POST", body: new URLSearchParams(body),
+  })).text(), submitted);
+  assert.match(retry, /No new request/);
+  assert.equal((await rows()).length, 1);
+  await click("Discard");
+  await page.getByText("Draft discarded").waitFor();
+  assert.equal((await rows())[0].state, "cancelled");
+  await shot("discarded");
+  await page.setViewportSize({ width: 1280, height: 900 });
+  await start(expired.path);
+  await review();
+  await click("Confirm");
+  await page.getByText("Saved privately").waitFor();
+  await shot("confirmed");
+  const saved = await rows();
+  assert.equal(saved.length, 2);
+  assert.deepEqual(saved[1], { participant_id: "buyer", state: "active", requirements: {
+    product: "Bicycle", condition: "used", location: { area: "Wuse", flexibility: "this_area" },
+    priceCeiling: { amountMinor: 7500000, currency: "NGN", boundary: "at_most" }, notify: "none",
+  } });
+  // A prior choice on an existing request is private and must survive a repeat.
+  await db.execute(`UPDATE neo_demand_requests SET requirements=jsonb_set(requirements,'{notify}','"each_match"') WHERE state='active'`);
+  const before = await rows();
+  await start(sold.path);
+  await review();
+  await page.getByText("No new request").waitFor();
+  assert.doesNotMatch(await page.content(), /Bicycle|Wuse|each_match|75,000/);
+  await shot("repeat");
+  assert.deepEqual(await rows(), before);
+  for (const table of ["item_interests", "neo_notification_intents", "neo_notification_permissions", "buyer_saved_intents"]) {
+    assert.equal(await db.queryOne("SELECT 1 FROM " + table), undefined, table);
+  }
 });

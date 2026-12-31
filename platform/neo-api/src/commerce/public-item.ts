@@ -30,19 +30,24 @@ async function lockedLink(tx: AppDatabase, tenantId: string, reference: string, 
       AND r.approved_until>clock_timestamp() AND i.expires_at>clock_timestamp() FOR SHARE OF r NOWAIT`,
   [tenantId, reference, version, PUBLICATION_POLICY]);
   if (!approval) return;
-  const link = await tx.queryOne<{ alias: string }>(`SELECT alias FROM personal_item_links
+  const link = await tx.queryOne<{ alias: string; advertised: Date }>(`SELECT alias,first_published_at AS advertised FROM personal_item_links
     WHERE tenant_id=$1 AND reference=$2 AND revoked_at IS NULL FOR SHARE NOWAIT`, [tenantId, reference]);
   if (link) return { ...link, validUntil: approval.until };
 }
 
-// #959 holds owner and item locks. No nested transaction or provider lookup.
+// The matcher and the owner page already hold the owner and item locks.
+export async function approvedItemLink(tx: AppDatabase, site: PublicItemSite, reference: string, version: number) {
+  if (!localItemSite(site)) return;
+  const item = await getPublicPersonalItem(tx, reference, version);
+  if (!item) return;
+  const link = await lockedLink(tx, site.tenantId, reference, version);
+  if (link) return { ...link, item, url: `${site.origin}/i/${link.alias}/v/${version}` };
+}
+
 export function publicItemLink(site: PublicItemSite) {
   if (!localItemSite(site)) return undefined;
-  return async (tx: AppDatabase, reference: string, version: number) => {
-    if (!await getPublicPersonalItem(tx, reference, version)) return;
-    const link = await lockedLink(tx, site.tenantId, reference, version);
-    if (link) return `${site.origin}/i/${link.alias}/v/${version}`;
-  };
+  return async (tx: AppDatabase, reference: string, version: number) =>
+    (await approvedItemLink(tx, site, reference, version))?.url;
 }
 
 export async function readPublicItem(tx: AppDatabase, tenantId: string, alias: string, version?: number): Promise<View | undefined> {

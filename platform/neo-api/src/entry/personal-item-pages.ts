@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 
+import { cardControls, cardSource } from "./item-card";
+import { approvedItemLink, publicItemLink, type PublicItemSite } from "../commerce/public-item";
 import { adminSessionContext } from "../commerce/admin-auth";
 import {
   addDescriptionChunk, addImage, APPROVED_PAGE, canReviewPhoto, changeFaults, clearDescription, createSubmission, decideReview,
@@ -17,7 +19,7 @@ import { neoProgrammeFormProof, readNeoProgrammeForm } from "./neo-programme-ses
 
 // Owner item pages under /sell and staff review under /admin/personal-items. Both exist only in
 // the local or test composition that serves /sell. Nothing here sends anything: publishing makes an
-// approved item available to matching, and there is no public page yet.
+// approved item available to matching. Copying also requires a matching local public site.
 
 export type PersonalImages = { processor: PersonalImageProcessor; storage: UploadStorage };
 export type PageRequest = {
@@ -179,7 +181,7 @@ function status(item: Submission, visible: boolean, links?: boolean) {
 
 type View = {
   item: Submission; visible: boolean; token: string; secret: string; images?: PersonalImages; links?: boolean; shell: Shell;
-  status?: number; error?: string; notice?: string;
+  canShare?: boolean; status?: number; error?: string; notice?: string;
 };
 
 const button = (label: string, kind = "primary") => `<button class="${kind} submit" type="submit">${label}</button>`;
@@ -224,6 +226,7 @@ function itemPage(input: View) {
     ${input.notice ? `<p role="alert">${escape(input.notice)}</p>` : ""}
     <p role="status">${escape(status(item, input.visible, input.links))}</p>
     ${manage(input)}
+    ${input.canShare ? `<a href="${base}/share">Share</a>` : ""}
     <section class="summary"><h2>${item.state === "published" ? "What buyers see" : "What buyers would see"}</h2>
     ${summary(draft ? proposedFacts(item) : item.facts)}</section>
     <section class="summary"><h2>Photos</h2>
@@ -298,7 +301,7 @@ function confirmPage(input: {
 /** Owner item routes below /sell. Every operation rechecks the session under the participant lock. */
 export async function ownerItemResponse(db: AppDatabase, input: {
   method: "GET" | "POST"; path: string; route: OwnerRoute; token: string | undefined; secret: string; origin: string;
-  images?: PersonalImages; links?: boolean; request: PageRequest; shell: Shell;
+  images?: PersonalImages; links?: boolean; shareSite?: PublicItemSite; request: PageRequest; shell: Shell;
 }): Promise<PageResponse | undefined> {
   const match = /^\/sell\/items(?:\/([0-9a-f-]{36})(?:\/([a-z-]+)(?:\/([0-9]))?)?)?$/.exec(input.path);
   if (!match) return undefined;
@@ -313,11 +316,13 @@ export async function ownerItemResponse(db: AppDatabase, input: {
       const context = await canonicalOwnerFromCommerceSession(tx, { tenantId: input.route.tenantId, sessionId: owner.sessionId });
       return work(tx, owner.userId, context!);
     });
+  const link = input.shareSite && publicItemLink(input.shareSite);
   const show = async (code?: string, decision?: Decision) => {
     const shown = await run(async (tx, userId, context) => {
       const item = await readSubmission(tx, userId, reference!);
       const { version } = await readPersonalItem(tx, context, reference!);
-      return { item, visible: item.state === "published" && await isApprovedPublication(tx, reference!, version) };
+      const visible = item.state === "published" && await isApprovedPublication(tx, reference!, version);
+      return { item, visible, canShare: visible && !!link && !!await link(tx, reference!, version) };
     });
     if (!shown) return signIn();
     return itemPage({ ...shown.value, token, secret, images, links: input.links, shell,
@@ -326,6 +331,76 @@ export async function ownerItemResponse(db: AppDatabase, input: {
   };
 
   try {
+    if (action === "share" && reference && photo === undefined) {
+      if (!link || !input.shareSite) return undefined;
+      if (method === "POST" && (request.origin !== input.origin || crossSite(input.origin, request))) return refused();
+      const site = input.shareSite;
+      const card = method === "POST" && new URLSearchParams(request.body).get("card");
+      const readShare = () => run(async (tx, userId, context) => {
+        const { revision } = await readSubmission(tx, userId, reference);
+        const { version, facts } = await readPersonalItem(tx, context, reference);
+        const current = await approvedItemLink(tx, site, reference, version);
+        if (!current) return;
+        const { url, alias } = current;
+        const cardProof = neoProgrammeFormProof(secret, ["item-card", token, reference, String(revision), url]);
+        if (card) {
+          if (!images || (card !== "prepare" && card !== "check")) return;
+          const fields = readForm(request, cardProof, card === "check" ? ["card", "alias", "version"] : ["card"]);
+          if (!fields || (card === "check" && (fields.get("alias") !== alias || fields.get("version") !== String(version)))) return;
+          const source = await cardSource(tx, facts.imageIds?.[0], current.item, current);
+          if (source) return { source, target: { alias, version } };
+          return;
+        }
+        const proof = neoProgrammeFormProof(secret, ["copy-link", token, reference, String(revision), url]);
+        if (method === "POST") {
+          if (!readForm(request, proof, [])) return;
+          return { status: 200, contentType: "text/plain; charset=utf-8", body: url, headers: HEADERS };
+        }
+        return page(shell, 200, "Share this item", `<h1>Share this item</h1>
+          <p>Anyone with the link can open the public listing. Neo can’t recall copies you share.</p>
+          <form id="copy-link" method="post">${hidden("csrf", maskNeoWebCsrf(proof))}
+            <button class="primary" type="submit" disabled>Copy link</button></form>
+          <p role="status" id="copy-result"></p>
+          ${images && facts.imageIds?.length ? cardControls(maskNeoWebCsrf(cardProof)) : ""}
+          <a href="/sell">All your items</a>
+          <script>
+          const form = document.getElementById("copy-link"), button = form.querySelector("button");
+          const result = document.getElementById("copy-result");
+          button.disabled = false;
+          form.onsubmit = async event => {
+            event.preventDefault();
+            button.disabled = true;
+            result.textContent = "Checking the listing…";
+            try {
+              const response = await fetch(location.pathname, {method:"POST", body:new URLSearchParams(new FormData(form)),
+                cache:"no-store", redirect:"error"});
+              const url = await response.text();
+              if (!response.ok || document.hidden || !url.startsWith(location.origin + "/i/")) throw Error();
+              await navigator.clipboard.writeText(url);
+              result.textContent = "Link copied.";
+            } catch {
+              result.textContent = "Couldn’t copy the link. Reopen your item and try again.";
+            } finally { button.disabled = false; }
+          };
+          addEventListener("pagehide", () => form.remove());
+          addEventListener("pageshow", event => { if (event.persisted) location.reload(); });
+          </script>`);
+      });
+      const unavailable = { status: 403, contentType: "text/plain; charset=utf-8", body: "Link unavailable.", headers: HEADERS };
+      const checked = (await readShare())?.value;
+      if (!checked) return unavailable;
+      if (!("source" in checked) || !checked.source) return checked;
+      const { source, target } = checked;
+      const json = (data: object) => ({ status: 200, contentType: "application/json", headers: HEADERS, body: JSON.stringify(data) });
+      if (card === "check") return json({ remaining: source.until - Date.now() });
+      // Don't hold database locks while reading storage. Revalidate before releasing bytes.
+      const data = await images!.storage.get(source.upload.storageKey).catch(() => undefined);
+      if (!data || data.length !== source.upload.byteSize) return unavailable;
+      const again = (await readShare())?.value;
+      if (!again || !("source" in again) || !again.source || again.source.upload.storageKey !== source.upload.storageKey) return unavailable;
+      return json({ target, text: again.source.text, remaining: again.source.until - Date.now(),
+        type: source.upload.contentType, photo: data.toString("base64") });
+    }
     if (method === "GET") {
       if (!reference) return redirect("/sell");
       if (!action) return await show();
@@ -390,7 +465,7 @@ export async function ownerItemResponse(db: AppDatabase, input: {
       else if (action === "discard-price") await discardPrice(tx, userId, reference, revision);
       else if (action === "prepare") {
         const wanted = OWNER_ACTIONS.find(name => name === form.get("action"));
-        if (!wanted) throw new PublicationError("invalid");
+        if (!wanted || (form.has("allowStatus") && (!link || wanted !== "publish"))) throw new PublicationError("invalid");
         await prepareDecision(tx, context, userId, reference, revision, wanted, form.get("allowStatus") === "yes");
       }
       else if (images) await removeImage(tx, userId, reference, revision, index);

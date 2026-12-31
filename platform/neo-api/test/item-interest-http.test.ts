@@ -4,7 +4,7 @@ import { randomUUID } from "node:crypto";
 import { mkdir } from "node:fs/promises";
 import { createAppServer } from "../src/entry/dev-server";
 import { webResponseForRequest } from "../src/entry/web";
-import type { InterestSite } from "../src/entry/item-interest";
+import { interestResponse, type InterestSite } from "../src/entry/item-interest";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl } from "../src/shared/db";
 import type { RuntimeEnv } from "../src/shared/env";
 import type { ChannelRoute } from "../src/shared/platform/channel-routing";
@@ -82,6 +82,7 @@ test("interest is mock-only, rejects forged forms and checks the link again on c
   auth.set("code", codes.get(buyerPhone)!);
   const verified = await post(auth);
   assert.equal(verified.status, 303);
+  assert.equal(verified.headers.get("location"), path);
   assert.match(verified.headers.get("set-cookie")!, /HttpOnly; Secure; SameSite=Lax; Path=\/interest;/);
   cookie = verified.headers.get("set-cookie")!.split(";")[0];
   const listing = await fetch(base + path, { headers: { cookie } });
@@ -199,4 +200,36 @@ test("two people review a price and independently approve, reveal and revoke con
   assert.equal((await buyer.goto(detail))?.status(), 404);
   assert.deepEqual(await db.query("SELECT * FROM orders"), []);
   assert.deepEqual(await db.query("SELECT * FROM outbox_commands"), []);
+});
+
+test("only the fixed signed Find another handoff changes the inbox return", async t => {
+  const { base, db, env, itemInterest, codes } = await setup(t);
+  const url = base + "/interest";
+  const start = (query: string, findAnother?: true) => interestResponse(db, env, "GET", new URLSearchParams(query),
+    itemInterest, { body: "" }, (_, body) => body, env.APP_URL!, findAnother);
+  const fields = (html: string) => new URLSearchParams(
+    [...html.matchAll(/name="(state|csrf)" value="([^"]+)"/g)].map(m => [m[1], m[2]]));
+  assert.equal((await start("query=shoes", true))?.status, 404);
+  assert.equal((await start("findAnother=true"))?.status, 404);
+  for (const [phone, findAnother] of [[buyerPhone, true], [ownerPhone, undefined]] as const) {
+    const entry = (await start("", findAnother))!;
+    const headers = { origin: env.APP_URL!, cookie: entry.headers["Set-Cookie"].split(";")[0] };
+    const post = (body: URLSearchParams) => fetch(url, { method: "POST", redirect: "manual", headers, body });
+    const login = fields(String(entry.body));
+    login.set("phone", phone);
+    const challenge = fields(await (await post(login)).text());
+    challenge.set("code", codes.get(phone)!);
+    const forged = new URLSearchParams(challenge);
+    const state = JSON.parse(Buffer.from(forged.get("state")!, "base64url").toString());
+    assert.equal(state.findAnother, findAnother);
+    assert.equal(state.target, undefined);
+    forged.set("state", Buffer.from(JSON.stringify({ ...state, findAnother: !findAnother })).toString("base64url"));
+    assert.equal((await post(forged)).status, 404);
+    const extra = new URLSearchParams(challenge);
+    extra.set("returnTo", "https://example.invalid");
+    assert.equal((await post(extra)).status, 404);
+    const verified = await post(challenge);
+    assert.equal(verified.status, 303);
+    assert.equal(verified.headers.get("location"), findAnother ? "/interest/find-another" : "/interest");
+  }
 });

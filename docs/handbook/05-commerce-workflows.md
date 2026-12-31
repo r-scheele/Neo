@@ -106,7 +106,7 @@ The existing registered seller catalogue, attention, and order reads can receive
 
 ## Selling one personal item
 
-A person without a shop can sign in on the web, prepare an item and send it for staff review. Staff can approve, reject or withdraw approval. The owner then publishes and manages it on the same pages. The owner pages show no public link or sharing control (see Personal item links in local tests). Chat alone cannot publish an item.
+A person without a shop can sign in on the web, prepare an item and send it for staff review. Staff can approve, reject or withdraw approval. The owner then publishes and manages it on the same pages. Sharing is available only with the local public site configured (see Personal item links in local tests). Chat alone cannot publish an item.
 
 `/sell` is served only when all of these hold, and is otherwise the ordinary not-found page:
 
@@ -173,13 +173,15 @@ A published item hidden by a withdrawn or expired approval shows again only afte
 
 Only the price of a listed item can change. The proposed price is held in `personal_web_submissions.proposed_price_kobo` (migration 207), classified as sensitive in the data registry until it is published, and erased with the submission. While it waits, the staff queue shows the request with the published price beside it, and keeps the approval behind the published or paused listing so it can still be withdrawn. A paused listing does not resume after that withdrawal, even once the price is discarded, and no earlier approval takes its place.
 
-A `links` flag on the composition shows an unticked choice on the publish step, to let a shared link say for a limited time that the item sold or expired. It is off by default. While it is off the owner pages do not mention any link and the choice is not offered.
+With a matching local public site, the `links` flag enables an unticked choice at publication to let a shared link say for a limited time that the item sold or expired. It is off by default. This choice is separate from sharing. With a matching local public site and links enabled, the owner can choose **Share** on an approved, published item and then **Copy link**. Each click checks the signed-in owner and current listing again. The copied address contains only the public alias and version. Neo cannot recall copies already shared.
+
+For an approved photo, choose **Prepare card** and check the preview or open **Card details**. **Download card** saves the picture. **Share card** appears on browsers that support file sharing. The card shows the first approved photo, advertised date, price, condition, area, faults and a link to that version. If the photo cannot load or the text will not fit, use **Copy link**. Leaving the page clears the preview. A changed or expired listing cannot be downloaded from an old preview.
 
 ### Personal item links in local tests
 
 Confirming an independently approved publication issues a random link. Opening it does not save a request, grant permission or contact anyone. The stable link follows approved price changes and resumes. A link to a particular version shows a change notice instead of a different price. A pause hides the listing. Withdrawal, a withdrawn approval or a deletion request revokes the link.
 
-Only an explicit choice at publication permits a sold or expired notice. That notice shows no item details and lasts at most seven days, subject to continuing approval. Open pages recheck at the earlier cutoff using elapsed time, even if the device clock is wrong. The page shows no contact, chat, raw description or upload reference. No share controls, photos, reports or private actions are offered by this page yet. General publication remains off.
+Only an explicit choice at publication permits a sold or expired notice. That notice shows no item details and lasts at most seven days, subject to continuing approval. Open pages recheck at the earlier cutoff using elapsed time, even if the device clock is wrong. The page shows no contact, chat, raw description or upload reference. On a current listing, **Ask to connect** opens separate buyer sign-in only when the local interest service is configured for this site and tenant. Only the public alias and version travel in the link. Opening it does not contact the owner. Changed, sold and expired pages omit the link. With the same local setup, sold and expired notices offer **Find another**. Buyers sign in separately and enter a new item, condition, area and maximum price in whole naira. Nothing carries over from the listing. **Discard** cancels the draft. **Confirm** saves a private request with alerts off. Repeating a request leaves the original and its alert settings alone. General publication remains off.
 
 ### Photos and the decoder
 

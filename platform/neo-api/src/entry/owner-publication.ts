@@ -1,3 +1,4 @@
+import { localItemSite, type PublicItemSite } from "../commerce/public-item";
 import { randomBytes } from "node:crypto";
 
 import {
@@ -42,7 +43,7 @@ const STYLE = `<style>.seller-auth .checkout-form > .error:first-child { margin:
 const HEADERS = { "Cache-Control": "private, no-store", "Referrer-Policy": "same-origin", "X-Robots-Tag": "noindex, nofollow" };
 
 export async function ownerSessionResponse(db: AppDatabase, env: RuntimeEnv, origin: string, method: "GET" | "POST",
-  path: string, composition: OwnerSessionComposition, request: Request, shell: Shell): Promise<Response | undefined> {
+  path: string, composition: OwnerSessionComposition, request: Request, shell: Shell, publicItems?: PublicItemSite): Promise<Response | undefined> {
   const secret = env.AUTH_SESSION_SECRET;
   if ((env.APP_ENV !== "local" && env.APP_ENV !== "test") || !env.MOCK_WHATSAPP_PROVIDER || !secret) return undefined;
   const items = path === "/sell/items" || path.startsWith("/sell/items/");
@@ -54,7 +55,11 @@ export async function ownerSessionResponse(db: AppDatabase, env: RuntimeEnv, ori
   const shared = { method, path, secret, origin, images: composition.images, request, shell };
   if (staff) return staffReviewResponse(db, shared);
   const token = cookie(request.cookie, SESSION_COOKIE);
-  if (items) return ownerItemResponse(db, { ...shared, route, token, links: composition.links });
+  if (items) {
+    const shareSite = composition.links && publicItems && localItemSite(publicItems)
+      && publicItems.tenantId === route.tenantId && publicItems.origin === origin ? publicItems : undefined;
+    return ownerItemResponse(db, { ...shared, route, token, links: !!shareSite, shareSite });
+  }
   const existingNonce = cookie(request.cookie, NONCE_COOKIE);
   const nonce = existingNonce ?? randomBytes(32).toString("base64url");
   const formProof = (...purpose: string[]) => neoProgrammeFormProof(secret, ["commerce-owner", ...purpose]);
