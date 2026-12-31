@@ -22,8 +22,10 @@ import { neoProgrammeFormProof, readNeoProgrammeForm } from "./neo-programme-ses
 // approved item available to matching. Copying also requires a matching local public site.
 
 export type PersonalImages = { processor: PersonalImageProcessor; storage: UploadStorage };
+/** Runs `use` with the photo body, unless this owner or the server has too many uploads in hand. */
+export type WithOwnerPhoto = <T>(ownerId: string, use: (data: Buffer) => Promise<T>) => Promise<{ value: T } | { retryAfterSeconds: number }>;
 export type PageRequest = {
-  body: string; rawBody?: Buffer; contentType?: string; cookie?: string; origin?: string; fetchSite?: string; formProof?: string;
+  body: string; withPhoto?: WithOwnerPhoto; contentType?: string; cookie?: string; origin?: string; fetchSite?: string; formProof?: string;
 };
 export type PageResponse = { status: number; contentType: string; body: string | Buffer; headers: Record<string, string> };
 type Shell = (title: string, body: string) => string;
@@ -434,11 +436,15 @@ export async function ownerItemResponse(db: AppDatabase, input: {
         neoProgrammeFormProof(secret, ["personal-item", "media", token, reference, String(item.revision)]));
         return "error" in read ? undefined : { userId, revision: item.revision };
       });
-      if (!open?.value || !request.rawBody) return refused();
-      const saved = await addImage(db, images, { ...open.value, reference,
-        file: { data: request.rawBody, contentType: request.contentType ?? "" } },
-      async work => Boolean(await run(work)));
-      return saved ? { status: 204, contentType: "text/plain; charset=utf-8", body: "", headers: HEADERS } : refused();
+      if (!open?.value || !request.withPhoto) return refused();
+      const upload = await request.withPhoto(open.value.userId, data => addImage(db, images, { ...open.value!, reference,
+        file: { data, contentType: request.contentType ?? "" } },
+      async work => Boolean(await run(work))));
+      if ("retryAfterSeconds" in upload) {
+        return { status: 429, contentType: "text/plain; charset=utf-8", body: "Too many photo uploads. Please retry shortly.",
+          headers: { ...HEADERS, "Retry-After": String(upload.retryAfterSeconds) } };
+      }
+      return upload.value ? { status: 204, contentType: "text/plain; charset=utf-8", body: "", headers: HEADERS } : refused();
     }
     if (action === "decide") {
       const review = new URLSearchParams(request.body).get("review") ?? "";
