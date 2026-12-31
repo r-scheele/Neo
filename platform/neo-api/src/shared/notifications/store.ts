@@ -87,7 +87,7 @@ async function queueNotificationDelivery(
     const { intent } = item;
     const disclosure = await guardNotificationContent(tx, {
       eventId: item.id, tenantId: intent.workspaceId ?? "neo", participantId: intent.participantId,
-      parameters: Object.values(intent.data).map(String),
+      parameters: intent.eventType === "item_match" ? [String(intent.data.count)] : Object.values(intent.data).map(String),
     });
     if (disclosure.allowed) allowed.push(item);
     else await tx.execute("UPDATE neo_notification_intents SET suppressed_reason = 'disclosure_blocked' WHERE id = $1", [item.id]);
@@ -270,4 +270,15 @@ export async function markNotificationActivitySeen(db: AppDatabase, participantI
     `UPDATE neo_notification_intents SET seen_at = COALESCE(seen_at, $3)
      WHERE participant_id = $1 AND id = $2`, [participantId, intentId, now],
   )).changes);
+}
+
+// The buyer lock serializes decisions across all routes, including unqueued digest entries.
+export async function supersedeWaitingIntents(tx: AppDatabase, participantId: string, reference: string, olderThanVersion: number) {
+  await tx.execute(`UPDATE neo_notification_intents i SET suppressed_reason='superseded'
+    WHERE participant_id=$1 AND purpose='item_match_alerts' AND supersede_key=$2 AND suppressed_reason IS NULL
+      AND CASE WHEN split_part(deduplication_key, ':', 3) ~ '^[0-9]+$' THEN split_part(deduplication_key, ':', 3)::numeric END < $3
+      AND (delivery_id IS NULL OR EXISTS (SELECT 1 FROM neo_notification_deliveries d
+        WHERE d.id=i.delivery_id AND state IN ('queued','deferred')))
+      AND NOT EXISTS (SELECT 1 FROM neo_notification_attempts a WHERE a.delivery_id=i.delivery_id AND a.state <> 'rejected')`,
+  [participantId, reference, olderThanVersion]);
 }

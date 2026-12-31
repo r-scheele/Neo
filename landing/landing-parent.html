@@ -2,282 +2,222 @@
 <html lang="en-NG">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Neo | Shopping and homes on WhatsApp</title>
-  <meta name="description" content="Buy or sell products with Neo Commerce. Find or list a home privately with Neo Homes. Each has its own WhatsApp chat.">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <title>Neo | Get things done on WhatsApp</title>
+  <meta name="description" content="Neo is an assistant you message on WhatsApp.">
   <meta name="theme-color" content="#ffffff">
-  <meta property="og:title" content="Neo | Shopping and homes on WhatsApp">
-  <meta property="og:description" content="Buy or sell products with Neo Commerce. Find or list a home privately with Neo Homes.">
-  <meta property="og:image" content="__NEO_PARENT_ORIGIN__/assets/landing/neo-main-street.jpg">
-  <meta property="og:image:alt" content="A shoe shop and a block of flats on the same Lagos street, drawn in ink.">
+  <meta name="color-scheme" content="light">
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Neo">
+  <meta property="og:title" content="Neo | Get things done on WhatsApp">
+  <meta property="og:description" content="Neo is an assistant you message on WhatsApp.">
+  <meta property="og:image" content="__NEO_PARENT_ORIGIN__/assets/landing/city/og-neo-city.jpg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta property="og:image:alt" content="Neo. Get things done on WhatsApp.">
   <meta property="og:url" content="__NEO_PARENT_SITE_URL__">
+  <meta name="twitter:card" content="summary_large_image">
   <link rel="canonical" href="__NEO_PARENT_SITE_URL__">
   <link rel="icon" type="image/png" href="/assets/brand/neo/neo-mark.png">
-  <link rel="preload" href="/assets/fonts/newsreader/Newsreader.woff2" as="font" type="font/woff2" crossorigin>
-  <link rel="preload" href="/assets/fonts/newsreader/Newsreader-Italic.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="preload" href="/assets/fonts/ojuju/Ojuju.woff2" as="font" type="font/woff2" crossorigin>
   <link rel="preload" href="/assets/fonts/source-sans-3/SourceSans3.woff2" as="font" type="font/woff2" crossorigin>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@graph": [
+      {
+        "@type": "Organization",
+        "@id": "__NEO_PARENT_SITE_URL__#organization",
+        "name": "Neo",
+        "legalName": "Neo Commerce Labs Ltd",
+        "url": "__NEO_PARENT_SITE_URL__",
+        "logo": "__NEO_PARENT_ORIGIN__/assets/brand/neo/neo-logo.png"
+      },
+      {
+        "@type": "WebSite",
+        "name": "Neo",
+        "url": "__NEO_PARENT_SITE_URL__",
+        "publisher": { "@id": "__NEO_PARENT_SITE_URL__#organization" },
+        "inLanguage": "en-NG"
+      },
+      {
+        "@type": "FAQPage",
+        "mainEntity": [
+          { "@type": "Question", "name": "What is Neo?", "acceptedAnswer": { "@type": "Answer", "text": "An assistant you message on WhatsApp. Say what you need in your own words." } },
+          { "@type": "Question", "name": "Do I need an app?", "acceptedAnswer": { "@type": "Answer", "text": "No. Neo works in WhatsApp." } }
+        ]
+      }
+    ]
+  }
+  </script>
   <style>
     @font-face {
-      font-family: Newsreader;
-      src: url("/assets/fonts/newsreader/Newsreader.woff2") format("woff2");
+      font-family: Ojuju;
+      src: url("/assets/fonts/ojuju/Ojuju.woff2") format("woff2");
+      font-weight: 200 800;
       font-display: swap;
     }
-    @font-face {
-      font-family: Newsreader;
-      src: url("/assets/fonts/newsreader/Newsreader-Italic.woff2") format("woff2");
-      font-style: italic;
-      font-display: swap;
-    }
+    /* Arial narrowed to the width of both fonts, so text does not move when they arrive. */
+    @font-face { font-family: "Neo fallback"; src: local("Arial"), local("Roboto"); size-adjust: 91.5%; }
     @font-face {
       font-family: "Source Sans 3";
       src: url("/assets/fonts/source-sans-3/SourceSans3.woff2") format("woff2");
-      font-weight: 400 600;
+      font-weight: 200 900;
       font-display: swap;
-    }
-    /* Match the local fallback metrics to keep the header and text in place during the swap. */
-    @font-face {
-      font-family: "Display fallback";
-      src: local("Georgia");
-      ascent-override: 74%;
-      descent-override: 26%;
-    }
-    @font-face {
-      font-family: "Body fallback";
-      src: local("Arial");
-      size-adjust: 93%;
-      ascent-override: 110%;
-      descent-override: 43%;
-    }
-    @font-face {
-      font-family: "Body fallback";
-      src: local("Arial Bold"), local("Arial-BoldMT");
-      font-weight: 600;
-      size-adjust: 90%;
-      ascent-override: 113%;
-      descent-override: 44%;
     }
 
     :root {
-      --text: #102b46;
-      --text-muted: #3d536b;
       --bg: #ffffff;
-      --surface: #edf6f9;
-      --accent: #126b8e;
-      --focus: #0d526e;
-      --display: Newsreader, "Display fallback", serif;
-      --body: "Source Sans 3", "Body fallback", sans-serif;
-      --small: 1rem;
-      --copy: 1.125rem;
-      --subhead: 1.5rem;
-      --heading: clamp(2.5rem, 4vw, 3.5rem);
-      --title: clamp(3rem, 6.3vw, 5.75rem);
-      --s1: .25rem;
-      --s2: .5rem;
-      --s3: .75rem;
-      --s4: 1rem;
-      --s6: 1.5rem;
-      --s8: 2rem;
-      --s12: 3rem;
-      --s16: 4rem;
-      --s24: 6rem;
-      --gutter: var(--s12);
-      --measure: 80rem;
-      --radius: .5rem;
+      --surface: #edf3f3;
+      --text: #13201d;
+      --text-muted: #4b5a57;
+      --action: #13201d;
+      --on-action: #ffffff;
+      --field: #6f7e7b;        /* edges of controls: at least 3:1 on white */
+      --accent: #17633f;       /* only what opens WhatsApp */
+      --accent-hover: #104a2f;
+      --bubble: #cdefd9;       /* the one highlight */
+      --display: Ojuju, "Neo fallback", ui-sans-serif, system-ui, sans-serif;
+      --body: "Source Sans 3", "Neo fallback", ui-sans-serif, system-ui, sans-serif;
+      --t3: 1.125rem; --t4: 1.25rem; --t5: 1.5rem;
+      --h2: min(14vw, clamp(2.25rem, 1.7rem + 2.4vw, 4rem));
+      --header: 4rem;
+      --gutter: 1.25rem;
+      --page: 88rem;
+      --s2: 0.5rem; --s3: 0.75rem; --s4: 1rem; --s5: 1.5rem; --s6: 2rem; --s7: 3rem; --s8: 4rem; --s9: 6rem;
       --target: 2.75rem;
-      --press: 180ms ease;
+      --r1: 4px; --r2: 12px;
+      --press: 180ms cubic-bezier(0.23, 1, 0.32, 1);
+    }
+    @media (min-width: 48em) { :root { --gutter: clamp(2rem, 3.8vw, 4rem); } }
+
+    *, *::before, *::after { box-sizing: border-box; }
+    html { scrollbar-gutter: stable; scroll-padding-top: calc(var(--header) + var(--s4)); -webkit-text-size-adjust: 100%; scrollbar-color: var(--field) var(--surface); }
+    body { margin: 0; background: var(--bg); color: var(--text); font: 400 var(--t3)/1.5 var(--body); font-kerning: normal; -webkit-font-smoothing: antialiased; }
+    ::selection { background: var(--bubble); color: var(--text); }
+    h1, h2, p { margin: 0; }
+    h1, h2 { text-wrap: balance; }
+    h1, h2 { font-family: var(--display); font-weight: 700; letter-spacing: -0.02em; }
+    p { text-wrap: pretty; }
+    img { display: block; max-width: 100%; }
+    /* One rule for every control: it fades while pressed. Its box never changes, so a press at the edge still counts. */
+    a, summary { -webkit-tap-highlight-color: transparent; touch-action: manipulation; transition: background-color var(--press), color var(--press), opacity var(--press); }
+    a:active, summary:active { opacity: 0.6; }
+    a { color: inherit; text-underline-offset: 0.18em; text-decoration-thickness: 1px; }
+    :focus-visible { outline: 2px solid var(--text); outline-offset: 3px; border-radius: var(--r1); box-shadow: 0 0 0 3px var(--bg); }
+    [hidden] { display: none !important; }
+    .skip { position: absolute; left: var(--s4); top: var(--s2); transform: translateY(-200%); z-index: 60; background: var(--action); color: var(--on-action); padding: var(--s2) var(--s4); border-radius: var(--r2); }
+    .skip:focus { transform: none; }
+    .wrap { width: min(100% - 2 * var(--gutter), var(--page)); margin-inline: auto; }
+
+    /* ---------------------------------------------------------------- actions */
+    .button {
+      display: inline-flex; align-items: center; justify-content: center; gap: var(--s2); max-width: 100%;
+      min-height: 3.25rem; padding: var(--s2) var(--s5); border: 0; border-radius: var(--r2); background: var(--accent); color: var(--on-action);
+      font-weight: 700; font-size: var(--t3); line-height: 1.2; text-decoration: none; cursor: pointer;
+    }
+    .wa-icon { width: 1.3rem; height: 1.3rem; flex: none; }
+    @media (hover: hover) {
+      .button:hover { background: var(--accent-hover); }
+      .brand:hover { color: var(--text-muted); }
+      a:hover { text-decoration-thickness: 3px; }
     }
 
-    * { box-sizing: border-box; }
-    body, h1, h2, p, blockquote { margin: 0; }
-    body { color: var(--text); background: var(--bg); font: var(--copy)/1.5 var(--body); }
-    ::selection { background: var(--text); color: var(--bg); }
-    h1, h2 { text-wrap: balance; font-family: var(--display); font-weight: 400; letter-spacing: -.03em; }
-    p { color: var(--text-muted); text-wrap: pretty; max-width: 65ch; }
-    img, picture { display: block; max-width: 100%; height: auto; }
-    .shell { width: min(var(--measure), 100% - 2 * var(--gutter)); margin-inline: auto; }
-    a[href] {
-      display: inline-flex;
-      align-items: center;
-      justify-content: center;
-      gap: var(--s2);
-      min-width: var(--target);
-      min-height: var(--target);
-      color: inherit;
-      text-decoration: none;
-      text-underline-offset: .25em;
-      cursor: pointer;
-    }
-    a:hover, a:active { text-decoration: underline; }
-    a:active { text-decoration-thickness: .15em; }
-    :focus-visible { outline: 3px solid var(--focus); outline-offset: var(--s1); }
-    a.skip { position: absolute; top: var(--s2); left: var(--s4); padding-inline: var(--s4); color: var(--bg); background: var(--text); border-radius: var(--radius); }
-    .skip:not(:focus) { clip-path: inset(100%); }
+    /* ---------------------------------------------------------------- header */
+    .site-header { position: sticky; top: 0; z-index: 30; height: var(--header); background: var(--bg); }
+    .site-header .wrap { height: 100%; display: flex; align-items: center; gap: var(--s6); }
+    .brand { display: inline-flex; flex: none; align-items: center; gap: var(--s2); min-height: var(--target); text-decoration: none; font: 700 min(var(--t5), 11vw)/1.2 var(--display); }
+    .brand img { width: 30px; height: 30px; }
 
-    header, nav, footer { display: flex; align-items: center; flex-wrap: wrap; }
-    header, footer { justify-content: space-between; column-gap: var(--s6); }
-    header { padding-block: var(--s6); font-weight: 600; }
-    .brand-link { font-size: var(--subhead); letter-spacing: -.035em; }
-    .brand-link img { width: var(--s12); margin-inline: calc(-1 * var(--s2)); }
-    nav { column-gap: var(--s8); }
+    /* ---------------------------------------------------------------- opening: the headline, ending in a message */
+    .hero { padding-block: var(--s7) var(--s7); }
+    .hero h1 { font-size: min(12.4vw, 6rem); line-height: 1.12; letter-spacing: -0.03em; }
+    /* The one highlight on the site: words the visitor would send sit in their message bubble. */
+    .said { display: inline-block; margin-top: 0.12em; padding: 0.02em 0.2em 0.14em; border-radius: 0.28em 0.28em 0.06em 0.28em; background: var(--bubble); line-height: 1.08; white-space: nowrap; }
+    .hero :is(.button, .chat-note) { margin-top: var(--s5); }
+    .chat-note { color: var(--text-muted); font-size: var(--t4); line-height: 1.4; }
 
-    .hero, .guide {
-      display: grid;
-      grid-template-columns: minmax(0, 12fr) minmax(0, 13fr);
-      gap: var(--s12);
-      padding-block: var(--s24);
+    /* Phones held sideways: the action stays on the first screen. */
+    @media (max-width: 63.99em) and (max-height: 32em) {
+      .hero { padding-top: var(--s4); }
+      .hero h1 { font-size: min(11vw, 18svh); }
+      .hero :is(.button, .chat-note) { margin-top: var(--s4); }
     }
-    .hero { align-items: center; }
-    .hero img { width: 100%; }
-    h1 { font-size: var(--title); line-height: 1; }
-    h1 span { display: block; }
-    h1 span + span { color: var(--accent); font-style: italic; }
-    #products { display: grid; max-width: 18rem; gap: var(--s6); margin-top: var(--s8); }
-    #products a { display: block; color: var(--text-muted); }
-    #products strong { display: flex; align-items: center; gap: var(--s3); color: var(--text); font: 600 var(--subhead)/1.25 var(--body); }
-    svg { flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; }
-    #products a:is(:hover, :active) { text-decoration: none; }
-    #products a:is(:hover, :active) strong { text-decoration: underline; }
-    #products a:active strong { text-decoration-thickness: .15em; }
 
-    #how-neo-works { background: var(--surface); }
-    h2 { font-size: var(--heading); line-height: 1.1; }
-    .guide p { max-width: 45ch; margin-top: var(--s4); }
-    .status { font-size: var(--small); }
-    .examples { display: grid; gap: var(--s6); align-content: start; }
-    .examples a { margin-top: var(--s1); font-weight: 600; text-decoration: underline; justify-content: start; }
-    .examples a:hover { text-decoration-thickness: .12em; }
-    .examples a:active { text-decoration-thickness: .18em; }
-    blockquote {
-      position: relative;
-      max-width: min(100% - var(--s3), 23rem);
-      padding: var(--s4) var(--s6);
-      border-radius: var(--s4) var(--s1) var(--s4) var(--s4);
-      background: var(--bg);
-      text-wrap: pretty;
+    @media (min-width: 64em) {
+      .hero { padding-block: clamp(3rem, 8svh, 6rem) 0; }
+      .hero h1 { font-size: min(9.6vw, 19svh, 10rem); line-height: 1.08; }
+      .hero :is(.button, .chat-note) { margin-top: clamp(2.5rem, 9svh, 6rem); }
     }
-    blockquote::after {
-      content: "";
-      position: absolute;
-      top: 0;
-      left: calc(100% - var(--s1));
-      border: var(--s2) solid transparent;
-      border-top-color: var(--bg);
-      border-left-color: var(--bg);
-    }
-    footer { padding-block: var(--s8); font-size: var(--small); color: var(--text-muted); }
-    footer nav { column-gap: var(--s6); }
 
-    @media (max-width: 65rem) {
-      :root { --gutter: var(--s8); }
-      .hero, .guide { gap: var(--s8); padding-block: var(--s16); }
+    /* ---------------------------------------------------------------- sections */
+    .section { padding-block: var(--s8); }
+    .section h2 { max-width: 18ch; font-size: var(--h2); line-height: 1.08; }
+    @media (min-width: 64em) { .section { padding-block: var(--s9); } }
+
+    .questions .wrap { display: grid; gap: var(--s5); }
+    .faq summary { position: relative; padding: var(--s3) 0 var(--s3) var(--s6); cursor: pointer; font-size: var(--t4); line-height: 1.4; list-style: none; }
+    .faq summary::-webkit-details-marker { display: none; }
+    .faq summary::before, .faq summary::after { content: ""; position: absolute; left: 0; top: calc(var(--s3) + 0.7em - 1px); width: 0.875rem; height: 2px; background: var(--text); transition: transform var(--press); }
+    .faq summary::after { transform: rotate(90deg); }
+    .faq details[open] summary::after { transform: none; }
+    .faq details p { padding: 0 0 var(--s4) var(--s6); max-width: 65ch; color: var(--text-muted); }
+    @media (min-width: 64em) { .questions .wrap { grid-template-columns: 1fr 1fr; column-gap: var(--s7); } }
+
+    .site-footer { padding-block: var(--s6); color: var(--text-muted); }
+    .site-footer .wrap { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: center; gap: var(--s3) var(--s6); }
+    .site-footer nav { display: flex; flex-wrap: wrap; gap: 0 var(--s5); }
+    .site-footer a { display: inline-flex; align-items: center; min-width: var(--target); min-height: var(--target); }
+
+    @media (hover: hover) {
+      .faq summary:hover { text-decoration: underline; }
+      .site-footer a:hover { color: var(--text); }
     }
-    @media (max-width: 48rem) {
-      :root { --gutter: var(--s6); --title: clamp(2.25rem, 14vw, 5rem); }
-      header { padding-block: var(--s4); font-size: var(--small); column-gap: var(--s2); }
-      nav { column-gap: var(--s4); }
-      .brand-link { font-size: var(--copy); }
-      .hero, .guide { grid-template-columns: minmax(0, 1fr); padding-block: var(--s12); }
-      .hero { padding-top: var(--s8); }
-      #products { margin-top: var(--s6); }
-      .hero picture { width: min(100%, 34rem); justify-self: center; }
-      footer { padding-block: var(--s6); }
-      footer nav { column-gap: var(--s4); }
-    }
-    @media (max-width: 24rem) {
-      :root { --gutter: var(--s4); }
-      .brand-link img { width: var(--s8); }
-      blockquote { padding-inline: var(--s4); }
-    }
-    @media (max-width: 16rem) {
-      h1 span { display: inline; }
-      #products strong { font-size: var(--copy); }
-      h2 { font-size: var(--subhead); }
-    }
-    @media (prefers-reduced-motion: no-preference) {
-      a { transition: transform var(--press); }
-      a:active { transform: translateY(2px); }
-      #products svg { transition: transform var(--press); }
-      #products a:hover svg { transform: translateX(4px); }
+
+    @media (prefers-reduced-motion: reduce) {
+      *, *::before, *::after { transition-duration: 0s !important; transition-delay: 0s !important; scroll-behavior: auto !important; }
     }
   </style>
 </head>
-<body id="top">
-  <a class="skip" href="#main-content">Skip to content</a>
-  <header class="shell">
-    <a class="brand-link" href="__NEO_PARENT_SITE_URL__" aria-current="page">
-      <img src="/assets/brand/neo/neo-mark.png" width="512" height="512" alt="">
-      Neo
-    </a>
-    <nav aria-label="Neo">
-      <a href="#how-neo-works">How Neo works</a>
-      <a href="/privacy">Privacy</a>
-    </nav>
+<body>
+  <a class="skip" href="#main">Skip to content</a>
+  <header class="site-header">
+    <div class="wrap">
+      <a class="brand" href="#top"><img src="/assets/brand/neo/neo-mark.png" alt="" width="30" height="30">Neo</a>
+    </div>
   </header>
 
-  <main id="main-content">
-    <section class="hero shell" aria-labelledby="hero-title">
-      <div>
-        <h1 id="hero-title"><span>What are you</span> <span>looking for?</span></h1>
-        <nav id="products" aria-label="Choose a Neo product">
-          <a href="__NEO_COMMERCE_SITE_URL__">
-            <strong>Neo Commerce
-              <svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24">
-                <path id="forward" d="M3 12h18m-7-7 7 7-7 7"/>
-              </svg>
-            </strong>
-            Buy and sell products on WhatsApp.
-          </a>
-          <a href="__NEO_HOMES_SITE_URL__">
-            <strong>Neo Homes
-              <svg aria-hidden="true" width="24" height="24" viewBox="0 0 24 24">
-                <use href="#forward"/>
-              </svg>
-            </strong>
-            Find or list a home privately.
-          </a>
-        </nav>
-      </div>
-      <picture>
-        <source type="image/avif" srcset="/assets/landing/neo-main-street-768.avif 768w, /assets/landing/neo-main-street.avif 1344w" sizes="(max-width: 48rem) 100vw, (max-width: 86rem) 50vw, 40rem">
-        <img src="/assets/landing/neo-main-street.jpg" width="1200" height="800" alt="A shopkeeper shows a customer a blue adire trainer beside a block of flats in Lagos." fetchpriority="high">
-      </picture>
+  <main id="main">
+    <section class="hero wrap" id="top" aria-labelledby="hero-title">
+      <h1 id="hero-title">Get things done <span class="said">on WhatsApp.</span></h1>
+      <a class="button" __NEO_CHAT_LINK__ target="_blank" rel="noopener">
+        <svg class="wa-icon" viewBox="0 0 24 24" aria-hidden="true"><path fill="currentColor" d="M12 2.2a9.8 9.8 0 0 0-8.4 14.8L2.3 21.8l4.9-1.3A9.8 9.8 0 1 0 12 2.2Zm0 17.8a8 8 0 0 1-4.1-1.1l-.3-.2-2.9.8.8-2.8-.2-.3A8 8 0 1 1 12 20Zm4.4-6c-.2-.1-1.4-.7-1.7-.8-.2-.1-.4-.1-.5.1l-.8 1c-.1.2-.3.2-.5.1a6.6 6.6 0 0 1-3.3-2.9c-.2-.4.2-.4.7-1.3.1-.2 0-.3 0-.4l-.8-1.8c-.2-.5-.4-.4-.5-.4h-.5a.9.9 0 0 0-.7.3 2.8 2.8 0 0 0-.9 2.1 4.9 4.9 0 0 0 1 2.6 11.2 11.2 0 0 0 4.3 3.8c1.6.7 2.2.7 3 .6.5-.1 1.4-.6 1.6-1.1.2-.6.2-1 .1-1.1l-.5-.3Z"/></svg>
+        Message Neo
+      </a>
+      __NEO_CHAT_NOTE__
     </section>
 
-    <section id="how-neo-works" aria-labelledby="guide-title">
-      <div class="guide shell">
-        <div>
-          <h2 id="guide-title">How Neo works</h2>
-          <p>Tell Neo what you need on WhatsApp. Each service has its own chat.</p>
-          <p>Neo Homes shares contact details only when both people agree.</p>
-          __TESTING_NOTE__
-        </div>
-        <div class="examples">
-          <div>
-            <blockquote>I need blue trainers in size 42.</blockquote>
-            __COMMERCE_CHAT__
-          </div>
-          <div>
-            <blockquote>I need a two-bedroom flat in Yaba.</blockquote>
-            __HOMES_CHAT__
-          </div>
+    <section class="section questions" id="faqs" aria-labelledby="faq-title">
+      <div class="wrap">
+        <h2 id="faq-title">Questions</h2>
+        <div class="faq">
+          <details><summary>What is Neo?</summary><p>An assistant you message on WhatsApp. Say what you need in your own words.</p></details>
+          <details><summary>Do I need an app?</summary><p>No. Neo works in WhatsApp.</p></details>
         </div>
       </div>
     </section>
   </main>
 
-  <footer class="shell">
-    <span>© 2026 Neo Commerce Labs Ltd</span>
-    <nav aria-label="Footer">
-      <a href="/privacy">Privacy</a>
-      <a href="/terms">Terms</a>
-      <a href="/data-deletion">Delete my data</a>
-      <a href="__NEO_DOCS_URL__">Engineering guide</a>
-      <a href="#top">Back to top
-        <svg aria-hidden="true" width="16" height="16" viewBox="0 0 24 24">
-          <path d="M12 21V3m-7 7 7-7 7 7"/>
-        </svg>
-      </a>
-    </nav>
+  <footer class="site-footer">
+    <div class="wrap">
+      <p>Neo Commerce Labs Ltd</p>
+      <nav aria-label="Legal">
+        <a href="/privacy">Privacy</a>
+        <a href="/terms">Terms</a>
+        <a href="/data-deletion">Data deletion</a>
+        <a href="__NEO_DOCS_URL__">Docs</a>
+      </nav>
+    </div>
   </footer>
 </body>
 </html>

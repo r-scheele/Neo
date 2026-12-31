@@ -53,3 +53,7 @@ export async function parentExecutionTraceId(db: AppDatabase, tenantId: string):
   );
   return stored && storedExecutionTraceId(stored.trace_id, parent.id);
 }
+
+export async function queuedExecutionTraceId(db: AppDatabase, tenantId: string): Promise<string> {
+  return await parentExecutionTraceId(db, tenantId) ?? newExecutionTraceId();
+}

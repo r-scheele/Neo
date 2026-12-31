@@ -64,6 +64,10 @@ requests. The maximum verification age defaults to 24 hours and can be set with
   and job updates. Replies name what was turned off. HELP and ordinary inbound leave consent
   unchanged. Only an explicit new marketing grant from the customer clears a provider marketing
   opt-out recorded here. Meta may still refuse the message.
+- A whole-message "start notifications", "start alerts", "turn on notifications", "subscribe" or
+  "opt in" lifts a global STOP, but only if it is dated after that STOP. It restores no purpose grant,
+  so nothing is sent until the customer chooses updates again. STOP also withdraws legacy retention
+  alert consent. A bare "start" does not count. It leaves a provider marketing opt-out in place.
   Full Meta envelope batching and native button normalisation require the optional #624 parser.
   The settings command service returns reply text for presentation, including quiet-hours conflicts.
 - Content is checked twice by the outbound disclosure guard: typed values before the outbox command
@@ -83,8 +87,46 @@ requests. The maximum verification age defaults to 24 hours and can be set with
   `provider_rejected`, `provider_delivery_failed` and `dispatch_error`.
 - Participant activity, counts, offers and seen acknowledgements use the server-resolved
   participant ID. Canonical privacy erasure deletes notification data and scrubs its outbox
-  commands. The attempt record is the source for estimates. The optional outcome callback
-  includes the attempt ID for idempotent cost accounting.
+  commands. The attempt record is the source for estimates. Cost lines are written by the
+  dispatcher and receipt handler as described below. The optional outcome callback is for other
+  integrations.
+
+## Cost accounting
+
+`shared/notifications/cost.ts` keeps one #517 cost line for each attempted send, keyed by delivery
+and attempt. A retry after an explicit rejection is a second line marked `retry`. A reservation that
+never reached the transport has no line.
+
+| Attempt state | Line |
+| --- | --- |
+| `accepted`, `unknown` | Pending. No amount. |
+| `delivered`, `read` | One message priced from the versioned rate record. No rate leaves it `missing`. |
+| `rejected`, `failed` | Not charged: zero, outcome `failure`. |
+
+Free-form messages use the `service` category and its monthly allowance. Templates use `utility` or
+`marketing` from the purpose. The market is `NG` for `+234` recipients and `unknown` otherwise.
+A delivered service message is priced only when `NEO_WHATSAPP_ACCOUNT_TIMEZONE` names the Meta
+account billing time zone; without it the line stays pending. Service allowances are counted per
+business phone number. Template volume tiers are counted per WhatsApp business account, which is
+narrower than Meta's portfolio-level count when a portfolio has several accounts.
+
+Lines carry the participant, the task or else the intent workspace, the `notifications` capability
+and the correlation ID. They carry no phone number or message text. Notification tasks are personal,
+so a task notification is attributed to the participant and task even if the intent names a
+workspace. Participant erasure removes the lines.
+
+A failed cost write is rolled back to a savepoint, so it cannot fail, retry or repeat the send. With
+a workspace it leaves a `notification_send` metering gap, cleared by the next successful write.
+Without one, the gap table cannot hold it, so the audit log records `notification.cost_unrecorded`.
+A delivery report after a failure report is marked the same way for invoice reconciliation.
+
+When a publisher gives no estimate and the currency is NGN, the estimate is the current rate
+record's upper bound rounded up to whole kobo. With no usable rate or FX it stays unknown.
+Publisher estimates are unchanged.
+
+Not covered: free entry point windows (receipts do not identify them here, so such a delivery is
+priced as charged), receipts that never arrive (the line stays pending), and attempts made before
+this change.
 
 `NEO_NOTIFICATION_DISPATCH_ENABLED` defaults off. The server enables the loop only for the
 local/test mock provider. Production qualification, customer-facing history and reply rendering,

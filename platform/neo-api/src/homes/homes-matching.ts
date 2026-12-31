@@ -180,14 +180,24 @@ async function recordMatches(db: AppDatabase, matched: MatchedPair[], input: Mat
     const entries = entriesOf(matched, saved);
     if (!(await alertsDue(db, entries)).length) return { eligible: entries.map(({ match }) => match), queuedAlerts: 0 };
   }
-  // New matches lock the listing, as publication does, then people, as erasure does, then the writes in one order: concurrent changes wait here instead of deadlocking.
+  // Erasure locks people before withdrawing their listings. Take the same order before any match or alert write.
   return await db.transaction(async (transaction) => {
-    const ready = group && unsaved ? await lockGroup(transaction, matched) : matched;
+    const { listing, search } = matched[0]!;
+    const people = await transaction.query<{ id: string; canonical_phone: string }>(
+      "SELECT id, canonical_phone FROM homes_participants WHERE tenant_id = $1 AND id = ANY($2::text[]) AND erased_at IS NULL ORDER BY id FOR KEY SHARE",
+      [input.tenantId, group ? [search.participant_id] : [listing.owner_participant_id, ...matched.map(({ search }) => search.participant_id)]],
+    );
+    if (!people.length) return { eligible: [], queuedAlerts: 0 };
+    if (!group) {
+      const live = await transaction.queryOne(
+        `SELECT id FROM homes_listings WHERE tenant_id = $1 AND id = $2 AND version = $3 AND owner_participant_id = $4
+           AND status = 'published' AND published_at IS NOT NULL AND (expires_at IS NULL OR expires_at > $5) FOR SHARE`,
+        [input.tenantId, listing.id, listing.version, listing.owner_participant_id, now],
+      );
+      if (!live || !people.some((person) => person.id === listing.owner_participant_id)) return { eligible: [], queuedAlerts: 0 };
+    }
+    const ready = group ? await lockGroup(transaction, matched, now, unsaved) : matched;
     const busy = matched[ready.length]?.listing.id;
-    if (!ready.length) return { eligible: [], queuedAlerts: 0, busy };
-    const people = await transaction.query<{ id: string; canonical_phone: string }>(`SELECT p.id, p.canonical_phone FROM homes_listings l, homes_participants p WHERE l.id = $1 AND p.tenant_id = $2 AND p.id = ANY($3::text[]) AND p.erased_at IS NULL ORDER BY p.id FOR KEY SHARE OF ${unsaved && !group ? "l, p" : "p"}`,
-      // A new match points at its lister too. Waiting for them here, not in the insert, keeps the search free for an alert being sent.
-      [ready[0]!.listing.id, input.tenantId, [...new Set([...ready.map(({ search }) => search.participant_id), ...(unsaved && !group ? [ready[0]!.listing.owner_participant_id] : [])])]]);
     const phones = new Map(people.map((row) => [row.id, row.canonical_phone]));
     // Searches were read before this lock. Someone erased meanwhile is left out: their search here still holds the old conversation identity.
     const present = ready.filter(({ search }) => phones.has(search.participant_id));
@@ -201,14 +211,23 @@ async function recordMatches(db: AppDatabase, matched: MatchedPair[], input: Mat
  * Locks a group of listings that fit one search, and returns those before the first one it could not take. The person
  * and then the search come first, as in erasure and in a change to the search, while nothing else is held yet.
  */
-async function lockGroup(db: AppDatabase, matched: MatchedPair[]): Promise<MatchedPair[]> {
+async function lockGroup(db: AppDatabase, matched: MatchedPair[], now: string, unsaved: boolean): Promise<MatchedPair[]> {
   const { search } = matched[0]!;
-  const unchanged = await db.queryOne(`SELECT s.id FROM homes_search_subscriptions s JOIN homes_participants p ON p.id = s.participant_id
-    WHERE s.id = $1 AND s.version = $2 AND s.status = 'active' AND s.notification_consent = TRUE FOR KEY SHARE OF p, s`, [search.id, search.version]);
+  // Saved matches need no search FK lock. Delivery may hold that search for the duration of a send.
+  const unchanged = await db.queryOne(`SELECT s.id FROM homes_search_subscriptions s
+    WHERE s.id = $1 AND s.version = $2 AND s.tenant_id = $3 AND s.participant_id = $4 AND s.status = 'active'
+      AND s.notification_consent = TRUE AND (s.expires_at IS NULL OR s.expires_at > $5) ${unsaved ? "FOR KEY SHARE OF s" : ""}`,
+    [search.id, search.version, search.tenant_id, search.participant_id, now]);
   if (!unchanged) return [];
-  const held = new Set((await db.query<{ id: string }>(`SELECT l.id FROM unnest($1::text[], $2::int[]) AS read(id, version) JOIN homes_listings l ON l.id = read.id AND l.version = read.version AND l.status = 'published'
-    JOIN homes_participants o ON o.id = l.owner_participant_id
-    WHERE l.ctid <> ALL (ARRAY(SELECT format('(%s,%s)', w.page, w.tuple)::tid FROM pg_locks w WHERE w.locktype = 'tuple' AND w.relation = 'homes_listings'::regclass AND w.database = (SELECT oid FROM pg_database WHERE datname = current_database()))) FOR KEY SHARE OF l, o SKIP LOCKED`, [matched.map(({ listing }) => listing.id), matched.map(({ listing }) => listing.version)])).map((row) => row.id));
+  const held = new Set((await db.query<{ id: string }>(`SELECT l.id FROM unnest($1::text[], $2::int[], $3::text[]) AS read(id, version, owner_id)
+    JOIN homes_listings l ON l.id = read.id AND l.version = read.version AND l.owner_participant_id = read.owner_id
+    JOIN homes_participants o ON o.id = l.owner_participant_id AND o.tenant_id = l.tenant_id AND o.erased_at IS NULL
+    WHERE l.tenant_id = $4 AND l.status = 'published' AND l.published_at IS NOT NULL AND (l.expires_at IS NULL OR l.expires_at > $5)
+      AND l.ctid <> ALL (ARRAY(SELECT format('(%s,%s)', w.page, w.tuple)::tid FROM pg_locks w WHERE w.locktype = 'tuple'
+        AND w.relation = 'homes_listings'::regclass AND w.database = (SELECT oid FROM pg_database WHERE datname = current_database())))
+    FOR KEY SHARE OF o SKIP LOCKED FOR SHARE OF l SKIP LOCKED`,
+    [matched.map(({ listing }) => listing.id), matched.map(({ listing }) => listing.version),
+      matched.map(({ listing }) => listing.owner_participant_id), search.tenant_id, now])).map((row) => row.id));
   const stop = matched.findIndex(({ listing }) => !held.has(listing.id));
   return stop < 0 ? matched : matched.slice(0, stop);
 }
@@ -349,7 +368,8 @@ return db.withAdvisoryLock(`homes-mobile-preference:${command.tenantId}:${recipi
 let now = new Date().toISOString();
 const current = await currentMatchEligibility(db, command.payload.matchId, now);
 // Mutations lock their owning row before suppressing alerts; delivery must follow that order too.
-const listingState = current && await db.queryOne<ListingRow>("SELECT * FROM homes_listings WHERE id=$1 AND tenant_id=$2 FOR UPDATE", [current.listingId, command.tenantId]);
+// A shared lock blocks withdrawal but lets another seeker refresh this listing during dispatch.
+const listingState = current && await db.queryOne<ListingRow>("SELECT * FROM homes_listings WHERE id=$1 AND tenant_id=$2 FOR SHARE", [current.listingId, command.tenantId]);
 const searchState = current && await db.queryOne<SearchRow>("SELECT * FROM homes_search_subscriptions WHERE id=$1 AND tenant_id=$2 FOR UPDATE", [current.subscriptionId, command.tenantId]);
 const alert = await db.queryOne<{ status: string; eligibility_digest: string; match_id: string; recipient_participant_id: string; route_id: string; outbox_command_id: string }>("SELECT status, eligibility_digest, match_id, recipient_participant_id, route_id, outbox_command_id FROM homes_match_alerts WHERE id = $1 AND tenant_id = $2 FOR UPDATE", [command.payload.alertId, command.tenantId]);
 if (!alert) throw new Error("Homes match alert is not available in this tenant.");
@@ -537,11 +557,11 @@ export async function stageHomesInterest(db: AppDatabase, input: {
   const costSummary = costsListing ? homesCostBreakdown(costListing(costsListing), await matchCostFees(db, input.tenantId, match.listingId)).lines.join("\n") : "Total package not confirmed";
   const summary = costSummary + "\n\n" + `Request an introduction for this ${match.reasons.join(", ")} match. Your contact is shared only if the person who listed this apartment also consents.`;
   const open = await findOpenDomainConfirmation(db, INTEREST_CONFIRMATION, { tenantId: input.tenantId, actorId: input.actorId, subjectId: interest.id, sessionId: input.conversationIdentity, actionType: "express_interest" });
-  if (open && open.confirmation.payload.eligibilityDigest === match.eligibilityDigest) return { interestId: interest.id, summary: open.confirmation.displayedSummary, token: open.token };
+  if (open && open.confirmation.expiresAt > now && open.confirmation.payload.eligibilityDigest === match.eligibilityDigest) return { interestId: interest.id, summary: open.confirmation.displayedSummary, token: open.token };
   const confirmation = await createDomainConfirmation(db, INTEREST_CONFIRMATION, {
     tenantId: input.tenantId, actionType: "express_interest", actorId: input.actorId, subjectType: "homes_interest", subjectId: interest.id,
     sessionId: input.conversationIdentity, payload: { matchId: match.id, listingId: match.listingId, listingVersion: match.listingVersion, subscriptionId: match.subscriptionId, subscriptionVersion: match.subscriptionVersion, seekerParticipantId: input.seekerParticipantId, eligibilityDigest: match.eligibilityDigest },
-    displayedSummary: summary, expiresAt: input.expiresAt, idempotencyKey: `homes-interest:${interest.id}:${reviewDigest}`, now,
+    displayedSummary: summary, expiresAt: input.expiresAt, idempotencyKey: `homes-interest:${interest.id}:${reviewDigest}:${input.sourceEventId}`, now,
   });
   return { interestId: interest.id, summary, token: confirmation.token };
 }
@@ -567,7 +587,7 @@ export async function confirmHomesInterest(db: AppDatabase, input: {
 }
 
 export async function stageHomesListerConsent(db: AppDatabase, input: {
-  tenantId: string; matchId: string; interestId: string; listerParticipantId: string; actorId: string; conversationIdentity: string; expiresAt: string; now?: string;
+  tenantId: string; matchId: string; interestId: string; listerParticipantId: string; actorId: string; conversationIdentity: string; sourceEventId?: string; expiresAt: string; now?: string;
 }): Promise<{ summary: string; token: string }> {
   const now = input.now ?? new Date().toISOString();
   const match = await getMatch(db, input.matchId);
@@ -575,11 +595,11 @@ export async function stageHomesListerConsent(db: AppDatabase, input: {
   if (!interest || interest.status !== "expressed" || match.status !== "interested" || match.listerParticipantId !== input.listerParticipantId || !(await currentMatchEligibility(db, match.id, now, true))) throw new Error("Homes introduction consent requires a current expressed interest for this lister.");
   const summary = `A qualified searcher asked to connect about your listing. Share both WhatsApp numbers with each other? The workflow ends after introduction.`;
   const open = await findOpenDomainConfirmation(db, CONSENT_CONFIRMATION, { tenantId: input.tenantId, actorId: input.actorId, subjectId: input.interestId, sessionId: input.conversationIdentity, actionType: "consent_introduction" });
-  if (open && open.confirmation.payload.eligibilityDigest === match.eligibilityDigest) return { summary: open.confirmation.displayedSummary, token: open.token };
+  if (open && open.confirmation.expiresAt > now && open.confirmation.payload.eligibilityDigest === match.eligibilityDigest) return { summary: open.confirmation.displayedSummary, token: open.token };
   const confirmation = await createDomainConfirmation(db, CONSENT_CONFIRMATION, {
     tenantId: input.tenantId, actionType: "consent_introduction", actorId: input.actorId, subjectType: "homes_interest", subjectId: input.interestId,
     sessionId: input.conversationIdentity, payload: { matchId: match.id, interestId: input.interestId, listingId: match.listingId, listingVersion: match.listingVersion, listerParticipantId: input.listerParticipantId, eligibilityDigest: match.eligibilityDigest },
-    displayedSummary: summary, expiresAt: input.expiresAt, idempotencyKey: `homes-lister-consent:${input.interestId}:${match.eligibilityDigest}`, now,
+    displayedSummary: summary, expiresAt: input.expiresAt, idempotencyKey: `homes-lister-consent:${input.interestId}:${match.eligibilityDigest}:${input.sourceEventId ?? input.expiresAt}`, now,
   });
   return { summary, token: confirmation.token };
 }

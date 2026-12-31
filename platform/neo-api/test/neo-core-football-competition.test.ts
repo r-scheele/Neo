@@ -82,7 +82,7 @@ test("Abuja football registration, mock collection, organiser decisions and Post
     }
     assert.equal(url.href, "https://api.paystack.co/transaction/initialize");
     assert.equal(init?.method, "POST");
-    const checkout = JSON.parse(String(init?.body));
+    const checkout = JSON.parse(await new Response(init?.body).text());
     assert.equal(checkout.amount, TEAM_FEE);
     assert.equal(checkout.currency, "NGN");
     assert.equal(checkout.metadata.orderNumber, checkout.reference);
