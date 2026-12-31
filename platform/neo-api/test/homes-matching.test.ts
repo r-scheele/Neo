@@ -1,6 +1,7 @@
 import { homesErasureAuthority } from "./homes-erasure-fixture";
 import { confirmFixtureRentalCosts } from "./homes-rental-cost-fixture";
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import test, { type TestContext } from "node:test";
 import { readFileSync } from "node:fs";
 
@@ -434,6 +435,289 @@ async function checkMatchAlertQuotaRecovery(context: TestContext, interruption?:
     await db.close();
   }
 }
+
+/**
+ * Delivers one queued Homes notification and runs `meanwhile` once the delivery holds its rows, just before its
+ * allowance check. A delivery that gets stuck fails here: `unblock` then drops the sessions in its way so the database can close.
+ */
+async function deliverWhileRowsAreHeld(context: TestContext, db: AppDatabase, held: RegExp, meanwhile: () => Promise<void>, unblock: () => Promise<unknown>, homesUrgencyAccessEnabled = false) {
+  let sends = 0;
+  const handlers = createRuntimeWorkerHandlers(db, {
+    whatsappProvider: { ...mockWhatsAppProvider, sendMessage: () => ({ providerMessageId: `wamid.held-${++sends}`, rawPayload: {} }) },
+    paymentProvider: mockPaymentProvider, logisticsProvider: mockLogisticsProvider, conversationPlanner: mockConversationPlanner,
+    whatsappDeliveryMode: "outbox", paymentDeliveryMode: "outbox", logisticsDeliveryMode: "outbox", homesEnabled: true, homesMatchingEnabled: true,
+    automatedCommerceWritesEnabled: false, homesUrgencyAccessEnabled,
+  });
+  // Other requests do not run inside the delivery's transaction.
+  const outside = AsyncLocalStorage.bind(meanwhile);
+  const query = db.query.bind(db);
+  let reached = false;
+  const watch = context.mock.method(db, "query", async (sql: string, params?: unknown[]) => {
+    const rows = await query(sql, params);
+    if (!reached && held.test(sql)) { reached = true; await outside(); }
+    return rows;
+  });
+  const delivery = runDurableWorkerOnce(db, handlers);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const stuck = await Promise.race([delivery.then(() => false, () => false), new Promise<true>((resolve) => { timer = setTimeout(resolve, 15_000, true); })]);
+  clearTimeout(timer);
+  if (stuck) await unblock();
+  const { outbox } = await delivery;
+  watch.mock.restore();
+  assert.equal(reached, true);
+  assert.equal(stuck, false, "the delivery and the requests waiting for its rows are stuck");
+  return { outbox, sends: () => sends };
+}
+
+async function openRowObserver(db: AppDatabase) {
+  const { schema } = (await db.queryOne<{ schema: string }>("SELECT current_schema() AS schema"))!;
+  const observer = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: false });
+  const waiting = "FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE $1";
+  return {
+    observer, schema,
+    async untilWaiting(pattern: string, count: number) {
+      while ((await observer.queryOne<{ n: number }>(`SELECT count(*)::int AS n ${waiting}`, [pattern]))!.n < count) await new Promise((resolve) => setTimeout(resolve, 10));
+    },
+    drop: (pattern: string) => observer.query(`SELECT pg_terminate_backend(pid) ${waiting}`, [pattern]),
+  };
+}
+
+test("Homes deliveries cannot lock up with the requests and erasures that wait for their rows", { timeout: 180_000 }, async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
+  const db = openTestDatabase();
+  const alertRows = /FROM homes_match_alerts WHERE id = \$1 AND tenant_id = \$2 FOR UPDATE/;
+  const alertInput = { tenantId: "neo-homes", routeId: "homes-primary", channelAddress: { businessAccountId: "waba-homes", phoneNumberId: "phone-homes" }, traceId: "held" };
+  let observer: AppDatabase | undefined;
+  try {
+    await runMigrations(db);
+    const rows = await openRowObserver(db);
+    observer = rows.observer;
+    const pair = await introducePair(db);
+    const listing = await seedListing(db, "+2348000000091", "Wuse 2, Abuja", 9.0765, 7.3986);
+    const searches = [await seedSearch(db, "+2348000000092", "Wuse 2, Abuja", 4_000_000_00, true), await seedSearch(db, "+2348000000093", "Wuse 2, Abuja", 4_000_000_00, true)];
+    /** Leaves only this notification for the worker. */
+    async function only(id: string) {
+      await db.execute("UPDATE outbox_commands SET status = CASE WHEN id = $1 THEN 'pending' ELSE 'cancelled' END, next_attempt_at = $2 WHERE status IN ('pending', 'cancelled')", [id, new Date().toISOString()]);
+    }
+    async function alertFor(index: number) {
+      await evaluateHomesListingMatches(db, { ...alertInput, listingId: listing.id, subscriptionId: searches[index]!.id, sourceEventId: `held-${index}` });
+      return (await db.queryOne<{ outbox_command_id: string }>("SELECT outbox_command_id FROM homes_match_alerts WHERE recipient_participant_id = $1", [searches[index]!.participantId]))!.outbox_command_id;
+    }
+
+    for (const [kind, id, table, row, held] of [
+      ["match alert", await alertFor(0), "homes_listings", listing.id, alertRows],
+      ["introduction", pair.ids[0]!, "homes_participants", pair.seeker, /FROM homes_participants[^;]*FOR SHARE/],
+    ] as const) {
+      await context.test(`the ${kind} is delivered while more requests wait than the pool has connections`, async (step) => {
+        await only(id);
+        const waiter = `/* ${kind} waiter ${rows.schema} */`;
+        const requests: Promise<boolean>[] = [];
+        const { outbox, sends } = await deliverWhileRowsAreHeld(step, db, held, async () => {
+          for (let i = 0; i < 20; i++) requests.push(db.transaction((tx) => tx.queryOne(`SELECT id FROM ${table} WHERE id = $1 FOR UPDATE ${waiter}`, [row])).then(() => true, () => false));
+          await rows.untilWaiting(`%${waiter}`, 9);
+        }, async () => { for (let round = 0; round < 5; round++) { await rows.drop(`%${waiter}`); await new Promise((resolve) => setTimeout(resolve, 100)); } });
+        assert.equal(outbox?.status, "completed");
+        assert.equal(sends(), 1);
+        assert.deepEqual(await Promise.all(requests), Array(20).fill(true));
+      });
+    }
+
+    await context.test("an erasure that already cancelled a match alert finishes, and the alert is not sent", async (step) => {
+      await only(await alertFor(1));
+      const participantId = searches[1]!.participantId;
+      const authority = await homesErasureAuthority(db, "neo-homes", participantId);
+      // Erasure cancels the queued alert first, then waits for the search the delivery holds.
+      const mark = `/* erasure ${rows.schema} */`;
+      const query = observer!.query.bind(observer);
+      step.mock.method(observer!, "query", (sql: string, params?: unknown[]) => query(/FROM homes_search_subscriptions .* FOR UPDATE/.test(sql) ? `${sql} ${mark}` : sql, params));
+      let erasure: Promise<unknown> | undefined;
+      const { outbox, sends } = await deliverWhileRowsAreHeld(step, db, alertRows, async () => {
+        erasure = deleteHomesParticipantData(observer!, { tenantId: "neo-homes", participantId, actorId: "privacy-fulfilment", sourceEventId: "erase-held", traceId: "erase-held", authority }).then(() => "erased", (error) => error);
+        await rows.untilWaiting(`%${mark}`, 1);
+      }, () => rows.drop(`%${mark}`));
+      assert.equal(await erasure, "erased");
+      assert.equal(sends(), 0);
+      assert.equal(outbox?.status, "cancelled");
+      assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM homes_match_alerts WHERE recipient_participant_id = $1", [participantId]))?.status, "suppressed");
+    });
+
+    await context.test("an allowance check that is blocked or loses its connection keeps the alert and its attempts", async (step) => {
+      const owner = await createUser(db, { phoneNumber: "+2348000000094", name: "Homes Workspace Owner", roles: ["merchant_owner"] });
+      const { id: tenantId } = await createNeoWorkspace(db, { actorUserId: owner.id, name: "Homes Workspace", environment: "test" });
+      const billing = createNeoWorkspaceBilling(db);
+      await db.execute(`INSERT INTO neo_billing_plan_versions (id, plan_key, version, display_name, limits) VALUES ('held-v1', 'held', 1, 'Held', '{"messages":10}')`);
+      await confirmTestBillingChange(billing, { workspaceId: tenantId, actorUserId: owner.id, operationId: "activate",
+        transition: { kind: "activate", planVersionId: "held-v1", period: { startsAt: "2026-08-03T12:00:00.000Z", endsAt: "2026-09-03T12:00:00.000Z" } } });
+      const home = await seedListing(db, "+2348000000095", "Gwarinpa", 9.0765, 7.3986, {}, [], tenantId);
+      const search = await seedSearch(db, "+2348000000096", "Gwarinpa", 400_000_000, true, "legacy", "Two-bedroom flat", "", tenantId);
+      await evaluateHomesListingMatches(db, { ...alertInput, tenantId, listingId: home.id, subscriptionId: search.id, sourceEventId: "held-billing" });
+      const { outbox_command_id: id } = (await db.queryOne<{ outbox_command_id: string }>("SELECT outbox_command_id FROM homes_match_alerts WHERE tenant_id = $1", [tenantId]))!;
+      await only(id);
+      const now = Date.now();
+      const due = () => db.execute("UPDATE outbox_commands SET next_attempt_at = $1 WHERE id = $2", [new Date(now).toISOString(), id]);
+      const usage = () => db.query("SELECT operation_id FROM neo_billing_usage_events WHERE workspace_id = $1 AND source = 'whatsapp_outbox'", [tenantId]);
+      const waits = { status: "pending", attempts: 0, nextAttemptAt: new Date(now + 30_000).toISOString() };
+      const state = (command?: OutboxCommand) => ({ status: command?.status, attempts: command?.attempts, nextAttemptAt: command?.nextAttemptAt });
+
+      // Another billing call of this process waits for the workspace, so the check waits in memory where no lock limit applies.
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => { release = resolve; });
+      step.after(() => release());
+      let billed: Promise<unknown> | undefined;
+      let locked!: () => void;
+      const holding = new Promise<void>((resolve) => { locked = resolve; });
+      const held = observer!.transaction(async (tx) => {
+        await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`neo-workspace-audit:${tenantId}`]);
+        locked();
+        await released;
+      });
+      await holding;
+      const queued = await deliverWhileRowsAreHeld(step, db, alertRows, async () => {
+        billed = billing.meter({ workspaceId: tenantId, source: "fixture", operationId: "queued", metric: "messages", delta: 1 });
+        await rows.untilWaiting("%pg_advisory_xact_lock%", 1);
+      }, async () => release());
+      assert.deepEqual(state(queued.outbox), waits);
+      assert.equal(queued.sends(), 0);
+      release();
+      await Promise.all([held, billed]);
+
+      const loseConnection = (after = "SELECT response_json FROM outbox_commands", urgency = false) => deliverWhileRowsAreHeld(step, db, new RegExp(after), async () => {
+        const dropped = await observer!.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND state = 'idle in transaction' AND query LIKE $1", [`%${after}%`]);
+        assert.equal(dropped.length, 1);
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }, async () => undefined, urgency);
+      await due();
+      const lost = await loseConnection();
+      assert.deepEqual(state(lost.outbox), waits);
+      assert.equal(lost.sends(), 0);
+
+      // A restart drops the delivery's connection too, and refuses new ones until it is done.
+      await due();
+      const restarted = await deliverWhileRowsAreHeld(step, db, /SELECT response_json FROM outbox_commands/, async () => {
+        const dropped = await observer!.query(`SELECT pg_terminate_backend(pid) FROM (SELECT DISTINCT pid FROM pg_locks
+          WHERE relation IN ('homes_listings'::regclass, 'outbox_commands'::regclass) AND pid <> pg_backend_pid()) AS held`);
+        assert.equal(dropped.length, 2);
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        throw Object.assign(new Error("the database system is starting up"), { code: "57P03" });
+      }, async () => undefined);
+      assert.deepEqual(state(restarted.outbox), waits);
+      assert.equal(restarted.sends(), 0);
+
+      // Urgency access holds a standard alert for 30 minutes first, which must not use up its wait.
+      await due();
+      await db.execute("UPDATE outbox_commands SET created_at = $1 WHERE id = $2", [new Date(now - 44 * 60_000).toISOString(), id]);
+      const standard = await loseConnection(undefined, true);
+      assert.deepEqual(state(standard.outbox), waits);
+      assert.equal(standard.sends(), 0);
+
+      // Waiting without an attempt ends 15 minutes after the alert was queued.
+      await due();
+      await db.execute("UPDATE outbox_commands SET created_at = $1 WHERE id = $2", [new Date(now - 15 * 60_000).toISOString(), id]);
+      const late = await loseConnection();
+      assert.equal(late.outbox?.status, "retry");
+      assert.equal(late.outbox?.attempts, 1);
+      assert.equal(late.sends(), 0);
+      assert.deepEqual(await usage(), []);
+
+      await due();
+      const delivered = await deliverWhileRowsAreHeld(step, db, alertRows, async () => undefined, async () => undefined);
+      assert.equal(delivered.outbox?.status, "completed");
+      assert.equal(delivered.sends(), 1);
+      assert.deepEqual(await usage(), [{ operation_id: id }]);
+
+      // A refusal that is already known settles at once, even when its connection is lost before it is saved.
+      await billing.meter({ workspaceId: tenantId, source: "fixture", operationId: "fill", metric: "messages", delta: 8 });
+      const refusedSearch = await seedSearch(db, "+2348000000097", "Gwarinpa", 400_000_000, true, "legacy", "Two-bedroom flat", "", tenantId);
+      await evaluateHomesListingMatches(db, { ...alertInput, tenantId, listingId: home.id, subscriptionId: refusedSearch.id, sourceEventId: "held-refused" });
+      const refused = await loseConnection("SELECT limits FROM neo_billing_plan_versions");
+      assert.equal(refused.outbox?.status, "completed");
+      assert.equal(refused.sends(), 0);
+      assert.deepEqual(await db.queryOne("SELECT status, error_code FROM homes_match_alerts WHERE outbox_command_id = $1", [refused.outbox?.id]),
+        { status: "suppressed", error_code: "billing_entitlement_denied" });
+    });
+
+    await context.test("one blocked allowance check makes the workspace's other alerts wait, and nothing else", async (step) => {
+      const setTime = (at: number) => context.mock.timers.setTime(at);
+      const start = Date.now();
+      const owner = await createUser(db, { phoneNumber: "+2348000000070", name: "Blocked Workspace Owner", roles: ["merchant_owner"] });
+      const { id: tenantId } = await createNeoWorkspace(db, { actorUserId: owner.id, name: "Blocked Workspace", environment: "test" });
+      await db.execute(`INSERT INTO neo_billing_plan_versions (id, plan_key, version, display_name, limits) VALUES ('blocked-v1', 'blocked', 1, 'Blocked', '{"messages":10}')`);
+      await confirmTestBillingChange(createNeoWorkspaceBilling(db), { workspaceId: tenantId, actorUserId: owner.id, operationId: "activate",
+        transition: { kind: "activate", planVersionId: "blocked-v1", period: { startsAt: "2026-08-03T12:00:00.000Z", endsAt: "2026-09-03T12:00:00.000Z" } } });
+      await db.execute("UPDATE outbox_commands SET status = 'cancelled' WHERE status IN ('pending', 'retry')");
+
+      const home = await seedListing(db, "+2348000000071", "Gwarinpa", 9.0765, 7.3986, {}, [], tenantId);
+      const waiting = ["+2348000000072", "+2348000000073", "+2348000000074"], late = "+2348000000075", other = "+2348000000076", reply = "+2348000000077";
+      async function queueAlert(phone: string, listingId: string, tenant: string) {
+        const search = await seedSearch(db, phone, tenant === tenantId ? "Gwarinpa" : "Wuse 2, Abuja", 400_000_000, true, "legacy", "Two-bedroom flat", "", tenant);
+        await evaluateHomesListingMatches(db, { ...alertInput, tenantId: tenant, listingId, subscriptionId: search.id, sourceEventId: `blocked-${phone}` });
+        return (await db.queryOne<{ outbox_command_id: string }>("SELECT outbox_command_id FROM homes_match_alerts WHERE recipient_participant_id = $1", [search.participantId]))!.outbox_command_id;
+      }
+      const ids: string[] = [];
+      for (const phone of waiting) ids.push(await queueAlert(phone, home.id, tenantId));
+      // The other customers' messages are queued last, so the worker reaches the blocked alerts first.
+      setTime(start + 1_000);
+      await queueAlert(other, listing.id, "neo-homes");
+      await enqueueOutboxCommand(db, { tenantId: "neo-homes", domain: "homes", commandContractVersion: "neo-homes-provider-commands-v1", commandType: "whatsapp_send",
+        aggregateType: "conversation", aggregateId: `homes-primary:${reply}`, idempotencyKey: "blocked-reply", orderingSequence: 0, provider: "mock",
+        payload: { routeId: "homes-primary", message: { toPhoneNumber: reply, messageType: "text", body: "Homes reply", channelAddress: { ...alertInput.channelAddress, routeId: "homes-primary" } } } });
+
+      const sent: string[] = [];
+      const handlers = createRuntimeWorkerHandlers(db, {
+        whatsappProvider: { ...mockWhatsAppProvider, sendMessage: (message: WhatsAppOutboundMessage) => ({ providerMessageId: `wamid.blocked-${sent.push(message.toPhoneNumber)}`, rawPayload: {} }) },
+        paymentProvider: mockPaymentProvider, logisticsProvider: mockLogisticsProvider, conversationPlanner: mockConversationPlanner,
+        whatsappDeliveryMode: "outbox", paymentDeliveryMode: "outbox", logisticsDeliveryMode: "outbox", homesEnabled: true, homesMatchingEnabled: true,
+        automatedCommerceWritesEnabled: false,
+      });
+      const drain = async () => { while ((await runDurableWorkerOnce(db, handlers)).outbox); };
+      const states = () => db.query("SELECT status, attempts FROM outbox_commands WHERE id = ANY($1::text[])", [ids]);
+      let checks = 0;
+      const query = db.query.bind(db);
+      step.mock.method(db, "query", (sql: string, params?: unknown[]) => {
+        if (/SELECT response_json FROM outbox_commands/.test(sql)) checks++;
+        return query(sql, params);
+      });
+
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => { release = resolve; });
+      step.after(() => release());
+      let locked!: () => void;
+      const holding = new Promise<void>((resolve) => { locked = resolve; });
+      const held = observer!.transaction(async (tx) => {
+        await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`neo-workspace-audit:${tenantId}`]);
+        locked();
+        await released;
+      });
+      await holding;
+      await drain();
+      assert.deepEqual(sent.sort(), [other, reply]);
+      assert.equal(checks, 2, "one blocked check, and the other workspace's own");
+      assert.deepEqual(await states(), Array(3).fill({ status: "pending", attempts: 0 }));
+
+      // An alert past its wait limit waits for the others' block too. Its own blocked try then uses an attempt, so it cannot wait for ever.
+      const lateId = await queueAlert(late, home.id, tenantId);
+      await db.execute("UPDATE outbox_commands SET created_at = $1 WHERE id = $2", [new Date(Date.now() - 15 * 60_000).toISOString(), lateId]);
+      await drain();
+      assert.equal(checks, 2);
+      const waited = await getOutboxCommand(db, lateId);
+      assert.deepEqual([waited.status, waited.attempts], ["pending", 0]);
+      await db.execute("UPDATE outbox_commands SET next_attempt_at = $1 WHERE id = ANY($2::text[])", [new Date(start + 62_000).toISOString(), ids]);
+      setTime(start + 32_000);
+      await drain();
+      assert.equal(checks, 3);
+      const tried = await getOutboxCommand(db, lateId);
+      assert.deepEqual([tried.status, tried.attempts], ["retry", 1]);
+
+      release();
+      await held;
+      setTime(start + 63_000);
+      await drain();
+      assert.deepEqual(sent.sort(), [...waiting, late, other, reply].sort());
+      assert.deepEqual(await states(), Array(3).fill({ status: "completed", attempts: 1 }));
+      assert.equal((await db.query("SELECT operation_id FROM neo_billing_usage_events WHERE workspace_id = $1 AND source = 'whatsapp_outbox'", [tenantId])).length, 4);
+    });
+  } finally { await db.close(); await observer?.close(); }
+});
 
 for (const change of ["opt-out", "withdrawal"] as const) test(`Alert delivery waits for concurrent ${change} without deadlock or a stale send`, { timeout: 20000 }, async context => {
   context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
