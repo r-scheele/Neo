@@ -361,12 +361,23 @@ and keeps the draft. Other notification permissions stay unchanged. With multipl
 location-qualified stop, nothing changes. Say “Show me everything I’m tracking” to review the searches.
 Without a mapping neither request can change a search.
 
-Tap **Nearby areas** or type it after rental results. The reply asks which area to preview
-and repeats the saved criteria. Reply immediately on the same route within 15 minutes with
-“Try the area [name] instead”. A bare name, “Try Gwarinpa instead” and “What about Gwarinpa?”
-require a current published listing in that area in the same catalogue. Check that the preview keeps
-the bedrooms, yearly budget and preferences. Ask for updates again to verify the original area.
-No distance is inferred, no search is replaced and no alert is enabled.
+Start “I want to sell my phone” before each of these checks. “New 3 bedroom flat in Wuse
+under 2m” and “New 3 bedroom flat in Wuse, budget 2,000,000” should preview rentals with
+a ₦2 million yearly limit. “New 2 bedroom flat for rent in Wuse” should ask whether the
+sender wants to rent or offer the flat. Verify no listing, search or alert was created.
+
+Tap **Nearby areas** or type it after rental results. The reply asks for an area or city.
+Within 15 minutes on the same route, ask “Is there any area listed in abuja?” Check an empty
+catalogue, then one with published rentals outside the budget and one with a matching rental
+labelled “Wuse, Abuja”. Only the last should name Wuse. The preview checks up to 100 eligible
+rentals in ascending rent order and uses explicit public location labels. Try “Abuja”, “What areas do you have in Abuja?”,
+“Wuse”, “Try Wuse instead” and “What about Wuse?” without tapping again. Up to six consecutive
+area replies share the original 15-minute window. A seventh needs a new prompt.
+A bare name must match a public location label. With an empty catalogue, an ambiguous
+single word can prompt a clarification. “Data”, “Bye” and product names must stay outside
+rental search. Check “Wuse 2, Abuja” against the same limits and exclude “No 5, Gwarinpa, Abuja”.
+Ask for updates again to verify the original area,
+bedrooms, yearly budget and preferences. A draft stays a draft and no alerts start.
 
 Leave both `STAGING_REMINDER_ZERO_CHARGE` and `STAGING_REMINDER_BUDGET_APPROVAL` empty to keep reminder delivery off. Only after confirming zero cost for
 the account and permitted use, record the exact `routeId`, `accountId`, `phoneNumberId`, `verifiedAt` and
