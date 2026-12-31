@@ -324,10 +324,31 @@ test("merchant edits bypass private listing controls outside the enabled owner r
 
 test("numbers in unrelated messages do not continue a private sale", async () => {
   const phone = "+2348098000988";
+  assert.ok((await send("I want to sell my phone", phone)).includes(link));
+  for (const details of ["Phone case, used 5000 naira for quick sale", "Used 4K TV, ₦150,000",
+    "Used 128GB iPhone 12, 250k", "Used 64GB memory card, 5000 naira"]) {
+    assert.ok((await send(details, phone)).includes(link), details);
+  }
   for (const text of ["new 2 bedroom flat for rent in Wuse", "I have used 2 of my data bundles",
     "Happy new year 2027", "I used 5000 naira of my data yesterday", "I need a new phone under 200k",
+    "I used 5000 naira for data yesterday", "I used ₦5,000 for airtime", "I used 5k for data",
+    "I used 5000 naira on data", "I used 5000 naira worth of data", "I used 5,000 naira to get airtime",
+    "I used N5000 for MTN data", "I used 5k to subscribe for data",
     "I used 5000 naira airtime yesterday", "I've used 5000 naira of data", "new 3 bedroom flat in Wuse under 2m", "new 3 bedroom flat in Wuse, budget 2,000,000"]) {
     assert.ok((await send("I want to sell my phone", phone)).includes(link));
-    assert.doesNotMatch(await send(text, phone), /Nothing was listed|\/sell/);
+    assert.doesNotMatch(await send(text, phone), /Nothing was listed|\/sell/, text);
   }
+});
+
+test("a silent change of subject after selling gets one clarification without repeating private details", async () => {
+  const phone = "+2348098000989";
+  for (const text of ["I used 5000 naira for data yesterday", "Happy new year 2027", "I used ₦5,000 for airtime"]) {
+    assert.ok((await send("I want to sell my phone", phone)).includes(link));
+    const reply = await send(text, phone);
+    assert.match(reply, /What would you like help with/i, text + ": " + JSON.stringify(reply));
+    assert.doesNotMatch(reply, /sell|phone|5000|airtime|2027|data/i);
+    assert.doesNotMatch(await send(text, phone), /What would you like help with/i);
+  }
+  await send("I want to sell my phone", phone);
+  assert.match(await send("STOP", phone), /notifications are off/i);
 });
