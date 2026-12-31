@@ -89,6 +89,25 @@ test("signed interest follow-up describes the owned search and still requires ex
   const active = await searches();
   assert.match(await send(phone, "Are you watching for me?"), /active.*Karsana/is);
   assert.deepEqual(await searches(), active);
+  for (const scope of ["preferences", "purpose"]) {
+    const until = new Date(Date.now() + 60000).toISOString();
+    if (scope === "preferences") {
+      await db.execute(`INSERT INTO neo_notification_preferences (participant_id, paused_until)
+        SELECT id, $1 FROM users WHERE phone_number=$2
+        ON CONFLICT (participant_id) DO UPDATE SET paused_until=EXCLUDED.paused_until`, [until, phone]);
+    } else {
+      await db.execute(`UPDATE neo_notification_permissions SET paused_until=$1 WHERE scope='purpose'
+        AND scope_key='apartment_match_alerts' AND participant_id=(SELECT id FROM users WHERE phone_number=$2)`, [until, phone]);
+    }
+    for (const prompt of ["Are you watching for me?", interest]) {
+      const reply = await send(phone, prompt);
+      assert.match(reply, /Karsana.*alerts are paused/is);
+      assert.doesNotMatch(reply, /I can message/i);
+    }
+    assert.deepEqual(await searches(), active);
+    t.mock.timers.tick(61000);
+    assert.match(await send(phone, interest), /I can message/i);
+  }
   await send(phone, "Pause my property alerts");
   assert.match(await send(phone, interest), /paused/i);
   const paused = await searches();
@@ -102,6 +121,27 @@ test("signed interest follow-up describes the owned search and still requires ex
     const sender = "+234801970004" + index;
     await send(sender, question);
     assert.match(await send(sender, request), /draft.*Karsana.*alerts.*off.*move in/is);
+  }
+  const taps = "+2348019700050";
+  await send(taps, question);
+  let options = buttons;
+  for (const title of ["Notify me", "Flexible"]) {
+    const button = options.find(b => b.title === title);
+    assert.ok(button);
+    const prompt = await send(taps, button.id, "interactive");
+    assert.match(prompt, title === "Notify me" ? /move in/i : /Allow alerts/i);
+    options = buttons;
+    const before = await searches();
+    for (let i = 0; i < 2; i++) assert.match(await send(taps, "Is my interest registered?"), /draft.*Karsana.*alerts are off/is);
+    assert.deepEqual(await searches(), before);
+  }
+  const typed = "+2348019700051";
+  await send(typed, question);
+  await send(typed, "Notify me");
+  assert.match(await send(typed, "Are you watching for me?"), /draft.*alerts are off/is);
+  await send(typed, "Tecno 12");
+  for (let i = 0; i < 8; i++) {
+    assert.doesNotMatch(await send(typed, "Is my interest registered?"), /Karsana|draft|move in/i);
   }
   const later = "+2348019700035";
   await send(later, question);
@@ -121,4 +161,26 @@ test("signed interest follow-up describes the owned search and still requires ex
     assert.doesNotMatch(await send(other, text), /Karsana|draft|move in/i);
   }
   assert.deepEqual(await db.query("SELECT id FROM homes_search_subscriptions WHERE status='active'"), []);
+  for (const [index, stop] of ["STOP", "Stop apartment alerts"].entries()) {
+    const owner = "+234801970006" + index;
+    await send(owner, question);
+    await send(owner, "Notify me");
+    await send(owner, "Flexible");
+    assert.match(await send(owner, "Allow alerts"), /watching.*Karsana/is);
+    await send(owner, stop);
+    await send(owner, "Any updates on the apartment?");
+    const saved = await searches();
+    for (const prompt of ["Are you watching for me?", interest]) {
+      const reply = await send(owner, prompt);
+      assert.match(reply, /saved.*Karsana.*alerts are off/is);
+      assert.doesNotMatch(reply, /active|I can message/i);
+    }
+    assert.deepEqual(await searches(), saved);
+  }
+  const repeated = "+2348019700070";
+  await send(repeated, question);
+  for (let i = 0; i < 16; i++) {
+    assert.match(await send(repeated, "Are you watching for me?"), /draft.*Karsana/is);
+  }
+  assert.doesNotMatch(await send(repeated, "Are you watching for me?"), /Karsana|draft|move in/i);
 });

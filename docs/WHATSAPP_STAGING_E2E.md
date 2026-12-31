@@ -357,6 +357,10 @@ delivery, customers can check saved searches manually. The local simulation send
 After **Nearby areas**, ask “Okay, do you have my interest registered? And you message me when it becomes available”.
 Check again with an hour-old saved search. The reply should identify the draft and say alerts are off.
 Only a matching Meta receipt on the mapped staging route with delivery available can offer the next step.
+After STOP or “Stop apartment alerts”, ask “Any updates on the apartment?” then “Are you watching for me?”
+Check that the search stays saved with alerts off. A temporary pause should show as paused.
+A generic question uses at most 16 previous turns and cannot cross a topic change.
+Run `node --import tsx --test test/property-interest.test.ts` to check these cases.
 Asking about interest does not grant permission. Test this locally with
 `node --import tsx --test --test-name-pattern='signed rental interest' test/open-staging-customers.test.ts` from `platform/neo-api`.
 

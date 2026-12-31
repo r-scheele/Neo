@@ -141,18 +141,20 @@ function nearbyPlace(text: string) {
   return { area, catalogue: !!cataloguePlace, needsLabel: !cataloguePlace && (!request || candidate === area && / \p{L}/u.test(area)), clarify: false };
 }
 
-async function nearbyAnswer(db: AppDatabase, input: Intent, saved?: Awaited<ReturnType<typeof current>>) {
+async function nearbyAnswer(db: AppDatabase, input: Intent, saved?: Awaited<ReturnType<typeof current>>,
+  earlier?: Awaited<ReturnType<typeof previousTurns>>) {
   if (!input.homesBrowseTenantId || !input.userId || !input.now || input.choiceId) return;
   const place = nearbyPlace(input.text?.trim() ?? "");
   if (!place) return;
   // Anchor every follow-up to the original prompt. A reply never renews its 15-minute window.
-  const history = await previousTurns(db, input, 6);
+  const history = earlier ?? await previousTurns(db, input, 6);
   if (!history.length) return;
   const row = saved ?? await current(db, input);
   if (!row || row.ambiguous || row.step !== "results") return;
   const chain = [place];
   for (const prior of history) {
     if (!prior.body || row.updated_at > prior.created_at) return;
+    if (earlier && !(Date.parse(prior.created_at) >= Date.parse(input.now) - 15 * 60000)) return;
     if (prior.message_type === "interactive") {
       if (!buttons(row, "results").some(b => b.title === "Nearby areas" && b.id === prior.body)) return;
     } else {
@@ -186,20 +188,25 @@ async function nearbyAnswer(db: AppDatabase, input: Intent, saved?: Awaited<Retu
 async function rentalContext(db: AppDatabase, input: Intent, row: Awaited<ReturnType<typeof current>>) {
   if (!row || !input.homesBrowseTenantId || !input.userId || row.step === "details" || row.step === "kind") return false;
   // Consecutive questions can share context, but never skip a change of topic or an erased turn.
-  const history = await previousTurns(db, input, 7, true);
+  const history = await previousTurns(db, input, 16, true);
   const prior = history.find(turn => turn.message_type !== "text" || !turn.body || !interestIntent(turn.body));
   if (!prior?.body) return false;
   const body = prior.body.trim();
   if (prior.message_type === "interactive")
     return buttons(row, "results").some(b => b.title === "Nearby areas" && b.id === body)
+      || (row.step === "move" && buttons(row, "results").some(b => b.title === "Notify me" && b.id === body))
+      // Saving the move-in choice advances the search by one version.
+      || (row.step === "review" && buttons({ id: row.id, version: row.version - 1 }, "move").some(b => b.id === body))
       || (row.step === "watching" && body.startsWith("pw:allow:"));
   if (prior.message_type !== "text") return false;
   if (/^nearby areas$/i.test(body) || updates.test(body) || pause.test(body) || resume.test(body)
       || (row.step === "watching" && /^(?:confirm watch|allow alerts)$/i.test(body))
+      || (row.step === "move" && /^notify me[.!?]?$/i.test(body))
       || (row.step === "review" && follows("move", body))) return true;
   if (begins(body) && !supply(body)) return true;
   // Recheck the preceding answer against its own Nearby prompt, including the original time and route.
-  return !!await nearbyAnswer(db, { ...input, text: body, inboundEventId: prior.id, now: prior.created_at }, row);
+  const start = history.indexOf(prior) + 1;
+  return !!await nearbyAnswer(db, { ...input, text: body, now: prior.created_at }, row, history.slice(start, start + 6));
 }
 
 function follows(step: Step, text: string) {
@@ -381,7 +388,7 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
     if (!saved.maxRentMinorUnits) return { body: status };
     return { body: status + "\n" + await browse(db, saved, input.now) };
   }
-  const nearby = row?.step === "results" && await nearbyAnswer(db, owner, row);
+  const nearby = !interest && row?.step === "results" && await nearbyAnswer(db, owner, row);
   if (nearby) {
     if (nearby.clarify) return { body: "Do you mean an area or city? There are no published rentals here yet." };
     const saved = await getHomesSearchOwned(db, { tenantId, actorId: input.userId, participantId: row.participant_id,
@@ -484,8 +491,14 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
       return { body: "Your search is incomplete. Please send the area, apartment type and yearly rent limit." };
     if (search.status === "paused") return { body: "Your apartment watch is paused. " + summary(search) };
     if (search.status === "active") {
+      const preferences = await getNotificationPreferences(db, input.userId);
+      const alerts = await getNotificationPermission(db, input.userId, "purpose", "apartment_match_alerts");
+      if (preferences.optedOut || preferences.marketingOptedOut || !alerts?.granted || !search.notificationConsent)
+        return { body: "Your search is saved for a " + summary(search) + " Apartment alerts are off." };
+      if ([preferences.pausedUntil, alerts.pausedUntil].some(until => until && Date.parse(until) > Date.parse(input.now)))
+        return { body: "Your search is saved for a " + summary(search) + " Apartment alerts are paused." };
       if (interest === "status") return { body: "Your apartment watch is active. " + summary(search) };
-      const status = delivery && permission === true && search.notificationConsent
+      const status = delivery && permission === true
         ? "I can message you about matches while this WhatsApp chat window is open."
         : "WhatsApp alerts are unavailable right now.";
       return { body: "Your search is active for a " + summary(search) + " " + status };
