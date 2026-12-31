@@ -1,3 +1,5 @@
+import { preparePrivateTurn } from "../../../whatsapp/neo-commerce/src/private-turn";
+import { getInboxEvent } from "../src/shared/durable-queue";
 import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
 import test, { type TestContext } from "node:test";
@@ -10,8 +12,8 @@ import { canonicalEntryFromVerifiedRoute } from "../src/shared/identity";
 import { createCreatorProfile } from "../src/commerce/creators";
 import { submitCheckout } from "../src/entry/web";
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl } from "../src/shared/db";
-import { readEnv } from "../src/shared/env";
-import type { WhatsAppOutboundMessage } from "../src/shared/whatsapp-contracts";
+import { privateHomesRoute, readEnv } from "../src/shared/env";
+import type { WhatsAppInboundWebhookEvent, WhatsAppOutboundMessage } from "../src/shared/whatsapp-contracts";
 import { commerceWhatsAppAccessPolicy } from "../src/shared/closed-beta";
 import { canQueueSignInLink, createCertifiedWhatsAppProvider, providerCertificationGate, providerCertificationTargetsFromEnv } from "../src/shared/provider-certification";
 import { createMetaWhatsAppProviderFromEnv } from "../src/shared/whatsapp-provider";
@@ -78,7 +80,7 @@ function customerServer(env: ReturnType<typeof readEnv>) {
         assert.ok(await completed(), "signed event did not complete");
         const reply = sent[before];
         assert.equal(reply?.toPhoneNumber, phone, String(input));
-        return { text: reply?.body ?? reply?.interactive?.body ?? "", controls: reply?.interactive };
+        return { inboxEventId, text: reply?.body ?? reply?.interactive?.body ?? "", controls: reply?.interactive };
       },
     };
   };
@@ -634,4 +636,48 @@ test("seller details after a private handoff keep the review private and leave o
   assert.doesNotMatch(home, /\/sell|iPhone/i);
   assert.deepEqual(await drafts(), before);
   assert.deepEqual(await db.query("SELECT id FROM merchants"), []);
+});
+
+test("signed rental interest after Nearby areas uses the saved search without turning on alerts", async t => {
+  const db = openTestDatabase();
+  const env = readEnv({ ...source, STAGING_PRIVATE_TURNS_ENABLED: "true",
+    STAGING_PRIVATE_HOMES_ROUTE: JSON.stringify({ routeId: "commerce-primary", tenantId: "neo",
+      homesTenantId: "neo-homes", catalogue: "local", accountId: source.META_WHATSAPP_BUSINESS_ACCOUNT_ID,
+      addressId: source.META_WHATSAPP_PHONE_NUMBER_ID }),
+  });
+  const start = customerServer(env);
+  let app: Awaited<ReturnType<typeof start>> | undefined;
+  t.after(async () => { await app?.close(); await db.close(); });
+  await runMigrations(db);
+  app = await start(db);
+  const phone = "+2348100101296";
+  const results = await app.send(phone, "I’m looking for a one-bedroom apartment in Karsana under ₦3 million per year.");
+  assert.ok(results.controls?.type === "button");
+  const nearby = results.controls.buttons.find(b => b.title === "Nearby areas");
+  assert.ok(nearby);
+  assert.match((await app.send(phone, nearby)).text, /which nearby area/i);
+  const question = "Okay, do you have my interest registered? And you message me when it becomes available";
+  // Age only this fixture's history, leaving the outbox and its leases on real time.
+  const earlier = new Date(Date.now() - 60 * 60 * 1000).toISOString();
+  await db.execute("UPDATE homes_search_subscriptions SET created_at=$1, updated_at=$1", [earlier]);
+  await db.execute("UPDATE inbox_events SET created_at=$1, occurred_at=$1", [earlier]);
+  const later = await app.send(phone, question);
+  assert.match(later.text, /draft.*Karsana.*alerts.*unavailable/is);
+
+  // Recheck the signed receipt with delivery available. Only the matching provider may offer the next step.
+  const { payload } = await getInboxEvent<WhatsAppInboundWebhookEvent>(db, later.inboxEventId);
+  const owner = await findUserByPhoneNumber(db, phone);
+  assert.ok(owner);
+  for (const name of ["mock", "meta"]) {
+    const turn = await preparePrivateTurn(db, payload, new Date().toISOString(), {
+      stagingCommerceEnv: env, privateTurnsEnabled: true, privateHomesRoute: privateHomesRoute(env),
+      inboxEvent: { id: later.inboxEventId }, provider: { name }, propertyDeliveryAvailable: async () => true,
+    });
+    assert.ok(turn);
+    const reply = await db.transaction(tx => turn(tx, owner.id));
+    assert.match(reply.body ?? "", name === "meta" ? /move/i : /unavailable/i);
+  }
+  assert.deepEqual(await db.query("SELECT status, notification_consent FROM homes_search_subscriptions"),
+    [{ status: "draft", notification_consent: false }]);
+  assert.deepEqual(await db.query("SELECT id FROM homes_search_events WHERE event_type='commerce_watch_registered'"), []);
 });

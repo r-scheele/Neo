@@ -1,0 +1,124 @@
+import assert from "node:assert/strict";
+import { createHmac, randomUUID } from "node:crypto";
+import test from "node:test";
+import { mockConversationPlanner } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
+import { openTestDatabase, runMigrations } from "../src/shared/db";
+import { getInboxEvent } from "../src/shared/durable-queue";
+import { mockPaymentProvider } from "../src/shared/payments";
+import { createChannelRouteDirectory, defineChannelRoute } from "../src/shared/platform/channel-routing";
+import { createRuntimeWorkerHandlers, receiveWhatsAppCallback } from "../src/shared/provider-runtime";
+import { mockLogisticsProvider } from "../src/shared/shipments";
+import { mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
+
+test("signed interest follow-up describes the owned search and still requires explicit permission", async t => {
+  const db = openTestDatabase();
+  t.after(() => db.close());
+  await runMigrations(db);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T09:50:00Z") });
+  const route = defineChannelRoute({
+    schemaVersion: "neo-channel-route-v1", routeId: "commerce-primary", channel: "whatsapp", provider: "meta",
+    accountId: "12345", addressId: "12346", tenantId: "neo", domain: "commerce", environment: "test",
+    eventContractVersion: "neo-commerce-provider-events-v1", turnContractVersion: "neo-commerce-whatsapp-turn-v1", enabled: true,
+    operationalProfile: { displayAddress: "+2348019000011", credentialProfileId: "fake", credentialVersion: "v1",
+      featureProfileId: "test", templateProfileId: "test", flowProfileId: "test", evidenceProfileId: "test" },
+  });
+  const replies: string[] = [];
+  let buttons: {id: string; title: string}[] = [];
+  const handlers = createRuntimeWorkerHandlers(db, {
+    whatsappProvider: { ...mockWhatsAppProvider, async sendMessage(message) {
+      replies.push(message.body ?? "");
+      buttons = message.interactive?.type === "button" ? message.interactive.buttons : [];
+      return { providerMessageId: randomUUID() };
+    } },
+    paymentProvider: mockPaymentProvider, logisticsProvider: mockLogisticsProvider, conversationPlanner: mockConversationPlanner,
+    whatsappDeliveryMode: "direct", paymentDeliveryMode: "outbox", logisticsDeliveryMode: "outbox",
+    automatedCommerceWritesEnabled: false, commerceEnabled: true, privateTurnsEnabled: true,
+    homesBrowseTenantId: "neo-homes", propertyDeliveryAvailable: async (_, phone) => phone !== "+2348019700033",
+  });
+  async function send(phone: string, body: string, messageType = "text") {
+    t.mock.timers.tick(1000);
+    const eventId = randomUUID();
+    const rawBody = JSON.stringify({ eventId, providerMessageId: eventId, fromPhoneNumber: phone,
+      messageType, body, occurredAt: new Date().toISOString(),
+      channelAddress: { businessAccountId: route.accountId, phoneNumberId: route.addressId } });
+    const receipt = await receiveWhatsAppCallback(db, {
+      provider: mockWhatsAppProvider, rawBody, environment: "test", allowMockNotificationRoute: true,
+      channelRoutes: createChannelRouteDirectory(route),
+      signature: "sha256=" + createHmac("sha256", "mock-whatsapp-webhook-secret").update(rawBody).digest("hex"),
+    });
+    replies.length = 0;
+    await handlers.inbox(await getInboxEvent(db, receipt.event.id));
+    // The direct inbox handler has no worker to mark this signed turn complete.
+    await db.execute("UPDATE inbox_events SET status='completed', completed_at=$1 WHERE id=$2",
+      [new Date().toISOString(), receipt.event.id]);
+    return replies.join(" ");
+  }
+  const question = "I’m looking for a one-bedroom apartment in Karsana, preferably an estate. My budget is like 3m per year.";
+  const interest = "Okay, do you have my interest registered? And you message me when it becomes available";
+  const phone = "+2348019700031";
+  const disabled = "+2348019700033";
+  const noConsent = async () => {
+    assert.deepEqual(await db.query("SELECT id FROM homes_search_subscriptions WHERE notification_consent OR status='active'"), []);
+    assert.deepEqual(await db.query("SELECT participant_id FROM neo_notification_permissions WHERE scope_key='apartment_match_alerts' AND granted"), []);
+  };
+  assert.doesNotMatch(await send(phone, interest), /Karsana|move in|draft/i);
+  await send(disabled, question);
+  await send(disabled, "Nearby areas");
+  assert.match(await send(disabled, interest), /draft.*Karsana.*alerts.*unavailable/is);
+  await send(phone, question);
+  const searches = () => db.query("SELECT * FROM homes_search_subscriptions ORDER BY id");
+  const draft = await searches();
+  for (const status of ["Is my interest registered?", "Did you save my apartment search?", "Are you watching for me?"]) {
+    const reply = await send(phone, status);
+    assert.match(reply, /draft.*Karsana.*alerts.*off/is);
+    assert.doesNotMatch(reply, /move in|Flexible/i);
+    assert.deepEqual(await searches(), draft);
+  }
+  await noConsent();
+  await send(phone, "Nearby areas");
+  assert.match(await send(phone, "Is there any area listed in abuja?"), /Karsana/i);
+  assert.match(await send(phone, interest), /draft.*Karsana.*3,000,000.*alerts.*off.*move in/is);
+  await noConsent();
+  assert.match(await send(phone, "Flexible"), /Allow alerts/i);
+  await noConsent();
+  const pending = await searches();
+  assert.match(await send(phone, "Is my interest\nregistered?"), /draft.*alerts.*off/is);
+  assert.deepEqual(await searches(), pending);
+  assert.match(await send(phone, "Allow alerts"), /watching.*Karsana/is);
+  assert.match(await send(phone, interest), /active.*Karsana/is);
+  const active = await searches();
+  assert.match(await send(phone, "Are you watching for me?"), /active.*Karsana/is);
+  assert.deepEqual(await searches(), active);
+  await send(phone, "Pause my property alerts");
+  assert.match(await send(phone, interest), /paused/i);
+  const paused = await searches();
+  assert.match(await send(phone, "Did you save my apartment search?"), /paused/i);
+  assert.deepEqual(await searches(), paused);
+  for (const [index, request] of [
+    "Will you message me when one is available?",
+    "Please notify me when it becomes available",
+    "Okay, do you have my interest registered?\nAnd you message me when it becomes available",
+  ].entries()) {
+    const sender = "+234801970004" + index;
+    await send(sender, question);
+    assert.match(await send(sender, request), /draft.*Karsana.*alerts.*off.*move in/is);
+  }
+  const later = "+2348019700035";
+  await send(later, question);
+  const nearby = buttons.find(b => b.title === "Nearby areas");
+  assert.ok(nearby);
+  assert.match(await send(later, nearby.id, "interactive"), /which nearby area/i);
+  t.mock.timers.tick(3600000);
+  assert.match(await send(later, interest), /draft.*Karsana.*move in/is);
+  await send(later, "I want to buy a phone");
+  assert.doesNotMatch(await send(later, interest), /Karsana|move in|property alert/i);
+  assert.doesNotMatch(await send(later, "Do you have my interest registered for the phone?"), /Karsana|move in/i);
+  const other = "+2348019700036";
+  await send(other, question);
+  await send(other, "Tecno 12");
+  assert.doesNotMatch(await send(other, interest), /Karsana|move in|property alert/i);
+  for (const text of ["Is my interest registered?", "Please notify me when it becomes available", "Did you save my phone search?"]) {
+    assert.doesNotMatch(await send(other, text), /Karsana|draft|move in/i);
+  }
+  assert.deepEqual(await db.query("SELECT id FROM homes_search_subscriptions WHERE status='active'"), []);
+});

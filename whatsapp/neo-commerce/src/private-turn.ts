@@ -89,17 +89,19 @@ export async function preparePrivateTurn(db: AppDatabase, event: WhatsAppInbound
         recordPrivateTurn(workflow, kind === "list_reply" ? "list_selection" : kind === "button_reply" ? "button_selection" : "selection");
       }
       let registerWatch: Turn["registerWatch"];
-      if (workflow === "property" && route.environment === "test" && route.provider === "meta"
+      const provider = options.provider?.name;
+      if (workflow === "property" && route.provider === "meta"
+          && ((route.environment === "test" && provider === "mock") || (route.environment === "staging" && provider === "meta"))
           && route.accountId?.trim() && route.addressId?.trim() && homesBrowseTenantId?.trim()
-          && options.provider?.name === "mock" && options.inboxEvent && options.propertyDeliveryAvailable
-          && await tx.queryOne(`SELECT 1 FROM inbox_events WHERE id=$1 AND provider='mock' AND event_type='whatsapp_message'
+          && options.inboxEvent && options.propertyDeliveryAvailable
+          && await tx.queryOne(`SELECT 1 FROM inbox_events WHERE id=$1 AND provider=$6 AND event_type='whatsapp_message'
             AND tenant_id=$2 AND domain='commerce' AND privacy_erased_at IS NULL AND provider_event_id=$3
             AND payload_json::jsonb->'channelRoute'=$4::jsonb AND payload_json::jsonb->>'fromPhoneNumber'=$5`,
-            [options.inboxEvent.id, route.tenantId, route.routeId + ":" + event.eventId, JSON.stringify(route), event.fromPhoneNumber])) {
+            [options.inboxEvent.id, route.tenantId, route.routeId + ":" + event.eventId, JSON.stringify(route), event.fromPhoneNumber, provider])) {
         try {
           if (await options.propertyDeliveryAvailable(route, phone) === true)
             registerWatch = simulatedWatchRegistration({ route, homesTenantId: homesBrowseTenantId, userId });
-        } catch { /* Keep alerts hidden when the simulation is unavailable. */ }
+        } catch { /* Keep alerts hidden when delivery cannot be verified. */ }
       }
       const deliveryAvailableAt = async (dueAt: string) => await options.reminderDeliveryAvailable?.(route, phone, dueAt, tx) === true;
       const reply = await handler.reply(tx, { ...probe, userId, context, eventId: event.eventId, deliveryAvailable: !!registerWatch, registerWatch, deliveryAvailableAt });
