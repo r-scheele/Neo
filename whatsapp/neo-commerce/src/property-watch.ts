@@ -70,6 +70,14 @@ const kindAnswer = /^(rent|buy|short stay)$/i;
 const detailsAnswer = (text: string) => isHousing(text) && !updates.test(text) && !cancel.test(text) && !pause.test(text) && !resume.test(text);
 // Without a request verb, require a rental type, location and explicit budget together.
 const rentalBrief = /^(?:\d{1,2}[ -]bed(?:room)?\s+)?(?:flat|studio|apartment)\s+(?:around|at|in)\s+\p{L}[\p{L}\d .'’-]{0,70},\s*(?:my\s+)?budget\s+(?:is\s+)?₦?\s*\d[\d,.]*\s*(?:k|m|million)?[.!]?$/iu;
+// A short description after a sale prompt is not permission to save a search or list a home.
+const newRental = /^new [1-9]\d?[ -]bed(?:room)? (?:flat|apartment) in \p{L}[\p{L} ’'-]{0,60}(?: \d{1,2})?(?: under |,\s*budget (?:is )?)₦?\s*(?:\d{1,3}(?:,\d{3})+|\d+)(?:\.\d+)?\s*(?:k|m|million)?[.!]?$/iu;
+const unclearRental = /^new [1-9]\d?[ -]bed(?:room)? (?:flat|apartment) for rent in \p{L}[\p{L} ’'-]{0,60}(?: \d{1,2})?[.!?]?$/iu;
+function newRentalIntent(text: string) {
+  if (!/^new /i.test(text) || /\b(?:owner|agent|available|selling|going|tenant|landlord|contact|call|address|street|road|block|plot)\b/i.test(text)) return;
+  if (unclearRental.test(text)) return "clarify";
+  if (newRental.test(text)) return "preview";
+}
 const supply = (text: string) => isHomesSupplyIntent(text)
   || /\b(?:for sale|for rent by owner|rent out|(?:looking for|need|find) (?:a |an )?(?:[a-z-]+ ){0,2}tenants?|(?:want|need) to let(?! you know)|offering (?:a |an |my )?(?:\d+ bed(?:room)? )?(?:flat|studio|apartment)|i (?:have|own) (?:a |an )?(?:\d+ bed(?:room)? )?(?:flat|studio|apartment))\b/i.test(text)
   || (!isHomesDemandIntent(text) && /\b(?:to let|offering|available (?:now|for rent))\b/i.test(text))
@@ -77,10 +85,10 @@ const supply = (text: string) => isHomesSupplyIntent(text)
 const begins = (text: string) => !cancel.test(text) && isHousing(text) && (isHomesDemandIntent(text) || watch.test(text) || rentalBrief.test(text));
 const stale = { body: "That option is no longer current. Send your home search again." };
 
-async function previousTurn(db: AppDatabase, input: Intent) {
+async function previousTurns(db: AppDatabase, input: Intent, limit: number) {
   const id = input.inboundEventId ?? input.context?.inboundEventId;
-  if (!id || !input.userId || !input.now) return;
-  return db.queryOne<{ body: string | null; event_id: string; message_type: string; created_at: string }>(
+  if (!id || !input.userId || !input.now) return [];
+  return db.query<{ body: string | null; event_id: string; message_type: string; created_at: string }>(
     `SELECT p.created_at, p.payload_json::jsonb->>'messageType' AS message_type, p.payload_json::jsonb->>'eventId' AS event_id, CASE WHEN p.status='completed' AND p.completed_at>=u.created_at AND p.created_at>=$6
         AND p.privacy_erased_at IS NULL
         AND p.payload_json::jsonb->'channelRoute'=e.payload_json::jsonb->'channelRoute'
@@ -91,13 +99,13 @@ async function previousTurn(db: AppDatabase, input: Intent) {
      WHERE e.id=$1 AND e.domain='commerce' AND e.tenant_id=$4 AND e.privacy_erased_at IS NULL
        AND e.conversation_key=$5 || ':' || (e.payload_json::jsonb->>'fromPhoneNumber')
        AND canonical_participant_phone_key(e.payload_json::jsonb->>'fromPhoneNumber')=$3
-     ORDER BY p.occurred_at DESC,p.receipt_order DESC LIMIT 1`,
-    [id, input.userId, input.phone, input.tenantId, input.routeId, new Date(Date.parse(input.now) - 15 * 60000).toISOString()]);
+     ORDER BY p.occurred_at DESC,p.receipt_order DESC LIMIT $7`,
+    [id, input.userId, input.phone, input.tenantId, input.routeId, new Date(Date.parse(input.now) - 15 * 60000).toISOString(), limit]);
 }
 
 // “One” belongs to the immediately preceding rental request, never an older search after a topic switch.
 async function afterRental(db: AppDatabase, input: Intent) {
-  const previous = await previousTurn(db, input);
+  const [previous] = await previousTurns(db, input, 1);
   if (previous?.message_type !== "text") return;
   const text = previous.body?.trim();
   if (text && !supply(text) && (begins(text) || (detailsAnswer(text) && /\d/.test(text)))) return previous?.event_id;
@@ -115,26 +123,56 @@ async function current(db: AppDatabase, input: Intent) {
   return rows[0] && { ...rows[0], ambiguous: rows.length > 1 };
 }
 
-async function nearbyAnswer(db: AppDatabase, input: Intent, saved?: Awaited<ReturnType<typeof current>>) {
-  if (!input.homesBrowseTenantId || !input.userId || input.choiceId) return;
-  const text = input.text?.trim() ?? "";
+function nearbyPlace(text: string) {
   if (text.length > 90) return;
   const request = /^(?:try (.+) instead|what about (.+?))[?.!]?$/i.exec(text);
-  const candidate = request?.[1] ?? request?.[2] ?? text;
+  const cataloguePlace = /^(?:(?:is|are) there |do you have |which |what )?(?:any )?(?:areas?|neighbou?rhoods?|rentals?|apartments?|listings?|anything) (?:do you have |(?:(?:are|is) )?(?:listed|available) )?in (.+?)[?.!]?$/i.exec(text)?.[1];
+  const candidate = cataloguePlace ?? request?.[1] ?? request?.[2] ?? text;
   const area = request ? candidate.replace(/^the area /i, "") : candidate;
-  if (!/^[\p{L}][\p{L}’'-]*(?: [\p{L}][\p{L}’'-]*){0,2}$/u.test(area) || area.length > 60
-      || /\b(?:my|the|me|it|stop|cancel|orders?|delivery|payments?|refunds?|reminders?|rent|buy|sell|price|budget|alerts?|search|watch|products?|items?|today|tomorrow)\b/i.test(area)) return;
-  const prior = await previousTurn(db, input);
-  if (!prior?.body || !(prior.message_type === "interactive" && prior.body.startsWith("pw:")
-    || prior.message_type === "text" && /^nearby areas$/i.test(prior.body.trim()))) return;
+  if (!publicHomesAreaLabel(area) || !/^[\p{L}][\p{L}’'-]*(?: [\p{L}][\p{L}’'-]*){0,2}(?: \d{1,2})?$/u.test(area) || area.length > 60
+      || /\b(?:nearby|hello|hi|hey|thanks|sorry|nevermind|bye|cool|data|airtime|recharge|jobs?|yes|no|ok|okay|help|menu|good|please|sneakers?|shoes?|phones?|iphone|shopping|shop|cart|checkout|basket|laptops?|tv|headphones?|shirts?|bags?|street|road|block|plot|address|selling|going|remind|show|find|want|need|tracking|updates?|pause|resume|cancel|start|edit|my|the|me|it|stop|orders?|delivery|payments?|refunds?|reminders?|rent|buy|sell|price|budget|alerts?|search|watch|products?|items?|today|tomorrow)\b/i.test(area)) return;
+  return { area, catalogue: !!cataloguePlace, needsLabel: !cataloguePlace && (!request || candidate === area && / \p{L}/u.test(area)), clarify: false };
+}
+
+async function nearbyAnswer(db: AppDatabase, input: Intent, saved?: Awaited<ReturnType<typeof current>>) {
+  if (!input.homesBrowseTenantId || !input.userId || !input.now || input.choiceId) return;
+  const place = nearbyPlace(input.text?.trim() ?? "");
+  if (!place) return;
+  // Anchor every follow-up to the original prompt. A reply never renews its 15-minute window.
+  const history = await previousTurns(db, input, 6);
+  if (!history.length) return;
   const row = saved ?? await current(db, input);
-  if (!row || row.ambiguous || row.step !== "results" || row.updated_at > prior.created_at) return;
-  if (prior.message_type === "interactive" && !buttons(row, "results").some(b => b.title === "Nearby areas" && b.id === prior.body)) return;
-  // Unless the sender explicitly says “the area”, require a public catalogue match.
-  if (candidate === area && !await db.queryOne(`SELECT 1 FROM homes_listings WHERE tenant_id=$1 AND status='published'
-      AND published_at IS NOT NULL AND (expires_at IS NULL OR expires_at>$2)
-      AND lower(trim(split_part(area_label, ',', 1)))=lower($3) LIMIT 1`, [input.homesBrowseTenantId, input.now, area])) return;
-  return area;
+  if (!row || row.ambiguous || row.step !== "results") return;
+  const chain = [place];
+  for (const prior of history) {
+    if (!prior.body || row.updated_at > prior.created_at) return;
+    if (prior.message_type === "interactive") {
+      if (!buttons(row, "results").some(b => b.title === "Nearby areas" && b.id === prior.body)) return;
+    } else {
+      if (prior.message_type !== "text") return;
+      if (!/^nearby areas$/i.test(prior.body.trim())) {
+        const preceding = nearbyPlace(prior.body.trim());
+        if (!preceding) return;
+        chain.push(preceding);
+        continue;
+      }
+    }
+    // Bare names need evidence from a public label. Never turn an unknown product or reply into a location.
+    const required = chain.filter(p => p.needsLabel).map(p => p.area.toLowerCase());
+    if (required.length) {
+      const labels = await db.query<{ area_label: string }>(`SELECT DISTINCT area_label FROM homes_listings
+        WHERE tenant_id=$1 AND status='published' AND published_at IS NOT NULL
+        AND (expires_at IS NULL OR expires_at>$2)
+        AND regexp_split_to_array(lower(area_label), ' *, *') && $3::text[]`, [input.homesBrowseTenantId, input.now, required]);
+      const parts = new Set(labels.flatMap(row => publicRentalArea(row.area_label)?.toLowerCase().split(/ *, */) ?? []));
+      const missing = required.filter(name => !parts.has(name));
+      if (missing.length) {
+        if (missing.some(name => !/^\p{L}+$/u.test(name)) || await hasPublishedRentals(db, input.homesBrowseTenantId, input.now)) return;
+        if (place.needsLabel) return { ...place, clarify: true };
+      }
+    }
+    return place;
+  }
 }
 
 function follows(step: Step, text: string) {
@@ -157,7 +195,7 @@ export async function propertyWatchIntent(db: AppDatabase, input: Intent): Promi
   if (stopMonitoring.test(text) || (stopLooking.test(text) && !cancel.test(text))) return true;
   if (findOne.test(text)) return !!await afterRental(db, input);
   if (supply(text) && isHousing(text)) return false;
-  if (begins(text) || catalogue.test(text)) return true;
+  if (begins(text) || catalogue.test(text) || newRentalIntent(text)) return true;
   if (await nearbyAnswer(db, input)) return true;
   if (!input.homesBrowseTenantId || !text || ![watch, cancel, updates, pause, resume, editRent, rentAnswer, /^(rent|buy|short stay|edit search|nearby areas|flexible|confirm watch|allow alerts|cancel watch|\d{4}-\d{2}-\d{2})$|\b(?:bedroom|flat|apartment|rent|budget)\b/i].some(r => r.test(text))) return false;
   const userId = input.userId ?? (await db.queryOne<{id:string}>("SELECT id FROM users WHERE phone_number=$1 AND identity_state='active'", [input.phone]))?.id;
@@ -183,12 +221,42 @@ function summary(search: Partial<HomesSearchSubscription>) {
     + (search.preferences ? `, preferably ${search.preferences}` : "") + ". Extra fees aren’t included.";
 }
 
+async function hasPublishedRentals(db: AppDatabase, tenantId: string, now: string) {
+  return !!await db.queryOne(`SELECT 1 FROM homes_listings WHERE tenant_id=$1 AND status='published'
+    AND published_at IS NOT NULL AND (expires_at IS NULL OR expires_at>$2) LIMIT 1`, [tenantId, now]);
+}
+
+function publicRentalArea(value: string | undefined) {
+  const label = publicHomesAreaLabel(value);
+  if (label && label.length <= 80 && !/\b(?:no\.?|number)\s*\d/i.test(label) && label.split(",").every(part => /^[\p{L}][\p{L} ’'.-]*(?: \d{1,2})?$/u.test(part.trim()))) return label;
+}
+
+async function previewAreas(db: AppDatabase, saved: HomesSearchSubscription, place: string, now: string) {
+  const criteria = { ...saved, areaLabel: undefined, referenceLatitude: undefined, referenceLongitude: undefined };
+  const ids = await findHomesRequestedListings(db, { tenantId: saved.tenantId, criteria, now, limit: 101, sort: "rent_asc" });
+  const rows = ids.length ? await db.query<{ area_label: string }>(`SELECT area_label FROM homes_listings
+    WHERE tenant_id=$1 AND id=ANY($2) AND status='published' AND published_at IS NOT NULL
+    AND (expires_at IS NULL OR expires_at>$3) ORDER BY area_label`, [saved.tenantId, ids.slice(0, 100), now]) : [];
+  const areas = new Set<string>();
+  for (const row of rows) {
+    const label = publicRentalArea(row.area_label);
+    if (label && label.split(",").some(part => part.trim().toLowerCase() === place.toLowerCase())) areas.add(label);
+    if (areas.size === 5) break;
+  }
+  const status = areas.size ? "Matching rental areas: " + [...areas].join(" • ") + "."
+    : ids.length || await hasPublishedRentals(db, saved.tenantId, now)
+      ? "I couldn’t verify a matching area in " + place + "." : "There are no published rentals in this catalogue yet.";
+  return status + (ids.length > 100 ? " I checked the 100 lowest rents matching your criteria." : "")
+    + " I kept your search for a " + summary(saved) + (saved.status === "draft" ? " No alerts are active." : "");
+}
+
 async function browse(db: AppDatabase, search: Partial<HomesSearchSubscription> & { tenantId: string }, now: string) {
   const ids = await findHomesRequestedListings(db, { tenantId: search.tenantId, criteria: search, now, limit: 3, sort: "rent_asc" });
+  if (!ids.length && !await hasPublishedRentals(db, search.tenantId, now)) return "There are no published rentals in this catalogue yet. You asked for a " + summary(search);
   const lines: string[] = [];
   for (const listingId of ids) {
     const listing = await getHomesMobilePublishedListing(db, { tenantId: search.tenantId, listingId });
-    if (listing?.rentMinorUnits && listing.rentPeriod && listing.apartmentType && listing.areaLabel) {
+    if (listing?.rentMinorUnits && listing.rentPeriod && listing.apartmentType && publicRentalArea(listing.areaLabel)) {
       lines.push(`${publicHomesApartmentReference(listingId)} · ${listing.apartmentType}, ${listing.areaLabel} · ${formatNaira(listing.rentMinorUnits)} ${listing.rentPeriod}`);
     }
   }
@@ -238,9 +306,23 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
   const stopping = stopMonitoring.test(text);
   const following = findOne.test(text);
   if (!tenantId && stopping) return { body: "I can’t check property watches on this number. Nothing was changed." };
-  if (!tenantId) return begins(text) || catalogue.test(text) ? { body: "I can’t check rentals on this number yet. Nothing was saved." } : undefined;
+  if (!tenantId) return begins(text) || catalogue.test(text) || newRentalIntent(text) ? { body: "I can’t check rentals on this number yet. Nothing was saved." } : undefined;
   const person = await notificationParticipant(db, input.userId);
   if (!person || (!input.choiceId && supply(text) && isHousing(text))) return;
+  const brief = !input.choiceId && newRentalIntent(text);
+  if (brief === "clarify") {
+    return { body: "Are you looking for a place to rent, or offering your flat for rent? Nothing was saved or listed." };
+  }
+  if (brief === "preview") {
+    const { criteria } = extractHomesFollowUpDemandCriteria(text, input.now);
+    const areaLabel = publicHomesAreaLabel(criteria.areaLabel);
+    const amount = criteria.maxRentMinorUnits ?? criteria.unresolvedBudgetMinorUnits;
+    if (!areaLabel || !criteria.apartmentType || !amount || criteria.hardRequirements || criteria.maxUpfrontMinorUnits)
+      return { body: "Which area, apartment type and yearly rent limit should I check? Nothing was saved." };
+    const result = await browse(db, { tenantId, areaLabel, apartmentType: criteria.apartmentType,
+      maxRentMinorUnits: amount, maxRentPeriod: "annual", feeTreatment: "rent_only" }, input.now);
+    return { body: result + " Nothing was saved." };
+  }
   text = text.replace(/\b(flat|studio)\s+at\s+(?=\p{L})/iu, "$1 in ");
   const owner = { ...input, phone: person.phone };
   const row = await current(db, owner);
@@ -268,10 +350,17 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
   }
   const nearby = row?.step === "results" && await nearbyAnswer(db, owner, row);
   if (nearby) {
+    if (nearby.clarify) return { body: "Do you mean an area or city? There are no published rentals here yet." };
     const saved = await getHomesSearchOwned(db, { tenantId, actorId: input.userId, participantId: row.participant_id,
       subscriptionId: row.id, conversationIdentity: propertyWatchIdentity(input, input.userId) });
-    const preview = await browse(db, { ...saved, areaLabel: nearby, referenceLatitude: undefined, referenceLongitude: undefined }, input.now);
-    return { body: preview + " Your saved search is still in " + saved.areaLabel + "." };
+    if (nearby.catalogue || await db.queryOne(`SELECT 1 FROM homes_listings WHERE tenant_id=$1 AND status='published'
+        AND published_at IS NOT NULL AND (expires_at IS NULL OR expires_at>$2)
+        AND lower($3)=ANY((regexp_split_to_array(lower(area_label), ' *, *'))[2:]) LIMIT 1`, [tenantId, input.now, nearby.area])) {
+      return { body: await previewAreas(db, saved, nearby.area, input.now) };
+    }
+    const preview = await browse(db, { ...saved, areaLabel: nearby.area, referenceLatitude: undefined, referenceLongitude: undefined }, input.now);
+    return { body: preview + " Your search is still in " + saved.areaLabel + "."
+      + (saved.status === "draft" ? " No alerts are active." : "") };
   }
   const expiresAt = new Date(Date.parse(input.now) + 15 * 60000).toISOString();
   const permission = input.deliveryAvailable && input.registerWatch
@@ -352,7 +441,7 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
     await db.execute("UPDATE homes_search_subscriptions SET commerce_watch_step=$2 WHERE id=$1", [search.id, value]);
     const choices = buttons(search, value);
     if (value === "results" && !delivery) {
-      return { body: body + " WhatsApp alerts aren’t available here yet. I saved your search. Ask “Any updates on the apartment?” to check again.",
+      return { body: body + " WhatsApp alerts aren’t available here yet. I saved your search as a draft. Ask “Any updates on the apartment?” to check again.",
         choices: choices.filter(choice => choice.title !== "Notify me") };
     }
     return { body, choices };
@@ -472,8 +561,8 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
   if (row?.step === "results" && watch.test(text) && !newSearch)
     return step("move", "When would you like to move in? Send YYYY-MM-DD or choose Flexible.");
   if (/^nearby areas$/i.test(text)) {
-    return { body: "Which nearby area should I check? Your saved search is for a " + summary(search)
-      + " Reply “Try the area [name] instead”. I’ll only preview matches." };
+    return { body: "Which nearby area or city should I check? Your " + search.areaLabel + " search stays unchanged."
+      + (search.status === "draft" ? " No alerts are active." : "") };
   }
   if (/^(rent|edit search)$/i.test(text)) return step("details", "Send the area, number of bedrooms and yearly rent limit together.");
   const c = criteria;

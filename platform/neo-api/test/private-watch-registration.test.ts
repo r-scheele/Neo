@@ -38,6 +38,7 @@ test("signed mock Karsana watch registers and captures once across replay, with 
     automatedCommerceWritesEnabled: false, commerceEnabled: true, privateTurnsEnabled: true,
     homesBrowseTenantId: "neo-homes", propertyDeliveryAvailable: async (_, phone) => phone !== "+2348019700033",
   });
+  const browser = "+2348019700033";
   async function send(phone: string, body: string, replay = false) {
     t.mock.timers.tick(1000);
     const eventId = randomUUID();
@@ -50,9 +51,14 @@ test("signed mock Karsana watch registers and captures once across replay, with 
       signature: "sha256=" + createHmac("sha256", "mock-whatsapp-webhook-secret").update(rawBody).digest("hex"),
     });
     replies.length = 0;
-    const process = async () => handlers.inbox(await getInboxEvent(db, (await receive()).event.id));
-    await process();
-    if (replay) await process();
+    const receipt = await receive();
+    await handlers.inbox(await getInboxEvent(db, receipt.event.id));
+    if (replay) await handlers.inbox(await getInboxEvent(db, (await receive()).event.id));
+    if (phone === browser) {
+      // The direct inbox handler has no worker to mark this signed turn complete.
+      await db.execute("UPDATE inbox_events SET status='completed', completed_at=$1 WHERE id=$2",
+        [new Date().toISOString(), receipt.event.id]);
+    }
     return replies.join(" ");
   }
   const registrations = () => db.query("SELECT actor_id, tenant_id FROM homes_search_events WHERE event_type='commerce_watch_registered'");
@@ -73,7 +79,47 @@ test("signed mock Karsana watch registers and captures once across replay, with 
   }
   const owner = "+2348019700031";
   const stopped = "+2348019700032";
-  assert.match(await send("+2348019700033", question), /alerts aren’t available/i);
+  assert.match(await send(browser, question), /alerts aren’t available/i);
+  const drafts = () => db.query("SELECT * FROM homes_search_subscriptions ORDER BY id");
+  const before = await drafts();
+  assert.match(await send(browser, "Nearby areas"), /which nearby area/i);
+  for (const text of ["Abuja", "Gwarinpa", "Wuse"]) {
+    const clarification = await send(browser, text);
+    assert.match(clarification, /area or city/i, text);
+    assert.doesNotMatch(clarification, /Abuja|Gwarinpa|Wuse|Karsana/i);
+  }
+  assert.match(await send(browser, "Try Gwarinpa instead"), /no published rentals.*Gwarinpa.*Karsana/is);
+  for (const text of ["Data", "Airtime", "Recharge", "Jobs", "Sorry", "Nevermind", "Bye", "Cool", "Tecno 12"]) {
+    assert.match(await send(browser, "Nearby areas"), /which nearby area/i);
+    assert.doesNotMatch(await send(browser, text), /area or city|rentals|Karsana|no alerts/i, text);
+  }
+  await seedListing(db, "+2348019700089", "Wuse 2, Abuja", 300000000,
+    { apartmentType: "One-bedroom flat", publishedAt: new Date().toISOString() });
+  assert.match(await send(browser, "Nearby areas"), /which nearby area/i);
+  await seedListing(db, "+2348019700088", "Central District,Abuja", 260000000,
+    { apartmentType: "One-bedroom flat", publishedAt: new Date().toISOString() });
+  await seedListing(db, "+2348019700087", "No 5, Gwarinpa, Abuja", 260000000,
+    { apartmentType: "One-bedroom flat", publishedAt: new Date().toISOString() });
+  await seedListing(db, "+2348019700086", "Wuse, Abuja", 260000000,
+    { apartmentType: "One-bedroom flat", publishedAt: new Date().toISOString() });
+  for (const text of ["Abuja", "What areas do you have in Abuja?", "Is there anything in Abuja?", "Wuse 2"]) {
+    const reply = await send(browser, text);
+    assert.match(reply, /Wuse 2, Abuja.*Karsana/is, text);
+    assert.doesNotMatch(reply, /No 5|Gwarinpa/i);
+  }
+  assert.match(await send(browser, "Nearby areas"), /which nearby area/i);
+  assert.match(await send(browser, "Central District"), /Central District.*Karsana/is);
+  for (const text of ["Is there any area listed in abuja?", "Wuse", "Try Wuse instead", "What about Wuse?", "Is there any area listed in abuja?"]) {
+    assert.match(await send(browser, text), /Wuse.*Karsana/is, text);
+  }
+  assert.doesNotMatch(await send(browser, "What areas do you have in Abuja?"), /Karsana|Wuse/i);
+  assert.match(await send(browser, "Nearby areas"), /which nearby area/i);
+  assert.match(await send(browser, "What areas do you have in Abuja?"), /Wuse 2/);
+  t.mock.timers.tick(15 * 60000);
+  assert.doesNotMatch(await send(browser, "Wuse"), /Karsana|Wuse 2/i);
+  assert.match(await send(browser, "new 3 bedroom flat in Wuse 2 under 2m"), /Wuse 2.*2,000,000.*nothing was saved/is);
+  assert.deepEqual(await drafts(), before);
+  assert.deepEqual(await registrations(), []);
   for (const phone of [owner, stopped]) {
     assert.match(await send(phone, question), /Karsana/i);
     assert.match(await send(phone, "Can you please watch out for one and let me know when it’s available?"), /move/i);

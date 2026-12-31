@@ -2337,6 +2337,26 @@ test("Commerce property watch keeps the rental criteria, verifies consent and ne
     };
     const question = "I’m looking for a one-bedroom apartment in Karsana, preferably an estate. My budget is like 3m per year.";
     const follow = "Okay, can you please watch out for any one and let me know when it’s available?";
+    const newFlat = "new 3 bedroom flat in Wuse under 2m";
+    const searches = () => db.query("SELECT * FROM homes_search_subscriptions ORDER BY id");
+    const beforeBrief = await searches();
+    for (const text of [newFlat, "new 3 bedroom flat in Wuse, budget 2,000,000"]) {
+      assert.equal(await propertyWatchIntent(db, { ...scope, text }), true, text);
+      assert.match((await turn(text))!.body, /3 bedroom flat in Wuse.*2,000,000 a year.*nothing was saved/is);
+    }
+    const unclear = "new 2 bedroom flat for rent in Wuse";
+    assert.equal(await propertyWatchIntent(db, { ...scope, text: unclear }), true);
+    assert.match((await turn(unclear))!.body, /looking.*rent.*offering.*nothing was saved/is);
+    assert.deepEqual(await searches(), beforeBrief);
+    for (const text of ["new 2 bedroom flat for rent by owner in Wuse", "new 2 bedroom flat in Wuse for sale",
+      "new 3 bedroom flat in Wuse selling for under 2m", "new 3 bedroom flat in Wuse going for under 2m",
+      "new 3 bedroom flat in Wuse available, budget 2m", "new flat shoes in Wuse under 2m",
+      "new 3 bedroom flat in 12 Main Street under 2m", "new 3 bedroom flat in Wuse under 2m, call 08000000000",
+      "new 3 bedroom flat in Wuse by owner under 2m", "new 3 bedroom flat in Wuse available under 2m",
+      "new 3 bedroom flat in Main Street under 2m", "new phone in Wuse under 2m", "Happy new year 2027"]) {
+      assert.equal(await propertyWatchIntent(db, { ...scope, text }), false, text);
+      assert.equal(await turn(text), undefined, text);
+    }
     assert.equal(await propertyWatchIntent(db, { ...scope, text: follow }), false);
     assert.deepEqual((await turn("I’m looking for an apartment."))?.choices?.map(c => c.title), ["Rent", "Buy", "Short stay"]);
     assert.deepEqual(await db.query("SELECT id FROM homes_participants"), []);
@@ -2423,9 +2443,22 @@ test("Commerce property watch keeps the rental criteria, verifies consent and ne
     assert.deepEqual(await savedRows(), saved);
     const nearbyButton = disabled!.choices![1];
     const nearbyPrompt = await turn("", nearbyButton.id, false);
-    assert.match(nearbyPrompt!.body, /which nearby area.*Karsana.*3,000,000.*estate/is);
+    assert.match(nearbyPrompt!.body, /which nearby area or city.*Karsana.*no alerts/is);
     const completePrevious = () => db.execute("UPDATE inbox_events SET status='completed', completed_at=$1 WHERE provider_event_id=$2",
       [scope.now, route.routeId + ":property-" + count]);
+    await completePrevious();
+    const cityText = "Is there any area listed in abuja?";
+    const cityReceipt = await inbound(cityText);
+    const cityProbe = { ...scope, text: cityText, inboundEventId: cityReceipt.context.inboundEventId };
+    assert.equal(await propertyWatchIntent(db, cityProbe), true);
+    assert.equal(await propertyWatchIntent(db, { ...cityProbe, homesBrowseTenantId: "elsewhere" }), false);
+    assert.equal(await propertyWatchIntent(db, { ...cityProbe, routeId: "other" }), false);
+    assert.equal(await propertyWatchIntent(db, { ...cityProbe, now: "2026-08-03T11:16:00.000Z" }), false);
+    assert.equal(await propertyWatchIntent(db, { ...cityProbe, text: "Are there any shoes listed in Abuja?" }), false);
+    const cityReply = await propertyWatch(db, { ...scope, ...cityReceipt, text: cityText });
+    assert.match(cityReply!.body, /no published rentals.*one-bedroom.*Karsana.*3,000,000.*no alerts/is);
+    assert.deepEqual(await savedRows(), saved);
+    await turn("", nearbyButton.id, false);
     await completePrevious();
     const areaText = "What about the area Gwarinpa?";
     const areaEvent = await inbound(areaText);
@@ -2435,12 +2468,14 @@ test("Commerce property watch keeps the rental criteria, verifies consent and ne
     assert.equal(await propertyWatchIntent(db, { ...areaProbe, homesBrowseTenantId: "elsewhere" }), false);
     assert.equal(await propertyWatchIntent(db, { ...areaProbe, now: "2026-08-03T11:16:00.000Z" }), false);
     for (const text of ["STOP", "What about my order?", "What about delivery?", "Cancel", "Show my reminders", "Try sneakers instead",
-      "Try Black Sneakers instead", "What about Champions League?", "What about Gwarinpa?", "What about tomorrow?", "What about iPhone?", "Gwarinpa"])
+      "Try Black Sneakers instead", "What about Champions League?", "What about tomorrow?", "What about iPhone?", "Hello", "Good morning", "Hi", "Data", "Airtime", "Recharge", "Jobs", "Sorry", "Nevermind", "Bye", "Cool", "Tecno 12", "Show my cart", "What about shoes?", "Wuse Avenue 2", "12 Main Street", "Wuse 08012345678"])
       assert.equal(await propertyWatchIntent(db, { ...areaProbe, text }), false, text);
     assert.equal(await propertyWatchIntent(db, { ...areaProbe, text: "try the area gwarinpa instead" }), true);
     const preview = await propertyWatch(db, { ...scope, ...areaEvent, text: areaText });
     assert.match(preview!.body, /one-bedroom apartment in Gwarinpa.*3,000,000.*estate.*Karsana/is);
     assert.deepEqual(await savedRows(), saved);
+    await completePrevious();
+    await inbound("Hello");
     await completePrevious();
     const unrelated = await inbound(areaText);
     assert.equal(await propertyWatchIntent(db, { ...areaProbe, inboundEventId: unrelated.context.inboundEventId }), false);
@@ -2472,7 +2507,7 @@ test("Commerce property watch keeps the rental criteria, verifies consent and ne
     const answer = await turn(question);
     assert.match(answer!.body, /Karsana/);
     assert.match(answer!.body, /3,000,000/);
-    assert.match(answer!.body, /couldn.t verify/i);
+    assert.match(answer!.body, /no published rentals/i);
     assert.equal(await propertyWatchIntent(db, { ...scope, text: follow }), true);
     assert.equal(await propertyWatchIntent(db, { ...scope, routeId: "other", text: follow }), false);
     assert.match((await turn(follow))!.body, /move/i);
@@ -2519,6 +2554,9 @@ test("Commerce property watch keeps the rental criteria, verifies consent and ne
     const rows = await db.query<{id:string}>("SELECT id FROM homes_search_subscriptions WHERE status='active' AND notification_consent");
     assert.equal(rows.length, 1);
     assert.deepEqual(registrations, [rows[0].id]);
+    const activeSearches = await searches();
+    assert.match((await turn(newFlat))!.body, /Wuse.*nothing was saved/is);
+    assert.deepEqual(await searches(), activeSearches);
     const activeBefore = await savedRows();
     assert.match((await turn("Stop looking for an apartment in Wuse."))!.body, /nothing changed.*cancel property watch/i);
     assert.deepEqual(await savedRows(), activeBefore);
