@@ -54,6 +54,8 @@ export function decideNotificationDelivery(input: {
   taskRelevant: boolean; entitled: boolean; superseded: boolean; duplicate: boolean;
   purposePausedUntil?: string; purposeWeekendsOnly?: boolean; taskPausedUntil?: string; taskPaused?: boolean; lastInboundAt?: string; sentToday: number;
   providerEligible: boolean; budgetAvailable: boolean; templates: readonly NotificationTemplate[]; maxTemplateAgeMs: number; report?: JobReportCopy;
+  /** This send may only be a free-form message inside the service window: never a template. */
+  sessionOnly?: boolean;
 }): NotificationDecision {
   const { now, route, preferences, intents } = input;
   const [first] = intents;
@@ -87,12 +89,15 @@ export function decideNotificationDelivery(input: {
   if (quiet) return defer(quiet, "quiet_hours");
   if (!reminder && preferences.dailyCap === 0) return block({ disposition: "hold_in_history", reasonCode: "daily_cap" });
   if (!reminder && input.sentToday >= preferences.dailyCap) return defer(notificationDay(now, timezone).end, "daily_cap");
-  if (!intents.some(intent => intent.eventType === "item_match") && isNotificationWindowOpen(input.lastInboundAt, now)) return { eligibility: { mode: "in_session" } };
+  // A match alert normally goes as a template, whose button carries the link, unless it may only go free of charge.
+  if ((input.sessionOnly || !intents.some(intent => intent.eventType === "item_match"))
+    && isNotificationWindowOpen(input.lastInboundAt, now)) return { eligibility: { mode: "in_session" } };
   // A reminder's template carries none of its words, so private text never leaves the window.
   if (!reminder && intents.some((intent) => intent.sensitivity === "private")) {
     return block({ disposition: "hold_in_history", reasonCode: "private_outside_window" });
   }
-  const template = selectNotificationTemplate(input.templates, route, intents, now, input.maxTemplateAgeMs, input.report);
+  const template = input.sessionOnly ? undefined
+    : selectNotificationTemplate(input.templates, route, intents, now, input.maxTemplateAgeMs, input.report);
   return template ? { eligibility: { mode: "template", template } }
     : block({ disposition: "hold_in_history", reasonCode: "template_unavailable" });
 }

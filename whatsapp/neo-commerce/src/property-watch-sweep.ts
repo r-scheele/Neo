@@ -4,8 +4,8 @@ import { binding, simulatePropertyWatchPass } from "./property-watch-worker";
 export type PropertyWatchSweepTarget = Omit<Parameters<typeof simulatePropertyWatchPass>[1], "userId">;
 
 /**
- * Simulation only: runs the property watch pass for one bounded page of registered people on a test route.
- * It sends nothing and nothing composes it into a running service.
+ * Runs the property watch pass for one bounded page of registered people. Without `deliver` it only records, on a
+ * test route. With `deliver` it also publishes notifications, on a local, test or staging route; it never sends.
  * Pass the returned `after` to the next call. An empty value means the round is complete.
  */
 export async function sweepPropertyWatches(db: AppDatabase, target: PropertyWatchSweepTarget, now: string,
@@ -13,7 +13,7 @@ export async function sweepPropertyWatches(db: AppDatabase, target: PropertyWatc
   const size = Math.min(Math.max(Math.trunc(limit) || 1, 1), 100);
   const { route, homesTenantId } = target;
   // Refuse before reading anyone, so a live or switched-off route learns no IDs, cursor or counts.
-  if (!route.enabled || route.environment !== "test") return { people: 0, captures: 0, failed: 0, after: "" };
+  if (!route.enabled || (route.environment !== "test" && !(target.deliver && ["local", "staging"].includes(route.environment)))) return { people: 0, captures: 0, failed: 0, after: "" };
   // A registration counts only under the exact binding it was made with (route, account, address and tenants).
   // The binding is a hash, so it is checked here, before a person can take a place in the page or become the cursor.
   // Limitation: `limit` bounds the people served, not the people read. When bindings do not match, one call can read
@@ -38,7 +38,7 @@ export async function sweepPropertyWatches(db: AppDatabase, target: PropertyWatc
   let failed = 0;
   for (const userId of people) {
     // One person's failure must not hold back the people after them. The next round tries again.
-    try { captures += await simulatePropertyWatchPass(db, { route, homesTenantId, userId }, now); }
+    try { captures += await simulatePropertyWatchPass(db, { route, homesTenantId, userId, deliver: target.deliver }, now); }
     catch { failed += 1; }
   }
   return { people: people.length, captures, failed, after: people.length === size ? people[size - 1]! : "" };

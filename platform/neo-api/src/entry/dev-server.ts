@@ -3,6 +3,7 @@ import { composeItemAlerts, type ItemAlertPermission } from "./item-alerts";
 import { composeReminderDelivery, type ReminderDeliveryPermission } from "./reminder-delivery";
 import { notificationQueue, type NotificationRuntime } from "../shared/notifications/dispatch";
 import { sweepNotificationDigests } from "../shared/notifications/store";
+import { composePropertyDelivery, type PropertyDeliveryQualification } from "./property-delivery";
 import { createNotificationWhatsAppAdapter } from "../shared/notifications/whatsapp";
 import { observeLogisticsProvider, observePaymentProvider, observePayoutProvider, observeWhatsAppProvider } from "../shared/provider-operations";
 import { purgeExpiredCanonicalIdentityProofs } from "../shared/identity";
@@ -180,7 +181,7 @@ export function personalSaleEntry(db: AppDatabase, env: RuntimeEnv, session?: im
   };
 }
 
-export function createAppServer(input: import("../shared/provider-runtime").PersonalShoppingRuntime & { itemAlertPermission?: ItemAlertPermission; reminderDeliveryPermission?: ReminderDeliveryPermission; db: AppDatabase; whatsAppSignIn?: WhatsAppSignInSite; publicItems?: PublicItemSite; ownerSession?: import("./owner-publication").OwnerSessionComposition; itemInterest?: import("./item-interest").InterestSite; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; inspectNeoDocument?: NeoDocumentInspection; neoApplicationVerification?: NeoApplicationVerificationReaders; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; savedRequestsEnabled?: boolean; webLookupProvider?: WebLookupProvider; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; neoCampaignMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; neoApplicationMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; ownerBodyTimeoutsMs?: { photo: number; form: number }; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void; neoApplicationMessageAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter> }) {
+export function createAppServer(input: import("../shared/provider-runtime").PersonalShoppingRuntime & { itemAlertPermission?: ItemAlertPermission; reminderDeliveryPermission?: ReminderDeliveryPermission; propertyDeliveryQualification?: PropertyDeliveryQualification; db: AppDatabase; whatsAppSignIn?: WhatsAppSignInSite; publicItems?: PublicItemSite; ownerSession?: import("./owner-publication").OwnerSessionComposition; itemInterest?: import("./item-interest").InterestSite; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; inspectNeoDocument?: NeoDocumentInspection; neoApplicationVerification?: NeoApplicationVerificationReaders; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; savedRequestsEnabled?: boolean; webLookupProvider?: WebLookupProvider; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; neoCampaignMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; neoApplicationMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; ownerBodyTimeoutsMs?: { photo: number; form: number }; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void; neoApplicationMessageAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter> }) {
   const env = input.env ?? readEnv();
   if (input.env?.APP_ENV === "staging") {
     const violations = validateEnvironmentIsolation(env);
@@ -420,14 +421,20 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
       .map(([routeId, provider]) => [routeId, createNotificationWhatsAppAdapter(provider)])),
   };
   // Reminders add only their own notices: a narrow composition never turns general dispatch on.
-  const notifications: NotificationRuntime = !reminders ? baseNotifications : !notificationsEnabled ? reminders.runtime : {
+  const composed: NotificationRuntime = !reminders ? baseNotifications : !notificationsEnabled ? reminders.runtime : {
     ...baseNotifications,
     sendStillFree: reminders.runtime.sendStillFree,
     hasBudget: async (tx, intents, cost, now) => intents[0]?.eventType === "reminder"
       ? await reminders.runtime.hasBudget!(tx, intents, cost, now) : cost.estimatedMinor === 0,
   };
-  const notificationScope = notificationsEnabled ? true : reminders?.scope ?? itemAlerts?.scope ?? false;
+  // Saved rental search alerts wrap what is composed above, and only where replies (and so STOP) are answered.
+  const property = composePropertyDelivery(db, env, whatsappRoutesById, whatsappProvidersByRouteId,
+    whatsappCertificationTargetsByRouteId, { runtime: composed, scope: notificationsEnabled ? true : reminders?.scope ?? itemAlerts?.scope ?? false },
+    staging && !privateTurnsEnabled ? undefined : input.propertyDeliveryQualification, input.homesBrowseTenantId);
+  const notifications = property?.runtime ?? composed;
+  const notificationScope = property?.scope ?? (notificationsEnabled ? true : reminders?.scope ?? itemAlerts?.scope ?? false);
   let lastNotificationSweep = 0;
+  let lastPropertySweep = 0;
   const workerHandlers = createRuntimeWorkerHandlers(db, {
     domainQueueRegistrations: [
       itemMatchingQueue(isApprovedPublication, itemAlerts?.matching),
@@ -459,7 +466,7 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
     privateTurnsEnabled,
     privateHomesRoute: privateHomesRoute(env),
     reminderDeliveryAvailable: reminders?.available ?? (fixtures && env.MOCK_WHATSAPP_PROVIDER ? input.reminderDeliveryAvailable : undefined),
-    propertyDeliveryAvailable: fixtures && env.MOCK_WHATSAPP_PROVIDER ? input.propertyDeliveryAvailable : undefined,
+    propertyDeliveryAvailable: property?.available ?? (fixtures && env.MOCK_WHATSAPP_PROVIDER ? input.propertyDeliveryAvailable : undefined),
     ownerEntry: personalSaleEntry(db, env, input.ownerSession),
     metaCatalogId: env.META_COMMERCE_CATALOG_ID,
     deliveryUrl: input.itemInterest?.testDelivery && fixtures && env.MOCK_WHATSAPP_PROVIDER
@@ -640,6 +647,15 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
           if (failures && env.APP_ENV !== "test") console.error("Neo task wake sweeps failed", failures);
         }).catch((error: unknown) => {
           if (env.APP_ENV !== "test") console.error("Neo task wake sweep failed", durableWorkerFailureCode(error));
+        });
+      }
+      if (property && !shuttingDown && input.workerEnabled?.() !== false
+        && Date.now() - lastPropertySweep >= (env.APP_ENV === "test" ? 1_000 : 30_000)) {
+        lastPropertySweep = Date.now();
+        await property.sweep().then(({ failed }) => {
+          if (failed && env.APP_ENV !== "test") console.error("Property watch people failed", failed);
+        }).catch((error: unknown) => {
+          if (env.APP_ENV !== "test") console.error("Property watch sweep failed", durableWorkerFailureCode(error));
         });
       }
       if ((notificationsEnabled || itemAlerts) && !shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastNotificationSweep >= 1_000) {

@@ -343,7 +343,8 @@ used for Commerce searches. Startup requires `HOMES_ENABLED=false` for this mapp
 enabled, set `STAGING_PRIVATE_HOMES_ROUTE` to a JSON object with `catalogue` set to `"local"`,
 `tenantId` set to `"neo"`, `homesTenantId` set to `"neo-homes"` and the exact `routeId`, `accountId` and
 `addressId` of the sole Commerce sender. Use the existing default route or one configured Commerce route.
-The mapping alone permits draft searches and manual checks. It adds no number or delivery permission.
+This mapping permits draft searches and manual checks. It adds no number, provider permission or automatic
+alerts: alerts also need a delivery qualification (see “Property watch sweep and alerts” in `RUNBOOK.md`).
 Unset the mapping and restart to disable private property writes.
 
 For a separate Homes number, set the same variable to a JSON object with exactly `routeId`, `tenantId`, `accountId`, `addressId` and `homesTenantId`.

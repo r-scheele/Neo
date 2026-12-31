@@ -45,7 +45,9 @@ export function createNotificationWhatsAppAdapter(provider: WhatsAppProvider): N
         });
       }
       const message: WhatsAppOutboundMessage = {
-        toPhoneNumber, messageType: template ? "template" : interactive ? "interactive" : "text", body,
+        toPhoneNumber, messageType: template ? "template" : interactive ? "interactive" : "text",
+        // A free-form item alert has no button, so its public link goes in the text.
+        body: !template && itemLink && first?.eventType === "item_match" ? `${body}\n${itemLink}` : body,
         ...(interactive && { interactive }),
         channelAddress: { routeId: route.routeId, businessAccountId: route.accountId, phoneNumberId: route.addressId },
         commandContext: {

@@ -1,23 +1,30 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 
 import { propertyWatch } from "../../../whatsapp/neo-commerce/src/property-watch";
 import { sweepPropertyWatches } from "../../../whatsapp/neo-commerce/src/property-watch-sweep";
 import { simulatedWatchRegistration } from "../../../whatsapp/neo-commerce/src/property-watch-worker";
 import { createUser } from "../src/commerce/commerce";
+import { loadProviderPricing } from "../src/shared/costs/pricing-import";
+import { revokeProviderCertification } from "../src/shared/provider-certification";
+import { composePropertyDelivery, type PropertyDeliveryQualification } from "../src/entry/property-delivery";
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
-import { receiveInboxEvent } from "../src/shared/durable-queue";
+import { receiveInboxEvent, runDurableWorkerOnce } from "../src/shared/durable-queue";
+import type { RuntimeEnv } from "../src/shared/env";
+import { dispatchNotification } from "../src/shared/notifications/dispatch";
 import { canonicalEntryFromVerifiedRoute } from "../src/shared/identity";
 import {
   notificationRouteBinding, recordNotificationIngress, setNotificationPurposeConsent,
 } from "../src/shared/notifications/preferences";
 import { defineChannelRoute } from "../src/shared/platform/channel-routing";
 import type { UploadStorage } from "../src/shared/uploads";
+import type { WhatsAppOutboundMessage, WhatsAppProvider } from "../src/shared/whatsapp-contracts";
 import {
   addHomesListingMedia, createOrResumeHomesListingDraft, publishHomesListing, setHomesListingLocation,
   stageHomesListingPublication, updateHomesListingDetails, replaceHomesListingFee, type HomesListing, type HomesListingFee,
 } from "../src/homes/homes-listings";
+import { certifyPropertyRoute, propertyCertificationTarget } from "./property-certification-fixture";
 import { confirmFixtureRentalCosts } from "./homes-rental-cost-fixture";
 
 const jpeg = readFileSync(new URL("../assets/lab/sample-room.jpg", import.meta.url));
@@ -181,3 +188,187 @@ test("a registration from an older binding takes no place in a page and is never
   assert.deepEqual(await sweepPropertyWatches(db, target, now, { after: third!.userId, limit: 1 }),
     { people: 0, captures: 0, failed: 0, after: "" });
 }, { firstOnOlderAccount: true }));
+
+const sendAt = "2026-08-04T09:00:05.000Z";
+const COMMERCE_ROUTE = "commerce-primary";
+const atSendTime = (t: TestContext) => t.mock.timers.enable({ apis: ["Date"], now: Date.parse(sendAt) });
+const off = { enabled: false, environment: "test" as const, routes: new Map(), adapters: new Map() };
+const testEnv = { APP_ENV: "test", APP_URL: "http://127.0.0.1", MOCK_WHATSAPP_PROVIDER: true } as RuntimeEnv;
+
+/** Delivery composed on the test route with a mock provider. `free` is the zero-cost qualification. */
+async function delivering(db: AppDatabase, free: PropertyDeliveryQualification["freeServiceMessage"] = async () => true,
+  { certify = true } = {}) {
+  const run = certify ? await certifyPropertyRoute(db, testEnv, route, "mock", asked) : undefined;
+  const sent: WhatsAppOutboundMessage[] = [];
+  const provider = { name: "mock", async sendMessage(message: WhatsAppOutboundMessage) {
+    sent.push(message); return { providerMessageId: "wamid." + sent.length };
+  } } as unknown as WhatsAppProvider;
+  const property = composePropertyDelivery(db, testEnv, new Map([[route.routeId, route]]), new Map([[route.routeId, provider]]),
+    new Map([[route.routeId, propertyCertificationTarget(testEnv, route, "mock")]]),
+    { runtime: { ...off, clock: () => sendAt }, scope: false },
+    { routeId: route.routeId, homesTenantId: "neo-homes", freeServiceMessage: free }, "neo-homes")!;
+  const drain = async () => {
+    for (let i = 0; i < 10; i += 1) await runDurableWorkerOnce(db, { inbox: () => ({}), notificationsEnabled: property.scope,
+      outbox: (command) => dispatchNotification(db, command, property.runtime) }, { now: sendAt });
+  };
+  return { sent, property, drain, run };
+}
+const attempts = (db: AppDatabase) => db.query<{ estimated_minor: number | null; mode: string }>(
+  "SELECT estimated_minor, mode FROM neo_notification_attempts WHERE state <> 'rejected'");
+
+test("a saved search match reaches its person once, free in the window, with no cost claimed", () => withWatchers(2, async (db, people) => {
+  const { sent, property, drain } = await delivering(db);
+  assert.equal((await property.sweep(now)).captures, 2);
+  assert.equal((await property.sweep(now)).captures, 0, "a second pass publishes nothing");
+  await drain();
+  await drain();
+  assert.deepEqual(sent.map((message) => message.toPhoneNumber).sort(), people.map((person) => person.phone).sort());
+  assert.equal(sent[0]!.messageType, "text");
+  assert.equal(sent[0]!.body, "A home matching your saved search is available. Reply \u201cAny updates on the apartment?\u201d to see it.");
+  assert.deepEqual(await attempts(db), [{ estimated_minor: null, mode: "in_session" }, { estimated_minor: null, mode: "in_session" }]);
+}));
+
+test("without the free qualification, or with a priced estimate, nothing is sent", (t) => { atSendTime(t); return withWatchers(1, async (db, people) => {
+  const { sent, property, drain } = await delivering(db, async () => false);
+  await property.sweep(now);
+  await drain();
+  assert.deepEqual(sent, []);
+  assert.deepEqual(await attempts(db), []);
+  assert.equal(await property.available(route, people[0]!.phone), false);
+  const free = (await delivering(db)).property;
+  assert.equal(await free.available(route, people[0]!.phone), true);
+  assert.equal(await free.available({ ...route, accountId: "rotated" }, people[0]!.phone), false);
+  const intent = (await db.queryOne<{ intent: never }>("SELECT intent FROM neo_notification_intents"))!.intent;
+  for (const [estimatedMinor, ok] of [[null, true], [0, true], [1, false]] as const)
+    assert.equal(await free.runtime.hasBudget!(db, [intent], { estimatedMinor, currency: "NGN" }, sendAt), ok);
+}); });
+
+test("consent withdrawn, a stop or a home no longer available after publishing sends nothing", () => withWatchers(3, async (db, people) => {
+  const [revoked, stopped, gone] = people;
+  const { sent, property, drain } = await delivering(db);
+  assert.equal((await property.sweep(now)).captures, 3);
+  await setNotificationPurposeConsent(db, revoked!.userId, "apartment_match_alerts", false);
+  const { event } = await receiveInboxEvent(db, { provider: "meta", eventType: "whatsapp_message",
+    providerEventId: "deliver-stop", conversationKey: stopped!.phone, payload: {}, now: asked });
+  await recordNotificationIngress(db, event, { phone: stopped!.phone, routeId: route.routeId,
+    routeBinding: notificationRouteBinding(route), command: { kind: "stop_all" }, occurredAt: now });
+  await db.execute("UPDATE homes_listings SET status = 'withdrawn'");
+  await drain();
+  assert.deepEqual(sent, [], gone!.phone);
+}));
+
+for (const lose of ["qualification", "consent"] as const) {
+  test(`${lose} lost after the attempt is reserved stops the send before transport`, () => withWatchers(1, async (db, [person]) => {
+    let reserved = false;
+    const { sent, property, drain } = await delivering(db, async (tx) => {
+      // True until the attempt exists, so only the last check can see the change.
+      const marked = !!await tx.queryOne("SELECT 1 FROM neo_notification_attempts WHERE state = 'started'");
+      if (!marked) return true;
+      reserved = true;
+      if (lose === "qualification") return false;
+      await setNotificationPurposeConsent(tx, person!.userId, "apartment_match_alerts", false);
+      return true;
+    });
+    await property.sweep(now);
+    await drain();
+    assert.equal(reserved, true);
+    assert.deepEqual(sent, []);
+  }));
+}
+
+const serviceRate = (price: string, currency = "NGN") => ({
+  provider: "Meta", product: "WhatsApp Business Platform", model: "",
+  operation: "service message (delivered, non-template inside open customer-service window)", market: "NG",
+  billingCategory: "messaging", unit: "delivered message", currency, unitPrice: price, tiers: [], freeAllowance: null,
+  effectiveFrom: "2026-08-01", effectiveTo: null, sourceUrl: "https://example.com/rate", verifiedOn: "2026-08-01",
+  confidence: "verified" as const,
+});
+
+test("no certification, or a revoked one, means no offer and no send", (t) => { atSendTime(t); return withWatchers(1, async (db, [person]) => {
+  const none = await delivering(db, async () => true, { certify: false });
+  assert.equal(await none.property.available(route, person!.phone), false);
+  await none.property.sweep(now);
+  await none.drain();
+  assert.deepEqual(none.sent, []);
+  assert.deepEqual(await attempts(db), []);
+  const certified = await delivering(db);
+  assert.equal(await certified.property.available(route, person!.phone), true);
+  await revokeProviderCertification(db, { actor: { actorType: "admin", actorId: "fixture" },
+    certificationRunId: certified.run!.id, reason: "fixture revocation", revokedAt: asked });
+  assert.equal(await certified.property.available(route, person!.phone), false);
+}); });
+
+test("a certification revoked after publishing stops the send", () => withWatchers(1, async (db) => {
+  const { sent, property, drain, run } = await delivering(db);
+  assert.equal((await property.sweep(now)).captures, 1);
+  await revokeProviderCertification(db, { actor: { actorType: "admin", actorId: "fixture" },
+    certificationRunId: run!.id, reason: "fixture revocation", revokedAt: asked });
+  await drain();
+  assert.deepEqual(sent, []);
+}));
+
+for (const [label, price, currency] of [["a positive rate", "5", "NGN"], ["a price that cannot be converted", "0.0067", "USD"]] as const) {
+  test(`${label} blocks the offer and the send`, (t) => { atSendTime(t); return withWatchers(1, async (db, [person]) => {
+    const { sent, property, drain } = await delivering(db);
+    assert.equal((await property.sweep(now)).captures, 1);
+    await loadProviderPricing(db, [serviceRate(price, currency)]);
+    assert.equal(await property.available(route, person!.phone), false);
+    await drain();
+    assert.deepEqual(sent, []);
+  }); });
+}
+
+test("an unpriced market is refused and a zero rate is accepted", (t) => { atSendTime(t); return withWatchers(1, async (db, [person]) => {
+  const { property } = await delivering(db);
+  await loadProviderPricing(db, [serviceRate("0")]);
+  assert.equal(await property.available(route, person!.phone), true);
+  assert.equal(await property.available(route, "+447700900000"), false);
+}); });
+
+test("a marketing opt out that arrives as the attempt is reserved stops the alert", (t) => { atSendTime(t); return withWatchers(1, async (db, [person]) => {
+  let reserved = false;
+  const { sent, property, drain } = await delivering(db, async (tx) => {
+    if (await tx.queryOne("SELECT 1 FROM neo_notification_attempts WHERE state = 'started'")) {
+      reserved = true;
+      await tx.execute(`INSERT INTO neo_notification_preferences (participant_id, marketing_opted_out) VALUES ($1, TRUE)
+        ON CONFLICT (participant_id) DO UPDATE SET marketing_opted_out = TRUE`, [person!.userId]);
+    }
+    return true;
+  });
+  await property.sweep(now);
+  await drain();
+  assert.equal(reserved, true);
+  assert.deepEqual(sent, []);
+  assert.equal(await property.available(route, person!.phone), false);
+}); });
+
+test("delivery is composed only for this route's certified provider and mapped Homes tenant", () => withWatchers(0, async (db) => {
+  const qualification = { routeId: route.routeId, homesTenantId: "neo-homes", freeServiceMessage: async () => true };
+  const compose = (env: RuntimeEnv, name: string, { on = route, scope = false as boolean | { routeId: string },
+    browse = "neo-homes", certifiedAs = name } = {}) => composePropertyDelivery(db, env, new Map([[on.routeId, on]]),
+    new Map([[on.routeId, { name } as WhatsAppProvider]]),
+    new Map([[on.routeId, propertyCertificationTarget(env, on, certifiedAs)]]), { runtime: off, scope }, qualification, browse);
+  assert.ok(compose(testEnv, "mock"));
+  assert.equal(compose(testEnv, "meta"), undefined, "a real provider is never used in test");
+  assert.equal(compose({ APP_ENV: "production", APP_URL: "https://example.test" } as RuntimeEnv, "meta"), undefined);
+  assert.equal(compose(testEnv, "mock", { scope: { routeId: "another" } }), undefined);
+  assert.equal(compose(testEnv, "mock", { browse: "other-homes" }), undefined, "tenant mismatch");
+  assert.equal(compose(testEnv, "mock", { certifiedAs: "meta" }), undefined, "another provider's certification");
+
+  const on = { ...route, environment: "staging" as const };
+  const staging = (mapping: Record<string, string> | undefined, extra: Partial<RuntimeEnv> = {}) => ({
+    APP_ENV: "staging", APP_URL: "https://staging.example.test", PROVIDER_CERTIFICATION_ENVIRONMENT: "staging-fixture", MOCK_WHATSAPP_PROVIDER: false,
+    STAGING_PRIVATE_TURNS_ENABLED: true, STAGING_OPEN_ACCESS_ENABLED: true, STAGING_SAVED_REQUESTS_ENABLED: true,
+    META_WHATSAPP_BUSINESS_ACCOUNT_ID: on.accountId, META_WHATSAPP_PHONE_NUMBER_ID: on.addressId,
+    STAGING_PRIVATE_HOMES_ROUTE: mapping && JSON.stringify(mapping), ...extra,
+  }) as RuntimeEnv;
+  const mapping = { catalogue: "local", tenantId: "neo", homesTenantId: "neo-homes", routeId: COMMERCE_ROUTE,
+    accountId: on.accountId, addressId: on.addressId };
+  const named = { ...on, routeId: COMMERCE_ROUTE };
+  qualification.routeId = COMMERCE_ROUTE;
+  assert.ok(compose(staging(mapping), "meta", { on: named }));
+  assert.equal(compose(staging(undefined), "meta", { on: named }), undefined, "no mapping");
+  assert.equal(compose(staging({ ...mapping, addressId: "another" }), "meta", { on: named }), undefined, "another number");
+  qualification.homesTenantId = "other-homes";
+  assert.equal(compose(staging(mapping), "meta", { on: named, browse: "other-homes" }), undefined, "tenant mismatch");
+}));
