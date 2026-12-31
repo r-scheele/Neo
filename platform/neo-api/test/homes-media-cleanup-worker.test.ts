@@ -7,7 +7,7 @@ import { readEnv } from "../src/shared/env";
 import { createOutboxWhatsAppProvider } from "../src/shared/provider-runtime";
 import { mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 
-test("a later worker tick sends while Homes cleanup is busy, but shutdown waits for cleanup", async (t) => {
+for (const lanes of ["1", "3"]) test(`with ${lanes} worker lane(s), a reply sends while Homes cleanup is busy and shutdown waits for it`, async (t) => {
   const db = openTestDatabase();
   t.after(() => db.close());
   await runMigrations(db);
@@ -20,7 +20,7 @@ test("a later worker tick sends while Homes cleanup is busy, but shutdown waits 
   const removals: string[] = [];
   const states: boolean[] = [];
   const server = createAppServer({
-    db, env: readEnv({ APP_ENV: "test", PROCESS_ROLE: "worker", DATABASE_URL: testPostgresDatabaseUrl() }),
+    db, env: readEnv({ APP_ENV: "test", PROCESS_ROLE: "worker", WORKER_LANES: lanes, DATABASE_URL: testPostgresDatabaseUrl() }),
     onWorkerStateChange: running => states.push(running),
     uploadStorage: {
       async get() { throw new Error("unexpected read"); },
@@ -35,7 +35,7 @@ test("a later worker tick sends while Homes cleanup is busy, but shutdown waits 
     await Promise.race([removing, delay(5000, undefined, { ref: false })]);
     assert.deepEqual(removals, ["old-photo"]);
     const queue = createOutboxWhatsAppProvider(db, mockWhatsAppProvider, {
-      sourceEventId: "while-cleaning", aggregateId: "+2348000000001", traceId: "while-cleaning",
+      sourceEventId: "while-cleaning-" + lanes, aggregateId: "+2348000000001", traceId: "while-cleaning-" + lanes,
     });
     const queued = await queue.sendMessage({ toPhoneNumber: "+2348000000001", messageType: "text", body: "Received" });
     const delivered = () => db.queryOne(
@@ -47,12 +47,13 @@ test("a later worker tick sends while Homes cleanup is busy, but shutdown waits 
     void close();
     await delay(50);
     assert.equal(closed, false);
-    assert.deepEqual(states, [true]);
+    assert.ok(!states.includes(false), "busy until cleanup ends");
   } finally {
     release();
     await close();
   }
-  assert.deepEqual(states, [true, false]);
+  assert.equal(states.at(-1), false);
+  assert.equal(states.filter((running) => !running).length, 1);
   assert.deepEqual(removals, ["old-photo"]);
   assert.deepEqual(await db.query("SELECT storage_key FROM homes_media_cleanup"), []);
 });

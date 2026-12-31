@@ -156,7 +156,20 @@ async function route(
     let draft: HomesMobileListingOwnerView;
     try {
       draft = await ctx.db.transaction(async db => {
-        const previous = await db.queryOne<{ status: string }>("SELECT l.status FROM homes_listings l JOIN homes_participants p ON p.id=l.owner_participant_id AND p.tenant_id=l.tenant_id WHERE l.tenant_id=$1 AND l.id=$2 AND p.canonical_phone=$3 FOR UPDATE OF l", [session.tenantId, listingId, session.canonicalPhone]);
+        // Erasure takes the owner before the listing. Keep that order through matching, including retries.
+        const owner = await db.queryOne<{ id: string }>(
+          `SELECT p.id FROM homes_participants p JOIN homes_listings l ON l.owner_participant_id=p.id AND l.tenant_id=p.tenant_id
+           WHERE p.tenant_id=$1 AND l.id=$2 AND p.canonical_phone=$3 AND p.erased_at IS NULL FOR KEY SHARE OF p`,
+          [session.tenantId, listingId, session.canonicalPhone],
+        );
+        if (!owner) throw new HomesListingsError("not_found", "That listing is not available in your account.", 404);
+        if (session.participantId && owner.id !== session.participantId) {
+          throw new HomesListingsError("forbidden", "This session is not linked to the canonical Homes participant for this number.", 403);
+        }
+        const previous = await db.queryOne<{ status: string }>(
+          "SELECT status FROM homes_listings WHERE tenant_id=$1 AND id=$2 AND owner_participant_id=$3 FOR UPDATE",
+          [session.tenantId, listingId, owner.id],
+        );
         const published = await publishHomesMobileListing(db, session, {
           listingId,
           confirmationToken: requireText(body.confirmationToken, "confirmationToken"),

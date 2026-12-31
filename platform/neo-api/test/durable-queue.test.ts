@@ -8,6 +8,7 @@ import {
   claimNextOutboxCommand,
   completeOutboxCommand,
   enqueueOutboxCommand,
+  enqueueOutboxCommands,
   failOutboxCommand,
   getInboxEvent,
   getOutboxCommand,
@@ -188,6 +189,65 @@ test("concurrent enqueues of one idempotency key all return the same command wit
   }
 });
 
+test("many commands queued together get the ordering numbers, limits and duplicate answers of single sends", async () => {
+  const db = await queueDb();
+  try {
+    const input = (aggregateId: string, key = aggregateId, extra: Partial<Parameters<typeof enqueueOutboxCommand>[1]> = {}) => ({
+      commandType: "logistics_quote" as const, aggregateType: "order", aggregateId, payload: { body: key }, idempotencyKey: `batch:${key}`, orderingSequence: 0, provider: "mock", now: "2026-07-14T10:00:00.000Z", ...extra,
+    });
+    await enqueueOutboxCommand(db, input("order-b", "earlier"));
+    const queued = await enqueueOutboxCommands(db, [
+      input("order-c", "c", { orderingSequence: 7, priority: 5, notBefore: "2026-07-14T11:00:00.000Z", maxAttempts: 3 }), input("order-a"), input("order-b"),
+    ]);
+    assert.deepEqual(queued.map(({ command, duplicate }) => [command.aggregateId, command.orderingSequence, command.priority, command.nextAttemptAt, command.maxAttempts, duplicate]), [
+      ["order-c", 7, 5, "2026-07-14T11:00:00.000Z", 3, false],
+      ["order-a", 0, 100, "2026-07-14T10:00:00.000Z", 8, false],
+      ["order-b", 1, 100, "2026-07-14T10:00:00.000Z", 8, false],
+    ]);
+    const again = await enqueueOutboxCommands(db, [input("order-a"), input("order-d"), input("order-b", "earlier", { payload: { body: "not stored" } })]);
+    assert.deepEqual(again.map(({ command, duplicate }) => [command.aggregateId, command.orderingSequence, (command.payload as { body: string }).body, duplicate]), [["order-a", 0, "order-a", true], ["order-d", 0, "order-d", false], ["order-b", 0, "earlier", true]]);
+    assert.equal((await enqueueOutboxCommand(db, input("order-c", "after"))).command.orderingSequence, 8);
+    for (const [key, requested, expected] of [["higher", 20, 20], ["lower", 3, 21]] as const) assert.equal((await enqueueOutboxCommands(db, [input("order-a", key, { orderingSequence: requested })]))[0]?.command.orderingSequence, expected, key);
+    for (const [key, requested, expected] of [["higher alone", 30, 30], ["lower alone", 3, 31]] as const) assert.equal((await enqueueOutboxCommand(db, input("order-a", key, { orderingSequence: requested }))).command.orderingSequence, expected, key);
+    const padded = [...await enqueueOutboxCommands(db, [input("order-f", " padded\n")]), ...await enqueueOutboxCommands(db, [input("order-f", " padded\n")])];
+    assert.deepEqual(padded.map(({ command, duplicate }) => [command.idempotencyKey, command.orderingSequence, duplicate]), [["batch: padded", 0, false], ["batch: padded", 0, true]]);
+    await assert.rejects(enqueueOutboxCommands(db, [input("order-e", "e-1"), input("order-e", "e-2")]), /second time/);
+    assert.deepEqual(await enqueueOutboxCommands(db, []), []);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT count(*)::int AS count FROM outbox_commands"))?.count, 11);
+  } finally {
+    await db.close();
+  }
+});
+
+test("two groups of commands that share aggregates in opposite order wait for each other instead of deadlocking", async () => {
+  const db = await queueDb();
+  try {
+    const input = (aggregateId: string, key: string) => ({ commandType: "logistics_quote" as const, aggregateType: "order", aggregateId, payload: {}, idempotencyKey: key, orderingSequence: 0, provider: "mock", now: "2026-07-14T10:00:00.000Z" });
+    let locked!: (pid: number) => void, release!: () => void;
+    const holding = new Promise<number>((resolve) => { locked = resolve; });
+    const released = new Promise<void>((resolve) => { release = resolve; });
+    const first = db.transaction(async (transaction) => {
+      await enqueueOutboxCommand(transaction, input("order-a", "first-a"));
+      locked((await transaction.queryOne<{ pid: number }>("SELECT pg_backend_pid() AS pid"))!.pid);
+      await released;
+      return (await enqueueOutboxCommand(transaction, input("order-z", "first-z"))).command.orderingSequence;
+    });
+    const pid = await holding;
+    const second = enqueueOutboxCommands(db, [input("order-z", "second-z"), input("order-a", "second-a")]);
+    second.catch(() => undefined);
+    try {
+      for (let tries = 0; !(await db.queryOne("SELECT 1 AS blocked FROM pg_locks WHERE NOT granted AND $1 = ANY(pg_blocking_pids(pid))", [pid])); tries++) {
+        assert.ok(tries < 500, "the second group never waited");
+        await new Promise((resolve) => setTimeout(resolve, 20));
+      }
+    } finally { release(); }
+    assert.equal(await first, 0);
+    assert.deepEqual((await second).map(({ command }) => [command.aggregateId, command.orderingSequence]), [["order-z", 1], ["order-a", 1]]);
+  } finally {
+    await db.close();
+  }
+});
+
 test("transient failures back off while ambiguous provider outcomes require reconciliation", async () => {
   const db = await queueDb();
   try {
@@ -327,3 +387,25 @@ async function queueDb() {
   await runMigrations(db);
   return db;
 }
+
+test("a command queued in a group is stored exactly like the same command queued alone", async () => {
+  const db = await queueDb();
+  try {
+    const input = {
+      tenantId: "neo-homes", domain: "homes", commandContractVersion: "v9", commandType: "domain_notification" as const, aggregateType: "homes_subscription", actionId: "action", payload: { z: 1, a: ["it's \"quoted\"", "back\\slash {a,b}", "NULL", null] },
+      orderingSequence: 4, priority: 10, provider: "meta", maxAttempts: 3, notBefore: "2026-07-14T11:00:00.000Z", now: "2026-07-14T10:00:00.000Z",
+    };
+    const plain = { commandType: "payment_refund" as const, aggregateType: "payment", payload: {}, orderingSequence: 0, provider: "mock", now: "2026-07-14T10:00:00.000Z" };
+    const stored = async () => (await db.query<Record<string, unknown>>("SELECT * FROM outbox_commands ORDER BY aggregate_id")).map(({ id, trace_id, ...row }) => { assert.ok(id && trace_id); return row; });
+    const both = [{ ...input, aggregateId: "a", idempotencyKey: "a" }, { ...plain, aggregateId: "b", idempotencyKey: "b" }];
+    for (const one of both) await enqueueOutboxCommand(db, one);
+    const alone = await stored();
+    await db.execute("DELETE FROM outbox_commands");
+    await db.execute("DELETE FROM outbox_aggregate_sequences");
+    await enqueueOutboxCommands(db, both);
+    assert.equal(alone.length, 2);
+    assert.deepEqual(await stored(), alone);
+  } finally {
+    await db.close();
+  }
+});

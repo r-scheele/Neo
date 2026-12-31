@@ -1,3 +1,6 @@
+import { FIND_ANOTHER, findAnotherResponse } from "./find-another";
+import { publicItemResponse } from "./public-item";
+import type { PublicItemSite } from "../commerce/public-item";
 import { neoProviderRegistryResponse } from "./neo-provider-registry";
 import { approveHomesStaffHandoff, HomesStaffAuthorizationError } from "../homes/homes-staff-authorization";
 import { homesPhotoResponse } from "../homes/homes-photos";
@@ -17,6 +20,8 @@ import { neoApplicationEditingResponse } from "./neo-application-editing";
 import { neoProgrammePageResponse, type NeoProgrammePageExport } from "./neo-programme-pages";
 import { resolveNeoProgrammeSession, type NeoProgrammeSessionResolver } from "./neo-programme-session";
 import { neoProgrammeReviewResponse } from "./neo-programme-reviews";
+import { interestResponse, type InterestSite } from "./item-interest";
+import { ownerSessionResponse, type OwnerSessionComposition } from "./owner-publication";
 import { isNeoPublicRegistrationPath, neoPublicRegistrationResponse } from "./neo-public-registration";
 import type { NeoDocumentInspection } from "../neo-core/document-collection";
 import { abujaFootballRosterExport } from "../neo-core/football-competition";
@@ -228,6 +233,14 @@ type WebRequestContext = {
   neoApplicationCreationPlanner?: NeoApplicationCreationPlanner;
   linkNeoSubmission?: (scope: { workspaceId: string; submissionId: string }) => void;
   resolveNeoSession?: NeoProgrammeSessionResolver;
+  /** Local and test only: owner sign-in with a mock code delivery. Absent means /sell does not exist. */
+  ownerSession?: OwnerSessionComposition;
+  publicItems?: PublicItemSite;
+  itemInterest?: InterestSite;
+  origin?: string;
+  fetchSite?: string;
+  formProof?: string;
+  withPhoto?: import("./personal-item-pages").WithOwnerPhoto;
 };
 
 export type WebResponse = {
@@ -466,6 +479,19 @@ export async function webResponseForRequest(
   request?: WebRequestContext,
 ): Promise<WebResponse | undefined> {
   const url = new URL(requestUrl ?? "/", applicationUrl(env));
+  if (url.pathname.startsWith("/i/") || (request?.publicItems && url.pathname === FIND_ANOTHER)) {
+    if (!request?.publicItems || !["local", "test"].includes(env.APP_ENV)) return undefined;
+    const interest = env.MOCK_WHATSAPP_PROVIDER && env.AUTH_SESSION_SECRET?.trim()
+      && request.publicItems.origin === new URL(applicationUrl(env)).origin ? request.itemInterest : undefined;
+    if (url.pathname === FIND_ANOTHER) {
+      if (!interest || url.search || (method !== "GET" && method !== "POST")) return undefined;
+      return findAnotherResponse(db, env, request.publicItems, interest, method, {
+        body: bodyText(rawBody), contentType: request.contentType, cookie: request.cookie,
+        origin: request.origin, fetchSite: request.fetchSite,
+      }, pageShell);
+    }
+    return publicItemResponse(db, request.publicItems, method ?? "", url.pathname, interest, env.APP_ENV);
+  }
   const resolveNeoSession: NeoProgrammeSessionResolver = request?.resolveNeoSession
     ?? ((seller) => resolveNeoProgrammeSession(db, seller, request?.cookie, env.AUTH_SESSION_SECRET));
   const document = /^\/(workspace|seller)\/documents\/([A-Za-z0-9_-]{1,200})\/([A-Za-z0-9_-]{1,200})$/.exec(url.pathname);
@@ -491,6 +517,19 @@ export async function webResponseForRequest(
     });
   }
   const textBody = bodyText(rawBody);
+  if (request?.itemInterest && url.pathname === "/interest") {
+    const response = await interestResponse(db, env, method, url.searchParams, request.itemInterest, {
+      body: textBody, contentType: request.contentType, cookie: request.cookie, origin: request.origin, fetchSite: request.fetchSite,
+    }, pageShell, new URL(applicationUrl(env)).origin);
+    if (response) return response;
+  }
+  if (request?.ownerSession && /^\/(sell|admin\/personal-items)(\/|$)/.test(url.pathname)) {
+    const owner = await ownerSessionResponse(db, env, new URL(applicationUrl(env)).origin, method, url.pathname, request.ownerSession, {
+      body: textBody, contentType: request.contentType, cookie: request.cookie, origin: request.origin, fetchSite: request.fetchSite,
+      formProof: request.formProof, withPhoto: request.withPhoto,
+    }, pageShell, request.publicItems);
+    if (owner) return owner;
+  }
   const brandHosts = neoBrandHostnames(env);
   const requestHostname = request?.hostname ?? url.hostname;
 
@@ -4845,10 +4884,12 @@ function renderAdminPayoutExecutionPage(
   csrfToken?: string,
 ): string {
   const evidenceFor = (attemptId: string) => page.evidence.filter((item) => item.attemptId === attemptId).slice(0, 8);
+  // Panels fade in over a scroll distance that grows with their height, so the first rows of a long waiting list would stay faint.
   return pageShell("Payout execution", `<main class="seller-shell">${adminSidebar("payout-execution")}<section class="seller-main">
     <div class="seller-topline"><div><p class="eyebrow">Financial safety</p><h1>Payout execution</h1><p class="lede">Signed callbacks, provider polling, and audited resolution converge ambiguous transfers without blind retry.</p></div><span>${escapeHtml(session.user.name ?? session.user.phoneNumber)}</span></div>
     ${error ? `<p class="form-error" role="alert">${escapeHtml(error)}</p>` : ""}
     <section class="seller-panel"><div class="section-head"><div><h2>Provider balance evidence</h2><p>Latest immutable snapshots; these do not release payouts.</p></div><form method="post" action="/admin/payout-execution">${csrfInput(csrfToken)}<input type="hidden" name="action" value="refresh_balance"><button class="secondary" type="submit">Refresh balance</button></form></div>${page.balances.length ? page.balances.map((balance) => `<p>${escapeHtml(balance.provider)} · ${formatPrice(balance.available, balance.currency)} available · ${formatPrice(balance.pending, balance.currency)} pending · observed ${escapeHtml(formatDateTime(balance.observedAt))}</p>`).join("") : `<p class="empty">No provider balance has been observed.</p>`}</section>
+    ${page.waiting.length ? `<section class="seller-panel" style="animation: none"><h2>Payouts still waiting to be sent</h2><p>These were queued more than 15 minutes ago and no provider call is recorded. Check that the worker is running and that no database session is holding a lock.</p>${page.waiting.map((attempt) => `<p><strong>${escapeHtml(titleCase(attempt.ownerType))} · ${formatPrice(attempt.amount, attempt.currency)}</strong> · payout ${escapeHtml(attempt.payoutId)} · queued ${escapeHtml(formatDateTime(attempt.createdAt))}</p>`).join("")}</section>` : ""}
     ${page.stopped.length ? `<section class="seller-panel"><h2>Stopped payouts</h2><p>Allowing a new attempt does not send money. The payout returns to the normal checks, and its owner must confirm it again.</p>${page.stopped.map(({ payout, canReopen }) => `<article><h3>${escapeHtml(titleCase(payout.recipientType))} · payout ${escapeHtml(payout.id)} · ${escapeHtml(titleCase(payout.status))}</h3><p>${escapeHtml(payout.reason ?? "No reason recorded.")}</p>${canReopen ? `<form class="checkout-form" method="post" action="/admin/payout-execution">${csrfInput(csrfToken)}<input type="hidden" name="payoutId" value="${escapeAttr(payout.id)}"><label>Reason for a new attempt <textarea name="note" rows="2" required></textarea></label><button class="secondary" name="action" value="reopen" type="submit">Allow a new attempt</button></form>` : `<p class="muted">The provider may have received this transfer, so it cannot be sent again. Resolve it with provider evidence below.</p>`}</article>`).join("")}</section>` : ""}
     ${page.attempts.length ? page.attempts.map((attempt) => `<article class="seller-panel"><div class="section-head"><div><h2>${escapeHtml(titleCase(attempt.ownerType))} · ${formatPrice(attempt.amount, attempt.currency)}</h2><p>Attempt ${escapeHtml(attempt.id)} · payout ${escapeHtml(attempt.payoutId)}</p></div><span class="order-status">${escapeHtml(titleCase(attempt.status))}</span></div><p class="muted">Provider ${escapeHtml(attempt.provider)} · reference ${escapeHtml(attempt.providerReference ?? "not recorded")} · notification ${escapeHtml(titleCase(attempt.notificationStatus))}</p>${attempt.failureReason ? `<p>${escapeHtml(attempt.failureReason)}</p>` : ""}
       ${evidenceFor(attempt.id).length ? `<h3>Evidence history</h3>${evidenceFor(attempt.id).map((item) => `<p><strong>${escapeHtml(titleCase(item.evidenceType))} · ${escapeHtml(titleCase(item.providerStatus))}</strong> — ${escapeHtml(item.note)} <span class="muted">${escapeHtml(formatDateTime(item.occurredAt))} · ${escapeHtml(titleCase(item.outcome))}</span></p>`).join("")}` : `<p class="muted">No reconciliation evidence recorded.</p>`}

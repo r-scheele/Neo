@@ -327,16 +327,16 @@ When the default-off hybrid-supply route is enabled and the native catalogue has
 
 # Seller journey
 
-## 1. Enter seller mode
+## 1. Use an existing shop
 
 - **Best response display:** One chat summary with up to three native quick actions. Never prefer the seller dashboard merely because an application URL is configured; web is an explicit persistent-workspace choice.
 - **What the seller sees:** Store name, setup progress, urgent work, and one recommendation
-- **How the seller interacts:** A new seller chooses `Connect shop` or `Start fresh`. `Connect shop` opens one owner-bound protected link; it never asks for a Meta token, phone number, or catalog details in chat. A returning seller instead receives the contextual current-work summary. Persistent multi-record work opens only when the chosen task needs it.
+- **How the seller interacts:** WhatsApp no longer opens shops. After a search, “I want to start selling” leaves the buyer’s results available. Personal listings are unavailable in chat. Existing owners can still use their shop. `Connect shop` opens one owner-bound protected link; it never asks for a Meta token, phone number, or catalog details in chat. A returning seller instead receives the contextual current-work summary. Persistent multi-record work opens only when the chosen task needs it.
 - **Existing-shop path:** `Connect shop` → protected Meta Embedded Signup → select one catalog returned by the authorized business → review every ready, needs-review, conflict, and rejected item → confirm the exact preview → import unpublished Neo drafts. `Disconnect Meta business` opens an exact second review; confirmation revokes remote access, cancels open previews, and purges Neo's encrypted token without deleting imported drafts. Neo never silently discovers a catalog, exposes the server token to the browser, publishes imported products, or enables an implied two-way sync.
-- **Merchant-system path:** A separately authorized merchant-system connection keeps the provider as the source of truth. Provider-backed catalogue, inventory, sales, unpaid-order, and low-stock reads use the existing seller read tools with source and freshness evidence. Creating a provider order or reminder starts with a read-only exact preview, then explicit confirmation and reconciliation; no Fisco or Bumpa route is available until its official API contract and safe environment are supplied.
+- **Merchant-system path:** A separately authorized merchant-system connection keeps the provider as the source of truth. Provider-backed catalogue, inventory, sales, unpaid-order, and low-stock reads use the existing seller read tools with source and freshness evidence. Creating a provider order or reminder starts with a read-only exact preview, then explicit confirmation and reconciliation; no live merchant-system route is available and no partner integration is planned.
 - **Forwarded-product rule:** A forwarded text or photo from a known seller enters the ordinary saved-draft review path. A structured forwarded product reference (`catalog_id` plus `product_retailer_id`) may open the protected catalog path, but cannot supply a complete listing or bypass Meta authorization.
-- **Recommended writing:** **Returning:** “Welcome back to {store}. You have {count} item(s) needing attention.” **New:** “Welcome. Bring in an authorized Meta catalog or start with a new Neo catalogue.”
-- **Primary action:** `Connect shop`, `Start fresh`, `View attention`, `Add a product`, or `Continue setup`
+- **Recommended writing:** **Returning:** “Welcome back to {store}. You have {count} item(s) needing attention.” **Personal sale:** Explain that no shop was opened and listing is unavailable. Suggest checking condition, faults and price privately. Do not ask for photos or send a link.
+- **Primary action:** `Connect shop`, `View attention`, `Add a product`, or `Continue setup`
 
 ## 2. Complete store setup
 
@@ -793,3 +793,19 @@ When the default-off hybrid-supply route is enabled and the native catalogue has
 - **How the person interacts:** Read the final result, open the reference if useful, then finish or take the next logical action.
 - **Recommended writing:** “{Outcome} is complete.” Add only the evidence or reference useful to the person.
 - **Primary action:** Contextual next step or `Done`
+
+## Checking job matches and reports in WhatsApp (#546)
+
+On the first-party Commerce WhatsApp route, send “Show my job matches” for up to three openings
+from the existing catalogue using confirmed preferences. Uncertain eligibility is labelled.
+“Show my job reports” returns dated counts from up to three tasks, with the latest report per task.
+Neither command submits an application. A new customer can ask “Abeg help me find work” to see
+the limits. Starting a search, confirming a CV, purchasing monitoring and scheduling submissions
+are still unavailable through this conversation.
+
+A buyer asking “Can you contact the seller?” gets a reply explaining that nobody was contacted.
+This request must not open a shop for the buyer (#951).
+
+From `platform/neo-api` with a dedicated local `NEO_TEST_POSTGRES_URL`, run
+`node --import tsx --test test/neo-job-report-tap.test.ts` to check the signed messages,
+two customers, eligible and uncertain openings, reports and absence of new tasks or merchants.

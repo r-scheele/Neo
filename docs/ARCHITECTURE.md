@@ -54,7 +54,9 @@ The physical [directory map](SEPARATION.md) separates the existing Homes mobile 
 - Domain services own catalogue, inventory, order, payment, shipment, support, privacy, and finance state.
 - PostgreSQL owns durable truth, ordering, locks, constraints, inbox, outbox, and audit evidence.
 - Channels render and collect interactions; they do not own commerce truth.
+- While a Homes alert holds its listing, its message allowance is recorded on a database connection of its own, within 10 seconds. It never waits for one of the shared connections, because the requests that hold those may be waiting for the listing.
 - External capability claims require exact deployed evidence in addition to code and tests.
+- WhatsApp timestamps count whole seconds. Messages from one chat with the same second are handled in the order Neo received them. A message is late, and changes nothing, when the last handled one has a newer second, or the same second and was received after it. That happens when staff restart a message Neo had given up on.
 
 ## Current open system work
 

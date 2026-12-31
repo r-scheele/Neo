@@ -15,6 +15,7 @@ const nonMessageCommands = new Set([
 const sendMethods = new Set(["sendMessage", "prepareMessageSend"]);
 const boundaries: Record<string, string> = {
   enqueueOutboxCommand: "/platform/neo-api/src/shared/durable-queue.ts",
+  enqueueOutboxCommands: "/platform/neo-api/src/shared/durable-queue.ts",
   enqueueTenantScopedOutboxCommand: "/platform/neo-api/src/neo-core/tenant-isolation.ts",
   sendWhatsAppMessage: "/whatsapp/neo-commerce/src/commerce-conversation.ts",
   notificationWhatsAppProvider: "/platform/neo-api/src/entry/web.ts",
@@ -205,6 +206,7 @@ test("outbound sender call sites match the guarded paths and reviewed legacy inv
   }
   for (const [path, call] of [
     ["platform/neo-api/src/shared/durable-queue.ts", "enqueueOutboxCommand outboxSql"],
+    ["platform/neo-api/src/shared/durable-queue.ts", "enqueueOutboxCommands outboxSql"],
     ["platform/neo-api/src/homes/homes-matching.ts", "enqueueHomesIntroductionNotifications enqueueOutboxCommand"],
     // Guarded by notifications/disclosure: typed values before this enqueue, and the exact body and
     // template parameters in dispatch before the adapter's send.
@@ -216,6 +218,8 @@ test("outbound sender call sites match the guarded paths and reviewed legacy inv
     ["platform/neo-api/src/shared/provider-runtime.ts", "answerNotificationTap sendMessage"],
     // The Firecrawl queue accepts only its read, expiry, and prune commands.
     ["platform/neo-api/src/neo-core/firecrawl-reads.ts", "enqueue enqueueOutboxCommand"],
+    // Internal matching pages carry only a subject ID, version and cursor. They send no message.
+    ["platform/neo-api/src/neo-core/item-match-jobs.ts", "enqueueMatch enqueueOutboxCommand"],
     // The opportunity queue accepts only its source refresh command and sends no message.
     ["platform/neo-api/src/neo-core/opportunity-discovery.ts", "createOpportunityDiscovery.requestRefresh enqueueOutboxCommand"],
     // Approved capability actions queue a versioned command with a confirmation reference.

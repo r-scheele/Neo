@@ -1,3 +1,4 @@
+import { seedExistingSeller } from "./support/existing-seller";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -14,12 +15,12 @@ import { createMockWhatsAppSignature } from "../src/shared/whatsapp-provider";
 import { getChatSession, ingestWhatsAppWebhook, messageEventsForSession, processWhatsAppPaymentWebhook } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
 import { type ChatIntent, type ChatRoleContext, type ConversationPlanner } from "../src/shared/commerce-conversation-contracts";
 
-test("Phase 2 WhatsApp flow provisions a seller from their phone, publishes product, creates order, and notifies both sides after payment", async () => {
+test("Phase 2 WhatsApp flow uses an existing seller, publishes product, creates order, and notifies both sides after payment", async () => {
   await withPhase2Db(async (db) => {
     const sellerPhone = "+2348011111111";
     const buyerPhone = "+2348022222222";
 
-    const registered = await ingestMockWhatsApp(db, "phase2-seller-1", "I want to start selling", sellerPhone, { intent: "seller_registration", roleContext: "seller" });
+    await seedExistingSeller(db, sellerPhone);
     const sellerUser = await findUserByPhoneNumber(db, sellerPhone);
     const merchant = sellerUser ? await merchantForOwner(db, sellerUser.id) : undefined;
     const store = merchant ? await storeForMerchant(db, merchant.id) : undefined;
@@ -27,9 +28,7 @@ test("Phase 2 WhatsApp flow provisions a seller from their phone, publishes prod
     assert.ok(sellerUser);
     assert.ok(merchant);
     assert.ok(store);
-    assert.equal(registered.session.state, "seller_workspace_ready");
     assert.equal(merchant.whatsappNumber, sellerPhone);
-    assert.doesNotMatch(registered.outboundMessage?.body ?? "", /register|nin|bvn/i);
 
     const drafted = await ingestMockWhatsApp(db, "phase2-product-1", "Add product: Lagos glow wig ₦18,500, 5 pieces available", sellerPhone, { intent: "product_creation", roleContext: "seller" });
     const publicationReview = await ingestMockWhatsApp(db, "phase2-product-2", "publish", sellerPhone);
