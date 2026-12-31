@@ -23,6 +23,7 @@ import { createNeoInsightSelectorFromEnv } from "../neo-core/programme-insights"
 import { closeNeoProgrammeFromScheduledAction } from "../neo-core/programme-runtime";
 import { createNeoCoreTelemetry, operationErrorMetadata, readWorkspaceOperationTrace, type NeoCoreHttpOperation } from "../neo-core/operation-telemetry";
 import { buildNeoScheduledOutboxHandler } from "../neo-core/scheduled-actions";
+import { neoTaskWakeOutbox, sweepNeoTaskWakes } from "../neo-core/task-wakes";
 import { sweepNeoWorkflowDeadlines } from "../neo-core/workflow-engine";
 import { resolveOwnerRoute } from "../commerce/owner-session";
 import { itemMatchingQueue } from "../commerce/item-matching";
@@ -468,6 +469,7 @@ export function createAppServer(input: { db: AppDatabase; publicItems?: PublicIt
   let lastNeoDocumentCleanup = 0;
   let lastNeoCampaignSweep = 0;
   let lastWorkflowDeadlineSweep = 0;
+  let lastTaskWakeSweep = 0;
   let lastIdentityProofPurge = 0;
   let lastPersonalUploadSweep = 0;
   const ownerBodyTimeoutsMs = input.ownerBodyTimeoutsMs ?? { photo: 120_000, form: 10_000 };
@@ -550,6 +552,15 @@ export function createAppServer(input: { db: AppDatabase; publicItems?: PublicIt
           if (env.APP_ENV !== "test") console.error("Neo campaign sweep failed", durableWorkerFailureCode(error));
         });
       }
+      if (env.NEO_TASK_WAKE_PRODUCTION_ENABLED && !shuttingDown && input.workerEnabled?.() !== false
+        && Date.now() - lastTaskWakeSweep >= 1_000) {
+        lastTaskWakeSweep = Date.now();
+        await sweepNeoTaskWakes(db).then(({ failures }) => {
+          if (failures && env.APP_ENV !== "test") console.error("Neo task wake sweeps failed", failures);
+        }).catch((error: unknown) => {
+          if (env.APP_ENV !== "test") console.error("Neo task wake sweep failed", durableWorkerFailureCode(error));
+        });
+      }
       if (notificationsEnabled && !shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastNotificationSweep >= 1_000) {
         lastNotificationSweep = Date.now();
         await sweepNotificationDigests(db, new Date(lastNotificationSweep).toISOString()).catch((error: unknown) => {
@@ -571,7 +582,7 @@ export function createAppServer(input: { db: AppDatabase; publicItems?: PublicIt
         for (let index = 0; index < 50 && !shuttingDown; index += 1) {
           if (input.workerEnabled?.() === false) break;
           const startedAt = Date.now();
-          const run = () => runDurableWorkerOnce(db, { ...workerHandlers, scheduledOutbox, notificationsEnabled }, { workerId, lane });
+          const run = () => runDurableWorkerOnce(db, { ...workerHandlers, scheduledOutbox, taskWakeOutbox: neoTaskWakeOutbox, notificationsEnabled }, { workerId, lane });
           const result = telemetryWriter ? await telemetryWriter.observePass(env.APP_ENV, run, (pass) => pass.outbox) : await run();
           const command = result.outbox;
           if (command?.commandType === NEO_SCHEDULED_COMMAND) {

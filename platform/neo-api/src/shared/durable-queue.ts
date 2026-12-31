@@ -11,11 +11,12 @@ export type InboxStatus = "pending" | "processing" | "retry" | "completed" | "de
 export const NEO_NOTIFICATION = "neo_notification" as const;
 export const NEO_APPLICATION_MESSAGE = "neo_application_message" as const;
 export const NEO_SCHEDULED_COMMAND = "neo_scheduled_action" as const;
+export const NEO_TASK_WAKE_COMMAND = "neo_task_wake" as const;
 export const NEO_BROWSER_STEP = "neo_browser_step" as const;
 export const NEO_PROCEDURE_STEP = "neo_procedure_step" as const;
 export const NEO_PROVIDER_CAPABILITY = "neo_provider_capability" as const;
 export const DURABLE_DISPATCH_COMMAND_TYPES: readonly string[] = [NEO_PROVIDER_CAPABILITY];
-export type OutboxCommandType = typeof NEO_NOTIFICATION | typeof NEO_APPLICATION_MESSAGE | typeof NEO_SCHEDULED_COMMAND | typeof NEO_BROWSER_STEP | typeof NEO_PROCEDURE_STEP
+export type OutboxCommandType = typeof NEO_NOTIFICATION | typeof NEO_APPLICATION_MESSAGE | typeof NEO_SCHEDULED_COMMAND | typeof NEO_TASK_WAKE_COMMAND | typeof NEO_BROWSER_STEP | typeof NEO_PROCEDURE_STEP
   | typeof NEO_PROVIDER_CAPABILITY | "whatsapp_send" | "domain_notification" | "payment_initialize" | "payment_refund" | "logistics_quote" | "logistics_book" | "payout_transfer";
 export type OutboxStatus = "pending" | "processing" | "retry" | "reconciling" | "completed" | "dead_letter" | "cancelled";
 export type DeliveryMode = "direct" | "outbox";
@@ -344,7 +345,7 @@ const HELD_BY_ANOTHER_LANE_UNKNOWN = `(earlier.aggregate_type = 'retention_notif
     AND unknown.status = 'reconciling' AND unknown.ordering_sequence <= earlier.ordering_sequence))`;
 
 export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, options: {
-  now?: string; leaseMs?: number; includeScheduledActions?: boolean; browserWorkspaceId?: string; includeNotifications?: boolean;
+  now?: string; leaseMs?: number; includeScheduledActions?: boolean; browserWorkspaceId?: string; includeNotifications?: boolean; includeTaskWakes?: boolean;
   /** Aggregates and people the other lanes of this process hold. When given, the claim also keeps clear of other processes. */
   busy?: string[];
 } = {}): Promise<OutboxCommand | undefined> {
@@ -353,16 +354,17 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
   const leaseExpiresAt = new Date(Date.parse(now) + (options.leaseMs ?? 30_000)).toISOString();
   return await db.transaction(async (transaction) => {
     if (transaction.dialect === "postgres") {
-      // $1 to $6 belong to the search, the rest to the update.
-      const search = [now, options.includeScheduledActions === true, options.browserWorkspaceId ?? null, DURABLE_DISPATCH_COMMAND_TYPES, options.includeNotifications === true];
+      // $1 to $7 belong to the search, the rest to the update.
+      const search = [now, options.includeScheduledActions === true, options.browserWorkspaceId ?? null, DURABLE_DISPATCH_COMMAND_TYPES, options.includeNotifications === true, options.includeTaskWakes === true];
       const lapsedOrDue = `((command.status IN ('pending', 'retry') AND command.next_attempt_at <= $1)
              OR (command.status = 'processing' AND command.lease_expires_at <= $1))`;
       const due = `${lapsedOrDue}
            AND command.privacy_erased_at IS NULL
            AND ($2 OR command.command_type <> 'neo_scheduled_action')
            AND ($5 OR command.command_type <> 'neo_notification')
+           AND ($6 OR command.command_type <> 'neo_task_wake')
            AND (command.command_type <> 'neo_browser_step' OR command.tenant_id = $3)
-           AND ${AGGREGATE} <> ALL($6::text[])`;
+           AND ${AGGREGATE} <> ALL($7::text[])`;
       const unblocked = `NOT EXISTS (
              SELECT 1 FROM outbox_commands earlier
              WHERE earlier.aggregate_type = command.aggregate_type AND earlier.aggregate_id = command.aggregate_id
@@ -383,7 +385,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
       const claim = async (only: string, busy: string[], ...picked: unknown[]) => await transaction.queryOne<OutboxRow>(
         `WITH candidate AS (
            SELECT command.id,
-             ((command.command_type = 'neo_scheduled_action' OR command.command_type = ANY($4::text[]))
+             ((command.command_type IN ('neo_scheduled_action', 'neo_task_wake') OR command.command_type = ANY($4::text[]))
                AND command.attempts >= command.max_attempts) AS lease_exhausted
            FROM outbox_commands command WHERE ${due} AND ${unblocked} ${only}
            ${inOrder}
@@ -391,10 +393,10 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
          )
          UPDATE outbox_commands command SET status = 'processing',
            attempts = command.attempts + CASE WHEN candidate.lease_exhausted THEN 0 ELSE 1 END,
-           lease_owner = CASE WHEN command.command_type IN ('neo_scheduled_action', 'neo_application_message', 'neo_browser_step', 'neo_procedure_step', 'neo_notification')
+           lease_owner = CASE WHEN command.command_type IN ('neo_scheduled_action', 'neo_task_wake', 'neo_application_message', 'neo_browser_step', 'neo_procedure_step', 'neo_notification')
              OR command.command_type = ANY($4::text[])
-             OR ((command.domain = 'neo-registration' OR command.aggregate_type = 'retention_notification') AND command.command_type = 'whatsapp_send') THEN $9 ELSE $7 END,
-           lease_expires_at = $8, error_type = NULL, error_message = NULL, updated_at = $1
+             OR ((command.domain = 'neo-registration' OR command.aggregate_type = 'retention_notification') AND command.command_type = 'whatsapp_send') THEN $10 ELSE $8 END,
+           lease_expires_at = $9, error_type = NULL, error_message = NULL, updated_at = $1
          FROM candidate WHERE command.id = candidate.id AND ${lapsedOrDue}
          RETURNING command.*, candidate.lease_exhausted`,
         [...search, busy, workerId, leaseExpiresAt, fencedLeaseOwner, ...picked],
@@ -419,12 +421,12 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
                ) command WHERE ${unblocked} ${inOrder} OFFSET 0
              ) line OFFSET 0
            ) named WHERE aggregate <> ALL(ARRAY(SELECT aggregate FROM sending))
-             AND (person IS NULL OR person <> ALL($6::text[] || ARRAY(SELECT sending.person FROM sending WHERE sending.person IS NOT NULL))) LIMIT 1) picked`,
+             AND (person IS NULL OR person <> ALL($7::text[] || ARRAY(SELECT sending.person FROM sending WHERE sending.person IS NOT NULL))) LIMIT 1) picked`,
           [...search, busy]);
         if (!next) return undefined;
         // Under both locks a new statement sees what other processes committed since the search.
-        if (next.mine) claimed = await claim(`AND command.id = $10 AND NOT EXISTS (
-          SELECT 1 FROM (${SENDING}) sending WHERE sending.id <> $10 AND (sending.aggregate = $11 OR sending.person = $12))`, busy, next.id, next.aggregate, next.person);
+        if (next.mine) claimed = await claim(`AND command.id = $11 AND NOT EXISTS (
+          SELECT 1 FROM (${SENDING}) sending WHERE sending.id <> $11 AND (sending.aggregate = $12 OR sending.person = $13))`, busy, next.id, next.aggregate, next.person);
         person = next.person;
         busy.push(next.aggregate, ...(next.person ? [next.person] : []));
       }
@@ -441,7 +443,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
        WHERE ((command.status IN ('pending', 'retry') AND command.next_attempt_at <= $1)
           OR (command.status = 'processing' AND command.lease_expires_at <= $2))
        AND ($3 OR command.command_type <> 'neo_scheduled_action')
-       AND command.command_type NOT IN ('neo_browser_step', 'neo_notification')
+       AND command.command_type NOT IN ('neo_task_wake', 'neo_browser_step', 'neo_notification')
        AND NOT EXISTS (
          SELECT 1 FROM outbox_commands earlier
          WHERE earlier.aggregate_type = command.aggregate_type AND earlier.aggregate_id = command.aggregate_id
@@ -723,11 +725,20 @@ export function createWorkerLanes(count: number): () => WorkerLane {
   };
 }
 
+/** Local task work takes the owner and graph locks before the outbox claim. */
+export type TaskWakeOutboxHandler = (
+  db: AppDatabase, command: OutboxCommand, run: (work: {
+    execute: (now: string) => Promise<unknown>;
+    recordFailure: (command: OutboxCommand, now: string) => Promise<void>;
+  }) => Promise<void>,
+) => Promise<void>;
+
 export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
   inbox: (event: InboxEvent) => Promise<unknown> | unknown;
   outbox: (command: OutboxCommand) => Promise<OutboxHandlerResult | void> | OutboxHandlerResult | void;
   afterOutboxFailure?: (command: OutboxCommand, error: unknown) => Promise<void> | void;
   scheduledOutbox?: ScheduledOutboxHandler;
+  taskWakeOutbox?: TaskWakeOutboxHandler;
   browserStep?: { workspaceId: string; execute: (command: OutboxCommand) => Promise<void> };
   notificationsEnabled?: boolean;
 }, options: {
@@ -752,10 +763,17 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
   }
   const outbox = await lane.claim("outbox", (busy) => claimNextOutboxCommand(db, workerId, {
     now: options.now, includeScheduledActions: Boolean(handlers.scheduledOutbox), browserWorkspaceId: handlers.browserStep?.workspaceId,
-    includeNotifications: handlers.notificationsEnabled, busy,
+    includeNotifications: handlers.notificationsEnabled, includeTaskWakes: Boolean(handlers.taskWakeOutbox), busy,
   }), (command) => [`${command.aggregateType}:${command.aggregateId}`, ...(command.recipientPhone ? [command.recipientPhone] : [])]);
   if (outbox?.commandType === NEO_SCHEDULED_COMMAND && handlers.scheduledOutbox) {
-    await runScheduledOutbox(db, outbox, handlers.scheduledOutbox, () => options.now ?? new Date().toISOString());
+    const handler = handlers.scheduledOutbox;
+    await runScheduledOutbox(db, outbox, async (tx, command, run) => {
+      await handler.lockScope(tx, command);
+      await run({ execute: (now) => handler.execute(tx, command, now),
+        recordFailure: (failed, now) => handler.recordFailure(tx, failed, now) });
+    }, () => options.now ?? new Date().toISOString());
+  } else if (outbox?.commandType === NEO_TASK_WAKE_COMMAND && handlers.taskWakeOutbox) {
+    await runScheduledOutbox(db, outbox, handlers.taskWakeOutbox, () => options.clock?.() ?? options.now ?? new Date().toISOString());
   } else if (outbox?.status === "processing") {
     const heartbeat = usesDurableOutboxDispatch(outbox) && (!options.now || options.clock) ? setInterval(() => {
       void renewDurableOutboxClaim(db, outbox, options.clock?.()).catch(() => undefined);
@@ -1010,37 +1028,37 @@ async function settleOutboxClaim<T>(
 }
 
 async function runScheduledOutbox(
-  db: AppDatabase, command: OutboxCommand, handler: ScheduledOutboxHandler, clock: () => string,
+  db: AppDatabase, command: OutboxCommand, withScope: TaskWakeOutboxHandler, clock: () => string,
 ): Promise<void> {
   try {
-    await db.transaction(async (transaction) => {
-      await handler.lockScope(transaction, command);
+    await db.transaction((transaction) => withScope(transaction, command, async (work) => {
       const now = clock();
       if (!await renewScheduledClaim(transaction, command, now)) return;
       if (command.expiredFinalClaim) {
         const failed = await failOutboxCommand(transaction, command, new Error("Scheduled work exhausted its lease attempts."), now);
-        await handler.recordFailure(transaction, failed, now);
+        await work.recordFailure(failed, now);
         return;
       }
-      const response = await withExecutionTrace("outbox", command, () => handler.execute(transaction, command, now));
+      const response = await withExecutionTrace("outbox", command, () => work.execute(now));
       const finishedAt = clock();
       if (!await renewScheduledClaim(transaction, command, finishedAt)) throw new Error("Scheduled work lease expired.");
       await completeOutboxCommand(transaction, command.id, { response, now: finishedAt });
-    });
+    }));
   } catch (error) {
-    await db.transaction(async (transaction) => {
-      await handler.lockScope(transaction, command);
+    await db.transaction((transaction) => withScope(transaction, command, async (work) => {
       const now = clock();
       if (!await renewScheduledClaim(transaction, command, now)) return;
       if (error instanceof DeferredCommandError) {
         await deferOutboxCommand(transaction, command, error.until, now, error.response);
         return;
       }
-      const retryable = isTransientProviderFailure(error) || isRetryablePostgresError(error);
+      // A task wake has no external send and its settlement is transactional, so a dropped connection is safe to retry.
+      const retryable = isTransientProviderFailure(error) || isRetryablePostgresError(error)
+        || command.commandType === NEO_TASK_WAKE_COMMAND && isDatabaseConnectionLoss(error);
       const failure = retryable ? new TransientProviderError("Scheduled work needs a retry.") : new Error("Scheduled work failed.");
       const failed = await failOutboxCommand(transaction, command, failure, now);
-      await handler.recordFailure(transaction, failed, now);
-    });
+      await work.recordFailure(failed, now);
+    }));
   }
 }
 
@@ -1050,7 +1068,7 @@ async function renewScheduledClaim(db: AppDatabase, command: OutboxCommand, now:
     `UPDATE outbox_commands SET lease_expires_at = $1
      WHERE id = $2 AND tenant_id = $3 AND command_type = $4
        AND status = 'processing' AND lease_owner = $5 AND lease_expires_at > $6`,
-    [new Date(Date.parse(now) + 30_000).toISOString(), command.id, command.tenantId, NEO_SCHEDULED_COMMAND, command.leaseOwner, now],
+    [new Date(Date.parse(now) + 30_000).toISOString(), command.id, command.tenantId, command.commandType, command.leaseOwner, now],
   );
   return Number(renewed.changes) === 1;
 }
@@ -1078,6 +1096,7 @@ export async function replayOutboxCommand(db: AppDatabase, id: string, actor: Au
     if (before.commandType === NEO_NOTIFICATION) throw new Error("Proactive notifications cannot be replayed through the generic outbox.");
     if (before.commandType === NEO_APPLICATION_MESSAGE) throw new Error("Programme messages require verified provider evidence before reconciliation.");
     if (before.commandType === NEO_SCHEDULED_COMMAND) throw new Error("Scheduled actions cannot be replayed through the generic outbox.");
+    if (before.commandType === NEO_TASK_WAKE_COMMAND) throw new Error("Task wakes cannot be replayed through the generic outbox.");
     if (usesDurableOutboxDispatch(before)) throw new Error("Durable dispatch commands cannot be replayed through the generic outbox.");
     if (isRegistrationDelivery(before) && (before.status === "reconciling" || before.response)) {
       throw new Error("WhatsApp registration delivery requires verified provider evidence and cannot be replayed.");
@@ -1443,6 +1462,13 @@ export function isRetryablePostgresError(error: unknown): boolean {
 export function isRetryableDurablePreDispatchDatabaseError(error: unknown): boolean {
   const code = (error as { code?: string } | null)?.code;
   return isRetryablePostgresError(error) || code === "08006" || code === "57P01" || code === "53300" || code === "57014";
+}
+
+function isDatabaseConnectionLoss(error: unknown): boolean {
+  const code = (error as { code?: string } | null)?.code;
+  // The driver reports an already dropped socket by message alone.
+  return /^(?:08\w{3}|57P0[123]|53300|EPIPE|ECONNREFUSED|ECONNRESET|ETIMEDOUT)$/.test(code ?? "")
+    || /connection terminated|not queryable/i.test(errorMessage(error));
 }
 
 export function isTransientProviderFailure(error: unknown): boolean {

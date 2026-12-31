@@ -84,6 +84,7 @@ export type RuntimeEnv = {
   IDENTITY_CREDENTIAL_VERSION?: string;
   PROCESS_ROLE?: ProcessRole;
   WORKER_LANES?: number;
+  NEO_TASK_WAKE_PRODUCTION_ENABLED?: boolean;
   NEO_NOTIFICATION_DISPATCH_ENABLED?: boolean;
   NEO_NOTIFICATION_TEMPLATE_MAX_AGE_HOURS?: number;
   NEO_WHATSAPP_ACCOUNT_TIMEZONE?: string;
@@ -393,6 +394,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
   if (!Number.isInteger(workerLanes) || workerLanes < 1 || workerLanes > 4) {
     issues.push("WORKER_LANES must be a whole number between 1 and 4.");
   }
+  const neoTaskWakeProductionEnabled = readBoolean(source.NEO_TASK_WAKE_PRODUCTION_ENABLED, false, "NEO_TASK_WAKE_PRODUCTION_ENABLED", issues);
   const defaultDeliveryMode: ProviderDeliveryMode = isRemoteDeployedEnv(appEnv) ? "outbox" : "direct";
   const notificationDispatch = readBoolean(source.NEO_NOTIFICATION_DISPATCH_ENABLED, false, "NEO_NOTIFICATION_DISPATCH_ENABLED", issues);
   const maxTemplateAgeHours = Number(source.NEO_NOTIFICATION_TEMPLATE_MAX_AGE_HOURS ?? "24");
@@ -474,6 +476,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     PRIVACY_FULFILMENT_EXECUTION_ENABLED: privacyFulfilmentExecutionEnabled,
     PROCESS_ROLE: processRole,
     WORKER_LANES: workerLanes,
+    NEO_TASK_WAKE_PRODUCTION_ENABLED: neoTaskWakeProductionEnabled,
     NEO_NOTIFICATION_DISPATCH_ENABLED: notificationDispatch,
     NEO_NOTIFICATION_TEMPLATE_MAX_AGE_HOURS: maxTemplateAgeHours,
     NEO_WHATSAPP_ACCOUNT_TIMEZONE: accountTimeZone,
