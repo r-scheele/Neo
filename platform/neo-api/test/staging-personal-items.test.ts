@@ -6,9 +6,11 @@ import { createHmac, randomUUID } from "node:crypto";
 import { createMetaWhatsAppProviderFromEnv } from "../src/shared/whatsapp-provider";
 import { approvePersonalItem } from "./personal-approval-fixture";
 import assert from "node:assert/strict";
+import { chromium } from "playwright";
+import { setStagingReviewerGrant } from "../src/commerce/personal-review-grants";
 import { adminSessionCookie, createAdminAuthChallenge, verifyAdminAuthChallenge } from "../src/commerce/admin-auth";
 import { createUser } from "../src/commerce/commerce";
-import { createSubmission, readSubmission, requestReview } from "../src/commerce/owner-publication";
+import { createSubmission, decideReview, readSubmission, requestReview } from "../src/commerce/owner-publication";
 import { getPublicPersonalItem } from "../src/commerce/personal-items";
 import { canonicalEntryFromVerifiedRoute } from "../src/shared/identity";
 import { request } from "node:http";
@@ -632,4 +634,221 @@ test("open staging keeps a signed-in owner's listing photo in isolated storage, 
   assert.equal((await owner.page.send(path + "/photo/0")).status, 200);
   assert.notEqual((await other.page.send(path + "/photo/0")).status, 200);
   assert.notEqual((await w.browser().send(path + "/photo/0")).status, 200);
+});
+
+const REVIEWER = OUTSIDER;
+const OPEN = { STAGING_OPEN_ACCESS_ENABLED: "true", PUBLIC_WHATSAPP_PHONE_NUMBER: "+2348012345678" };
+
+/** A submitter with a photo waiting for review, and the named reviewer signing in the way staging does. */
+async function reviewWorld(t: test.TestContext, change: Record<string, string> = {}) {
+  const root = await mkdtemp(join(tmpdir(), "neo-review-photo-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const w = await world(t, { ...OPEN, MOCK_UPLOAD_PROVIDER: "false", UPLOAD_PROVIDER: "local", PRIVATE_UPLOAD_DIR: root,
+    STAGING_PERSONAL_REVIEWER_USER_ID: "outsider", ...change });
+  const signIn = async (phone: string, jar = new Map<string, string>()) => {
+    // The issuance limit is per number. It is not what these tests are about.
+    await w.db.execute("UPDATE commerce_web_challenges SET created_at = created_at - interval '1 day'");
+    const page = w.browser(undefined, jar);
+    const started = await page.post((await page.send("/sell")).body, "/sell/start", { phoneNumber: phone });
+    const proof = started.body.match(/<code>(Sign in to Neo: [\w.-]+)<\/code>/)![1]!;
+    const before = w.sent.length;
+    await signedText(w.port, proof, phone);
+    for (let i = 0; i < 100 && w.sent.length === before; i++) await settled();
+    const link = w.sent.at(-1)!.body!.split(source.APP_URL + "/sell/continue#")[1]!.split(/\s/)[0]!;
+    assert.equal((await page.post((await page.send("/sell/continue")).body, "/sell/continue", { link })).status, 303);
+    return { page, jar };
+  };
+  const submitter = await signIn(TESTER);
+  assert.equal((await submitter.page.post((await submitter.page.send("/sell")).body, "/sell/items",
+    { name: "Trainers", condition: "used", area: "Tanke", price: "25000", quantity: "1", offers: "no", fulfilment: "pickup", days: "30" })).status, 303);
+  const { reference } = (await w.db.queryOne<{ reference: string }>("SELECT reference FROM neo_personal_items"))!;
+  const path = "/sell/items/" + reference;
+  const png = await sharp({ create: { width: 64, height: 64, channels: 3, background: "#135048" } }).png().toBuffer();
+  const formProof = /"x-neo-form-proof": "([^"]+)"/.exec((await submitter.page.send(path)).body)![1]!;
+  await new Promise<void>((resolve, reject) => {
+    const outgoing = request({ host: "127.0.0.1", port: w.port, path: path + "/media", method: "POST", headers: {
+      host: "stage.example.test", origin: source.APP_URL, "content-type": "image/png", "content-length": png.length,
+      "x-neo-form-proof": formProof, cookie: [...submitter.jar].map(([k, v]) => `${k}=${v}`).join("; ") } },
+    response => { response.resume(); response.on("end", () => { assert.equal(response.statusCode, 204); resolve(); }); });
+    outgoing.on("error", reject);
+    outgoing.end(png);
+  });
+  const { revision } = (await w.db.queryOne<{ revision: number }>("SELECT revision FROM personal_web_submissions"))!;
+  await w.db.transaction(tx => requestReview(tx, "tester", reference, revision, false));
+  const review = (await w.db.queryOne<{ id: string; photo: string }>("SELECT id, media_ids->>0 AS photo FROM personal_web_reviews"))!;
+  const grant = (action: "grant" | "revoke") => setStagingReviewerGrant(w.db, w.env, { tenantId: "neo", action });
+  const decision = async () => (await w.db.queryOne<{ decision: string }>("SELECT decision FROM personal_web_reviews"))!.decision;
+  return { ...w, signIn, submitter, reference, review, grant, decision, photoPath: `/sell/review/media/${review.photo}` };
+}
+
+type Page = Awaited<ReturnType<Awaited<ReturnType<typeof reviewWorld>>["signIn"]>>["page"];
+const approve = { decision: "approved", reason: "" };
+/** Nothing to see, no photo, and a form kept from earlier changes nothing. */
+async function refused(w: Awaited<ReturnType<typeof reviewWorld>>, page: Page, kept?: string) {
+  const queue = await page.send("/sell/review");
+  assert.equal(queue.status, 403);
+  assert.doesNotMatch(queue.body, /Trainers/);
+  assert.equal((await page.send(w.photoPath)).status, 403);
+  assert.equal((await page.send("/sell/review/approved/2")).status, 403);
+  if (kept) assert.equal((await page.post(kept, "/sell/review", approve)).status, 403);
+  assert.equal(await w.decision(), "pending");
+}
+
+test("the named staging reviewer needs a sign-in verified after the current grant, and loses it on revoke and regrant", async t => {
+  const w = await reviewWorld(t);
+  const early = await w.signIn(REVIEWER);
+  await refused(w, early.page);
+  await w.grant("grant");
+  // The session that existed before the grant is never elevated.
+  await refused(w, early.page);
+
+  const first = await w.signIn(REVIEWER);
+  const queue = await first.page.send("/sell/review");
+  assert.equal(queue.status, 200);
+  assert.match(queue.body, /Trainers/);
+  assert.doesNotMatch(queue.body, /Reviewer access|\/admin\//);
+  assert.equal((await first.page.send(w.photoPath)).status, 200);
+  // No admin session and no grant management come with it.
+  assert.equal((await first.page.send("/admin/personal-items")).status, 403);
+  assert.equal((await first.page.send("/admin/personal-items/access")).status, 403);
+  assert.notEqual((await first.page.send("/sell/review/access")).status, 200);
+  assert.equal(await w.db.queryOne("SELECT 1 FROM admin_sessions"), undefined);
+
+  await w.grant("revoke");
+  await refused(w, first.page, queue.body);
+  await w.grant("grant");
+  await refused(w, first.page, queue.body);
+  const second = await w.signIn(REVIEWER);
+  // A form made under the earlier grant is stale even with a new sign-in.
+  assert.equal((await second.page.post(queue.body, "/sell/review", approve)).status, 403);
+  assert.equal(await w.decision(), "pending");
+
+  // Signing out ends it, even with the old cookie kept, and signing in again restores it.
+  const current = (await second.page.send("/sell/review")).body;
+  const copy = w.browser(undefined, new Map(second.jar));
+  await second.page.post((await second.page.send("/sell")).body, "/sell/signout", {});
+  await refused(w, copy, current);
+  const third = await w.signIn(REVIEWER);
+  const fresh = (await third.page.send("/sell/review")).body;
+  assert.equal((await third.page.post(fresh, "/sell/review", approve)).status, 303);
+  assert.equal(await w.decision(), "approved");
+  const audit = await w.db.queryOne<{ actor_id: string; after_snapshot: string }>(
+    "SELECT actor_id, after_snapshot FROM audit_logs WHERE action = 'personal_review.approved'");
+  assert.equal(audit!.actor_id, "outsider");
+  assert.match(audit!.after_snapshot, /staging_named_reviewer/);
+  const approved = (await third.page.send("/sell/review")).body;
+  assert.equal((await third.page.post(approved, "/sell/review", { decision: "revoked", reason: "check" })).status, 303);
+  assert.equal(await w.decision(), "revoked");
+  assert.deepEqual((await w.db.query<{ action: string }>(
+    "SELECT action FROM audit_logs WHERE entity_type = 'personal_review_grant' ORDER BY created_at, id")).map(row => row.action),
+  ["personal_review_grant.granted", "personal_review_grant.revoked", "personal_review_grant.granted"]);
+});
+
+test("the named staging reviewer is refused when old, expired, in another tenant or not the named account", async t => {
+  const w = await reviewWorld(t);
+  await w.grant("grant");
+  // Customers: the submitter and a visitor. A grant alone does not name an account.
+  await w.db.execute("INSERT INTO personal_review_grants(tenant_id,user_id,granted_until) VALUES ('neo','tester',now()+interval '1 hour')");
+  const other = await w.signIn(TESTER);
+  await refused(w, other.page);
+  await refused(w, w.browser());
+
+  const named = await w.signIn(REVIEWER);
+  const queue = (await named.page.send("/sell/review")).body;
+  assert.match(queue, /Trainers/);
+  await w.db.execute("UPDATE commerce_web_sessions SET verified_at = now() - interval '61 minutes' WHERE user_id = 'outsider'");
+  await refused(w, named.page, queue);
+
+  await w.db.execute("UPDATE personal_review_grants SET granted_until = now() - interval '1 second' WHERE user_id = 'outsider'");
+  await refused(w, (await w.signIn(REVIEWER)).page, queue);
+
+  await w.db.execute("UPDATE personal_review_grants SET tenant_id = 'other', granted_until = now() + interval '1 hour' WHERE user_id = 'outsider'");
+  await refused(w, (await w.signIn(REVIEWER)).page, queue);
+
+  await assert.rejects(setStagingReviewerGrant(w.db, { APP_ENV: "production", STAGING_PERSONAL_REVIEWER_USER_ID: "outsider" },
+    { tenantId: "neo", action: "grant" }), { code: "denied" });
+  await assert.rejects(setStagingReviewerGrant(w.db, { APP_ENV: "staging" }, { tenantId: "neo", action: "grant" }), { code: "denied" });
+  await assert.rejects(setStagingReviewerGrant(w.db, { APP_ENV: "staging", STAGING_PERSONAL_REVIEWER_USER_ID: "nobody" },
+    { tenantId: "neo", action: "grant" }), { code: "ineligible" });
+});
+
+test("the named staging reviewer cannot review their own item, and a decision rechecks the grant inside its transaction", async t => {
+  const own = await reviewWorld(t, { STAGING_PERSONAL_REVIEWER_USER_ID: "tester" });
+  await own.grant("grant");
+  const self = await own.signIn(TESTER);
+  const page = await self.page.send("/sell/review");
+  assert.equal(page.status, 200);
+  assert.doesNotMatch(page.body, /Trainers/);
+  assert.equal((await self.page.send(own.photoPath)).status, 404);
+  const route = { routeId: (await own.db.queryOne<{ route_id: string }>("SELECT route_id FROM commerce_web_sessions LIMIT 1"))!.route_id, tenantId: "neo" };
+  const reviewer = (jar: Map<string, string>, userId: string) => ({ reviewer: { userId, token: jar.get("neo_owner_session"), route } });
+  await assert.rejects(decideReview(own.db, reviewer(self.jar, "tester"), { reviewId: own.review.id, decision: "approved" }), { code: "denied" });
+
+  const w = await reviewWorld(t);
+  await w.grant("grant");
+  const named = await w.signIn(REVIEWER);
+  const operator = reviewer(named.jar, "outsider");
+  // A revocation still being written by someone else is not waited past.
+  let finish!: () => void, written!: () => void;
+  const hold = new Promise<void>(resolve => { finish = resolve; });
+  const started = new Promise<void>(resolve => { written = resolve; });
+  const writer = w.db.transaction(async tx => {
+    await tx.execute("UPDATE personal_review_grants SET revoked_at = now() WHERE user_id = 'outsider'");
+    written();
+    await hold;
+  });
+  await started;
+  await assert.rejects(decideReview(w.db, operator, { reviewId: w.review.id, decision: "approved" }), { code: "busy" });
+  finish();
+  await writer;
+  await assert.rejects(decideReview(w.db, operator, { reviewId: w.review.id, decision: "approved" }), { code: "denied" });
+  assert.equal(await w.decision(), "pending");
+});
+
+test("without the named account there is no review page, and only staging accepts the setting", async t => {
+  const w = await reviewWorld(t, { STAGING_PERSONAL_REVIEWER_USER_ID: "" });
+  await w.db.execute("INSERT INTO personal_review_grants(tenant_id,user_id,granted_until) VALUES ('neo','outsider',now()+interval '1 hour')");
+  const named = await w.signIn(REVIEWER);
+  const page = await named.page.send("/sell/review");
+  assert.doesNotMatch(page.body, /Personal item review|Trainers/);
+  assert.notEqual(page.status, 200);
+  for (const APP_ENV of ["local", "test", "production"]) {
+    assert.throws(() => readEnv({ DATABASE_URL: source.DATABASE_URL, APP_ENV, STAGING_PERSONAL_REVIEWER_USER_ID: "x" }), /STAGING_|APP_ENV.*staging/);
+  }
+});
+
+test("review pages in a browser on desktop and mobile", { skip: !process.env.NEO_BROWSER_FIXTURE_EVIDENCE }, async t => {
+  const w = await reviewWorld(t);
+  await w.grant("grant");
+  let named = await w.signIn(REVIEWER);
+  const browser = await chromium.launch();
+  t.after(() => browser.close());
+  for (const [label, viewport] of [["desktop", { width: 1280, height: 900 }], ["mobile", { width: 390, height: 844 }]] as const) {
+    const context = await browser.newContext({ viewport });
+    await context.route("**/*", async route => {
+      const url = new URL(route.request().url());
+      const answer = await new Promise<{ status: number; type: string; body: Buffer }>((resolve, reject) => {
+        const outgoing = request({ host: "127.0.0.1", port: w.port, path: url.pathname, headers: {
+          host: "stage.example.test", cookie: [...named.jar].map(([k, v]) => `${k}=${v}`).join("; ") } }, response => {
+          const chunks: Buffer[] = [];
+          response.on("data", chunk => chunks.push(chunk));
+          response.on("end", () => resolve({ status: response.statusCode!, type: String(response.headers["content-type"]), body: Buffer.concat(chunks) }));
+        });
+        outgoing.on("error", reject);
+        outgoing.end();
+      });
+      await route.fulfill({ status: answer.status, contentType: answer.type, body: answer.body });
+    });
+    const tab = await context.newPage();
+    const shot = async (name: string) => tab.screenshot({ path: join(process.env.NEO_BROWSER_FIXTURE_EVIDENCE!, `${name}-${label}.png`), fullPage: true });
+    await tab.goto("https://stage.example.test/sell/review");
+    assert.equal(await tab.evaluate(`document.querySelector("img[alt='Proposed photo 1']").naturalWidth > 0`), true);
+    await shot("review-queue");
+    await w.grant("revoke");
+    await tab.reload();
+    await shot("review-refused");
+    await w.grant("grant");
+    named = await w.signIn(REVIEWER);
+    await context.close();
+  }
 });
