@@ -202,6 +202,15 @@ rows in `neo_demand_reviews` should disappear while a worker runs; `Demand revie
 means they are not. To roll
 back, stop passing `savedRequestsEnabled` in the Lab; keep the tables, erasure step and classification entries.
 
+Match alerts for saved requests are not offered anywhere yet. If `requirements.notify` is not `none` after a
+buyer sent STOP, treat it as a defect. A saved search alert cancelled with `reasonCode` `no_longer_wanted` was
+withdrawn after it was queued; do not requeue it. Checkout reminders are handled as before. A saved search alert with an unknown result is `reconciling`
+and only WhatsApp's signed `delivered`, `read` or `failed` receipt settles it (`sent` is not enough): `queue-ops reconcile-succeeded` and `reconcile-failed`
+refuse it, and `replay-outbox` returns it to `reconciling` without sending. After a failed receipt it is a
+`dead_letter`, and `replay-outbox` then makes one new attempt. A dead letter from before this change is brought
+back to `reconciling` with `replay-outbox`; it has no receipt token and stays there.
+Rules: [turning alerts on](neo-core/PRIVATE-DEMAND-REQUESTS.md#turning-alerts-on-backend-only).
+
 ## Canonical participant cutover (migrations 172 and 173)
 
 Migrations run at server start, each in its own transaction. 172 is inert. 173 links Homes
