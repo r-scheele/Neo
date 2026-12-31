@@ -2,6 +2,7 @@ import { insertAuditLogAsync } from "../audit";
 import { boundOperatingCost, reconcileOperatingReservation } from "../costs/budgets";
 import { findCurrentCost } from "../costs/events";
 import { observeOperatingCost, recordWhatsAppCost, type WhatsAppCostInput } from "../costs/metering";
+import { findCostRate } from "../costs/pricing";
 import { providerReferenceHash, statedCharge } from "../costs/whatsapp-pricing";
 import type { AppDatabase } from "../db";
 import type { AppEnv } from "../env";
@@ -147,4 +148,17 @@ export async function estimateNotificationCost(tx: AppDatabase, input: {
   } finally {
     await tx.execute("RELEASE SAVEPOINT neo_notification_estimate");
   }
+}
+
+/**
+ * False when a free-form service message to this phone could be charged by the rate records at `at`. No current rate
+ * record leaves verified evidence to decide. A record must come to zero: positive or unconvertible does not.
+ * It adds to that evidence and to provider certification, and replaces neither.
+ */
+export async function serviceMessageUnchargeable(tx: AppDatabase, provider: string, phone: string, at: Date) {
+  // Nigeria is the only market with sourced rates.
+  if (!phone.startsWith("+234")) return false;
+  const price = { provider, category: "service" as const };
+  return !await findCostRate(tx, { ...price, product: "whatsapp", operation: "send", market: "NG", unit: "message" }, at)
+    || await estimateNotificationCost(tx, { ...price, phone, occurredAt: at }) === 0;
 }

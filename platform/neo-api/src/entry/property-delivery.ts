@@ -1,12 +1,11 @@
 import { sweepPropertyWatches } from "../../../../whatsapp/neo-commerce/src/property-watch-sweep";
 import { watchedRental } from "../../../../whatsapp/neo-commerce/src/property-watch-worker";
-import { findCostRate } from "../shared/costs/pricing";
 import type { AppDatabase } from "../shared/db";
 import type { ItemAlertScope } from "../shared/durable-queue";
 import { privateHomesRoute, stagingCertificationEnvironment, type RuntimeEnv } from "../shared/env";
 import { canonicalParticipantPhoneKeyOf } from "../shared/identity";
 import type { NotificationIntent } from "../shared/notifications/contract";
-import { estimateNotificationCost } from "../shared/notifications/cost";
+import { serviceMessageUnchargeable } from "../shared/notifications/cost";
 import type { NotificationRuntime } from "../shared/notifications/dispatch";
 import { getNotificationPreferences, notificationParticipant, notificationRouteBinding } from "../shared/notifications/preferences";
 import { createNotificationWhatsAppAdapter } from "../shared/notifications/whatsapp";
@@ -59,16 +58,8 @@ export function composePropertyDelivery(db: AppDatabase, env: RuntimeEnv, routes
   if (target?.capability !== "whatsapp" || target.provider !== provider.name
     || target.credentialVersion !== route.operationalProfile.credentialVersion
     || (!fixture && target.environment !== stagingCertificationEnvironment(env))) return;
-  /** No rate record leaves the verified evidence to decide. A record must come to zero: positive or unconvertible does not. */
-  const unchargeable = async (tx: AppDatabase, phone: string, at: Date) => {
-    // Nigeria is the only market with sourced rates.
-    if (!phone.startsWith("+234")) return false;
-    const price = { provider: route.provider, category: "service" as const };
-    return !await findCostRate(tx, { ...price, product: "whatsapp", operation: "send", market: "NG", unit: "message" }, at)
-      || await estimateNotificationCost(tx, { ...price, phone, occurredAt: at }) === 0;
-  };
   const covered = async (tx: AppDatabase, phone: string, at: string) =>
-    !!await validProviderCertification(tx, target, at) && await unchargeable(tx, phone, new Date(at))
+    !!await validProviderCertification(tx, target, at) && await serviceMessageUnchargeable(tx, route.provider, phone, new Date(at))
     && await qualification.freeServiceMessage(tx, { route, phone, at }) === true;
   const current = async (tx: AppDatabase, intent: NotificationIntent, at: string) => {
     if (intent.eventType !== "property_match") return true;

@@ -46,6 +46,8 @@ test("without a readable staging approval nothing is permitted to compose", () =
     routeBinding: "b", recipients: [both], categories: ["marketing"], period: "day", capMinor: 1,
     effectiveAt: "2026-12-31T00:00:00Z", expiresAt: "2027-01-01T00:00:00Z" };
   assert.ok(stagingItemAlertPermission(open, JSON.stringify(approval)));
+  // A spending approval never brings the free path with it: that needs its own supplied check.
+  assert.equal(stagingItemAlertPermission(open, JSON.stringify(approval))!.free, undefined);
   for (const value of [undefined, "", "  ", "not json", "null", "{}", JSON.stringify({ ...approval, environment: "test" }),
     JSON.stringify({ ...approval, capMinor: 0 }), JSON.stringify({ ...approval, capMinor: "1" }),
     JSON.stringify({ ...approval, recipients: [] }), JSON.stringify({ ...approval, recipients: both })]) {

@@ -68,7 +68,8 @@ export function composeReminderDelivery(db: AppDatabase, env: RuntimeEnv, routes
     enabled: true, environment: route.environment, routes: new Map([[route.routeId, route]]),
     whatsappAccountTimeZone: env.NEO_WHATSAPP_ACCOUNT_TIMEZONE,
     adapters: new Map([[route.routeId, createNotificationWhatsAppAdapter(provider)]]),
-    sessionOnly: (intent) => !fixture && intent.eventType === "reminder",
+    // Item alerts keep their own rule: a free-only item permission must not fall back to a template here.
+    sessionOnly: (intent) => intent.eventType === "reminder" ? !fixture : items?.sessionOnly?.(intent) ?? false,
     async reserve(tx, send) {
       const first = send.intents[0];
       if (first?.eventType !== "reminder") return await items?.reserve?.(tx, send) ?? true;
@@ -83,7 +84,7 @@ export function composeReminderDelivery(db: AppDatabase, env: RuntimeEnv, routes
     },
     async sendStillFree(held, intents, at, send) {
       const [first] = intents;
-      if (first?.eventType !== "reminder") return false;
+      if (first?.eventType !== "reminder") return await items?.sendStillFree?.(held, intents, at, send) ?? false;
       return await held.transaction(async (tx) => {
         const person = await notificationParticipant(tx, first.participantId);
         if (!person || !await qualified(tx)) return false;
