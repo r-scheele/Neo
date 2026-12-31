@@ -92,19 +92,21 @@ Owner decision of 31 December 2026 ([#1012](https://github.com/r-scheele/Neo/iss
 
 Still required: sign-in and account ownership, staff roles and permissions, moderation, consent and STOP, spending limits, provider certification and templates, and separation from production. Real money, real courier bookings and provider writes are not opened by this.
 
-**Staff sign-in at `/admin`.** The step-up link is not a reply, so open access does not cover it. It is sent without provider certification only when all of these hold at the moment of sending: it is the queued message (`WHATSAPP_DELIVERY_MODE=outbox`) of one unused, unexpired sign-in request; the phone is still that active admin's; the button, text and `APP_URL` link are exactly Neo's; and that phone messaged the number in `META_WHATSAPP_PHONE_NUMBER_ID` in the last 24 hours. Otherwise it needs certification like any other message. It creates no role or access. To use it, send Neo Test a message, then request the link at `/admin/claim`. Check with `node --import tsx --test test/open-staging-customers.test.ts`.
+**Web sign-in links** (`/admin/claim`, `/seller/claim`, `/creator/claim` and the order page's tracking link). These are not replies, so open access does not cover them. One is sent without provider certification only when all of these hold at the moment of sending: it is the queued message (`WHATSAPP_DELIVERY_MODE=outbox`) of one unused, unexpired sign-in request; the phone still belongs to that active admin, shop owner, creator or order buyer; the button, text and `APP_URL` link are exactly Neo's (an order link may carry only the dispute continuation); and that phone messaged the number in `META_WHATSAPP_PHONE_NUMBER_ID` in the last 24 hours. Templates and any other message still need certification. No role or access is created. To use one, send Neo Test a message, then request the link. Asking again within two minutes for the same order or creator link sends nothing while the first is queued or sent; a failed send does not block another try, and earlier links stay usable until they expire. This is a resend window, not a daily limit. Check with `node --import tsx --test test/open-staging-customers.test.ts`.
 
 Settings, all on the staging app only:
 
 ```dotenv
 STAGING_OPEN_ACCESS_ENABLED=true
 STAGING_SAVED_REQUESTS_ENABLED=true
+STAGING_PERSONAL_ITEMS_ENABLED=true
+PUBLIC_WHATSAPP_PHONE_NUMBER=<Neo Test number with country code and leading +>
 WHATSAPP_DELIVERY_MODE=outbox
 STAGING_ALLOWED_RECIPIENT_PHONES=
 CLOSED_BETA_PHONE_NUMBERS=
 ```
 
-**These need a build that contains the #1012 change.** An earlier build (including `dce30ee43`) refuses to start with an empty `STAGING_ALLOWED_RECIPIENT_PHONES`, or with open access together with saved requests or personal items. Never set them before that build is the one being deployed. Item match alerts are not opened: keep their cost decision absent. `CLOSED_BETA_PROVIDER_WRITES_ENABLED` keeps its own requirements.
+Use a build with customer-initiated sign-in. The first public replies build (#1013) supports private saves but rejects open personal pages. An older build may also reject empty recipient lists. The provider-writes flag controls other effects independently of conversational replies. Public access grants no budget for match alerts.
 
 ### Deploy
 
@@ -120,7 +122,7 @@ Use phones that were never on a list, with their owners' agreement and no real c
 
 1. A new number sends a greeting and receives the reply on the phone.
 2. It saves a search with no results, confirms it, then lists it again after a restart.
-3. Verify that a web request cannot trigger a paid sign-in message. Test selling separately when public owner sign-in lands.
+3. Verify that a web request cannot trigger a paid sign-in message. Open /sell, message Neo Test using the sign-in button, then open the reply in the same browser and confirm. Verify a second browser cannot finish the sign-in.
 4. A second new number cannot see or change the first number's requests or items.
 5. A number without a staff role is refused at `/admin`; an item is not public before staff approval.
 6. STOP stops optional messages, and nothing is sent without its consent.
@@ -134,20 +136,11 @@ Restore the previous commit, image and labels **together with** the saved enviro
 
 ## Personal item pages on staging
 
-This first release opens conversations and private saves. The older template-based sign-in below is incompatible with public access. Keep Neo Test open while customer-initiated sign-in is integrated. Do not use the restricted configuration below on Neo Test.
+Use the public settings above with HTTPS, a private session secret and one enabled staging Commerce route with a real WhatsApp provider. Check that the public phone number belongs to that route. A missing route or provider keeps these pages unavailable. Certified storage is needed for photos.
 
-`/sell`, `/admin/personal-items`, `/i/{alias}` and `/interest` are off on staging by default. To turn them on, set all of:
+On `/sell` and `/interest`, start in the browser and send the prepared message from the account's own WhatsApp. The private reply contains a one-use link. Open it in the browser that started the request and press **Sign in**. If WhatsApp uses a different browser, reopen the link in the original browser. A visit alone cannot sign anyone in. Never put links or challenge text in logs or screenshots. Start again if delivery fails or the link expires.
 
-- `STAGING_PERSONAL_ITEMS_ENABLED=true`
-- `STAGING_OWNER_AUTH_TEMPLATE=<name>:<language>`, a Meta-approved template in the **authentication** category with a copy-code button. Codes are never sent as free text.
-- `STAGING_OPEN_ACCESS_ENABLED=false`
-- `APP_URL` as the public HTTPS staging origin
-- testers in `STAGING_ALLOWED_RECIPIENT_PHONES`
-- exactly one enabled Commerce WhatsApp route for staging with a real (not mock) provider
-
-The number must be certified, or each tester must also pass the closed-beta rules with `CLOSED_BETA_PROVIDER_WRITES_ENABLED=true`. If the route, template or provider is missing, the pages stay off. Photos need certified, non-mock upload storage. Without it, items are text only.
-
-Owner and staff pages answer only on the `APP_URL` host; any other host gets "Not found" and nothing is stored. A number outside the allow list is never sent a message and no sign-in code is created for it. It sees the same code form as a listed number, including when a listed number asks again too soon. Removing a number ends its access on the next request. A sign-in code is sent once and is not queued: if sending fails, `staging.owner_code_delivery_failed` is logged and the tester asks for a new code.
+Open staging never sends a paid authentication code in response to a web form. The older template setting applies only to restricted configurations and is unnecessary on Neo Test. The public and private pages still require the configured host. A new customer can message Neo Test without visiting a web page.
 
 Staff approval needs review access. A signed-in super admin opens `/admin/personal-items/access` and gives access to an existing super admin, who may be themself, for 8 hours. **Remove access** ends it on that reviewer's next request. Both are written to the audit log. Nothing creates a super admin or changes a role: the reviewer must already be one. To sign in at `/admin`, their number must be able to receive the step-up link: inside WhatsApp's 24-hour window and eligible to receive staging messages.
 
@@ -412,14 +405,11 @@ Repeat the transaction after a failed sweep. No automatic worker is connected.
 
 The optional `createAppServer` input `itemInterest` serves the exact path `/interest`.
 Local and test use mocked WhatsApp, one Commerce route, a session secret and mock code delivery.
-Staging requires HTTPS, STAGING_PERSONAL_ITEMS_ENABLED, restricted access, a session secret,
-a dedicated sign-in delivery adapter and a staging recipient check. Check the allowlist when
-starting, verifying and using a session. Never supply a mock contact verifier on staging.
+Staging uses the [personal item sign-in](#personal-item-pages-on-staging) above. Never supply a mock contact verifier on staging.
 Production is excluded. Only supply the WhatsApp handler with the origin, route and tenant
 of a configured interest site. An application URL alone is insufficient.
 The staging server derives both WhatsApp links from the same approved site and single Commerce
-route. The private page requires the configured host. Unlisted and rate-limited numbers see the
-same code form without a new message. “How much be the last price?” opens offer guidance only.
+route. The private page requires the configured host. Web requests alone never send a sign-in message on Neo Test. “How much be the last price?” opens offer guidance only.
 With an isolated test database, run `node --test --import tsx test/staging-personal-items.test.ts`
 to check signed WhatsApp entry, private review and acceptance with captured delivery.
 For a new proposal pass #968's lookupPublicReference and resolvePublicItem in `links` and open

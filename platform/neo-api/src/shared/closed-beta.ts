@@ -15,7 +15,7 @@ export type ClosedBetaPolicy = {
   sandboxPayoutsEnabled: boolean;
   allowDurableEnrollments?: boolean;
   allowAnyPhone?: boolean;
-  openStaging?: { adminSignIn?: { origin: string; phoneNumberId: string } };
+  openStaging?: { signIn?: { origin: string; phoneNumberId: string } };
 };
 
 export type ClosedBetaInbound = {
@@ -46,7 +46,7 @@ export function commerceWhatsAppAccessPolicy(env: RuntimeEnv): ClosedBetaPolicy 
     inviteToken: openBeta ? undefined : providerBeta.inviteToken,
     allowAnyPhone: openBeta,
     openStaging: providerBeta.allowAnyPhone ? {
-      adminSignIn: env.META_WHATSAPP_PHONE_NUMBER_ID
+      signIn: env.META_WHATSAPP_PHONE_NUMBER_ID
         ? { origin: new URL(applicationUrl(env)).origin, phoneNumberId: env.META_WHATSAPP_PHONE_NUMBER_ID } : undefined,
     } : undefined,
     allowDurableEnrollments: openBeta ? false : providerBeta.allowDurableEnrollments,

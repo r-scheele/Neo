@@ -52,6 +52,22 @@ export type SellerSessionContext = {
   user: UserRecord;
 };
 
+export const SELLER_SIGN_IN_CTA = { body: "Your secure Neo seller dashboard link is ready.", buttonText: "Open dashboard" } as const;
+
+/** Read only: the live, unused challenge whose exact dashboard link this is, for the current owner of that shop. */
+export async function pendingSellerSignInChallengeId(db: AppDatabase, cta: { body: string; buttonText: string; url: string }, phoneNumber: string, origin: string): Promise<string | undefined> {
+  const token = URL.canParse(cta.url) ? new URL(cta.url).searchParams.get("token") : null;
+  if (!token || cta.url !== origin + sellerVerifyPath({ token })
+      || cta.body !== SELLER_SIGN_IN_CTA.body || cta.buttonText !== SELLER_SIGN_IN_CTA.buttonText) return;
+  const challenge = await db.queryOne<SellerAuthChallengeRow>(
+    `SELECT c.* FROM seller_auth_challenges c JOIN users u ON u.id = c.user_id
+     WHERE c.token_hash = $1 AND c.consumed_at IS NULL AND c.expires_at > $2 AND c.phone_number = $3
+       AND u.phone_number = c.phone_number AND u.identity_state = 'active'`,
+    [hashToken(token), new Date().toISOString(), phoneNumber],
+  );
+  return challenge && (await merchantForOwner(db, challenge.user_id))?.id === challenge.merchant_id ? challenge.id : undefined;
+}
+
 export async function createSellerAuthChallenge(db: AppDatabase, phoneNumber: string): Promise<SellerAuthChallenge> {
   const user = await findUserByPhoneNumber(db, required(phoneNumber, "WhatsApp phone"));
   const merchant = user ? await merchantForOwner(db, user.id) : undefined;

@@ -50,7 +50,7 @@ import {
 import { createPlatformCompositionRoot, defineDomainModule, executePlatformTurn } from "./platform/domain-module";
 import type { ChannelRoute, ChannelRouteDirectory } from "./platform/channel-routing";
 import { type PersonalShoppingOptions, ingestWhatsAppWebhook, ensureWhatsAppShipmentMilestone, processWhatsAppPaymentEvent } from "../../../../whatsapp/neo-commerce/src/commerce-conversation";
-import { isMetaWhatsAppNonMessageWebhook, metaWhatsAppChannelAddress, metaWhatsAppEnvelopeAddresses, metaWhatsAppStatusReceipts, redactSensitiveIdentityEvent, type MetaWhatsAppStatusReceipt } from "./whatsapp-provider";
+import { isDirectMetaText, isMetaWhatsAppNonMessageWebhook, metaWhatsAppChannelAddress, metaWhatsAppEnvelopeAddresses, metaWhatsAppStatusReceipts, redactSensitiveIdentityEvent, type MetaWhatsAppStatusReceipt } from "./whatsapp-provider";
 import { type CatalogueAiProvider, type ConversationPlanner } from "./commerce-conversation-contracts";
 import type { WebLookupProvider } from "./conversation-web-lookup";
 import { type WhatsAppInboundWebhookEvent, type WhatsAppOutboundMessage, type WhatsAppOutboundDelivery, type WhatsAppProvider } from "./whatsapp-contracts";
@@ -538,11 +538,15 @@ type WhatsAppCallbackInput = {
   whatsappAccountTimeZone?: string;
 };
 type WhatsAppStatusReceiver = (verifiedReceipts: readonly MetaWhatsAppStatusReceipt[]) => Promise<boolean>;
+type SignInReceiver = {
+  matches(body?: string): boolean;
+  receive(event: WhatsAppInboundWebhookEvent & { channelRoute: ChannelRoute }): Promise<void>;
+};
 type WhatsAppInboxReceipt = Awaited<ReturnType<typeof receiveInboxEvent>>;
 
-export function receiveWhatsAppCallback(db: AppDatabase, input: WhatsAppCallbackInput & { receiveApplicationStatuses: WhatsAppStatusReceiver }): Promise<WhatsAppInboxReceipt | undefined>;
+export function receiveWhatsAppCallback(db: AppDatabase, input: WhatsAppCallbackInput & { receiveApplicationStatuses: WhatsAppStatusReceiver; signIn?: SignInReceiver }): Promise<WhatsAppInboxReceipt | undefined>;
 export function receiveWhatsAppCallback(db: AppDatabase, input: WhatsAppCallbackInput): Promise<WhatsAppInboxReceipt>;
-export async function receiveWhatsAppCallback(db: AppDatabase, input: WhatsAppCallbackInput & { receiveApplicationStatuses?: WhatsAppStatusReceiver }): Promise<WhatsAppInboxReceipt | undefined> {
+export async function receiveWhatsAppCallback(db: AppDatabase, input: WhatsAppCallbackInput & { receiveApplicationStatuses?: WhatsAppStatusReceiver; signIn?: SignInReceiver }): Promise<WhatsAppInboxReceipt | undefined> {
   if (!input.provider.verifyWebhookSignature(input.rawBody, input.signature)) throw new WebhookReceiptError(401, "Invalid WhatsApp webhook signature.");
   if (input.environment === "staging" || (!input.environment && [...input.channelRoutes?.values() ?? []].some((route) => route.environment === "staging"))) {
     try {
@@ -590,10 +594,24 @@ export async function receiveWhatsAppCallback(db: AppDatabase, input: WhatsAppCa
   // Each message stands alone. An unregistered number is not ours and is dropped; any other failure
   // is raised after the rest are stored, so redelivery retries it and deduplicates the others.
   let first: WhatsAppInboxReceipt | undefined;
+  let consumed = false;
   let failure: unknown;
   let unregistered: UnregisteredWhatsAppNumberError | undefined;
   for (const event of events) {
     try {
+      // Never persist a sign-in proof, including malformed or forwarded attempts.
+      if (input.signIn && (input.signIn.matches(event.body) || input.signIn.matches(event.buttonText))) {
+        const channelRoute = input.channelRoutes && resolveInboundRoute(input.channelRoutes, input.provider.name, input.environment, event);
+        if (channelRoute?.domain === "commerce" && input.provider.name === "meta" && isDirectMetaText(event)) {
+          try {
+            await input.signIn.receive({ ...event, channelRoute });
+          } catch {
+            throw new WebhookReceiptError(503, "WhatsApp sign-in could not be processed.");
+          }
+        }
+        consumed = true;
+        continue;
+      }
       const receipt = await receiveVerifiedWhatsAppMessage(db, input, event);
       first ??= receipt;
     } catch (error) {
@@ -602,7 +620,7 @@ export async function receiveWhatsAppCallback(db: AppDatabase, input: WhatsAppCa
     }
   }
   if (failure) throw failure;
-  if (!first) throw unregistered;
+  if (!first && !consumed) throw unregistered;
   return first;
 }
 

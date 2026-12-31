@@ -1,3 +1,4 @@
+import { continueWhatsAppSignIn, startWhatsAppSignIn, type WhatsAppSignIn } from "./whatsapp-sign-in-pages";
 import { normalizeNigerianWhatsAppPhone } from "../shared/phone";
 import { createHash, randomBytes, randomUUID } from "node:crypto";
 import {
@@ -22,6 +23,8 @@ export type InterestSite = Pick<OwnerSessionComposition, "delivery" | "routes"> 
   staging?: { allows(phone: string): boolean };
   /** Local and test only: serves the test delivery pages at /interest/delivery. */
   testDelivery?: boolean;
+  /** Set where no code template is available: sign-in is confirmed by the person's own WhatsApp message. */
+  whatsApp?: WhatsAppSignIn;
 };
 
 const headers = { "Cache-Control": "private, no-store", "Referrer-Policy": "no-referrer", "X-Robots-Tag": "noindex, nofollow" };
@@ -57,14 +60,15 @@ function cookie(name: string, value: string, seconds: number) {
 export function interestServes(env: RuntimeEnv, site: InterestSite): boolean {
   if (!env.AUTH_SESSION_SECRET?.trim()) return false;
   if (env.APP_ENV === "local" || env.APP_ENV === "test") return env.MOCK_WHATSAPP_PROVIDER && !site.staging;
-  if (env.APP_ENV !== "staging" || env.STAGING_PERSONAL_ITEMS_ENABLED !== true || env.STAGING_OPEN_ACCESS_ENABLED
+  if (env.APP_ENV !== "staging" || env.STAGING_PERSONAL_ITEMS_ENABLED !== true
     || env.MOCK_WHATSAPP_PROVIDER !== false || !site.staging || site.mock || !URL.canParse(env.APP_URL)) return false;
   const url = new URL(env.APP_URL);
   return url.protocol === "https:" && !url.username && !url.password;
 }
 
 export async function interestResponse(db: AppDatabase, env: RuntimeEnv, method: string | undefined, query: URLSearchParams,
-  site: InterestSite, request: PageRequest, shell: (title: string, body: string) => string, origin: string, findAnother?: true): Promise<PageResponse | undefined> {
+  site: InterestSite, request: PageRequest, shell: (title: string, body: string) => string, origin: string, findAnother?: true,
+  continuing?: true): Promise<PageResponse | undefined> {
   const secret = env.AUTH_SESSION_SECRET;
   if (!secret || !interestServes(env, site) || (site.staging && new URL(env.APP_URL).origin !== origin)) return;
   const route = await resolveOwnerRoute(db, site.routes, env.APP_ENV);
@@ -92,6 +96,9 @@ export async function interestResponse(db: AppDatabase, env: RuntimeEnv, method:
     addEventListener("pageshow",e=>{if(e.persisted)location.replace("/interest")})</script>`),
   });
   const deny = () => page("Unavailable", inbox, 404);
+  const whatsApp: Parameters<typeof startWhatsAppSignIn>[0] = { db, secret, route, purpose: "item_interest", request,
+    page: (status, _title, content, held) => page("Private sign-in", `<section>${content.replace(/<h1>.*?<\/h1>/, "")}</section>`,
+      status, held ? { "Set-Cookie": held } : {}) };
   // A staging allowlist can shrink after a challenge or a session was issued.
   if (site.staging && token) {
     const signed = await db.queryOne<{ canonical_phone: string }>(
@@ -113,10 +120,16 @@ export async function interestResponse(db: AppDatabase, env: RuntimeEnv, method:
       ${fields}<button class="primary" type="submit">${label}</button></form>`;
   };
   const signIn = (target?: Target) => page(findAnother ? "Sign in to find another item" : "Sign in to connect", `<p>Use your Neo WhatsApp number. It stays private.</p>
-    <section>${form({ action: "start", target, findAnother }, "Get a code", '<label>WhatsApp number<input name="phone" type="tel" required maxlength="32"></label>')}</section>`,
+    <section>${form({ action: "start", target, findAnother }, site.whatsApp ? "Continue with WhatsApp" : "Get a code", '<label>WhatsApp number<input name="phone" type="tel" required maxlength="32"></label>')}</section>`,
     200, { "Set-Cookie": cookie("neo_interest_nonce", nonce, 3600) });
   // Only the server can request this handoff. Never carry a destination or search terms.
   if (findAnother) return method === "GET" && !query.size ? signIn() : deny();
+  if (continuing) {
+    if (!site.whatsApp || (method !== "GET" && method !== "POST") || query.size) return deny();
+    const done = await continueWhatsAppSignIn(whatsApp, { method, origin, previousToken: token || undefined });
+    if ("status" in done) return done;
+    return redirect("/interest" + done.next, cookie("neo_interest", done.token, OWNER_SESSION_TTL_MS / 1000));
+  }
   const linkFor = (target: Target) => site.links && { ...site.links, alias: target.alias };
   if (method === "GET") {
     const alias = query.get("alias");
@@ -185,6 +198,16 @@ export async function interestResponse(db: AppDatabase, env: RuntimeEnv, method:
     ["state", "csrf", ...names].every(key => fields.getAll(key).length === 1);
   if (state.action === "start" || state.action === "verify") {
     if ("error" in login) return deny();
+    if (state.action === "start" && site.whatsApp) {
+      if (!exact("phone")) return deny();
+      const next = state.findAnother ? "/find-another" : state.target ? `?alias=${state.target.alias}&version=${state.target.version}` : "";
+      const started = await startWhatsAppSignIn(whatsApp,
+        { whatsApp: site.whatsApp, phoneNumber: fields.get("phone")!, next, allows: site.staging?.allows });
+      return typeof started !== "string" ? started : page("Check your number", `<p>Check the number or wait a few minutes and try again.</p>${inbox}`,
+        started === "invalid_phone_number" ? 400 : 429);
+    }
+    // One way in at a time: where WhatsApp confirms sign-in, no typed code is accepted.
+    if (site.whatsApp) return deny();
     if (state.action === "start") {
       if (!exact("phone")) return deny();
       let allowed = true;

@@ -307,3 +307,14 @@ No spending policy for these alerts was supplied. Keep the cost decision absent.
 Before enabling sends, obtain approval for the staging Commerce route and testers, the paying participant or workspace, the Meta WhatsApp marketing category for item matches, a hard amount in NGN minor units, its UTC day or month period, effective time, expiry or revocation rules, and who can revoke permission. Require a current verified rate and provider certification. Bind the listing link to the same served site and route as private offers. Keep the generic dispatch switch off.
 
 A real budget integration needs an atomic reservation for the delivery and attempt before sending, with settlement or release on the outcome and reconciliation for uncertain receipts. The availability check runs before an attempt exists and must never reserve money. Until those controls and approvals exist, leave the worker off. Revocation before the final check blocks the send. It cannot recall a request already handed to the provider.
+
+## Browser sign-in by WhatsApp
+
+Use a signed Meta test delivery and a captured sender. Check that only direct text starting with
+`Sign in to Neo:` on the configured Commerce route reaches the sign-in service. The service checks
+the browser challenge and sender before the guarded route provider sends a private link. Forwarded
+requests, malformed attempts and disabled sign-in must leave no chat work or stored reply. If sending
+fails, start again in the browser. Never copy the proof or link into logs or test evidence.
+
+Run `node --import tsx --test test/staging-signin-inbound.test.ts` in `platform/neo-api` against an
+isolated test database. Include an ordinary message in the same batch and check it still reaches chat.

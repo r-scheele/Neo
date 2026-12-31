@@ -216,7 +216,9 @@ test("outbound sender call sites match the guarded paths and reviewed legacy inv
     // Replies to the person who tapped, with fixed wording. A registered notificationTapHandlers reply
     // that includes personal data must pass the disclosure guard itself.
     ["platform/neo-api/src/shared/provider-runtime.ts", "answerNotificationTap sendMessage"],
-    // Staging sign-in codes use the selected route's guarded provider and an allow-listed recipient.
+    // The signed inbound request and one-use browser challenge bind the reply to the sender and route.
+    ["platform/neo-api/src/entry/dev-server.ts", "createAppServer.receive sendMessage"],
+    // Restricted staging alone can use the older template delivery adapter.
     ["platform/neo-api/src/entry/staging-personal-items.ts", "stagingPersonalItems.deliver sendMessage"],
     // The Firecrawl queue accepts only its read, expiry, and prune commands.
     ["platform/neo-api/src/neo-core/firecrawl-reads.ts", "enqueue enqueueOutboxCommand"],

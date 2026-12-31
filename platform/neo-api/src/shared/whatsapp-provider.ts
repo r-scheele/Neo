@@ -584,6 +584,15 @@ function metaForwarded(message: Record<string, unknown>): boolean {
   return context?.forwarded === true || context?.frequently_forwarded === true;
 }
 
+// Ordinary chat normalizes punctuation away. A sign-in must come from the exact signed sender.
+export function isDirectMetaText(event: WhatsAppInboundWebhookEvent): boolean {
+  const message = firstMetaMessage(event.rawPayload);
+  const from = stringValue(message?.from);
+  return message?.type === "text" && !!from && /^\+?[1-9]\d{6,14}$/.test(from)
+    && (from.startsWith("+") ? from : "+" + from) === event.fromPhoneNumber
+    && !event.forwarded && event.messageType === "text";
+}
+
 function firstMetaMessage(payload: unknown): Record<string, unknown> | undefined {
   return firstMetaMessageContext(payload)?.message;
 }

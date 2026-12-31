@@ -794,8 +794,9 @@ export function validateEnvironmentIsolation(env: RuntimeEnv): string[] {
   if ((env.AUTH_SESSION_SECRET?.length ?? 0) < 32) issues.add("AUTH_SESSION_SECRET");
   if (env.STAGING_OPEN_ACCESS_ENABLED && env.WHATSAPP_DELIVERY_MODE === "direct") issues.add("WHATSAPP_DELIVERY_MODE");
   if (env.STAGING_PERSONAL_ITEMS_ENABLED) {
-    if (env.STAGING_OPEN_ACCESS_ENABLED) issues.add("STAGING_OPEN_ACCESS_ENABLED");
-    if (!/^[a-z0-9_]{1,512}:[a-z]{2,3}(_[A-Z]{2})?$/.test(env.STAGING_OWNER_AUTH_TEMPLATE ?? "")) issues.add("STAGING_OWNER_AUTH_TEMPLATE");
+    if (env.STAGING_OPEN_ACCESS_ENABLED) {
+      if (!/^\+[1-9]\d{7,14}$/.test(env.PUBLIC_WHATSAPP_PHONE_NUMBER ?? "")) issues.add("PUBLIC_WHATSAPP_PHONE_NUMBER");
+    } else if (!/^[a-z0-9_]{1,512}:[a-z]{2,3}(_[A-Z]{2})?$/.test(env.STAGING_OWNER_AUTH_TEMPLATE ?? "")) issues.add("STAGING_OWNER_AUTH_TEMPLATE");
   }
   if (!env.PRODUCTION_FORBIDDEN_HOSTS?.length) issues.add("PRODUCTION_FORBIDDEN_HOSTS");
   if (!env.PRODUCTION_FORBIDDEN_DB_HOSTS?.length) issues.add("PRODUCTION_FORBIDDEN_DB_HOSTS");

@@ -1,9 +1,12 @@
 import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { createAppServer } from "../src/entry/dev-server";
-import { createUser, findUserByPhoneNumber } from "../src/commerce/commerce";
+import { createMerchant, createStore, createUser, findUserByPhoneNumber } from "../src/commerce/commerce";
+import { createProduct, createProductVariant, getPublicProductPage, publishProduct } from "../src/commerce/catalog";
+import { createCreatorProfile } from "../src/commerce/creators";
+import { submitCheckout } from "../src/entry/web";
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl } from "../src/shared/db";
 import { readEnv } from "../src/shared/env";
 import type { WhatsAppOutboundMessage } from "../src/shared/whatsapp-contracts";
@@ -25,6 +28,7 @@ const source = {
   PRODUCTION_FORBIDDEN_WABA_IDS: "10001",
   PRODUCTION_FORBIDDEN_PHONE_NUMBER_IDS: "20001",
   STAGING_ALLOWED_RECIPIENT_PHONES: "",
+  STAGING_PERSONAL_ITEMS_ENABLED: "true", PUBLIC_WHATSAPP_PHONE_NUMBER: "+2348000000011",
   CLOSED_BETA_PROVIDER_WRITES_ENABLED: "true",
   AUTOMATED_COMMERCE_WRITES_ENABLED: "true",
   PAYSTACK_SECRET_KEY: "sk_test_synthetic_fixture",
@@ -113,32 +117,28 @@ test("open staging keeps two new WhatsApp customers separate across follow-up, c
   assert.doesNotMatch(JSON.stringify(other), /headphones|Tanke|60,000/i);
   assert.match((await app.send(buyer, "My requests")).text, /headphones/i);
   assert.deepEqual(await requests(), [{ phone_number: buyer, state: "active", notify: "none" }]);
-  assert.doesNotMatch((await app.send(seller, "Abeg help me sell this phone.")).text, /https?:|published successfully/i);
+  assert.match((await app.send(seller, "Abeg help me sell this phone.")).text, /https:\/\/stage\.example\.test\/sell/);
   assert.deepEqual(await db.query("SELECT reference FROM neo_personal_items WHERE state='published'"), []);
 });
 
-test("open staging sends a staff sign-in link only for a live challenge to an admin who just messaged", async t => {
+async function signInHarness(t: TestContext) {
   const env = readEnv(source);
   const db = openTestDatabase();
   const sent: WhatsAppOutboundMessage[] = [];
-  const { verifyWebhookSignature, parseInboundWebhook, parseInboundWebhookBatch } = createMetaWhatsAppProviderFromEnv(env);
+  const worker = { on: true };
+  const meta = createMetaWhatsAppProviderFromEnv(env);
+  const { verifyWebhookSignature, parseInboundWebhook, parseInboundWebhookBatch } = meta;
   await runMigrations(db);
-  let working = true;
-  const server = createAppServer({ db, env, workerEnabled: () => working, whatsappProvider: {
+  const server = createAppServer({ db, env, workerEnabled: () => worker.on, whatsappProvider: {
     name: "meta", verifyWebhookSignature, parseInboundWebhook, parseInboundWebhookBatch,
     sendMessage(message) { sent.push(message); return { providerMessageId: "wamid." + randomUUID() }; },
   } });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(async () => { await new Promise<void>(resolve => server.close(() => resolve())); await db.close(); });
   const origin = "http://127.0.0.1:" + (server.address() as { port: number }).port;
-  const suffix = String(Date.now()).slice(-6);
-  const admin = "+2348101" + suffix, silent = "+2348102" + suffix, customer = "+2348103" + suffix;
-  await createUser(db, { phoneNumber: admin, roles: ["super_admin"] });
-  await createUser(db, { phoneNumber: silent, roles: ["super_admin"] });
-  const roles = () => Promise.all([admin, silent, customer].map(async phone => (await findUserByPhoneNumber(db, phone))?.roles));
-  async function says(phone: string, phoneNumberId = source.META_WHATSAPP_PHONE_NUMBER_ID) {
+  async function says(phone: string) {
     const body = JSON.stringify({ object: "whatsapp_business_account", entry: [{ id: source.META_WHATSAPP_BUSINESS_ACCOUNT_ID,
-      changes: [{ field: "messages", value: { messaging_product: "whatsapp", metadata: { phone_number_id: phoneNumberId },
+      changes: [{ field: "messages", value: { messaging_product: "whatsapp", metadata: { phone_number_id: source.META_WHATSAPP_PHONE_NUMBER_ID },
         messages: [{ id: "wamid." + randomUUID(), timestamp: String(Math.floor(Date.now() / 1000)), from: phone.slice(1), type: "text", text: { body: "Hello" } }] } }] }] });
     const signature = "sha256=" + createHmac("sha256", source.META_APP_SECRET).update(body).digest("hex");
     const response = await fetch(origin + "/webhooks/whatsapp", { method: "POST", headers: { "content-type": "application/json", "x-hub-signature-256": signature }, body });
@@ -146,22 +146,42 @@ test("open staging sends a staff sign-in link only for a live challenge to an ad
     const { inboxEventId } = await response.json() as { inboxEventId: string };
     for (let i = 0; i < 150 && !await db.queryOne("SELECT id FROM inbox_events WHERE id=$1 AND status='completed'", [inboxEventId]); i++) await delay(100);
   }
-  const links = (phone: string) => sent.filter(m => m.toPhoneNumber === phone && m.interactive?.type === "cta_url" && m.interactive.url.includes("/admin/verify"));
-  async function claim(phone: string) {
-    await fetch(origin + "/admin/claim", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ phoneNumber: phone }) });
-    const command = () => db.queryOne<{ status: string }>("SELECT status FROM outbox_commands WHERE aggregate_id=$1 AND idempotency_key LIKE 'admin-challenge:%' ORDER BY created_at DESC LIMIT 1", [phone]);
+  const links = (phone: string, path: string) => sent.filter(m => m.toPhoneNumber === phone && m.interactive?.type === "cta_url" && m.interactive.url.includes(path));
+  async function claim(path: string, phone: string, command: string) {
+    await fetch(origin + path, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ phoneNumber: phone }) });
+    let status: string | undefined;
     for (let i = 0; i < 100; i++) {
-      const row = await command();
-      if (!row || row.status !== "pending" && row.status !== "processing") return row?.status;
+      status = (await db.queryOne<{ status: string }>("SELECT status FROM outbox_commands WHERE idempotency_key LIKE $1 ORDER BY created_at DESC LIMIT 1", [command + ":%"]))?.status;
+      if (!status || status !== "pending" && status !== "processing") break;
       await delay(100);
     }
+    return status;
   }
+  const provider = createCertifiedWhatsAppProvider(db, { name: "meta", verifyWebhookSignature, parseInboundWebhook,
+    sendMessage: () => ({ providerMessageId: "wamid." + randomUUID() }) },
+    providerCertificationGate(env, providerCertificationTargetsFromEnv(env, { whatsapp: "meta", payment: "mock", logistics: "mock", payout: "mock" }).whatsapp),
+    commerceWhatsAppAccessPolicy(env));
+  const refused = async (message: WhatsAppOutboundMessage, why: string) =>
+    await assert.rejects(async () => { await provider.sendMessage(message); }, /certification/, why);
+  const url = (message: WhatsAppOutboundMessage, value: string) => ({ ...message, interactive: { ...message.interactive as { type: "cta_url"; body: string; buttonText: string; url: string }, url: value } });
+  return { env, db, worker, says, links, claim, provider, refused, url };
+}
+
+test("open staging sends a staff sign-in link only for a live challenge to an admin who just messaged", async t => {
+  const { env, db, worker, says, links: allLinks, claim: claimPath, provider, refused, url: withUrl } = await signInHarness(t);
+  const links = (phone: string) => allLinks(phone, "/admin/verify");
+  const claim = (phone: string) => claimPath("/admin/claim", phone, "admin-challenge:%");
+  const suffix = String(Date.now()).slice(-6);
+  const admin = "+2348101" + suffix, silent = "+2348102" + suffix, customer = "+2348103" + suffix;
+  await createUser(db, { phoneNumber: admin, roles: ["super_admin"] });
+  await createUser(db, { phoneNumber: silent, roles: ["super_admin"] });
+  const roles = () => Promise.all([admin, silent, customer].map(async phone => (await findUserByPhoneNumber(db, phone))?.roles));
   await says(admin);
   await says(customer);
   const before = await roles();
   assert.equal(await claim(admin), "completed");
   assert.equal(links(admin).length, 1);
-  assert.equal(await claim(customer), undefined);
+  await claim(customer);
   assert.equal(await claim(silent), "dead_letter");
   assert.equal(links(customer).length + links(silent).length, 0);
   assert.deepEqual(await roles(), before);
@@ -169,21 +189,14 @@ test("open staging sends a staff sign-in link only for a live challenge to an ad
   // The same provider rule, one broken condition at a time. Nothing but the original queued link gets through.
   const real = links(admin)[0]!;
   const context = real.commandContext!;
-  const provider = createCertifiedWhatsAppProvider(db, { name: "meta", verifyWebhookSignature, parseInboundWebhook,
-    sendMessage: () => ({ providerMessageId: "wamid." + randomUUID() }) },
-    providerCertificationGate(env, providerCertificationTargetsFromEnv(env, { whatsapp: "meta", payment: "mock", logistics: "mock", payout: "mock" }).whatsapp),
-    commerceWhatsAppAccessPolicy(env));
-  const refused = async (message: WhatsAppOutboundMessage, why: string) =>
-    await assert.rejects(async () => { await provider.sendMessage(message); }, /certification/, why);
-  const url = (value: string) => ({ ...real, interactive: { ...real.interactive as { type: "cta_url"; body: string; buttonText: string; url: string }, url: value } });
   // Stop the worker so it does not pick the command up again while the test holds it as dispatching.
-  working = false;
+  worker.on = false;
   await delay(1500);
   await db.execute("UPDATE outbox_commands SET status='processing' WHERE id=$1", [context.commandId]);
   await provider.sendMessage(real);
   const link = (real.interactive as { url: string }).url;
-  await refused(url(link + "&next=https://elsewhere.example.test"), "extra parameter");
-  await refused(url(link.replace(env.APP_URL, "https://elsewhere.example.test")), "other origin");
+  await refused(withUrl(real, link + "&next=https://elsewhere.example.test"), "extra parameter");
+  await refused(withUrl(real, link.replace(env.APP_URL, "https://elsewhere.example.test")), "other origin");
   await refused({ ...real, body: "Pay here" }, "other text");
   await refused({ ...real, commandContext: undefined }, "not queued");
   await refused({ ...real, commandContext: { ...context, idempotencyKey: "admin-challenge:other:whatsapp_response:0" } }, "other challenge");
@@ -213,4 +226,109 @@ test("open staging sends a staff sign-in link only for a live challenge to an ad
   await db.execute("UPDATE users SET roles_json=$1 WHERE id=$2", [roles_json, user_id]);
   await db.execute("UPDATE admin_auth_challenges SET expires_at=created_at WHERE user_id=$1", [user_id]);
   await refused(real, "expired link");
+});
+
+test("open staging sends shop, order and creator sign-in links only to their live owners", async t => {
+  const { env, db, worker, says, links, claim, provider, refused, url } = await signInHarness(t);
+  const suffix = String(Date.now()).slice(-6);
+  const seller = "+2348104" + suffix, buyer = "+2348105" + suffix, creator = "+2348106" + suffix, stranger = "+2348107" + suffix;
+  const owner = await createUser(db, { phoneNumber: seller, roles: ["merchant_owner"], name: "Fixture Seller" });
+  const merchant = await createMerchant(db, { ownerUserId: owner.id, businessName: "Fixture Shop " + suffix, category: "beauty",
+    whatsappNumber: seller, verificationStatus: "verified", kycLevel: "basic", status: "active" });
+  const store = await createStore(db, { merchantId: merchant.id, name: "Fixture Shop", slug: "fixture-shop-" + suffix, status: "active" });
+  const product = await createProduct(db, { storeId: store.id, title: "Fixture lamp", category: "home", basePrice: 500_000 });
+  await createProductVariant(db, { productId: product.id, sku: "LAMP-" + suffix, name: "Default", price: 500_000, initialStock: 2 });
+  await publishProduct(db, product.id);
+  const page = (await getPublicProductPage(db, store.slug, product.id))!;
+  const { order } = await submitCheckout(db, page, { buyerName: "Fixture Buyer", phoneNumber: buyer, line1: "4 Fixture Street",
+    city: "Yaba", state: "Lagos", paymentMethod: "bank_transfer" });
+  const person = await createUser(db, { phoneNumber: creator, name: "Fixture Creator" });
+  await createCreatorProfile(db, { actor: { actorType: "user", actorId: person.id }, displayName: "Fixture Creator", handle: "fixture-" + suffix, userId: person.id });
+  for (const phone of [seller, buyer, creator, stranger]) await says(phone);
+
+  const orderPath = "/orders/" + order.orderNumber;
+  assert.equal(await claim("/seller/claim", seller, "seller-challenge"), "completed");
+  assert.equal(await claim("/creator/claim", creator, "creator-challenge"), "completed");
+  assert.equal(await claim(orderPath + "?next=dispute", buyer, "buyer-order-challenge"), "completed");
+  await claim("/seller/claim", stranger, "seller-challenge");
+  await claim("/creator/claim", stranger, "creator-challenge");
+  await claim(orderPath, stranger, "buyer-order-challenge");
+  for (const path of ["/seller/verify", "/creator/verify", "/verify"]) assert.equal(links(stranger, path).length, 0, path);
+
+  worker.on = false;
+  await delay(1500);
+  const cases = [
+    { name: "seller", real: links(seller, "/seller/verify")[0]!, table: "seller_auth_challenges", phone: seller,
+      lose: ["UPDATE merchants SET owner_user_id=$1 WHERE id=$2", person.id, merchant.id], regain: ["UPDATE merchants SET owner_user_id=$1 WHERE id=$2", owner.id, merchant.id] },
+    { name: "creator", real: links(creator, "/creator/verify")[0]!, table: "creator_auth_challenges", phone: creator,
+      lose: ["UPDATE creators SET user_id=$1 WHERE user_id=$2", owner.id, person.id], regain: ["UPDATE creators SET user_id=$1 WHERE user_id=$2", person.id, owner.id] },
+    { name: "buyer order", real: links(buyer, orderPath + "/verify")[0]!, table: "buyer_order_auth_challenges", phone: buyer,
+      lose: ["UPDATE orders SET buyer_id=$1 WHERE id=$2", owner.id, order.id], regain: ["UPDATE orders SET buyer_id=$1 WHERE id=$2", order.buyerId, order.id] },
+  ];
+  for (const { name, real, table, phone, lose, regain } of cases) {
+    assert.ok(real, name);
+    await db.execute("UPDATE outbox_commands SET status='processing' WHERE id=$1", [real.commandContext!.commandId]);
+    await provider.sendMessage(real);
+    const link = (real.interactive as { url: string }).url;
+    await refused(url(real, link + "&returnTo=/seller/handoff"), name + " extra parameter");
+    await refused(url(real, link.replace(env.APP_URL, "https://elsewhere.example.test")), name + " other origin");
+    await refused({ ...real, body: "Pay here" }, name + " other text");
+    await refused({ ...real, toPhoneNumber: stranger }, name + " other phone");
+    await refused({ ...real, commandContext: { ...real.commandContext!, idempotencyKey: "admin-challenge:x:whatsapp_response:0" } }, name + " other command");
+    await refused({ ...real, messageType: "template", interactive: undefined, template: { name: "anything", languageCode: "en_US" } }, name + " template");
+    await db.execute(lose[0]!, lose.slice(1));
+    await refused(real, name + " no longer the owner");
+    await db.execute(regain[0]!, regain.slice(1));
+    await provider.sendMessage(real);
+    await db.execute(`UPDATE ${table} SET consumed_at=created_at WHERE phone_number=$1`, [phone]);
+    await refused(real, name + " used link");
+  }
+});
+
+test("a repeated order or creator request does not repeat a link that is already on its way", async t => {
+  const { db, says, links, claim } = await signInHarness(t);
+  const suffix = String(Date.now()).slice(-6);
+  const buyer = "+2348108" + suffix, creator = "+2348109" + suffix;
+  const owner = await createUser(db, { phoneNumber: "+2348110" + suffix, roles: ["merchant_owner"], name: "Fixture Seller" });
+  const merchant = await createMerchant(db, { ownerUserId: owner.id, businessName: "Repeat Shop " + suffix, category: "beauty",
+    whatsappNumber: owner.phoneNumber, verificationStatus: "verified", kycLevel: "basic", status: "active" });
+  const store = await createStore(db, { merchantId: merchant.id, name: "Repeat Shop", slug: "repeat-shop-" + suffix, status: "active" });
+  const product = await createProduct(db, { storeId: store.id, title: "Fixture lamp", category: "home", basePrice: 500_000 });
+  await createProductVariant(db, { productId: product.id, sku: "AGAIN-" + suffix, name: "Default", price: 500_000, initialStock: 2 });
+  await publishProduct(db, product.id);
+  const page = (await getPublicProductPage(db, store.slug, product.id))!;
+  const { order } = await submitCheckout(db, page, { buyerName: "Fixture Buyer", phoneNumber: buyer, line1: "4 Fixture Street",
+    city: "Yaba", state: "Lagos", paymentMethod: "bank_transfer" });
+  const person = await createUser(db, { phoneNumber: creator, name: "Fixture Creator" });
+  await createCreatorProfile(db, { actor: { actorType: "user", actorId: person.id }, displayName: "Fixture Creator", handle: "again-" + suffix, userId: person.id });
+  const orderPath = "/orders/" + order.orderNumber;
+
+  for (const { phone, path, request, command, table } of [
+    { phone: creator, path: "/creator/verify", request: "/creator/claim", command: "creator-challenge", table: "creator_auth_challenges" },
+    { phone: buyer, path: orderPath + "/verify", request: orderPath, command: "buyer-order-challenge", table: "buyer_order_auth_challenges" },
+  ]) {
+    const issued = async () => (await db.query(`SELECT id FROM ${table} WHERE phone_number=$1`, [phone])).length;
+    // No message from this phone yet, so the first link cannot be sent. Asking again after saying hello must work.
+    assert.equal(await claim(request, phone, command), "dead_letter", command);
+    await says(phone);
+    assert.equal(await claim(request, phone, command), "completed", command);
+    assert.equal(links(phone, path).length, 1, command);
+    await claim(request, phone, command);
+    await claim(request, phone, command);
+    assert.equal(links(phone, path).length, 1, command + " repeated");
+    assert.equal(await issued(), 2, command);
+    assert.equal((await db.query(`SELECT id FROM ${table} WHERE phone_number=$1 AND consumed_at IS NULL`, [phone])).length, 2, command + " links stay usable");
+    // Outside the resend window the person can ask again.
+    await db.execute(`UPDATE ${table} SET created_at=$1 WHERE phone_number=$2`, [new Date(Date.now() - 3 * 60_000).toISOString(), phone]);
+    const results = await Promise.all(Array.from({ length: 8 }, () => claim(request, phone, command)));
+    assert.ok(results.every(status => status === "completed"), command);
+    assert.equal(await issued(), 3, command + " simultaneous requests issue only one fresh link");
+    assert.equal(links(phone, path).length, 2, command + " after the window");
+  }
+
+  // A dispute link goes somewhere else, so it is sent once, then deduplicated like the others.
+  const dispute = orderPath + "?next=dispute";
+  await claim(dispute, buyer, "buyer-order-challenge");
+  await claim(dispute, buyer, "buyer-order-challenge");
+  assert.equal(links(buyer, orderPath + "/verify").filter(m => (m.interactive as { url: string }).url.includes("next=dispute")).length, 1);
 });

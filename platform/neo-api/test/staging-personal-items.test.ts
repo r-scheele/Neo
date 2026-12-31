@@ -58,7 +58,7 @@ test("the staging switch is off unless set, strict and refused elsewhere", () =>
   assert.equal(off.STAGING_PERSONAL_ITEMS_ENABLED, false);
   assert.equal(readEnv(source).STAGING_PERSONAL_ITEMS_ENABLED, true);
   for (const [field, change] of [
-    ["STAGING_OPEN_ACCESS_ENABLED", { STAGING_OPEN_ACCESS_ENABLED: "true" }],
+    ["PUBLIC_WHATSAPP_PHONE_NUMBER", { STAGING_OPEN_ACCESS_ENABLED: "true", PUBLIC_WHATSAPP_PHONE_NUMBER: "" }],
     ["STAGING_OWNER_AUTH_TEMPLATE", { STAGING_OWNER_AUTH_TEMPLATE: "" }],
     ["STAGING_OWNER_AUTH_TEMPLATE", { STAGING_OWNER_AUTH_TEMPLATE: "Not A Template" }],
   ] as const) assert.throws(() => readEnv({ ...source, ...change }), new RegExp(field), field);
@@ -460,3 +460,72 @@ test("a super admin gives and removes review access on the staging host", async 
     "SELECT action FROM audit_logs WHERE entity_type='personal_review_grant' ORDER BY id")).map((row) => row.action),
   ["personal_review_grant.granted", "personal_review_grant.revoked", "personal_review_grant.granted"]);
 });
+
+for (const path of ["/sell", "/interest"]) {
+  test(path + " inbound proof binds the sender, tenant, browser and one use", async t => {
+    const { db, sent, port, browser } = await world(t, {
+      STAGING_OPEN_ACCESS_ENABLED: "true", PUBLIC_WHATSAPP_PHONE_NUMBER: "+2348012345678",
+    });
+    const table = path === "/sell" ? "commerce_web" : "item_interest";
+    const jar = new Map<string, string>();
+    const page = browser(undefined, jar);
+    const start = async (phone: string) => {
+      const initial = await page.send(path);
+      const result = path === "/sell" ? await page.post(initial.body, "/sell/start", { phoneNumber: phone })
+        : await page.post(initial.body, path, { phone });
+      assert.equal(result.status, 200);
+      assert.doesNotMatch(result.body, /continue#|name="code"|Enter your code/);
+      const proof = result.body.match(/<code>(Sign in to Neo: [a-f0-9-]{36})<\/code>/)?.[1];
+      assert.ok(proof);
+      return proof;
+    };
+    await start("+2348000000009");
+    const proof = await start(OUTSIDER);
+    assert.equal(await start(OUTSIDER), proof);
+    assert.equal(sent.length, 0);
+    const id = proof.split(": ")[1]!;
+    const receive = async (phone: string, forwarded = false, eventId = randomUUID()) => {
+      const body = JSON.stringify({ object: "whatsapp_business_account", entry: [{ id: "40001", changes: [{ field: "messages",
+        value: { metadata: { phone_number_id: "30001" }, messages: [{ id: "wamid." + eventId, from: phone.slice(1),
+          type: "text", text: { body: proof }, context: forwarded ? { forwarded: true } : undefined }] } }] }] });
+      const signature = "sha256=" + createHmac("sha256", source.META_APP_SECRET).update(body).digest("hex");
+      const response = await fetch("http://127.0.0.1:" + port + "/webhooks/whatsapp", {
+        method: "POST", headers: { "content-type": "application/json", "x-hub-signature-256": signature }, body,
+      });
+      assert.equal(response.status, 200);
+      assert.deepEqual(await response.json(), { ok: true, ignored: true });
+    };
+    await receive(TESTER);
+    await receive(OUTSIDER, true);
+    const row = await db.queryOne<{ tenant_id: string }>("SELECT tenant_id FROM " + table + "_challenges WHERE id=$1", [id]);
+    assert.ok(row);
+    const tenant = (value: string) => db.execute("UPDATE " + table + "_challenges SET tenant_id=$1 WHERE id=$2", [value, id]);
+    await tenant("other");
+    await receive(OUTSIDER);
+    await tenant(row.tenant_id);
+    assert.equal(sent.length, 0);
+    const event = randomUUID();
+    await Promise.all([receive(OUTSIDER, false, event), receive(OUTSIDER, false, event)]);
+    await receive(OUTSIDER);
+    assert.deepEqual(sent.map(m => [m.toPhoneNumber, m.messageType]), [[OUTSIDER, "text"]]);
+    const finish = path + "/continue";
+    const link = sent[0]!.body?.split(source.APP_URL + finish + "#")[1];
+    assert.ok(link && link.startsWith(id + "."));
+    const stranger = browser();
+    assert.equal((await stranger.send(finish)).status, 403);
+    const form = (await page.send(finish)).body;
+    const replay = browser(undefined, new Map(jar));
+    assert.ok(!form.includes(link));
+    assert.equal((await stranger.post(form, finish, { link })).status, 403);
+    assert.equal((await page.post(form, finish, { csrf: "invalid", link })).status, 403);
+    assert.deepEqual(await db.query("SELECT user_id FROM " + table + "_sessions"), []);
+    assert.equal((await page.post(form, finish, { link })).status, 303);
+    assert.match((await page.send(path)).body, /Sign out/);
+    assert.equal((await replay.post(form, finish, { link })).status, 400);
+    assert.doesNotMatch((await stranger.send(path)).body, /Sign out/);
+    await receive(OUTSIDER);
+    assert.equal(sent.length, 1);
+    assert.deepEqual(await db.query("SELECT user_id FROM " + table + "_sessions"), [{ user_id: "outsider" }]);
+    assert.deepEqual(await db.query("SELECT 1 FROM inbox_events UNION ALL SELECT 1 FROM outbox_commands"), []);
+  });
+}
