@@ -87,6 +87,27 @@ same words as the request's product can be named and replaced. It is removed in 
 the new alert on, so a failure keeps both as they were. Saved carts are ignored. An overlap that appears later
 stops the new alert at dispatch.
 
+### Free in-window delivery
+
+An item alert permission with a `free` check (`ItemAlertFreeCheck` in `entry/item-alerts.ts`) delivers alerts only as
+WhatsApp service messages inside the 24-hour window: `(tx, { route, phone, at }) => Promise<boolean>`, `at` in ISO time.
+
+- No template is sent, no money is held and no paid approval is read. There is no fallback to a paid send.
+- The check is asked before the send is decided and again just before transport.
+- A missing or zero price estimate on the alert is accepted only with the rate and free checks below; a positive one is
+  refused. No cost is recorded as actual without
+  a provider receipt.
+- Provider certification is still required, both to offer alerts and at send time. The check does not replace it.
+- With the window closed or the check false, the alert is held. Nothing sends a held alert later.
+- Rate records can only refuse (`serviceMessageUnchargeable` in `shared/notifications/cost.ts`, shared with rental
+  alerts). Only Nigerian numbers qualify. A current rate that is positive, or cannot be converted to naira, is refused;
+  with no current record the free check alone decides. An expired or unverified record counts as no record.
+- Just before transport the listing is read again, so one sold, withdrawn or changed since the decision is held.
+
+**No server supplies a `free` check yet**, so this changes nothing on staging. It also needs the dispatcher to pass
+`sessionOnly` to the policy, call `sendStillFree` for such alerts and put the item link in the free-form message.
+Check the composition with `node --import tsx --test test/neo-item-alerts-free.test.ts` from `platform/neo-api`.
+
 Turning alerts on re-runs matching: matches already found are grouped into the daily summary, and later listings
 arrive at the chosen frequency.
 

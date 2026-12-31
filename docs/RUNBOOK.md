@@ -456,6 +456,8 @@ back, stop passing `savedRequestsEnabled` in the Lab; keep the tables, erasure s
 
 On staging, the server passes item alert availability to chat only when the route has a spending permission
 and the alert service is available. Verify the public item link and matching queue before enabling delivery.
+A permission limited to free in-window messages is described under
+[free in-window delivery](neo-core/PRIVATE-DEMAND-REQUESTS.md#free-in-window-delivery).
 If `requirements.notify` is not `none` after a
 buyer sent STOP, treat it as a defect. A saved search alert cancelled with `reasonCode` `no_longer_wanted` was
 withdrawn after it was queued; do not requeue it. Checkout reminders are handled as before. A saved search alert with an unknown result is `reconciling`

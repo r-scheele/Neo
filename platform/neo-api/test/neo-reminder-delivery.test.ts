@@ -182,6 +182,8 @@ test("past the window only an approved template goes, and it carries none of the
 }));
 
 test("the reminder exemption lets no other private notice out of the window, even with an approved template", () => withDb(async (f) => {
+  // Exercise the privacy rule regardless of the hour when this test runs.
+  await setNotificationPreferences(f.db, f.participantId, { quietFrom: 0, quietTo: 0 });
   const scope = { provider: "meta", accountId: route.accountId, environment: "test" };
   const definition = {
     name: "neo_task_update", language: "en", version: 1, purpose: "task_updates" as const, category: "utility" as const,
