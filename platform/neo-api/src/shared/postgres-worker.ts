@@ -133,7 +133,7 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
     const timer = request.reservedMs ? setTimeout(() => { if (transactions.delete(transactionId)) client.release(true); }, expiresAt - performance.now()) : undefined;
     transactions.set(transactionId, { client, owned: !held, timer });
     try { await client.query(request.reservedMs ? RESERVED_BEGIN : "BEGIN"); return { transactionId }; }
-    catch (error) { endTransaction(transactionId); throw error; }
+    catch (error) { endTransaction(transactionId, true); throw error; }
   }
   if (request.operation === "commit" || request.operation === "rollback") {
     const id = required(request.transactionId, "Transaction id");
@@ -141,8 +141,10 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
     if (!transaction) throw new Error("Postgres transaction is not active.");
     // Marked before it is sent: a commit whose answer is lost may still have been saved.
     if (request.operation === "commit" && !broken.has(transaction.client)) saved.add(transaction.client);
-    try { await transaction.client.query(request.operation === "commit" ? "COMMIT" : "ROLLBACK"); }
-    finally { endTransaction(id); }
+    // A connection that could not begin, end, lock or unlock is closed: PostgreSQL may have ended it before the pool can see that, and the next caller would get it.
+    let ended = false;
+    try { await transaction.client.query(request.operation === "commit" ? "COMMIT" : "ROLLBACK"); ended = true; }
+    finally { endTransaction(id, !ended); }
     return {};
   }
   if (request.operation === "lock") {
@@ -164,15 +166,16 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
       locks.set(lockId, { client, key, owned: !held, transactional: Boolean(request.transactionId) });
       return { lockId };
     }
-    catch (error) { if (!held) client.release(); throw error; }
+    catch (error) { if (!held) client.release(true); throw error; }
   }
   if (request.operation === "unlock") {
     const lockId = required(request.lockId, "Lock id");
     const lock = locks.get(lockId);
     if (!lock) throw new Error("Postgres advisory lock is not active.");
-    try { if (!lock.transactional) await lock.client.query("SELECT pg_advisory_unlock(hashtext($1))", [lock.key]); }
+    let unlocked = false;
+    try { if (!lock.transactional) await lock.client.query("SELECT pg_advisory_unlock(hashtext($1))", [lock.key]); unlocked = true; }
     catch (error) { throw Object.assign(error as Error, { nothingSaved: !saved.has(lock.client) }); }
-    finally { locks.delete(lockId); if (lock.owned) lock.client.release(); }
+    finally { locks.delete(lockId); if (lock.owned) lock.client.release(!unlocked); }
     return {};
   }
   if (request.operation === "close") {
@@ -235,10 +238,10 @@ async function administer(url: string, action: (admin: Pool) => Promise<unknown>
 }
 
 /** Releases a transaction's connection once, whoever ends it first. */
-function endTransaction(id: string): void {
+function endTransaction(id: string, close = false): void {
   const transaction = transactions.get(id);
   clearTimeout(transaction?.timer);
-  if (transactions.delete(id) && transaction?.owned) transaction.client.release();
+  if (transactions.delete(id) && transaction?.owned) transaction.client.release(close);
 }
 
 function requiredPool(reserved = false): Pool {
