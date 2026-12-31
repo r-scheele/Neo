@@ -343,7 +343,7 @@ used for Commerce searches. Startup requires `HOMES_ENABLED=false` for this mapp
 enabled, set `STAGING_PRIVATE_HOMES_ROUTE` to a JSON object with `catalogue` set to `"local"`,
 `tenantId` set to `"neo"`, `homesTenantId` set to `"neo-homes"` and the exact `routeId`, `accountId` and
 `addressId` of the sole Commerce sender. Use the existing default route or one configured Commerce route.
-This permits draft searches and manual checks only. It adds no number, provider permission or automatic alerts.
+The mapping alone permits draft searches and manual checks. It adds no number or delivery permission.
 Unset the mapping and restart to disable private property writes.
 
 For a separate Homes number, set the same variable to a JSON object with exactly `routeId`, `tenantId`, `accountId`, `addressId` and `homesTenantId`.
@@ -353,6 +353,12 @@ in `WHATSAPP_NUMBER_ROUTES`. An invalid mapping fails startup. Removing the mapp
 A property watch can start or resume only from a stored WhatsApp message matching the verified Commerce sender,
 tenant, route and reply. A later STOP takes precedence even if notifications were restarted. Without approved
 delivery, customers can check saved searches manually. The local simulation sends no messages.
+
+After **Nearby areas**, ask “Okay, do you have my interest registered? And you message me when it becomes available”.
+Check again with an hour-old saved search. The reply should identify the draft and say alerts are off.
+Only a matching Meta receipt on the mapped staging route with delivery available can offer the next step.
+Asking about interest does not grant permission. Test this locally with
+`node --import tsx --test --test-name-pattern='signed rental interest' test/open-staging-customers.test.ts` from `platform/neo-api`.
 
 “Let me know when you find one” follows the last rental details, including a guided Rent reply,
 only when that message updated this search version on the same account and route within 15 minutes.

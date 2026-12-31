@@ -29,6 +29,13 @@ type Step = "kind" | "details" | "results" | "move" | "review" | "watching";
 const hash = (...parts: string[]) => createHash("sha256").update(JSON.stringify(parts)).digest("hex");
 export const propertyWatchIdentity = (input: Pick<Turn, "tenantId" | "routeId">, userId: string) => "pw:" + hash(input.tenantId, input.routeId, userId);
 const watch = /\b(?:watch out|notify me|let me know|keep looking|alert me)\b/i;
+function interestIntent(text: string) {
+  const words = text.toLowerCase().replace(/[\s,.!?]+/g, " ").trim().replace(/^(?:ok|okay) /, "");
+  const status = /^(?:is my interest registered|do you have my interest registered|did you save my (?:apartment|rental|property) search|are you watching for me)(?: |$)/.exec(words);
+  if (status?.[0] === words) return "status";
+  const request = status ? words.slice(status[0].length).replace(/^and /, "") : words;
+  if (/^(?:(?:(?:can|will|could) )?you )?(?:please )?(?:message|notify|alert) me when (?:one|it) (?:is|becomes) available$/.test(request)) return "request";
+}
 const findOne = /^(?:please,? )?let me know when you find one[.!?]?$/i;
 export const stopMonitoring = /^(?:please,? )?stop monitoring (?:the |my )?(?:apartment|flat)(?:,? please)?[.!]?$/i;
 const stopLooking = /^(?:please,? )?stop looking for (?:the |my |an? )?(?:apartment|flat)\b/i;
@@ -85,11 +92,11 @@ const supply = (text: string) => isHomesSupplyIntent(text)
 const begins = (text: string) => !cancel.test(text) && isHousing(text) && (isHomesDemandIntent(text) || watch.test(text) || rentalBrief.test(text));
 const stale = { body: "That option is no longer current. Send your home search again." };
 
-async function previousTurns(db: AppDatabase, input: Intent, limit: number) {
+async function previousTurns(db: AppDatabase, input: Intent, limit: number, includeOlder = false) {
   const id = input.inboundEventId ?? input.context?.inboundEventId;
   if (!id || !input.userId || !input.now) return [];
-  return db.query<{ body: string | null; event_id: string; message_type: string; created_at: string }>(
-    `SELECT p.created_at, p.payload_json::jsonb->>'messageType' AS message_type, p.payload_json::jsonb->>'eventId' AS event_id, CASE WHEN p.status='completed' AND p.completed_at>=u.created_at AND p.created_at>=$6
+  return db.query<{ id: string; body: string | null; event_id: string; message_type: string; created_at: string }>(
+    `SELECT p.id, p.created_at, p.payload_json::jsonb->>'messageType' AS message_type, p.payload_json::jsonb->>'eventId' AS event_id, CASE WHEN p.status='completed' AND p.completed_at>=u.created_at AND p.created_at>=$6
         AND p.privacy_erased_at IS NULL
         AND p.payload_json::jsonb->'channelRoute'=e.payload_json::jsonb->'channelRoute'
         THEN p.payload_json::jsonb->>'body' END AS body
@@ -100,7 +107,7 @@ async function previousTurns(db: AppDatabase, input: Intent, limit: number) {
        AND e.conversation_key=$5 || ':' || (e.payload_json::jsonb->>'fromPhoneNumber')
        AND canonical_participant_phone_key(e.payload_json::jsonb->>'fromPhoneNumber')=$3
      ORDER BY p.occurred_at DESC,p.receipt_order DESC LIMIT $7`,
-    [id, input.userId, input.phone, input.tenantId, input.routeId, new Date(Date.parse(input.now) - 15 * 60000).toISOString(), limit]);
+    [id, input.userId, input.phone, input.tenantId, input.routeId, includeOlder ? "" : new Date(Date.parse(input.now) - 15 * 60000).toISOString(), limit]);
 }
 
 // “One” belongs to the immediately preceding rental request, never an older search after a topic switch.
@@ -175,6 +182,26 @@ async function nearbyAnswer(db: AppDatabase, input: Intent, saved?: Awaited<Retu
   }
 }
 
+// A later status question may refer to the last rental conversation. It cannot revive an old button or consent.
+async function rentalContext(db: AppDatabase, input: Intent, row: Awaited<ReturnType<typeof current>>) {
+  if (!row || !input.homesBrowseTenantId || !input.userId || row.step === "details" || row.step === "kind") return false;
+  // Consecutive questions can share context, but never skip a change of topic or an erased turn.
+  const history = await previousTurns(db, input, 7, true);
+  const prior = history.find(turn => turn.message_type !== "text" || !turn.body || !interestIntent(turn.body));
+  if (!prior?.body) return false;
+  const body = prior.body.trim();
+  if (prior.message_type === "interactive")
+    return buttons(row, "results").some(b => b.title === "Nearby areas" && b.id === body)
+      || (row.step === "watching" && body.startsWith("pw:allow:"));
+  if (prior.message_type !== "text") return false;
+  if (/^nearby areas$/i.test(body) || updates.test(body) || pause.test(body) || resume.test(body)
+      || (row.step === "watching" && /^(?:confirm watch|allow alerts)$/i.test(body))
+      || (row.step === "review" && follows("move", body))) return true;
+  if (begins(body) && !supply(body)) return true;
+  // Recheck the preceding answer against its own Nearby prompt, including the original time and route.
+  return !!await nearbyAnswer(db, { ...input, text: body, inboundEventId: prior.id, now: prior.created_at }, row);
+}
+
 function follows(step: Step, text: string) {
   if (cancel.test(text) || updates.test(text)) return true;
   if (pause.test(text) && (step === "move" || step === "review")) return true;
@@ -193,6 +220,10 @@ export async function propertyWatchIntent(db: AppDatabase, input: Intent): Promi
   if (input.choiceId) return input.choiceId.startsWith("pw:");
   const text = input.text?.trim() ?? "";
   if (stopMonitoring.test(text) || (stopLooking.test(text) && !cancel.test(text))) return true;
+  if (interestIntent(text)) {
+    if (!input.userId || !input.homesBrowseTenantId) return false;
+    return rentalContext(db, input, await current(db, input));
+  }
   if (findOne.test(text)) return !!await afterRental(db, input);
   if (supply(text) && isHousing(text)) return false;
   if (begins(text) || catalogue.test(text) || newRentalIntent(text)) return true;
@@ -326,6 +357,8 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
   text = text.replace(/\b(flat|studio)\s+at\s+(?=\p{L})/iu, "$1 in ");
   const owner = { ...input, phone: person.phone };
   const row = await current(db, owner);
+  const interest = !input.choiceId && interestIntent(text);
+  if (interest && !await rentalContext(db, owner, row)) return;
   if (row?.ambiguous) return { body: "You have more than one apartment search. I can’t select one here. Nothing changed. Say “Show me everything I’m tracking” to review them." };
   if (stopping && !row) return { body: "I couldn’t find an apartment watch on this number. Nothing changed." };
   if (following) {
@@ -363,7 +396,7 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
       + (saved.status === "draft" ? " No alerts are active." : "") };
   }
   const expiresAt = new Date(Date.parse(input.now) + 15 * 60000).toISOString();
-  const permission = input.deliveryAvailable && input.registerWatch
+  const permission = interest !== "status" && input.deliveryAvailable && input.registerWatch
     ? await propertyPermission(db, input.userId, person.phone) : false;
   const delivery = permission === true || (permission === undefined && (!row || row.step !== "watching"))
     ? input.registerWatch : undefined;
@@ -376,7 +409,7 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
     return { body, choices: buttons({ id: pending.confirmation.id, version: 0 }, "kind") };
   }
   let newSearch = !input.choiceId && begins(text);
-  if (input.choiceId || /^(rent|buy|short stay)$/i.test(text) || isHousing(text)) {
+  if (!interest && (input.choiceId || /^(rent|buy|short stay)$/i.test(text) || isHousing(text))) {
     const pending = await findOpenDomainConfirmation(db, prompts, kind);
     if (pending && pending.confirmation.expiresAt > input.now) {
       const details = pending.confirmation.payload.version === 1;
@@ -396,7 +429,7 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
     }
   }
   if (!row && input.choiceId) return stale;
-  if (!newSearch && !input.choiceId && !stopping && !following && (!row || !follows(row.step, text))) return;
+  if (!newSearch && !input.choiceId && !stopping && !following && !interest && (!row || !follows(row.step, text))) return;
   const conversationIdentity = propertyWatchIdentity(input, input.userId);
   const event = { tenantId, conversationIdentity, actorId: input.userId, sourceEventId: input.eventId, traceId: input.eventId, now: input.now };
   const created = row ? undefined : await createOrResumeHomesSearchDraft(db, { ...event, phoneNumber: person.phone, sourceRouteId: input.routeId });
@@ -446,6 +479,22 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
     }
     return { body, choices };
   };
+  if (interest) {
+    if (!search.areaLabel || !search.apartmentType || !search.maxRentMinorUnits)
+      return { body: "Your search is incomplete. Please send the area, apartment type and yearly rent limit." };
+    if (search.status === "paused") return { body: "Your apartment watch is paused. " + summary(search) };
+    if (search.status === "active") {
+      if (interest === "status") return { body: "Your apartment watch is active. " + summary(search) };
+      const status = delivery && permission === true && search.notificationConsent
+        ? "I can message you about matches while this WhatsApp chat window is open."
+        : "WhatsApp alerts are unavailable right now.";
+      return { body: "Your search is active for a " + summary(search) + " " + status };
+    }
+    const draft = "I saved a draft for a " + summary(search) + " Alerts are off.";
+    if (interest === "status") return { body: draft };
+    if (!delivery) return { body: draft + " WhatsApp alerts are unavailable right now." };
+    return step("move", draft + " When would you like to move in? Choose Flexible or send YYYY-MM-DD. I’ll ask you to confirm before alerts start.");
+  }
   if (cancel.test(text) || /^cancel watch$/i.test(text)) {
     await applyAction("delete_search");
     return { body: "I stopped looking for that apartment. You won’t get more alerts for this watch." };
