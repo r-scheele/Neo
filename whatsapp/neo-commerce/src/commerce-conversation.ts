@@ -3252,6 +3252,13 @@ export async function ingestWhatsAppWebhook(
       conversationalReplySent = true;
     }
 
+    if (!outboundMessage && activeMetadata.personalSalePrompt === "private" && openTurn && personalRoute
+      && !directReply && !command && !preparedConversationalReply && event.body?.trim()
+      && plan.intent === "unknown" && plan.action === "none" && !plan.selectionIndex && !plan.requiredTools?.length) {
+      outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider,
+        textInputPrompt("What would you like help with now?"), now);
+    }
+
     // A look at the catalogue that kept unfinished work in place does not interrupt that work's goal either.
     const catalogueOverviewKeptWork = Boolean(catalogueOverviewShown && !catalogueOverviewShown.selectable);
     const toolExecutionResults = mergeConversationToolExecutions(readPlan, completedToolExecutions);
@@ -12389,7 +12396,8 @@ async function personalSaleGuidance(db: AppDatabase, event: WhatsAppInboundWebho
   // Keep item descriptions out of the planner. A bare year isn't a price, and "used" can be a verb.
   const saleDetails = prompt === "private" && event.messageType === "text"
     && /\b(?:new|used|tokunbo|refurbished|condition)\b/i.test(text)
-    && !/\bused\s+(?:up\s+)?(?:₦|n(?:gn)?)?\s*\d[\d,.]*\s*(?:(?:[gm]b|naira)\s+)?(?:of|data|airtime)\b/i.test(text)
+    // Allow a short spending phrase or network name between the amount and data/airtime.
+    && !/\bused\s+(?:up\s+)?(?:₦|n(?:gn)?)?\s*\d[\d,.]*\s*(?:(?:[gm]b|naira|k)\s+)?(?:of|(?:(?:for|on|worth|to)\s+(?:[\w-]+\s+){0,3})?(?:data|airtime))\b/i.test(text)
     && /(?:₦|\bn(?:gn)?)\s*\d|\b(?!(?:19|20)\d{2}\b)\d{4,}\b|\b\d+(?:,\d{3})+\b|\b\d+(?:\.\d+)?(?:k|m|\s*naira)\b/i.test(text)
     && !/\b(?:buy|find|show me|order|search|track|rent|apartments?|flats?|bedrooms? houses?|looking for)\b|^show\b|\?/i.test(text)
     && !buyerWant(text) && !leavesSavedRequestPrompt(text);

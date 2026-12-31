@@ -180,7 +180,7 @@ A person without a shop can sign in on the web, prepare an item and send it for 
 - that route's tenant belongs to the canonical participant set.
 
 After “I want to sell my phone”, send “iPhone 12, used, 250000, Tanke”. Neo links back to owner sign-in for review. The chat leaves any existing web draft unchanged. Type “Cancel” to close the chat prompt without deleting that draft.
-Try “iPhone 12, tokunbo, 250k” or “used 3 bedroom furniture set, 80k” during the prompt. Both lead to private review. A year in a greeting or a report of data usage should not trigger the seller reply.
+Try “iPhone 12, tokunbo, 250k” or “used 3 bedroom furniture set, 80k” during the prompt. Both lead to private review. A year in a greeting or spending on data or airtime, like “I used 5000 naira for data yesterday”, should not trigger the seller reply. If Neo has no other answer to that change of subject, it asks what you need help with now. It does not repeat your item details.
 
 In a loopback WhatsApp Lab test, pass a mock delivery adapter through `startWhatsAppLab({ ownerSession: { delivery } })`. Send “I want to sell my iPhone 13 for ₦350k.” The matching Commerce route offers only the ordinary `/sell` address. Sign in separately and enter the public details again. No chat text, photos, codes or account identifiers travel in the link. Without the adapter the Lab keeps the private preparation prompt. Verify with `test/owner-handoff.test.ts`.
 
