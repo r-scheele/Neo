@@ -130,7 +130,7 @@ test("sandbox connection consent, command outbox, verified reconciliation, key r
     const [first, retry] = await Promise.all([service.enqueue(actor, intent), service.enqueue(actor, intent)]);
     assert.equal(retry.id, first.id);
     assert.equal(Number(first.duplicate) + Number(retry.duplicate), 1);
-    await assert.rejects(service.enqueue(actor, { ...intent, subjectId: randomUUID() }), { code: "conflict" });
+    assert.deepEqual(await service.enqueue(actor, { ...intent, subjectId: randomUUID() }), { id: first.id, status: "queued", duplicate: true });
 
     const event: NeoExternalEvent = {
       contract: NEO_EXTERNAL_CONTRACT, ...target, eventId: "fixture-event-1", connectionId: connection.id,
@@ -154,6 +154,7 @@ test("sandbox connection consent, command outbox, verified reconciliation, key r
     assert.deepEqual(await service.receiveWebhook({ ...signed(event), rawBody: Buffer.from(JSON.stringify({ ...event, status: "failed" })) }), ignored);
     assert.deepEqual(await service.receiveWebhook(signed(event, firstCredentials.webhookSecret, now().getTime() - 301_000)), ignored);
     assert.deepEqual(await service.receiveWebhook(signed({ ...event, commandId: randomUUID() })), ignored);
+    assert.deepEqual(await service.receiveWebhook(signed({ ...event, generation: Number.MAX_SAFE_INTEGER })), ignored);
     assert.deepEqual(await service.receiveWebhook(signed({ ...event, targetRef: alternate.targetRef })), ignored);
     assert.deepEqual(await service.receiveWebhook(signed({ ...event, provider: "fixture-email" })), ignored);
     assert.deepEqual(await service.receiveWebhook(signed({ ...event, connectionId: otherConnection.id })), ignored);
@@ -188,11 +189,13 @@ test("sandbox connection consent, command outbox, verified reconciliation, key r
     const reauthorized = await rotated.connect(actor, { ...grant, credentials: secondCredentials, reauthorizeConnectionId: connection.id });
     assert.equal(reauthorized.generation, 2);
     assert.deepEqual(await rotated.dispatch(actor, cancelledDispatch), { id: cancelled.id, status: "cancelled" });
-    const afterRotation = await rotated.enqueue(actor, rotatingIntent);
+    assert.deepEqual(await rotated.enqueue(actor, rotatingIntent), { id: cancelled.id, status: "cancelled", duplicate: true });
+    const secondIntent = { ...rotatingIntent, idempotencyKey: "rotation-request-second" };
+    const afterRotation = await rotated.enqueue(actor, secondIntent);
     assert.notEqual(afterRotation.id, cancelled.id);
     assert.deepEqual(afterRotation, { id: afterRotation.id, status: "queued", duplicate: false });
-    assert.deepEqual(await rotated.enqueue(actor, rotatingIntent), { id: afterRotation.id, status: "queued", duplicate: true });
-    await assert.rejects(rotated.enqueue(actor, { ...rotatingIntent, subjectId: randomUUID() }), { code: "conflict" });
+    assert.deepEqual(await rotated.enqueue(actor, secondIntent), { id: afterRotation.id, status: "queued", duplicate: true });
+    assert.deepEqual(await rotated.enqueue(actor, { ...secondIntent, subjectId: randomUUID() }), { id: afterRotation.id, status: "queued", duplicate: true });
     const rotatedDispatch = { connectionId: connection.id, commandId: afterRotation.id };
     await rotated.dispatch(actor, rotatedDispatch);
     await assert.rejects(rotated.connect(actor, {
@@ -208,7 +211,8 @@ test("sandbox connection consent, command outbox, verified reconciliation, key r
     const thirdGrant = { ...grant, credentials: thirdCredentials, reauthorizeConnectionId: connection.id };
     const third = await rotated.connect(actor, thirdGrant);
     assert.equal(third.generation, 3);
-    const thirdCommand = await rotated.enqueue(actor, rotatingIntent);
+    assert.deepEqual(await rotated.enqueue(actor, secondIntent), { id: afterRotation.id, status: "succeeded", duplicate: true });
+    const thirdCommand = await rotated.enqueue(actor, { ...rotatingIntent, idempotencyKey: "rotation-request-third" });
     assert.notEqual(thirdCommand.id, afterRotation.id);
     await rotated.dispatch(actor, { connectionId: connection.id, commandId: thirdCommand.id });
     const thirdEvent = { ...currentEvent, generation: third.generation, commandId: thirdCommand.id };
@@ -220,6 +224,12 @@ test("sandbox connection consent, command outbox, verified reconciliation, key r
     assert.deepEqual(await rotated.receiveWebhook(signed(thirdEvent, thirdCredentials.webhookSecret)), { outcome: "accepted" });
 
     // Copying a valid ciphertext to another binding must fail authenticated decryption.
+    const pendingOther = await service.enqueue(outsider, { ...intent, connectionId: otherConnection.id, idempotencyKey: "pending-before-disable" });
+    const pendingFixtureService = createNeoExternalConnections(db, { encryptionKey: key, fixtures: [
+      { ...fixture, ...alternate, workspaceId: foreign.id, credentialDigest: hash(otherCredentials.token), outcome: "awaiting_receipt" },
+    ], now });
+    assert.deepEqual(await pendingFixtureService.dispatch(outsider, { connectionId: otherConnection.id, commandId: pendingOther.id }),
+      { id: pendingOther.id, status: "awaiting_receipt" });
     const currentCiphertext = (await db.queryOne<{ credential_ciphertext: string }>(
       "SELECT credential_ciphertext FROM neo_external_connections WHERE id = $1", [connection.id],
     ))?.credential_ciphertext;
@@ -229,28 +239,41 @@ test("sandbox connection consent, command outbox, verified reconciliation, key r
     assert.deepEqual(await service.dispatch(outsider, { connectionId: otherConnection.id, commandId: tampered.id }),
       { id: tampered.id, status: "cancelled" });
     assert.equal((await service.inspect(outsider, otherConnection.id)).status, "reauth_required");
+    const [unverifiable] = await service.listPendingReceipts(outsider, otherConnection.id);
+    assert.equal(unverifiable?.id, pendingOther.id);
+    assert.equal(unverifiable?.unverifiable, true);
+    assert((await listNeoWorkspaceAuditEvents(db, outsider)).some((entry) => entry.action === "neo.external.command_receipt_unverifiable"));
 
     const outstanding = await rotated.enqueue(actor, { ...intent, idempotencyKey: "revoked-request" });
+    const unsent = await rotated.enqueue(actor, { ...intent, idempotencyKey: "revoked-unsent" });
     await rotated.dispatch(actor, { connectionId: connection.id, commandId: outstanding.id });
     await rotated.revoke(actor, connection.id);
     await rotated.revoke(actor, connection.id);
     assert.equal((await rotated.inspect(actor, connection.id)).status, "revoked");
     assert.equal((await db.queryOne("SELECT credential_ciphertext FROM neo_external_connections WHERE id = $1", [connection.id]))?.credential_ciphertext, null);
-    await assert.rejects(rotated.enqueue(actor, intent), { code: "blocked" });
-    assert.deepEqual(await rotated.dispatch(actor, { connectionId: connection.id, commandId: outstanding.id }), { id: outstanding.id, status: "cancelled" });
-    assert.deepEqual(await rotated.receiveWebhook(signed({ ...thirdEvent, commandId: outstanding.id }, thirdCredentials.webhookSecret)), ignored);
+    await assert.rejects(rotated.enqueue(actor, { ...intent, idempotencyKey: "new-while-revoked" }), { code: "blocked" });
+    assert.deepEqual(await rotated.dispatch(actor, { connectionId: connection.id, commandId: outstanding.id }), { id: outstanding.id, status: "awaiting_receipt" });
+    assert.deepEqual(await rotated.dispatch(actor, { connectionId: connection.id, commandId: unsent.id }), { id: unsent.id, status: "cancelled" });
+    assert.deepEqual(await rotated.listPendingReceipts(actor, connection.id), [{
+      id: outstanding.id, generation: 3, status: "awaiting_receipt", scope: intent.scope, subjectId: intent.subjectId,
+      ageMs: 0, outcome: "answered", unverifiable: false,
+    }]);
+    const late = { ...thirdEvent, eventId: "fixture-revoked-late", commandId: outstanding.id };
+    assert.deepEqual(await rotated.receiveWebhook(signed(late, secondCredentials.webhookSecret)), ignored);
+    assert.deepEqual(await rotated.receiveWebhook(signed(late, thirdCredentials.webhookSecret)), { outcome: "accepted" });
+    assert.deepEqual(await rotated.listPendingReceipts(actor, connection.id), []);
     for (const credentials of [firstCredentials, secondCredentials, thirdCredentials]) {
       await assert.rejects(rotated.connect(actor, { ...thirdGrant, credentials: { ...credentials, token: thirdCredentials.token } }),
         { code: "invalid_input" });
     }
     assert.equal((await rotated.inspect(actor, connection.id)).status, "revoked");
     assert.equal((await db.queryOne("SELECT credential_ciphertext FROM neo_external_connections WHERE id = $1", [connection.id]))?.credential_ciphertext, null);
-    assert.equal((await db.queryOne("SELECT COUNT(*)::int AS receipts FROM neo_external_receipts"))?.receipts, 3);
+    assert.equal((await db.queryOne("SELECT COUNT(*)::int AS receipts FROM neo_external_receipts"))?.receipts, 4);
 
     const audit = await listNeoWorkspaceAuditEvents(db, actor);
     assert.equal(audit.filter((entry) => entry.action === "neo.external.revoked").length, 1);
     assert.equal(audit.filter((entry) => entry.action === "neo.external.reauthorized").length, 2);
-    assert.equal(audit.filter((entry) => entry.action === "neo.external.command_reconciled").length, 3);
+    assert.equal(audit.filter((entry) => entry.action === "neo.external.command_reconciled").length, 4);
     assert.equal((await verifyNeoWorkspaceAuditChain(db, actor)).valid, true);
     const exported = await exportNeoCoreWorkspaceSnapshot(db, actor);
     const projections = JSON.stringify([audit, exported, reauthorized, third, await rotated.inspect(actor, connection.id)]);
@@ -401,7 +424,7 @@ test("sandbox connection credentials stay out of entry-point results, logs, proj
     await assert.rejects(service.enqueue(actor, { ...intent, connectionId: missingId }), captureRefusal("not_found"));
     await assert.rejects(service.enqueue(actor, { ...intent, scope: "calendar.write" }), captureRefusal("blocked"));
     const command = await service.enqueue(actor, intent);
-    await assert.rejects(service.enqueue(actor, { ...intent, subjectId: randomUUID() }), captureRefusal("conflict"));
+    assert.deepEqual(await service.enqueue(actor, { ...intent, subjectId: randomUUID() }), { id: command.id, status: "queued", duplicate: true });
     const dispatch = { connectionId: connected.id, commandId: command.id };
     await assert.rejects(service.dispatch(productionActor, dispatch), captureRefusal("forbidden"));
     await assert.rejects(service.dispatch(actor, { ...dispatch, connectionId: missingId }), captureRefusal("not_found"));
@@ -496,12 +519,14 @@ test("sandbox connection credentials stay out of entry-point results, logs, proj
     const revoked = await service.revoke(actor, connected.id);
     const afterRevoke = await service.inspect(actor, connected.id);
     assert.equal(afterRevoke.status, "revoked");
+    const pendingReceipts = await service.listPendingReceipts(actor, connected.id);
     const auditRecords = await listNeoWorkspaceAuditEvents(db, actor);
     assert.deepEqual(auditRecords.filter(({ action }) => action.startsWith("neo.external.")).map(({ action }) => action).sort(), [
       "connected", "reauthorized", "command_queued", "command_queued", "command_dispatched", "command_reconciled",
       "reauth_required", "revoked",
     ].map((action) => `neo.external.${action}`).sort());
 
+    const closeRefusal = await assert.rejects(service.closeUnknown(actor, dispatch), captureRefusal("blocked"));
     await archiveNeoWorkspace(db, actor);
     await assert.rejects(service.list(actor), captureRefusal("workspace_inactive"));
     const inactiveWebhook = await service.receiveWebhook(webhook);
@@ -512,6 +537,8 @@ test("sandbox connection credentials stay out of entry-point results, logs, proj
       enqueue: [command, failingCommand], dispatch: [dispatched, cancelled],
       receiveWebhook: [acceptedWebhook, duplicateWebhook, ...rejectedWebhooks, inactiveWebhook],
       revoke: revoked,
+      listPendingReceipts: pendingReceipts,
+      closeUnknown: closeRefusal,
     } satisfies Record<keyof typeof service, unknown>;
     const json = (value: unknown) => [JSON.stringify(value) ?? ""];
     const outputs: Record<string, Record<string, string[]>> = {
@@ -559,6 +586,13 @@ test("sandbox connection credentials stay out of entry-point results, logs, proj
 test("new external connection consumers require explicit leakage coverage", () => {
   const root = new URL("../../../", import.meta.url);
   const references = /external-connections|createNeoExternalConnections|neo_external_/;
+  const coverage = new Map([
+    ["platform/neo-api/src/neo-core/mcp-client.ts", {
+      file: "platform/neo-api/test/neo-mcp-client.test.ts",
+      name: "authorization, restart, one dispatch, verified reconciliation and credential leakage coverage",
+    }],
+  ]);
+  const registered = new Set<string>();
   for (const source of ["platform/neo-api/src", "platform/neo-api/scripts", "mobile/neo-homes/src", "whatsapp"]) {
     const directory = new URL(`${source}/`, root);
     for (const file of readdirSync(directory, { recursive: true, withFileTypes: true })) {
@@ -576,7 +610,13 @@ test("new external connection consumers require explicit leakage coverage", () =
         assert.match(joins[0][0], /WHERE connection\.workspace_id = \$1 AND connection\.id = \$2/);
         uncovered = sourceText.replace(joins[0][0], "");
       }
-      assert.equal(references.test(uncovered), false, `Add credential leakage coverage for ${path}`);
+      if (!references.test(uncovered)) continue;
+      const relative = path.slice(fileURLToPath(root).length);
+      const entry = coverage.get(relative);
+      assert.ok(entry, `Add credential leakage coverage for ${path}`);
+      assert(readFileSync(new URL(entry.file, root), "utf8").includes(`test("${entry.name}"`), `Missing leakage test for ${relative}`);
+      registered.add(relative);
     }
   }
+  assert.deepEqual([...registered], [...coverage.keys()]);
 });
