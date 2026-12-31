@@ -1,3 +1,7 @@
+import { mkdtemp, readdir, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import sharp from "sharp";
 import { createHmac, randomUUID } from "node:crypto";
 import { createMetaWhatsAppProviderFromEnv } from "../src/shared/whatsapp-provider";
 import { approvePersonalItem } from "./personal-approval-fixture";
@@ -475,7 +479,7 @@ for (const path of ["/sell", "/interest"]) {
         : await page.post(initial.body, path, { phone });
       assert.equal(result.status, 200);
       assert.doesNotMatch(result.body, /continue#|name="code"|Enter your code/);
-      const proof = result.body.match(/<code>(Sign in to Neo: [a-f0-9-]{36})<\/code>/)?.[1];
+      const proof = result.body.match(/<code>(Sign in to Neo: [\w.-]+)<\/code>/)?.[1];
       assert.ok(proof);
       return proof;
     };
@@ -483,7 +487,7 @@ for (const path of ["/sell", "/interest"]) {
     const proof = await start(OUTSIDER);
     assert.equal(await start(OUTSIDER), proof);
     assert.equal(sent.length, 0);
-    const id = proof.split(": ")[1]!;
+    const id = proof.split(": ")[1]!.split(".")[0]!;
     const receive = async (phone: string, forwarded = false, eventId = randomUUID()) => {
       const body = JSON.stringify({ object: "whatsapp_business_account", entry: [{ id: "40001", changes: [{ field: "messages",
         value: { metadata: { phone_number_id: "30001" }, messages: [{ id: "wamid." + eventId, from: phone.slice(1),
@@ -497,17 +501,13 @@ for (const path of ["/sell", "/interest"]) {
     };
     await receive(TESTER);
     await receive(OUTSIDER, true);
-    const row = await db.queryOne<{ tenant_id: string }>("SELECT tenant_id FROM " + table + "_challenges WHERE id=$1", [id]);
-    assert.ok(row);
-    const tenant = (value: string) => db.execute("UPDATE " + table + "_challenges SET tenant_id=$1 WHERE id=$2", [value, id]);
-    await tenant("other");
-    await receive(OUTSIDER);
-    await tenant(row.tenant_id);
+    assert.deepEqual(await db.query("SELECT id FROM " + table + "_challenges"), []);
     assert.equal(sent.length, 0);
     const event = randomUUID();
     await Promise.all([receive(OUTSIDER, false, event), receive(OUTSIDER, false, event)]);
     await receive(OUTSIDER);
     assert.deepEqual(sent.map(m => [m.toPhoneNumber, m.messageType]), [[OUTSIDER, "text"]]);
+    const tenant = (value: string) => db.execute("UPDATE " + table + "_challenges SET tenant_id=$1 WHERE id=$2", [value, id]);
     const finish = path + "/continue";
     const link = sent[0]!.body?.split(source.APP_URL + finish + "#")[1];
     assert.ok(link && link.startsWith(id + "."));
@@ -515,6 +515,9 @@ for (const path of ["/sell", "/interest"]) {
     assert.equal((await stranger.send(finish)).status, 403);
     const form = (await page.send(finish)).body;
     const replay = browser(undefined, new Map(jar));
+    await tenant("other");
+    assert.equal((await page.post(form, finish, { link })).status, 400);
+    await tenant("neo");
     assert.ok(!form.includes(link));
     assert.equal((await stranger.post(form, finish, { link })).status, 403);
     assert.equal((await page.post(form, finish, { csrf: "invalid", link })).status, 403);
@@ -529,3 +532,68 @@ for (const path of ["/sell", "/interest"]) {
     assert.deepEqual(await db.query("SELECT 1 FROM inbox_events UNION ALL SELECT 1 FROM outbox_commands"), []);
   });
 }
+
+test("open staging keeps a signed-in owner's listing photo in isolated storage, privately and within limits", async t => {
+  const root = await mkdtemp(join(tmpdir(), "neo-listing-photo-"));
+  t.after(() => rm(root, { recursive: true, force: true }));
+  const png = await sharp({ create: { width: 64, height: 64, channels: 3, background: "#135048" } }).png().toBuffer();
+  const stored = async () => (await readdir(root, { recursive: true, withFileTypes: true })).filter(entry => entry.isFile());
+  // Each world has its own database, so the two settings cannot borrow each other's rows.
+  async function upload(change: Record<string, string>) {
+    const w = await world(t, { STAGING_OPEN_ACCESS_ENABLED: "true", PUBLIC_WHATSAPP_PHONE_NUMBER: "+2348012345678",
+      MOCK_UPLOAD_PROVIDER: "false", UPLOAD_PROVIDER: "local", PRIVATE_UPLOAD_DIR: root, ...change });
+    const signIn = async (phone: string) => {
+      const jar = new Map<string, string>();
+      const page = w.browser(undefined, jar);
+      const started = await page.post((await page.send("/sell")).body, "/sell/start", { phoneNumber: phone });
+      const proof = started.body.match(/<code>(Sign in to Neo: [\w.-]+)<\/code>/)![1]!;
+      const body = JSON.stringify({ object: "whatsapp_business_account", entry: [{ id: "40001", changes: [{ field: "messages",
+        value: { metadata: { phone_number_id: "30001" }, messages: [{ id: "wamid." + randomUUID(), from: phone.slice(1), type: "text", text: { body: proof } }] } }] }] });
+      const signature = "sha256=" + createHmac("sha256", source.META_APP_SECRET).update(body).digest("hex");
+      await fetch(`http://127.0.0.1:${w.port}/webhooks/whatsapp`, { method: "POST", headers: { "content-type": "application/json", "x-hub-signature-256": signature }, body });
+      const link = w.sent.at(-1)!.body!.split(source.APP_URL + "/sell/continue#")[1]!.split(/\s/)[0]!;
+      assert.equal((await page.post((await page.send("/sell/continue")).body, "/sell/continue", { link })).status, 303);
+      return { page, jar };
+    };
+    const owner = await signIn(TESTER);
+    const other = await signIn(OUTSIDER);
+    assert.equal((await owner.page.post((await owner.page.send("/sell")).body, "/sell/items",
+      { name: "Trainers", condition: "used", area: "Tanke", price: "25000", quantity: "1", offers: "no", fulfilment: "pickup", days: "30" })).status, 303);
+    const { reference } = (await w.db.queryOne<{ reference: string }>("SELECT reference FROM neo_personal_items"))!;
+    const path = "/sell/items/" + reference;
+    const formProof = /"x-neo-form-proof": "([^"]+)"/.exec((await owner.page.send(path)).body)![1]!;
+    // The deployed proxy forwards the public host over plain HTTP.
+    const media = (data: Buffer, type: string, jar = owner.jar) => new Promise<number>((resolve, reject) => {
+      const outgoing = request({ host: "127.0.0.1", port: w.port, path: path + "/media", method: "POST", headers: {
+        host: "stage.example.test", origin: source.APP_URL, "content-type": type, "content-length": data.length, "x-neo-form-proof": formProof,
+        cookie: [...jar].map(([key, value]) => `${key}=${value}`).join("; ") } }, response => { response.resume(); response.on("end", () => resolve(response.statusCode!)); });
+      outgoing.on("error", reject);
+      outgoing.end(data);
+    });
+    return { w, owner, other, path, media };
+  }
+  const rows = (db: Awaited<ReturnType<typeof world>>["db"]) => db.query<{ owner_user_id: string; purpose: string; storage_key: string }>(
+    "SELECT owner_user_id, purpose, storage_key FROM private_uploads");
+
+  // A bucket or disk that production also names is refused at startup; this is the storage rule's other condition.
+  const refused = await upload({ CLOSED_BETA_PROVIDER_WRITES_ENABLED: "false" });
+  assert.notEqual(await refused.media(png, "image/png"), 204, "provider writes off");
+  assert.deepEqual([await rows(refused.w.db), (await stored()).length], [[], 0]);
+
+  const { w, owner, other, path, media } = await upload({});
+  assert.notEqual(await media(png, "image/png", new Map()), 204, "signed out");
+  assert.notEqual(await media(png, "image/png", other.jar), 204, "another owner");
+  assert.notEqual(await media(png, "image/gif"), 204, "type");
+  assert.notEqual(await media(Buffer.from("not a picture"), "image/png"), 204, "content");
+  assert.notEqual(await media(Buffer.alloc(6_000_000), "image/png"), 204, "size");
+  assert.deepEqual([await rows(w.db), (await stored()).length], [[], 0]);
+
+  assert.equal(await media(png, "image/png"), 204);
+  const saved = await rows(w.db);
+  assert.deepEqual(saved.map(row => [row.owner_user_id, row.purpose]), [["tester", "seller_product_image"], ["tester", "seller_product_image"]]);
+  for (const row of saved) assert.match(row.storage_key, /[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}/);
+  assert.equal((await stored()).length, 2);
+  assert.equal((await owner.page.send(path + "/photo/0")).status, 200);
+  assert.notEqual((await other.page.send(path + "/photo/0")).status, 200);
+  assert.notEqual((await w.browser().send(path + "/photo/0")).status, 200);
+});

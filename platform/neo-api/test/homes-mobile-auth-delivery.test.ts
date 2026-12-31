@@ -162,3 +162,49 @@ test("receipts containing the current code stay private and cannot trigger anoth
     }
   } finally { await db.close(); }
 });
+
+test("a started send stays unknown when its code has expired by the time the queue returns to it", async context => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse(NOW) });
+  const db = openTestDatabase(); await runMigrations(db);
+  try {
+    let sends = 0;
+    const provider = { ...mockWhatsAppProvider, name: "meta", sendMessage() { sends++; return { providerMessageId: "accepted-" + sends }; } };
+    const worker = handlers(db, provider);
+    const later = "2026-11-04T18:00:00.000Z";
+    // The worker dies after the send and before the queue records it.
+    const crashed = await queued(db);
+    await worker.outbox((await claimNextOutboxCommand(db, "crashing-worker", { now: NOW, leaseMs: 1 }))!);
+    // An operator replays an unknown outcome after the code has expired.
+    const replayed = await queued(db, "+2348000073002");
+    const timeout = handlers(db, { ...provider, sendMessage() { sends++; throw new Error("timeout"); } });
+    const receipt = await queued(db, "+2348000073003");
+    const unsent = await queued(db, "+2348000073004");
+    const only = async (id: string, run = worker) => {
+      await db.execute("UPDATE outbox_commands SET next_attempt_at=$1 WHERE id=$2", [NOW, id]);
+      await runDurableWorkerOnce(db, run, { workerId: "worker-" + id, now: NOW });
+    };
+    await db.execute("UPDATE outbox_commands SET next_attempt_at=$1 WHERE id IN ($2,$3)", [later, receipt.command.id, unsent.command.id]);
+    await runDurableWorkerOnce(db, timeout, { workerId: "timeout", now: NOW });
+    assert.equal((await getOutboxCommand(db, replayed.command.id)).status, "reconciling");
+    await only(receipt.command.id);
+    assert.equal((await getOutboxCommand(db, receipt.command.id)).status, "completed");
+    assert.equal(sends, 3);
+
+    context.mock.timers.setTime(Date.parse(later));
+    await replayOutboxCommand(db, replayed.command.id, { actorType: "admin", actorId: "local-ops" }, later);
+    for (let turn = 0; turn < 4; turn++) await runDurableWorkerOnce(db, worker, { workerId: "after-expiry-" + turn, now: later });
+
+    for (const { command } of [crashed, replayed]) {
+      const saved = await getOutboxCommand(db, command.id);
+      assert.equal(saved.status, "reconciling");
+      assert.equal(saved.providerReference, undefined);
+      assert.deepEqual(saved.response, { authSendStarted: true });
+    }
+    // Nothing was started for this one, so it is still safely skipped. The accepted receipt is untouched.
+    assert.match((await getOutboxCommand(db, unsent.command.id)).providerReference ?? "", /^superseded:/);
+    const accepted = await getOutboxCommand(db, receipt.command.id);
+    assert.equal(accepted.status, "completed");
+    assert.equal(accepted.providerReference, "accepted-3");
+    assert.equal(sends, 3, "nothing is sent twice");
+  } finally { await db.close(); }
+});

@@ -43,25 +43,27 @@ async function setup(t: test.TestContext) {
   const message = (body: string, change: Partial<WhatsAppInboundWebhookEvent> = {}): WhatsAppInboundWebhookEvent => ({
     eventId: randomUUID(), providerMessageId: randomUUID(), fromPhoneNumber: phone, messageType: "text", rawPayload: {},
     channelRoute: route, body, ...change });
-  const reply = (body: string, change: Partial<WhatsAppInboundWebhookEvent> = {}, environment = "test") =>
-    whatsAppSignInReply(db, { secret: env.AUTH_SESSION_SECRET!, environment, site, event: message(body, change) });
+  const reply = (body: string, change: Partial<WhatsAppInboundWebhookEvent> = {}, environment = "test", now?: string) =>
+    whatsAppSignInReply(db, { secret: env.AUTH_SESSION_SECRET!, environment, site, now, event: message(body, change) });
   return { db, env, base, sent, reply };
 }
 
 const fields = (html: string) => new URLSearchParams([...html.matchAll(/name="(state|csrf)" value="([^"]+)"/g)].map(m => [m[1]!, m[2]!]));
 const cookieOf = (response: Response) => response.headers.get("set-cookie")?.split(";")[0] ?? "";
 
-async function browser(base: string, env: RuntimeEnv, flow: "/sell" | "/interest", number = phone) {
+async function browser(base: string, env: RuntimeEnv, flow: "/sell" | "/interest", number = phone, held = "") {
   const post = (path: string, body: URLSearchParams, cookie: string, origin = env.APP_URL) =>
     fetch(base + path, { method: "POST", redirect: "manual", body, headers: { cookie, origin, "content-type": "application/x-www-form-urlencoded" } });
   const entry = await fetch(base + flow);
   const nonce = cookieOf(entry);
   const form = fields(await entry.text());
   form.set(flow === "/sell" ? "phoneNumber" : "phone", number);
-  const started = await post(flow === "/sell" ? "/sell/start" : "/interest", form, nonce);
+  const started = await post(flow === "/sell" ? "/sell/start" : "/interest", form, held ? `${nonce}; ${held}` : nonce);
   const html = await started.text();
-  const id = /Sign in to Neo: ([0-9a-f-]{36})/.exec(html)?.[1]!;
-  return { status: started.status, html, id, held: cookieOf(started), nonce, post, setCookie: started.headers.get("set-cookie") };
+  const request = /<code>Sign in to Neo: ([\w.-]+)<\/code>/.exec(html)?.[1]!;
+  assert.ok(request, "expected the prefilled WhatsApp message");
+  const id = request.split(".")[0]!;
+  return { status: started.status, html, id, request, held: cookieOf(started), nonce, post, setCookie: started.headers.get("set-cookie") };
 }
 
 async function finish(base: string, env: RuntimeEnv, flow: "/sell" | "/interest", at: Awaited<ReturnType<typeof browser>>,
@@ -87,13 +89,13 @@ for (const [flow, table, sessionCookie] of [["/sell", "commerce_web_challenges",
     assert.match(mine.setCookie!, /HttpOnly; Secure; SameSite=Lax; Path=\/(sell|interest); Max-Age=600/);
     assert.equal(sent.length, 0, "starting sends nothing");
     const unknown = await browser(base, env, flow, "+2348000000399");
-    assert.equal(unknown.html.replaceAll(unknown.id, mine.id), mine.html);
+    assert.equal(unknown.html.replaceAll(unknown.request, mine.request), mine.html);
 
-    const proof = `Sign in to Neo: ${mine.id}`;
+    const proof = `Sign in to Neo: ${mine.request}`;
     for (const refused of [reply(proof, { fromPhoneNumber: other }), reply(proof, { forwarded: true }),
       reply(proof, { channelRoute: { ...route, routeId: "else" } }), reply(proof, { channelRoute: { ...route, tenantId: "else" } }),
       reply(proof, {}, "staging"), reply(proof, { messageType: "image" }), reply(`${proof} now`), reply(`Sign in to Neo: ${randomUUID()}`),
-      reply(`Sign in to Neo: ${unknown.id}`, { fromPhoneNumber: "+2348000000399" })]) assert.equal(await refused, undefined);
+      reply(`Sign in to Neo: ${unknown.request}`, { fromPhoneNumber: "+2348000000399" })]) assert.equal(await refused, undefined);
     const answers = await Promise.all([reply(proof), reply(proof)]);
     const answer = answers.find(Boolean)!;
     assert.equal(answers.filter(Boolean).length, 1, "a redelivered message gets no second link");
@@ -139,6 +141,57 @@ for (const [flow, table, sessionCookie] of [["/sell", "commerce_web_challenges",
     assert.equal(sent.length, 0, "no code is ever sent");
   });
 
+  test(`${flow}: a draft survives 61 seconds without extending expiry or blocking reissue`, async t => {
+    const { db, env, base, reply } = await setup(t);
+    t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+    const mine = await browser(base, env, flow);
+    const unused = await browser(base, env, flow, other);
+    t.mock.timers.tick(61_000);
+    const repeated = await browser(base, env, flow, phone, mine.held);
+    assert.ok(repeated.request === mine.request);
+    assert.equal(repeated.setCookie, null);
+    assert.deepEqual(await db.query(`SELECT id FROM ${table}`), []);
+    const issued = await reply(`Sign in to Neo: ${mine.request}`);
+    assert.ok(issued);
+    assert.equal((await finish(base, env, flow, mine, linkOf(issued.text))).status, 303);
+    const cooling = await browser(base, env, flow, phone, mine.held);
+    assert.ok(cooling.request === mine.request && !cooling.held);
+    const changed = await browser(base, env, flow, other, mine.held);
+    assert.ok(changed.id !== mine.id && changed.held);
+    t.mock.timers.tick(61_000);
+    const fresh = await browser(base, env, flow, phone, mine.held);
+    assert.ok(fresh.id !== mine.id && fresh.held);
+    assert.ok(await reply(`Sign in to Neo: ${fresh.request}`));
+    t.mock.timers.tick(477_999);
+    const before = await browser(base, env, flow, other, unused.held);
+    assert.ok(before.request === unused.request);
+    t.mock.timers.tick(1);
+    const expired = await browser(base, env, flow, other, unused.held);
+    assert.ok(expired.id !== unused.id && expired.held);
+    assert.equal(await reply(`Sign in to Neo: ${unused.request}`, { fromPhoneNumber: other }), undefined);
+    assert.ok(await reply(`Sign in to Neo: ${expired.request}`, { fromPhoneNumber: other }));
+  });
+
+  test(`${flow}: concurrent browser starts never consume quota or replace an issued link`, async t => {
+    const { db, env, base, reply, sent } = await setup(t);
+    const mine = await browser(base, env, flow);
+    const strangers = await Promise.all(Array.from({ length: 6 }, () => browser(base, env, flow)));
+    assert.deepEqual(strangers.map(x => x.status), Array(6).fill(200));
+    assert.deepEqual(await db.query(`SELECT id FROM ${table}`), []);
+    assert.equal(sent.length, 0);
+    const body = `Sign in to Neo: ${mine.request}`;
+    assert.equal(await reply(body, {}, "test", new Date(Date.now() + 600_000).toISOString()), undefined);
+    assert.equal(await reply(body.replace(mine.id, randomUUID())), undefined);
+    const answer = await reply(body);
+    assert.ok(answer);
+    const otherBrowser = await browser(base, env, flow);
+    assert.equal(otherBrowser.status, 200);
+    assert.equal(await reply(`Sign in to Neo: ${otherBrowser.request}`), undefined);
+    const link = linkOf(answer.text);
+    assert.equal((await finish(base, env, flow, otherBrowser, link)).status, 400);
+    assert.equal((await finish(base, env, flow, mine, link)).status, 303);
+  });
+
   test(`${flow}: an expired or replaced sign-in does not finish, and a second press keeps the first message working`, async t => {
     const { db, env, base, reply } = await setup(t);
     const mine = await browser(base, env, flow);
@@ -146,36 +199,45 @@ for (const [flow, table, sessionCookie] of [["/sell", "commerce_web_challenges",
     const form = fields(await entry.text());
     form.set(flow === "/sell" ? "phoneNumber" : "phone", phone);
     const again = await mine.post(flow === "/sell" ? "/sell/start" : "/interest", form, `${cookieOf(entry)}; ${mine.held}`);
-    assert.ok((await again.text()).includes(mine.id));
+    assert.ok((await again.text()).includes(mine.request));
 
-    const link = linkOf((await reply(`Sign in to Neo: ${mine.id}`))!.text);
+    const link = linkOf((await reply(`Sign in to Neo: ${mine.request}`))!.text);
     await db.execute(`UPDATE ${table} SET expires_at = now() - interval '1 second' WHERE id = $1`, [mine.id]);
     assert.equal((await finish(base, env, flow, mine, link)).status, 400);
 
     await db.execute(`UPDATE ${table} SET created_at = now() - interval '2 minutes'`);
     const older = await browser(base, env, flow);
-    await db.execute(`UPDATE ${table} SET created_at = created_at - interval '2 minutes'`);
-    await browser(base, env, flow);
-    assert.equal(await reply(`Sign in to Neo: ${older.id}`), undefined, "only the newest sign-in for a number answers");
-    const retryPage = await fetch(base + flow);
-    const retryForm = fields(await retryPage.text());
-    retryForm.set(flow === "/sell" ? "phoneNumber" : "phone", phone);
-    const retry = await older.post(flow === "/sell" ? "/sell/start" : "/interest", retryForm, `${cookieOf(retryPage)}; ${older.held}`);
-    assert.equal(retry.status, 429);
-    const wait = await retry.text();
-    assert.match(wait, /wait a few minutes/i);
-    assert.ok(!wait.includes(older.id), "a replaced message is never offered again");
-
-    await db.execute(`UPDATE ${table} SET created_at = created_at - interval '2 minutes'`);
-    const resumed = await older.post(flow === "/sell" ? "/sell/start" : "/interest", retryForm, `${cookieOf(retryPage)}; ${older.held}`);
-    assert.equal(resumed.status, 200);
-    const fresh = /Sign in to Neo: ([0-9a-f-]{36})/.exec(await resumed.text())?.[1];
-    assert.ok(fresh && fresh !== older.id);
-    const newLink = linkOf((await reply(`Sign in to Neo: ${fresh}`))!.text);
-    assert.equal((await finish(base, env, flow, { ...older, held: cookieOf(resumed) }, newLink)).status, 303);
-
+    const newest = await browser(base, env, flow);
+    const issued = await reply(`Sign in to Neo: ${newest.request}`);
+    assert.ok(issued);
+    const later = new Date(Date.now() + 61_000).toISOString();
+    assert.equal(await reply(`Sign in to Neo: ${older.request}`, {}, "test", later), undefined);
+    assert.equal(await reply(`Sign in to Neo: ${newest.request}`, {}, "test", later), undefined);
+    await db.execute(`UPDATE ${table} SET created_at = now() - interval '2 minutes'`);
+    const replacement = await browser(base, env, flow);
+    const next = await reply(`Sign in to Neo: ${replacement.request}`);
+    assert.ok(next);
+    assert.equal((await finish(base, env, flow, newest, linkOf(issued.text))).status, 400);
+    assert.equal((await finish(base, env, flow, replacement, linkOf(next.text))).status, 303);
   });
 }
+
+test("seller and buyer share the cooldown and five-issue budget only on matching inbound", async t => {
+  const { db, env, base, reply } = await setup(t);
+  const request = async (flow: "/sell" | "/interest") => `Sign in to Neo: ${(await browser(base, env, flow)).request}`;
+  const first = await Promise.all([request("/sell"), request("/interest")]);
+  const replies = await Promise.all(first.map(body => reply(body)));
+  assert.equal(replies.filter(Boolean).length, 1);
+  for (let i = 1; i <= 5; i++) {
+    for (const table of ["commerce_web_challenges", "item_interest_challenges"]) {
+      await db.execute(`UPDATE ${table} SET created_at = created_at - interval '61 seconds'`);
+    }
+    const body = await request(i % 2 ? "/interest" : "/sell");
+    assert.equal(!!await reply(body), i < 5, "only five actual issues within 15 minutes");
+  }
+  const rows = await db.query("SELECT id FROM commerce_web_challenges UNION ALL SELECT id FROM item_interest_challenges");
+  assert.equal(rows.length, 5);
+});
 
 test("where WhatsApp confirms sign-in, no typed code is accepted", async t => {
   const { env, base } = await setup(t);

@@ -100,7 +100,13 @@ Owner decision of 31 December 2026 ([#1012](https://github.com/r-scheele/Neo/iss
 
 Still required: sign-in and account ownership, staff roles and permissions, moderation, consent and STOP, spending limits, provider certification and templates, and separation from production. Public staging allows replies tied to incoming WhatsApp messages even when checkout is off. Sandbox checkout requires both `CLOSED_BETA_PROVIDER_WRITES_ENABLED` and `AUTOMATED_COMMERCE_WRITES_ENABLED`. Payment and shipment callbacks do not count as customer messages. Keep real money and real courier bookings off.
 
-**Web sign-in links** (`/admin/claim`, `/seller/claim`, `/creator/claim` and the order page's tracking link). These are not replies, so open access does not cover them. One is sent without provider certification only when all of these hold at the moment of sending: it is the queued message (`WHATSAPP_DELIVERY_MODE=outbox`) of one unused, unexpired sign-in request; the phone still belongs to that active admin, shop owner, creator or order buyer; the button, text and `APP_URL` link are exactly Neo's (an order link may carry only the dispute continuation); and that phone messaged the number in `META_WHATSAPP_PHONE_NUMBER_ID` in the last 24 hours. Templates and any other message still need certification. No role or access is created. To use one, send Neo Test a message, then request the link. Asking again within two minutes for the same order or creator link sends nothing while the first is queued or sent; a failed send does not block another try, and earlier links stay usable until they expire. This is a resend window, not a daily limit. Check with `node --import tsx --test test/open-staging-customers.test.ts`.
+**Web sign-in links** (`/admin/claim`, `/seller/claim`, `/creator/claim` and the order page's tracking link). These are not replies, so open access does not cover them. One is sent without provider certification only when all of these hold at the moment of sending: it is the queued message (`WHATSAPP_DELIVERY_MODE=outbox`) of one unused, unexpired sign-in request; the phone still belongs to that active admin, shop owner, creator or order buyer; the button, text and `APP_URL` link are exactly Neo's (an order link may carry only the dispute continuation); and that phone messaged the number in `META_WHATSAPP_PHONE_NUMBER_ID` in the last 24 hours. Templates and any other message still need certification. No role or access is created. To use one, send Neo Test a message, then request the link. Asking again within two minutes for the same order or creator link sends nothing while the first is queued or sent; a failed send does not block another try, and earlier links stay usable until they expire. A link to a phone that has not messaged in the last 24 hours is not queued (unless the sender is certified), so it leaves no dead letter; the claim page answers as usual, the server logs `staging.sign_in_link_not_queued` without the phone, and asking again after a message works. Provider failures on queued links still dead-letter. This is a resend window, not a daily limit. Check with `node --import tsx --test test/open-staging-customers.test.ts`.
+
+**Answers from other queues (#1012).** A registration reply and the photo of a Homes match are also sent without provider certification in open staging, only when stored ids lead back to the signed message that asked: same tenant, route and number, within 24 hours. For a registration it is the message the queued reply names; for a photo it is the message that confirmed that seeker's interest in that match. Templates, proactive alerts and other queued notices still need certification. In open staging an enabled staging registration number takes the same access rule, for these replies only; its confirmation notice and its templates still need certification. Closed staging and other environments are unchanged.
+
+**Files sent in chat (#1012).** While staging is open, the WhatsApp worker stores what customers send without object-storage certification, only on staging's own disk or a bucket absent from `PRODUCTION_FORBIDDEN_STORAGE_BUCKETS`, with provider writes enabled. The same rule covers the photos a signed-in owner adds to their own listing on `/sell`: sign-in, ownership, type, size and count limits are unchanged, and until staff approve the item only the owner and a reviewer with review access can open them. Those photos need real storage (`MOCK_UPLOAD_PROVIDER=false`); local disk must be on a volume that survives a redeploy. Other web and staff uploads still need certification. Check with `node --import tsx --test --test-force-exit --test-name-pattern="listing photo" test/staging-personal-items.test.ts`.
+
+That covers the files the worker itself keeps, such as a shop owner's product photo. A personal seller who sends a photo and chooses to sell has nothing fetched or kept from the chat: they add photos on `/sell`, under the rule above. Check both through the signed webhook, with a mocked Meta download and temporary disk storage, with `node --import tsx --test test/open-staging-chat-photo.test.ts`.
 
 Settings, all on the staging app only:
 
@@ -141,6 +147,15 @@ Open access in Neo does not lift Meta's own limits. A Meta test sender still del
 ### Rollback
 
 Stop the new worker first. Restore the previous public staging commit, image and release labels with their matching environment. Keep public access on and both tester lists empty. To roll back only the private conversation features, unset `STAGING_PRIVATE_HOMES_ROUTE` and `STAGING_REMINDER_ZERO_CHARGE` together with setting `STAGING_PRIVATE_TURNS_ENABLED=false` before restarting. Leaving either dependent setting populated prevents startup. Keep the database tables, consent records, delivery history and privacy handling. Do not reverse migrations.
+
+**Replayed or reclaimed Homes codes.** Once a send has started, a command with no saved receipt returns to `reconciling` on every later attempt, including after the code has expired or a setting has changed. It is never sent again and is not reported as skipped. A command that never started a send is still skipped. Check with `node --import tsx --test test/homes-mobile-auth-delivery.test.ts`.
+
+**Homes app sign-in codes** (`neo_homes_auth_v1`). Open staging does not exempt them: without current WhatsApp certification the worker sends nothing and marks the command `dead_letter` with "WhatsApp verification was not sent." The app still says a code is on its way, so do not offer app sign-in as working on open staging. Allowing this paid template without certification needs, first:
+
+- a recorded spending decision and limit for authentication messages, with an imported Meta rate and an owner for the spend (a new app customer has no workspace or participant yet);
+- recorded Meta approval of the template on the staging sender.
+
+With certification in place the code is sent as before, to any number that asks, and no spending limit is checked beyond the per-number request limits. Check the refusal with `node --import tsx --test test/homes-open-staging-signin.test.ts test/homes-mobile-auth-delivery.test.ts`.
 
 ## Personal item pages on staging
 
@@ -325,14 +340,14 @@ Staging needs all of the following, and sends nothing if any is missing:
    Staging records that certification under `PROVIDER_CERTIFICATION_ENVIRONMENT`, a name such as `staging-lagos-1`.
    Reminder and item alert delivery are composed only for that exact name; a certification recorded under another
    name, including plain `staging`, does not count. Check with `test/neo-staging-certification-name.test.ts`.
-3. Verify that reminders on the exact route, business account and sending number incur no charge. Set `STAGING_REMINDER_ZERO_CHARGE`
-   as described in [staging checks](WHATSAPP_STAGING_E2E.md). The confirmation lasts at most seven days.
-   A current rate record must also price the service message at zero for the recipient’s market at the due time
-   and at dispatch. A missing or positive rate blocks delivery. Withdraw approval before changing billing.
-   Paid reminder sends are disabled. The [recorded Nigerian service rate](neo-core/0517-provider-pricing.md)
-   is positive, so reminders stay off with that rate even if a monthly allowance remains. This check does
-   not reserve free units. Never enter a zero rate to represent unused allowance. Verify pricing for the
-   actual account and message category before importing any replacement rate.
+3. Choose a verified delivery path for this route. For paid service messages, follow
+   [paid reminder spending approval](#paid-reminder-spending-approval-517). No paid approval is currently recorded.
+   For free delivery, verify the business account and sending number incur no charge and set
+   `STAGING_REMINDER_ZERO_CHARGE` as described in [staging checks](WHATSAPP_STAGING_E2E.md).
+   The confirmation lasts at most seven days. The service rate for the recipient’s market must be zero
+   at the due time and at dispatch. The [recorded Nigerian service rate](neo-core/0517-provider-pricing.md)
+   is positive. Never enter a zero rate to represent unused allowance. Verify the actual account and
+   message category before importing any replacement rate.
 4. `NEO_TASK_WAKE_PRODUCTION_ENABLED` so that due times wake.
 
 ## Database facts
@@ -378,7 +393,9 @@ rows in `neo_demand_reviews` should disappear while a worker runs; `Demand revie
 means they are not. To roll
 back, stop passing `savedRequestsEnabled` in the Lab; keep the tables, erasure step and classification entries.
 
-Match alerts for saved requests are not offered by any running server yet: chat offers them only when `alertsAvailable` is passed, and no composition passes it. Do not pass it until the item matching queue has alert options, dispatch checks `itemMatchRelevance` and a public item link works. If `requirements.notify` is not `none` after a
+On staging, the server passes item alert availability to chat only when the route has a spending permission
+and the alert service is available. Verify the public item link and matching queue before enabling delivery.
+If `requirements.notify` is not `none` after a
 buyer sent STOP, treat it as a defect. A saved search alert cancelled with `reasonCode` `no_longer_wanted` was
 withdrawn after it was queued; do not requeue it. Checkout reminders are handled as before. A saved search alert with an unknown result is `reconciling`
 and only WhatsApp's signed `delivered`, `read` or `failed` receipt settles it (`sent` is not enough): `queue-ops reconcile-succeeded` and `reconcile-failed`
@@ -387,12 +404,29 @@ refuse it, and `replay-outbox` returns it to `reconciling` without sending. Afte
 back to `reconciling` with `replay-outbox`; it has no receipt token and stays there.
 Rules: [turning alerts on](neo-core/PRIVATE-DEMAND-REQUESTS.md#turning-alerts-on).
 
+### Paid reminder spending approval (#517)
+
+A reminder with a price can only be sent inside a recorded approval (`ReminderBudget` in
+`platform/neo-api/src/entry/item-alert-budget.ts`). **None has been approved or recorded.** It follows the item alert
+rules below (billing manager, audit, cap, emergency stop, holds) with three differences: the billing category is
+`service` only, it names no recipient and so covers anyone who confirmed a reminder on the route, and its limit rows use
+the budget category `reminder_service_messages` with audit actions `reminder_budget.recorded` / `.revoked`.
+
+Record it with `recordReminderBudget(db, approval)` and stop it with `revokeReminderBudget(db, approval, userId)`; there
+is no command line for either. The staging server takes the recorded approval from `STAGING_REMINDER_BUDGET_APPROVAL`:
+one JSON object with `reference`, `approvedByUserId`, `payerWorkspaceId`, `environment` (`staging`), `routeId`,
+`routeBinding`, `categories` (`["service"]`), `period`, `capMinor`, `effectiveAt` and `expiresAt`. A `recipients` field
+is rejected. Unset or unreadable means no paid permission; an unreadable value logs `neo.reminders.approval_unreadable`.
+With open access off, a number must also be on both tester lists before money is offered or held. If a zero-charge
+confirmation names another route, the approval is left out. This setting only supplies the permission: the reminder
+composition decides whether and how to use it. Test with `test/neo-reminder-budget.test.ts`.
+
 ### Item match alert spending limit (#959)
 
 Item match alerts spend only inside a recorded approval (`ItemAlertBudget` in `platform/neo-api/src/entry/item-alert-budget.ts`):
 an approval reference code, the approving user, the paying workspace, environment, WhatsApp route and its binding
 (`notificationRouteBinding`: provider, account, number), approved recipients, billing categories (`service`, `marketing`), period (`day` or `month`, UTC), a hard cap in whole kobo, and effective and expiry times. Nothing has a default,
-and **no server composes one yet**: no amount has been approved, so item alerts stay off outside fixtures.
+and **no amount has been approved**, so item alerts stay off outside fixtures.
 
 Recording and revoking need `workspace.manage_billing` on the paying workspace (the permission that releases held costs),
 in the workspace's own environment, and each writes an `audit_logs` row (`item_alert_budget.recorded` / `.revoked`) against
@@ -404,7 +438,19 @@ when the decision is recorded, not on every send: to end a departed manager's ap
 
 `recordItemAlertBudget` writes the cap as a `neo_cost_budget_limits` row (capability `notifications`, budget category
 `item_match_alerts`, provider `meta`). `itemAlertBudgetPermission(approval)` is the `itemAlertPermission` to pass to the server;
-staging refuses a permission that cannot reserve. A send needs all of: the stored limit still equal to the approval, a live
+staging refuses a permission that cannot reserve. The staging server takes it from `STAGING_ITEM_ALERT_APPROVAL`: one JSON
+object with exactly the recorded approval's fields (`reference`, `approvedByUserId`, `payerWorkspaceId`, `environment`
+set to `staging`, `routeId`, `routeBinding`, `recipients`, `categories`, `period`, `capMinor`, `effectiveAt`,
+`expiresAt`). It holds phone numbers, so keep it in the server's protected settings. Setting it approves nothing: the
+approval must already be recorded with `recordItemAlertBudget`, and there is no command line for that yet. Unset or
+unreadable, no alert permission is composed (an unreadable value logs `neo.item_alerts.approval_unreadable`). With
+open access off, a number must also be on both `STAGING_ALLOWED_RECIPIENT_PHONES` and `CLOSED_BETA_PHONE_NUMBERS`
+before money is offered or held; with open access on, only the approval's own recipients limit who is paid for. Alerts
+also still need private saves and personal items on, a certified route, an approved marketing template and a known rate.
+If web and worker processes run separately, give both the same protected staging setting so the
+availability check and delivery use the same approval. Keep it out of production. To turn alerts off,
+unset it on both and restart both. Test with `test/neo-staging-item-alert-approval.test.ts`.
+A send needs all of: the stored limit still equal to the approval, a live
 approval, an approved recipient, route and category, a verified rate, and room under the cap.
 
 | Outcome | Effect on the cap |

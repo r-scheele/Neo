@@ -15,7 +15,7 @@ import type { ChannelRoute } from "../shared/platform/channel-routing";
 // Homes Mobile sign-in, and never creates a participant, role, shop or Homes record.
 
 const CHALLENGE_TTL_MS = 10 * 60 * 1000;
-const RESEND_WINDOW_MS = 60 * 1000;
+export const RESEND_WINDOW_MS = 60 * 1000;
 const ISSUE_WINDOW_MS = 15 * 60 * 1000;
 const ISSUE_WINDOW_LIMIT = 5;
 const ATTEMPT_LIMIT = 5;
@@ -41,13 +41,11 @@ export async function resolveOwnerRoute(db: AppDatabase, routes: readonly Channe
   return { routeId: route.routeId, tenantId: route.tenantId };
 }
 
-const proof = (secret: string, kind: "phone" | "code" | "whatsapp-pending", ...values: string[]) => {
+const proof = (secret: string, kind: "phone" | "code", ...values: string[]) => {
   if (!secret.trim()) throw new Error("Owner sign-in secret is unavailable.");
   return createHmac("sha256", secret).update(JSON.stringify(["neo-commerce-web-v1", kind, ...values])).digest("hex");
 };
 const sameProof = (left: string, right: string) => left.length === right.length && timingSafeEqual(Buffer.from(left), Buffer.from(right));
-/** Marks a challenge that waits for the person's WhatsApp message. No code or link matches it. */
-export const whatsAppPendingProof = (secret: string, id: string) => proof(secret, "whatsapp-pending", id);
 export const signInPhoneProof = (secret: string, phone: string) => proof(secret, "phone", phone);
 export const signInCodeProof = (secret: string, id: string, code: string) => proof(secret, "code", id, code);
 const tokenDigest = (token: string) => createHash("sha256").update(token).digest("hex");
@@ -65,6 +63,15 @@ export async function eligibleSignInUser(tx: AppDatabase, phone: string): Promis
   return closing ? undefined : user.id;
 }
 
+// Both web flows share one issuance budget under the canonical participant lock.
+export async function canIssueWebChallenge(tx: AppDatabase, phoneProof: string, nowMs: number) {
+  const recent = await tx.queryOne<{ latest: Date | null; count: number }>(
+    `SELECT max(created_at) AS latest, count(*)::int AS count FROM (SELECT created_at,phone_proof FROM commerce_web_challenges
+       UNION ALL SELECT created_at,phone_proof FROM item_interest_challenges) attempts
+     WHERE phone_proof = $1 AND created_at >= $2`, [phoneProof, new Date(nowMs - ISSUE_WINDOW_MS).toISOString()]);
+  return !recent || (recent.count < ISSUE_WINDOW_LIMIT && (!recent.latest || recent.latest.getTime() <= nowMs - RESEND_WINDOW_MS));
+}
+
 function signInFor(purpose: "personal_item_owner" | "item_interest") {
   const interest = purpose === "item_interest";
   const challenges = interest ? "item_interest_challenges" : "commerce_web_challenges";
@@ -76,7 +83,7 @@ function signInFor(purpose: "personal_item_owner" | "item_interest") {
    * answer as a known one, and nothing is delivered to it.
    */
   async function issueOwnerChallenge(db: AppDatabase, input: {
-    route: OwnerRoute; phoneNumber: string; secret: string; delivery: OwnerChallengeDelivery | "whatsapp"; now?: string;
+    route: OwnerRoute; phoneNumber: string; secret: string; delivery: OwnerChallengeDelivery; now?: string;
   }): Promise<{ challengeId: string }> {
     let phone: string;
     try {
@@ -88,13 +95,7 @@ function signInFor(purpose: "personal_item_owner" | "item_interest") {
     const at = (offset: number) => new Date(nowMs + offset).toISOString();
     const phoneProof = proof(input.secret, "phone", phone);
     const issued = await withCanonicalParticipantLock(db, phone, async tx => {
-      const recent = await tx.queryOne<{ latest: Date | null; count: number }>(
-        `SELECT max(created_at) AS latest, count(*)::int AS count FROM (SELECT created_at,phone_proof FROM commerce_web_challenges
-           UNION ALL SELECT created_at,phone_proof FROM item_interest_challenges) attempts
-         WHERE phone_proof = $1 AND created_at >= $2`, [phoneProof, at(-ISSUE_WINDOW_MS)]);
-      if (recent && (recent.count >= ISSUE_WINDOW_LIMIT || (recent.latest && recent.latest.getTime() > nowMs - RESEND_WINDOW_MS))) {
-        throw new OwnerSessionError("challenge_rate_limited");
-      }
+      if (!await canIssueWebChallenge(tx, phoneProof, nowMs)) throw new OwnerSessionError("challenge_rate_limited");
       const id = randomUUID();
       const code = String(randomInt(1_000_000)).padStart(6, "0");
       const userId = await eligibleSignInUser(tx, phone) ?? null;
@@ -102,13 +103,12 @@ function signInFor(purpose: "personal_item_owner" | "item_interest") {
         `INSERT INTO ${challenges} (id, tenant_id, route_id, purpose, user_id, phone_proof, code_proof, expires_at, created_at)
          VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)`,
         [id, input.route.tenantId, input.route.routeId, purpose, userId, phoneProof,
-          input.delivery === "whatsapp" ? whatsAppPendingProof(input.secret, id) : proof(input.secret, "code", id, code),
+          proof(input.secret, "code", id, code),
           at(CHALLENGE_TTL_MS), at(0)]);
       return { id, code, known: userId !== null };
     });
     // Outside the transaction. A delivery failure must not reveal that the number has an account.
-    // A WhatsApp challenge sends nothing here. The person's own inbound message asks for the reply.
-    if (issued.known && input.delivery !== "whatsapp") await input.delivery.deliver({ phoneNumber: phone, code: issued.code }).catch(() => undefined);
+    if (issued.known) await input.delivery.deliver({ phoneNumber: phone, code: issued.code }).catch(() => undefined);
     return { challengeId: issued.id };
   }
 

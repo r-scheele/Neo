@@ -72,6 +72,8 @@
   "platform/neo-api/src/homes/homes-mobile-auth-delivery.ts": {
     "owner": "#88",
     "calls": [
+      "deliverHomesMobileAuthCommand prepareMessageSend",
+      "deliverHomesMobileAuthCommand prepareMessageSend",
       "deliverHomesMobileAuthCommand sendMessage"
     ]
   },

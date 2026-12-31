@@ -233,6 +233,8 @@ type WebRequestContext = {
   programmeSandboxPayments?: import("../shared/payments").PaymentProvider;
   logisticsProvider?: LogisticsProvider;
   whatsappProvider?: WhatsAppProvider;
+  /** Open staging only. False when a sign-in link to this phone would be refused at send time. */
+  canQueueSignInLink?: (db: AppDatabase, phoneNumber: string) => Promise<boolean>;
   sellerCatalogImportProvider?: SellerCatalogImportProvider;
   selectInsightHighlights?: import("../neo-core/programme-insights").NeoInsightSelector;
   neoApplicationCreationPlanner?: NeoApplicationCreationPlanner;
@@ -681,7 +683,7 @@ export async function webResponseForRequest(
       return await neoProgrammePageResponse(db, method, parts, url.searchParams, resolveNeoSession, PROGRAMME_PAGE_EXPORTS, env.NEO_PUBLIC_REGISTRATION_COPY,
         { secret: env.AUTH_SESSION_SECRET, body: textBody, contentType: request?.contentType });
     }
-    return sellerWebResponse(db, env, method, parts, url, rawBody ?? "", request?.cookie, request?.identityProvider, request?.payoutProvider, request?.logisticsProvider, request?.whatsappProvider, request?.uploadStorage, request?.contentType, request?.sellerCatalogImportProvider);
+    return sellerWebResponse(db, env, method, parts, url, rawBody ?? "", request?.cookie, request?.identityProvider, request?.payoutProvider, request?.logisticsProvider, request?.whatsappProvider, request?.uploadStorage, request?.contentType, request?.sellerCatalogImportProvider, request);
   }
 
   if (parts.length === 2 && parts[0] === "product-images" && method === "GET") {
@@ -940,7 +942,7 @@ async function buyerOrderWebResponse(
             : !continuation && await hasRecentBuyerOrderAuthChallenge(tx, orderNumber, form.phoneNumber);
           if (pending) return true;
           const challenge = await createBuyerOrderAuthChallenge(tx, orderNumber, form.phoneNumber);
-          await sendBuyerOrderMagicLink(tx, env, challenge.phoneNumber, orderNumber, buyerOrderVerifyPathForContinuation(challenge, continuation), challenge.id, request?.whatsappProvider);
+          if (await signInLinkCanBeSent(tx, challenge.phoneNumber, request)) await sendBuyerOrderMagicLink(tx, env, challenge.phoneNumber, orderNumber, buyerOrderVerifyPathForContinuation(challenge, continuation), challenge.id, request?.whatsappProvider);
           return false;
         });
         const notice = alreadySent ? "A secure link was already sent. Check the latest Neo message in WhatsApp." : "Check WhatsApp for your secure order link.";
@@ -1384,7 +1386,7 @@ async function adminWebResponse(
 
     try {
       const challenge = await createAdminAuthChallenge(db, parseAdminClaimForm(rawBody).phoneNumber);
-      await sendAdminStepUpLink(db, env, challenge.phoneNumber, adminVerifyPath(challenge), challenge.id, request?.whatsappProvider);
+      if (await signInLinkCanBeSent(db, challenge.phoneNumber, request)) await sendAdminStepUpLink(db, env, challenge.phoneNumber, adminVerifyPath(challenge), challenge.id, request?.whatsappProvider);
       return { status: 202, contentType: "text/html; charset=utf-8", body: renderAdminStepUpSentPage(env, challenge.phoneNumber, adminVerifyPath(challenge)) };
     } catch (error) {
       if (isUnlinkedClaimError(error)) {
@@ -1794,6 +1796,7 @@ async function sellerWebResponse(
   injectedUploadStorage?: UploadStorage,
   contentType?: string,
   injectedSellerCatalogImportProvider?: SellerCatalogImportProvider,
+  request?: WebRequestContext,
 ): Promise<WebResponse> {
   const textBody = bodyText(rawBody);
   const session = await sellerSessionContext(db, cookieHeader, env.AUTH_SESSION_SECRET);
@@ -1810,7 +1813,7 @@ async function sellerWebResponse(
 
     try {
       const challenge = await createSellerAuthChallenge(db, parseSellerClaimForm(textBody).phoneNumber);
-      await sendSellerMagicLink(db, env, challenge.phoneNumber, sellerVerifyPath(challenge), challenge.id, injectedWhatsAppProvider);
+      if (await signInLinkCanBeSent(db, challenge.phoneNumber, request)) await sendSellerMagicLink(db, env, challenge.phoneNumber, sellerVerifyPath(challenge), challenge.id, injectedWhatsAppProvider);
       return { status: 202, contentType: "text/html; charset=utf-8", body: renderSellerMagicLinkSentPage(env, challenge.phoneNumber, sellerVerifyPath(challenge)) };
     } catch (error) {
       if (isUnlinkedClaimError(error)) {
@@ -2309,7 +2312,7 @@ async function creatorWebResponse(db: AppDatabase, env: RuntimeEnv, method: stri
       await withSignInQueue(db, env, phoneNumber, async (tx, guard) => {
         if (guard && await signInLinkOnItsWay(tx, "creator-challenge", await recentCreatorAuthChallengeIds(tx, phoneNumber), "")) return;
         const challenge = await createCreatorAuthChallenge(tx, phoneNumber);
-        await sendCreatorMagicLink(tx, env, challenge.phoneNumber, creatorVerifyPath(challenge), challenge.id, request?.whatsappProvider);
+        if (await signInLinkCanBeSent(tx, challenge.phoneNumber, request)) await sendCreatorMagicLink(tx, env, challenge.phoneNumber, creatorVerifyPath(challenge), challenge.id, request?.whatsappProvider);
       });
       return { status: 202, contentType: "text/html; charset=utf-8", body: renderCreatorClaimAcceptedPage() };
     } catch (error) {
@@ -4417,6 +4420,11 @@ function notificationWhatsAppProvider(
 function withSignInQueue<T>(db: AppDatabase, env: RuntimeEnv, phone: string, issue: (tx: AppDatabase, guard: boolean) => Promise<T>) {
   if (env.APP_ENV !== "staging" || !env.STAGING_OPEN_ACCESS_ENABLED || env.WHATSAPP_DELIVERY_MODE !== "outbox") return issue(db, false);
   return db.transaction(tx => tx.withAdvisoryLock(`sign-in-link:${phone}`, () => issue(tx, true)));
+}
+
+/** The claim page answers the same way either way, so this never shows whether a phone has an account. */
+async function signInLinkCanBeSent(db: AppDatabase, phoneNumber: string, request?: WebRequestContext): Promise<boolean> {
+  return await request?.canQueueSignInLink?.(db, phoneNumber) ?? true;
 }
 
 /**

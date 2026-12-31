@@ -11,7 +11,7 @@ import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl 
 import { readEnv } from "../src/shared/env";
 import type { WhatsAppOutboundMessage } from "../src/shared/whatsapp-contracts";
 import { commerceWhatsAppAccessPolicy } from "../src/shared/closed-beta";
-import { createCertifiedWhatsAppProvider, providerCertificationGate, providerCertificationTargetsFromEnv } from "../src/shared/provider-certification";
+import { canQueueSignInLink, createCertifiedWhatsAppProvider, providerCertificationGate, providerCertificationTargetsFromEnv } from "../src/shared/provider-certification";
 import { createMetaWhatsAppProviderFromEnv } from "../src/shared/whatsapp-provider";
 
 const source = {
@@ -147,8 +147,12 @@ async function signInHarness(t: TestContext) {
     for (let i = 0; i < 150 && !await db.queryOne("SELECT id FROM inbox_events WHERE id=$1 AND status='completed'", [inboxEventId]); i++) await delay(100);
   }
   const links = (phone: string, path: string) => sent.filter(m => m.toPhoneNumber === phone && m.interactive?.type === "cta_url" && m.interactive.url.includes(path));
+  async function ask(path: string, phone: string) {
+    const response = await fetch(origin + path, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ phoneNumber: phone }) });
+    return { status: response.status, body: await response.text() };
+  }
   async function claim(path: string, phone: string, command: string) {
-    await fetch(origin + path, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ phoneNumber: phone }) });
+    await ask(path, phone);
     let status: string | undefined;
     for (let i = 0; i < 100; i++) {
       status = (await db.queryOne<{ status: string }>("SELECT status FROM outbox_commands WHERE idempotency_key LIKE $1 ORDER BY created_at DESC LIMIT 1", [command + ":%"]))?.status;
@@ -164,7 +168,7 @@ async function signInHarness(t: TestContext) {
   const refused = async (message: WhatsAppOutboundMessage, why: string) =>
     await assert.rejects(async () => { await provider.sendMessage(message); }, /certification/, why);
   const url = (message: WhatsAppOutboundMessage, value: string) => ({ ...message, interactive: { ...message.interactive as { type: "cta_url"; body: string; buttonText: string; url: string }, url: value } });
-  return { env, db, worker, says, links, claim, provider, refused, url };
+  return { env, db, worker, says, links, claim, ask, provider, refused, url };
 }
 
 test("open staging sends a staff sign-in link only for a live challenge to an admin who just messaged", async t => {
@@ -182,9 +186,20 @@ test("open staging sends a staff sign-in link only for a live challenge to an ad
   assert.equal(await claim(admin), "completed");
   assert.equal(links(admin).length, 1);
   await claim(customer);
-  assert.equal(await claim(silent), "dead_letter");
+  // An admin who has not messaged gets no queued link, so there is nothing to dead letter.
+  const queued = async () => (await db.query<{ status: string }>("SELECT status FROM outbox_commands WHERE idempotency_key LIKE 'admin-challenge:%'")).map(c => c.status);
+  const beforeSilent = await queued();
+  await claim(silent);
+  assert.deepEqual(await queued(), beforeSilent);
+  assert.ok(!beforeSilent.includes("dead_letter"));
   assert.equal(links(customer).length + links(silent).length, 0);
   assert.deepEqual(await roles(), before);
+  // The queue check follows the send guard: a certified sender is not held to the recent message.
+  const gate = providerCertificationGate(env, providerCertificationTargetsFromEnv(env, { whatsapp: "meta", payment: "mock", logistics: "mock", payout: "mock" }).whatsapp);
+  assert.equal(await canQueueSignInLink(db, gate, "30001", silent), false);
+  assert.equal(await canQueueSignInLink(db, gate, "30001", admin), true);
+  assert.equal(await canQueueSignInLink(db, gate, "30002", admin), false);
+  assert.equal(await canQueueSignInLink(db, { ...gate, required: false }, "30001", silent), true);
 
   // The same provider rule, one broken condition at a time. Nothing but the original queued link gets through.
   const real = links(admin)[0]!;
@@ -286,7 +301,7 @@ test("open staging sends shop, order and creator sign-in links only to their liv
 });
 
 test("a repeated order or creator request does not repeat a link that is already on its way", async t => {
-  const { db, says, links, claim } = await signInHarness(t);
+  const { db, says, links, claim, ask } = await signInHarness(t);
   const suffix = String(Date.now()).slice(-6);
   const buyer = "+2348108" + suffix, creator = "+2348109" + suffix;
   const owner = await createUser(db, { phoneNumber: "+2348110" + suffix, roles: ["merchant_owner"], name: "Fixture Seller" });
@@ -308,12 +323,16 @@ test("a repeated order or creator request does not repeat a link that is already
     { phone: buyer, path: orderPath + "/verify", request: orderPath, command: "buyer-order-challenge", table: "buyer_order_auth_challenges" },
   ]) {
     const issued = async () => (await db.query(`SELECT id FROM ${table} WHERE phone_number=$1`, [phone])).length;
-    // No message from this phone yet, so the first link cannot be sent. Asking again after saying hello must work.
-    assert.equal(await claim(request, phone, command), "dead_letter", command);
+    // No message from this phone yet, so nothing is queued. Asking again after saying hello must work.
+    const answer = await ask(request, phone);
+    assert.equal(await issued(), 1, command);
+    assert.equal((await db.query("SELECT id FROM outbox_commands o WHERE EXISTS (SELECT 1 FROM " + table
+      + " c WHERE c.phone_number=$1 AND o.idempotency_key LIKE '%:' || c.id || ':%')", [phone])).length, 0, command);
     await says(phone);
+    // The claim page gives the same answer whether or not the link could be queued.
+    assert.deepEqual(await ask(request, phone), answer, command);
     assert.equal(await claim(request, phone, command), "completed", command);
     assert.equal(links(phone, path).length, 1, command);
-    await claim(request, phone, command);
     await claim(request, phone, command);
     assert.equal(links(phone, path).length, 1, command + " repeated");
     assert.equal(await issued(), 2, command);
