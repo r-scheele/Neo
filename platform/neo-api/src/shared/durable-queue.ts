@@ -192,36 +192,52 @@ export async function enqueueOutboxCommand<T, TCommandType extends string = Outb
   });
 }
 
-/** Queues commands for different aggregates together and returns them in the input order. An aggregate may appear only once. */
+/** Queues commands together and returns them in the input order, with the same result as queueing them one after another. */
 export async function enqueueOutboxCommands<T, TCommandType extends string = OutboxCommandType>(db: AppDatabase, commands: OutboxCommandInput<T, TCommandType>[]): Promise<{ command: OutboxCommand<T, TCommandType>; duplicate: boolean }[]> {
   const inputs = commands.map((input) => ({ ...input, idempotencyKey: required(input.idempotencyKey, "Outbox idempotency key") }));
   return await db.transaction(async (transaction) => {
     const readStored = async () => new Map((await transaction.query<OutboxRow>("SELECT * FROM outbox_commands WHERE idempotency_key = ANY($1::text[])",
       [inputs.map((input) => input.idempotencyKey)])).map((row) => [row.idempotency_key, row]));
     let stored = await readStored();
-    const fresh = inputs.filter((input) => !stored.has(input.idempotencyKey));
+    const seen = new Set(stored.keys());
+    const fresh = inputs.filter(({ idempotencyKey }) => !seen.has(idempotencyKey) && Boolean(seen.add(idempotencyKey)));
     const ids = new Map(fresh.map((input) => [input, randomUUID()]));
     if (fresh.length) {
+      const aggregateOf = (input: { aggregateType: string; aggregateId: string }) => `${input.aggregateType}\n${input.aggregateId}`;
+      const firsts = [...new Map([...fresh].reverse().map((input) => [aggregateOf(input), input])).values()];
       // The fixed order keeps two batches that share aggregates from deadlocking.
       const sequences = new Map((await transaction.query<{ aggregate_type: string; aggregate_id: string; next: number }>(
         `INSERT INTO outbox_aggregate_sequences AS held (aggregate_type, aggregate_id, next_value)
          SELECT type, id, sequence + 1 FROM unnest($1::text[], $2::text[], $3::int[]) AS wanted(type, id, sequence) ORDER BY type, id
          ON CONFLICT (aggregate_type, aggregate_id) DO UPDATE SET next_value = GREATEST(held.next_value + 1, EXCLUDED.next_value)
          RETURNING aggregate_type, aggregate_id, next_value - 1 AS next`,
-        [fresh.map((input) => input.aggregateType), fresh.map((input) => input.aggregateId), fresh.map((input) => input.orderingSequence)],
+        [firsts.map((input) => input.aggregateType), firsts.map((input) => input.aggregateId), firsts.map((input) => input.orderingSequence)],
       )).map((row) => [`${row.aggregate_type}\n${row.aggregate_id}`, row.next]));
+      const numbers = new Map<(typeof fresh)[number], number>();
+      const last = new Map<string, number>();
+      for (const input of fresh) {
+        const aggregate = aggregateOf(input);
+        const previous = last.get(aggregate);
+        const number = previous === undefined ? sequences.get(aggregate) : Math.max(previous + 1, input.orderingSequence);
+        if (number === undefined) throw new Error("Outbox aggregate sequence is unavailable.");
+        numbers.set(input, number); last.set(aggregate, number);
+      }
+      // The first number of each aggregate is taken and its row is locked, so the numbers after it can be taken in one more step.
+      const repeated = firsts.filter((input) => last.get(aggregateOf(input)) !== sequences.get(aggregateOf(input)));
+      if (repeated.length) await transaction.execute(
+        `UPDATE outbox_aggregate_sequences held SET next_value = taken.last + 1 FROM unnest($1::text[], $2::text[], $3::int[]) AS taken(type, id, last)
+         WHERE held.aggregate_type = taken.type AND held.aggregate_id = taken.id`,
+        [repeated.map((input) => input.aggregateType), repeated.map((input) => input.aggregateId), repeated.map((input) => last.get(aggregateOf(input))!)]);
       const traces = new Map<string, string | undefined>();
       for (const tenantId of new Set(fresh.map((input) => input.tenantId ?? "neo"))) traces.set(tenantId, await parentExecutionTraceId(transaction, tenantId));
       const rows = fresh.map((input) => {
         const now = input.now ?? new Date().toISOString();
         const notBefore = input.notBefore ?? now;
         const tenantId = input.tenantId ?? "neo";
-        const sequence = sequences.get(`${input.aggregateType}\n${input.aggregateId}`);
-        if (sequence === undefined) throw new Error("Outbox aggregate sequence is unavailable.");
         if (!Number.isFinite(Date.parse(notBefore))) throw new Error("Outbox not-before value must be an ISO instant.");
         return [ids.get(input), tenantId, input.domain ?? "commerce", input.commandContractVersion ?? "neo-commerce-provider-commands-v1",
           input.commandType, input.aggregateType, input.aggregateId, input.actionId ?? null, canonicalJson(input.payload),
-          input.idempotencyKey, sequence, input.priority ?? 100, input.provider, input.maxAttempts ?? 8,
+          input.idempotencyKey, numbers.get(input), input.priority ?? 100, input.provider, input.maxAttempts ?? 8,
           notBefore, traces.get(tenantId) ?? newExecutionTraceId(), now, now];
       });
       // A concurrent enqueue of the same key may commit between the check above and this insert. DO NOTHING keeps the

@@ -211,9 +211,34 @@ test("many commands queued together get the ordering numbers, limits and duplica
     for (const [key, requested, expected] of [["higher alone", 30, 30], ["lower alone", 3, 31]] as const) assert.equal((await enqueueOutboxCommand(db, input("order-a", key, { orderingSequence: requested }))).command.orderingSequence, expected, key);
     const padded = [...await enqueueOutboxCommands(db, [input("order-f", " padded\n")]), ...await enqueueOutboxCommands(db, [input("order-f", " padded\n")])];
     assert.deepEqual(padded.map(({ command, duplicate }) => [command.idempotencyKey, command.orderingSequence, duplicate]), [["batch: padded", 0, false], ["batch: padded", 0, true]]);
-    await assert.rejects(enqueueOutboxCommands(db, [input("order-e", "e-1"), input("order-e", "e-2")]), /second time/);
     assert.deepEqual(await enqueueOutboxCommands(db, []), []);
     assert.equal((await db.queryOne<{ count: number }>("SELECT count(*)::int AS count FROM outbox_commands"))?.count, 11);
+  } finally {
+    await db.close();
+  }
+});
+
+test("commands for the same aggregates get the same numbers together as one after another", async () => {
+  const db = await queueDb();
+  try {
+    let state = 850;
+    const random = (limit: number) => { state = Math.imul(state ^ state >>> 15, 1 | state) + 0x6D2B79F5 | 0; return ((state ^ state >>> 14) >>> 0) % limit; };
+    for (let round = 0; round < 25; round += 1) {
+      // Few aggregates and keys, so both repeat within a batch and between batches.
+      const batches = Array.from({ length: 3 }, () => Array.from({ length: 1 + random(9) }, () => ({ aggregate: random(3), key: random(24), requested: random(4) ? 0 : random(9) })));
+      const outcome = async (side: string, together: boolean) => {
+        const seen: unknown[] = [];
+        for (const batch of batches) {
+          const inputs = batch.map(({ aggregate, key, requested }) => ({ commandType: "logistics_quote" as const, aggregateType: "order", aggregateId: `${side}-${round}-${aggregate}`, payload: { requested },
+            idempotencyKey: `${side}-${round}-${key}`, orderingSequence: requested, provider: "mock", now: "2026-07-14T10:00:00.000Z" }));
+          const queued = together ? await enqueueOutboxCommands(db, inputs) : [];
+          if (!together) for (const input of inputs) queued.push(await enqueueOutboxCommand(db, input));
+          seen.push(queued.map(({ command, duplicate }) => [command.aggregateId.slice(side.length), command.orderingSequence, command.payload, duplicate]));
+        }
+        return [seen, await db.query("SELECT right(aggregate_id, 1) AS aggregate, next_value FROM outbox_aggregate_sequences WHERE aggregate_id LIKE $1 ORDER BY 1", [`${side}-${round}-%`])];
+      };
+      assert.deepEqual(await outcome("together", true), await outcome("single", false), `round ${round}`);
+    }
   } finally {
     await db.close();
   }
