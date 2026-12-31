@@ -43,8 +43,8 @@ export function commerceChatCapabilities(switches: CommerceCapabilitySwitches): 
     {
       id: "seller_registration",
       summary: switches.sellerVerificationConfigured
-        ? "Open a shop on Neo with your WhatsApp number and verify it if you want to"
-        : "Open a shop on Neo with your WhatsApp number",
+        ? "Check your existing shop’s status and verify it if you want to"
+        : "Check your existing shop’s status",
     },
     { id: "product_creation", summary: "Add products to your shop from a description or photos" },
     switches.sellerCatalogImportEnabled && switches.appUrlConfigured

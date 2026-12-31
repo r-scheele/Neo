@@ -1,4 +1,5 @@
 import type { AppDatabase } from "../db";
+import { withdrawDemandAlerts } from "../../neo-core/demand-requests";
 import { canonicalParticipantPhoneKeyOf, withCanonicalParticipantLock } from "../identity";
 import type { InboxEvent } from "../durable-queue";
 import type { ChannelRoute } from "../platform/channel-routing";
@@ -94,6 +95,7 @@ async function writePreferences(db: AppDatabase, participantId: string, patch: P
     await db.execute("UPDATE neo_notification_preferences SET opted_out_at = GREATEST(opted_out_at, $2) WHERE participant_id = $1", [participantId, at]);
     await db.execute("UPDATE neo_notification_permissions SET granted = FALSE WHERE participant_id = $1 AND scope = 'purpose'", [participantId]);
     await suppressOutstanding(db, participantId, "opted_out");
+    await withdrawDemandAlerts(db, participantId);
     await cancelLegacyRetentionNotifications(db, participantId);
   }
 }
@@ -117,6 +119,7 @@ async function writeConsent(db: AppDatabase, participantId: string, purpose: Not
      ON CONFLICT (participant_id, scope, scope_key) DO UPDATE SET granted = EXCLUDED.granted`, [participantId, purpose, granted],
   );
   if (!granted) await suppressOutstanding(db, participantId, "consent_required", purpose);
+  if (!granted && purpose === "item_match_alerts") await withdrawDemandAlerts(db, participantId);
 }
 
 async function stopMarketing(db: AppDatabase, participantId: string) {
@@ -170,6 +173,7 @@ type Command = IngressCommand
 
 const MARKETING_PURPOSES = NOTIFICATION_PURPOSES.filter((purpose) => notificationCategory(purpose) === "marketing");
 const STOPPED_REPLIES: Record<NotificationPurpose, string> = {
+  item_match_alerts: "Item alerts are off.",
   task_updates: "Task updates are off.", job_updates: "Job updates are off.", price_drop_alerts: "Price drop alerts are off.",
   apartment_match_alerts: "Apartment alerts are off.", scholarship_match_alerts: "Scholarship alerts are off.",
 };
@@ -186,6 +190,7 @@ export function parseNotificationCommand(body: unknown): Command | undefined {
   if (["start notifications", "start alerts", "turn on notifications", "subscribe", "opt in", "opt-in"].includes(text)) {
     return { kind: "opt_in" };
   }
+  if (text === "stop item alerts") return { kind: "stop_purpose", purpose: "item_match_alerts" };
   if (text === "stop promotions") return { kind: "stop_marketing" };
   if (text === "stop price alerts" || text === "stop price drop alerts") return { kind: "stop_purpose", purpose: "price_drop_alerts" };
   if (text === "stop apartment alerts") return { kind: "stop_purpose", purpose: "apartment_match_alerts" };
@@ -333,6 +338,7 @@ export async function recordProviderMarketingOptOut(db: AppDatabase, participant
     );
     await suppressOutstanding(db, participantId, "provider_opt_out", purpose);
   }
+  await withdrawDemandAlerts(db, participantId);
 }
 
 async function cancelLegacyRetentionNotifications(db: AppDatabase, participantId: string) {
@@ -341,7 +347,10 @@ async function cancelLegacyRetentionNotifications(db: AppDatabase, participantId
     `UPDATE outbox_commands SET status = 'cancelled', lease_owner = NULL, lease_expires_at = NULL,
        error_type = 'NotificationOptOut', updated_at = $2
      WHERE aggregate_type = 'retention_notification' AND aggregate_id = $1
-       AND status IN ('pending', 'retry', 'processing')`, [participantId, now],
+       AND status IN ('pending', 'retry', 'processing')
+       -- A send already started keeps its command, so its outcome can be recorded. The claim refuses any repeat.
+       AND NOT EXISTS (SELECT 1 FROM buyer_notification_deliveries delivery
+         WHERE delivery.outbox_command_id = outbox_commands.id AND delivery.send_started_at IS NOT NULL)`, [participantId, now],
   );
   await db.execute(
     `UPDATE buyer_notification_deliveries SET status = 'cancelled', updated_at = $2

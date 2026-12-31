@@ -1,6 +1,7 @@
 import { homesErasureAuthority } from "./homes-erasure-fixture";
 import { confirmFixtureRentalCosts } from "./homes-rental-cost-fixture";
 import assert from "node:assert/strict";
+import { AsyncLocalStorage } from "node:async_hooks";
 import test, { type TestContext } from "node:test";
 import { readFileSync } from "node:fs";
 
@@ -435,6 +436,289 @@ async function checkMatchAlertQuotaRecovery(context: TestContext, interruption?:
   }
 }
 
+/**
+ * Delivers one queued Homes notification and runs `meanwhile` once the delivery holds its rows, just before its
+ * allowance check. A delivery that gets stuck fails here: `unblock` then drops the sessions in its way so the database can close.
+ */
+async function deliverWhileRowsAreHeld(context: TestContext, db: AppDatabase, held: RegExp, meanwhile: () => Promise<void>, unblock: () => Promise<unknown>, homesUrgencyAccessEnabled = false) {
+  let sends = 0;
+  const handlers = createRuntimeWorkerHandlers(db, {
+    whatsappProvider: { ...mockWhatsAppProvider, sendMessage: () => ({ providerMessageId: `wamid.held-${++sends}`, rawPayload: {} }) },
+    paymentProvider: mockPaymentProvider, logisticsProvider: mockLogisticsProvider, conversationPlanner: mockConversationPlanner,
+    whatsappDeliveryMode: "outbox", paymentDeliveryMode: "outbox", logisticsDeliveryMode: "outbox", homesEnabled: true, homesMatchingEnabled: true,
+    automatedCommerceWritesEnabled: false, homesUrgencyAccessEnabled,
+  });
+  // Other requests do not run inside the delivery's transaction.
+  const outside = AsyncLocalStorage.bind(meanwhile);
+  const query = db.query.bind(db);
+  let reached = false;
+  const watch = context.mock.method(db, "query", async (sql: string, params?: unknown[]) => {
+    const rows = await query(sql, params);
+    if (!reached && held.test(sql)) { reached = true; await outside(); }
+    return rows;
+  });
+  const delivery = runDurableWorkerOnce(db, handlers);
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const stuck = await Promise.race([delivery.then(() => false, () => false), new Promise<true>((resolve) => { timer = setTimeout(resolve, 15_000, true); })]);
+  clearTimeout(timer);
+  if (stuck) await unblock();
+  const { outbox } = await delivery;
+  watch.mock.restore();
+  assert.equal(reached, true);
+  assert.equal(stuck, false, "the delivery and the requests waiting for its rows are stuck");
+  return { outbox, sends: () => sends };
+}
+
+async function openRowObserver(db: AppDatabase) {
+  const { schema } = (await db.queryOne<{ schema: string }>("SELECT current_schema() AS schema"))!;
+  const observer = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: false });
+  const waiting = "FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE $1";
+  return {
+    observer, schema,
+    async untilWaiting(pattern: string, count: number) {
+      while ((await observer.queryOne<{ n: number }>(`SELECT count(*)::int AS n ${waiting}`, [pattern]))!.n < count) await new Promise((resolve) => setTimeout(resolve, 10));
+    },
+    drop: (pattern: string) => observer.query(`SELECT pg_terminate_backend(pid) ${waiting}`, [pattern]),
+  };
+}
+
+test("Homes deliveries cannot lock up with the requests and erasures that wait for their rows", { timeout: 180_000 }, async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
+  const db = openTestDatabase();
+  const alertRows = /FROM homes_match_alerts WHERE id = \$1 AND tenant_id = \$2 FOR UPDATE/;
+  const alertInput = { tenantId: "neo-homes", routeId: "homes-primary", channelAddress: { businessAccountId: "waba-homes", phoneNumberId: "phone-homes" }, traceId: "held" };
+  let observer: AppDatabase | undefined;
+  try {
+    await runMigrations(db);
+    const rows = await openRowObserver(db);
+    observer = rows.observer;
+    const pair = await introducePair(db);
+    const listing = await seedListing(db, "+2348000000091", "Wuse 2, Abuja", 9.0765, 7.3986);
+    const searches = [await seedSearch(db, "+2348000000092", "Wuse 2, Abuja", 4_000_000_00, true), await seedSearch(db, "+2348000000093", "Wuse 2, Abuja", 4_000_000_00, true)];
+    /** Leaves only this notification for the worker. */
+    async function only(id: string) {
+      await db.execute("UPDATE outbox_commands SET status = CASE WHEN id = $1 THEN 'pending' ELSE 'cancelled' END, next_attempt_at = $2 WHERE status IN ('pending', 'cancelled')", [id, new Date().toISOString()]);
+    }
+    async function alertFor(index: number) {
+      await evaluateHomesListingMatches(db, { ...alertInput, listingId: listing.id, subscriptionId: searches[index]!.id, sourceEventId: `held-${index}` });
+      return (await db.queryOne<{ outbox_command_id: string }>("SELECT outbox_command_id FROM homes_match_alerts WHERE recipient_participant_id = $1", [searches[index]!.participantId]))!.outbox_command_id;
+    }
+
+    for (const [kind, id, table, row, held] of [
+      ["match alert", await alertFor(0), "homes_listings", listing.id, alertRows],
+      ["introduction", pair.ids[0]!, "homes_participants", pair.seeker, /FROM homes_participants[^;]*FOR SHARE/],
+    ] as const) {
+      await context.test(`the ${kind} is delivered while more requests wait than the pool has connections`, async (step) => {
+        await only(id);
+        const waiter = `/* ${kind} waiter ${rows.schema} */`;
+        const requests: Promise<boolean>[] = [];
+        const { outbox, sends } = await deliverWhileRowsAreHeld(step, db, held, async () => {
+          for (let i = 0; i < 20; i++) requests.push(db.transaction((tx) => tx.queryOne(`SELECT id FROM ${table} WHERE id = $1 FOR UPDATE ${waiter}`, [row])).then(() => true, () => false));
+          await rows.untilWaiting(`%${waiter}`, 9);
+        }, async () => { for (let round = 0; round < 5; round++) { await rows.drop(`%${waiter}`); await new Promise((resolve) => setTimeout(resolve, 100)); } });
+        assert.equal(outbox?.status, "completed");
+        assert.equal(sends(), 1);
+        assert.deepEqual(await Promise.all(requests), Array(20).fill(true));
+      });
+    }
+
+    await context.test("an erasure that already cancelled a match alert finishes, and the alert is not sent", async (step) => {
+      await only(await alertFor(1));
+      const participantId = searches[1]!.participantId;
+      const authority = await homesErasureAuthority(db, "neo-homes", participantId);
+      // Erasure cancels the queued alert first, then waits for the search the delivery holds.
+      const mark = `/* erasure ${rows.schema} */`;
+      const query = observer!.query.bind(observer);
+      step.mock.method(observer!, "query", (sql: string, params?: unknown[]) => query(/FROM homes_search_subscriptions .* FOR UPDATE/.test(sql) ? `${sql} ${mark}` : sql, params));
+      let erasure: Promise<unknown> | undefined;
+      const { outbox, sends } = await deliverWhileRowsAreHeld(step, db, alertRows, async () => {
+        erasure = deleteHomesParticipantData(observer!, { tenantId: "neo-homes", participantId, actorId: "privacy-fulfilment", sourceEventId: "erase-held", traceId: "erase-held", authority }).then(() => "erased", (error) => error);
+        await rows.untilWaiting(`%${mark}`, 1);
+      }, () => rows.drop(`%${mark}`));
+      assert.equal(await erasure, "erased");
+      assert.equal(sends(), 0);
+      assert.equal(outbox?.status, "cancelled");
+      assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM homes_match_alerts WHERE recipient_participant_id = $1", [participantId]))?.status, "suppressed");
+    });
+
+    await context.test("an allowance check that is blocked or loses its connection keeps the alert and its attempts", async (step) => {
+      const owner = await createUser(db, { phoneNumber: "+2348000000094", name: "Homes Workspace Owner", roles: ["merchant_owner"] });
+      const { id: tenantId } = await createNeoWorkspace(db, { actorUserId: owner.id, name: "Homes Workspace", environment: "test" });
+      const billing = createNeoWorkspaceBilling(db);
+      await db.execute(`INSERT INTO neo_billing_plan_versions (id, plan_key, version, display_name, limits) VALUES ('held-v1', 'held', 1, 'Held', '{"messages":10}')`);
+      await confirmTestBillingChange(billing, { workspaceId: tenantId, actorUserId: owner.id, operationId: "activate",
+        transition: { kind: "activate", planVersionId: "held-v1", period: { startsAt: "2026-08-03T12:00:00.000Z", endsAt: "2026-09-03T12:00:00.000Z" } } });
+      const home = await seedListing(db, "+2348000000095", "Gwarinpa", 9.0765, 7.3986, {}, [], tenantId);
+      const search = await seedSearch(db, "+2348000000096", "Gwarinpa", 400_000_000, true, "legacy", "Two-bedroom flat", "", tenantId);
+      await evaluateHomesListingMatches(db, { ...alertInput, tenantId, listingId: home.id, subscriptionId: search.id, sourceEventId: "held-billing" });
+      const { outbox_command_id: id } = (await db.queryOne<{ outbox_command_id: string }>("SELECT outbox_command_id FROM homes_match_alerts WHERE tenant_id = $1", [tenantId]))!;
+      await only(id);
+      const now = Date.now();
+      const due = () => db.execute("UPDATE outbox_commands SET next_attempt_at = $1 WHERE id = $2", [new Date(now).toISOString(), id]);
+      const usage = () => db.query("SELECT operation_id FROM neo_billing_usage_events WHERE workspace_id = $1 AND source = 'whatsapp_outbox'", [tenantId]);
+      const waits = { status: "pending", attempts: 0, nextAttemptAt: new Date(now + 30_000).toISOString() };
+      const state = (command?: OutboxCommand) => ({ status: command?.status, attempts: command?.attempts, nextAttemptAt: command?.nextAttemptAt });
+
+      // Another billing call of this process waits for the workspace, so the check waits in memory where no lock limit applies.
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => { release = resolve; });
+      step.after(() => release());
+      let billed: Promise<unknown> | undefined;
+      let locked!: () => void;
+      const holding = new Promise<void>((resolve) => { locked = resolve; });
+      const held = observer!.transaction(async (tx) => {
+        await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`neo-workspace-audit:${tenantId}`]);
+        locked();
+        await released;
+      });
+      await holding;
+      const queued = await deliverWhileRowsAreHeld(step, db, alertRows, async () => {
+        billed = billing.meter({ workspaceId: tenantId, source: "fixture", operationId: "queued", metric: "messages", delta: 1 });
+        await rows.untilWaiting("%pg_advisory_xact_lock%", 1);
+      }, async () => release());
+      assert.deepEqual(state(queued.outbox), waits);
+      assert.equal(queued.sends(), 0);
+      release();
+      await Promise.all([held, billed]);
+
+      const loseConnection = (after = "SELECT response_json FROM outbox_commands", urgency = false) => deliverWhileRowsAreHeld(step, db, new RegExp(after), async () => {
+        const dropped = await observer!.query("SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = current_database() AND state = 'idle in transaction' AND query LIKE $1", [`%${after}%`]);
+        assert.equal(dropped.length, 1);
+        await new Promise((resolve) => setTimeout(resolve, 200));
+      }, async () => undefined, urgency);
+      await due();
+      const lost = await loseConnection();
+      assert.deepEqual(state(lost.outbox), waits);
+      assert.equal(lost.sends(), 0);
+
+      // A restart drops the delivery's connection too, and refuses new ones until it is done.
+      await due();
+      const restarted = await deliverWhileRowsAreHeld(step, db, /SELECT response_json FROM outbox_commands/, async () => {
+        const dropped = await observer!.query(`SELECT pg_terminate_backend(pid) FROM (SELECT DISTINCT pid FROM pg_locks
+          WHERE relation IN ('homes_listings'::regclass, 'outbox_commands'::regclass) AND pid <> pg_backend_pid()) AS held`);
+        assert.equal(dropped.length, 2);
+        await new Promise((resolve) => setTimeout(resolve, 200));
+        throw Object.assign(new Error("the database system is starting up"), { code: "57P03" });
+      }, async () => undefined);
+      assert.deepEqual(state(restarted.outbox), waits);
+      assert.equal(restarted.sends(), 0);
+
+      // Urgency access holds a standard alert for 30 minutes first, which must not use up its wait.
+      await due();
+      await db.execute("UPDATE outbox_commands SET created_at = $1 WHERE id = $2", [new Date(now - 44 * 60_000).toISOString(), id]);
+      const standard = await loseConnection(undefined, true);
+      assert.deepEqual(state(standard.outbox), waits);
+      assert.equal(standard.sends(), 0);
+
+      // Waiting without an attempt ends 15 minutes after the alert was queued.
+      await due();
+      await db.execute("UPDATE outbox_commands SET created_at = $1 WHERE id = $2", [new Date(now - 15 * 60_000).toISOString(), id]);
+      const late = await loseConnection();
+      assert.equal(late.outbox?.status, "retry");
+      assert.equal(late.outbox?.attempts, 1);
+      assert.equal(late.sends(), 0);
+      assert.deepEqual(await usage(), []);
+
+      await due();
+      const delivered = await deliverWhileRowsAreHeld(step, db, alertRows, async () => undefined, async () => undefined);
+      assert.equal(delivered.outbox?.status, "completed");
+      assert.equal(delivered.sends(), 1);
+      assert.deepEqual(await usage(), [{ operation_id: id }]);
+
+      // A refusal that is already known settles at once, even when its connection is lost before it is saved.
+      await billing.meter({ workspaceId: tenantId, source: "fixture", operationId: "fill", metric: "messages", delta: 8 });
+      const refusedSearch = await seedSearch(db, "+2348000000097", "Gwarinpa", 400_000_000, true, "legacy", "Two-bedroom flat", "", tenantId);
+      await evaluateHomesListingMatches(db, { ...alertInput, tenantId, listingId: home.id, subscriptionId: refusedSearch.id, sourceEventId: "held-refused" });
+      const refused = await loseConnection("SELECT limits FROM neo_billing_plan_versions");
+      assert.equal(refused.outbox?.status, "completed");
+      assert.equal(refused.sends(), 0);
+      assert.deepEqual(await db.queryOne("SELECT status, error_code FROM homes_match_alerts WHERE outbox_command_id = $1", [refused.outbox?.id]),
+        { status: "suppressed", error_code: "billing_entitlement_denied" });
+    });
+
+    await context.test("one blocked allowance check makes the workspace's other alerts wait, and nothing else", async (step) => {
+      const setTime = (at: number) => context.mock.timers.setTime(at);
+      const start = Date.now();
+      const owner = await createUser(db, { phoneNumber: "+2348000000070", name: "Blocked Workspace Owner", roles: ["merchant_owner"] });
+      const { id: tenantId } = await createNeoWorkspace(db, { actorUserId: owner.id, name: "Blocked Workspace", environment: "test" });
+      await db.execute(`INSERT INTO neo_billing_plan_versions (id, plan_key, version, display_name, limits) VALUES ('blocked-v1', 'blocked', 1, 'Blocked', '{"messages":10}')`);
+      await confirmTestBillingChange(createNeoWorkspaceBilling(db), { workspaceId: tenantId, actorUserId: owner.id, operationId: "activate",
+        transition: { kind: "activate", planVersionId: "blocked-v1", period: { startsAt: "2026-08-03T12:00:00.000Z", endsAt: "2026-09-03T12:00:00.000Z" } } });
+      await db.execute("UPDATE outbox_commands SET status = 'cancelled' WHERE status IN ('pending', 'retry')");
+
+      const home = await seedListing(db, "+2348000000071", "Gwarinpa", 9.0765, 7.3986, {}, [], tenantId);
+      const waiting = ["+2348000000072", "+2348000000073", "+2348000000074"], late = "+2348000000075", other = "+2348000000076", reply = "+2348000000077";
+      async function queueAlert(phone: string, listingId: string, tenant: string) {
+        const search = await seedSearch(db, phone, tenant === tenantId ? "Gwarinpa" : "Wuse 2, Abuja", 400_000_000, true, "legacy", "Two-bedroom flat", "", tenant);
+        await evaluateHomesListingMatches(db, { ...alertInput, tenantId: tenant, listingId, subscriptionId: search.id, sourceEventId: `blocked-${phone}` });
+        return (await db.queryOne<{ outbox_command_id: string }>("SELECT outbox_command_id FROM homes_match_alerts WHERE recipient_participant_id = $1", [search.participantId]))!.outbox_command_id;
+      }
+      const ids: string[] = [];
+      for (const phone of waiting) ids.push(await queueAlert(phone, home.id, tenantId));
+      // The other customers' messages are queued last, so the worker reaches the blocked alerts first.
+      setTime(start + 1_000);
+      await queueAlert(other, listing.id, "neo-homes");
+      await enqueueOutboxCommand(db, { tenantId: "neo-homes", domain: "homes", commandContractVersion: "neo-homes-provider-commands-v1", commandType: "whatsapp_send",
+        aggregateType: "conversation", aggregateId: `homes-primary:${reply}`, idempotencyKey: "blocked-reply", orderingSequence: 0, provider: "mock",
+        payload: { routeId: "homes-primary", message: { toPhoneNumber: reply, messageType: "text", body: "Homes reply", channelAddress: { ...alertInput.channelAddress, routeId: "homes-primary" } } } });
+
+      const sent: string[] = [];
+      const handlers = createRuntimeWorkerHandlers(db, {
+        whatsappProvider: { ...mockWhatsAppProvider, sendMessage: (message: WhatsAppOutboundMessage) => ({ providerMessageId: `wamid.blocked-${sent.push(message.toPhoneNumber)}`, rawPayload: {} }) },
+        paymentProvider: mockPaymentProvider, logisticsProvider: mockLogisticsProvider, conversationPlanner: mockConversationPlanner,
+        whatsappDeliveryMode: "outbox", paymentDeliveryMode: "outbox", logisticsDeliveryMode: "outbox", homesEnabled: true, homesMatchingEnabled: true,
+        automatedCommerceWritesEnabled: false,
+      });
+      const drain = async () => { while ((await runDurableWorkerOnce(db, handlers)).outbox); };
+      const states = () => db.query("SELECT status, attempts FROM outbox_commands WHERE id = ANY($1::text[])", [ids]);
+      let checks = 0;
+      const query = db.query.bind(db);
+      step.mock.method(db, "query", (sql: string, params?: unknown[]) => {
+        if (/SELECT response_json FROM outbox_commands/.test(sql)) checks++;
+        return query(sql, params);
+      });
+
+      let release!: () => void;
+      const released = new Promise<void>((resolve) => { release = resolve; });
+      step.after(() => release());
+      let locked!: () => void;
+      const holding = new Promise<void>((resolve) => { locked = resolve; });
+      const held = observer!.transaction(async (tx) => {
+        await tx.query("SELECT pg_advisory_xact_lock(hashtext($1))", [`neo-workspace-audit:${tenantId}`]);
+        locked();
+        await released;
+      });
+      await holding;
+      await drain();
+      assert.deepEqual(sent.sort(), [other, reply]);
+      assert.equal(checks, 2, "one blocked check, and the other workspace's own");
+      assert.deepEqual(await states(), Array(3).fill({ status: "pending", attempts: 0 }));
+
+      // An alert past its wait limit waits for the others' block too. Its own blocked try then uses an attempt, so it cannot wait for ever.
+      const lateId = await queueAlert(late, home.id, tenantId);
+      await db.execute("UPDATE outbox_commands SET created_at = $1 WHERE id = $2", [new Date(Date.now() - 15 * 60_000).toISOString(), lateId]);
+      await drain();
+      assert.equal(checks, 2);
+      const waited = await getOutboxCommand(db, lateId);
+      assert.deepEqual([waited.status, waited.attempts], ["pending", 0]);
+      await db.execute("UPDATE outbox_commands SET next_attempt_at = $1 WHERE id = ANY($2::text[])", [new Date(start + 62_000).toISOString(), ids]);
+      setTime(start + 32_000);
+      await drain();
+      assert.equal(checks, 3);
+      const tried = await getOutboxCommand(db, lateId);
+      assert.deepEqual([tried.status, tried.attempts], ["retry", 1]);
+
+      release();
+      await held;
+      setTime(start + 63_000);
+      await drain();
+      assert.deepEqual(sent.sort(), [...waiting, late, other, reply].sort());
+      assert.deepEqual(await states(), Array(3).fill({ status: "completed", attempts: 1 }));
+      assert.equal((await db.query("SELECT operation_id FROM neo_billing_usage_events WHERE workspace_id = $1 AND source = 'whatsapp_outbox'", [tenantId])).length, 4);
+    });
+  } finally { await db.close(); await observer?.close(); }
+});
+
 for (const change of ["opt-out", "withdrawal"] as const) test(`Alert delivery waits for concurrent ${change} without deadlock or a stale send`, { timeout: 20000 }, async context => {
   context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
   const db = openTestDatabase();
@@ -556,6 +840,254 @@ test("MV-05 a newly active search evaluates already-published listings without r
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_matches WHERE subscription_id = $1", [other.id]))?.count, 0);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_match_alerts"))?.count, 1);
     assert.equal((await db.queryOne<{ listing_id: string }>("SELECT listing_id FROM homes_matches"))?.listing_id, listing.id);
+  } finally { await db.close(); }
+});
+
+const refreshInput = (subscriptionId: string, sourceEventId = "search-refresh") => ({
+  tenantId: "neo-homes", subscriptionId, routeId: "homes-primary", channelAddress: { businessAccountId: "waba-homes", phoneNumberId: "phone-homes" },
+  sourceEventId, traceId: sourceEventId, now: "2026-08-03T13:00:00.000Z", urgencyAccessEnabled: true,
+});
+
+/** Copies one published listing in bulk. `changes` is a jsonb expression over the copy number g. */
+async function copyListings(db: AppDatabase, listingId: string, prefix: string, count: number, changes = "'{}'::jsonb", params: unknown[] = []) {
+  await db.execute(`INSERT INTO homes_listings SELECT (jsonb_populate_record(l, jsonb_build_object('id', $2 || lpad(g::text, 5, '0'), 'source_event_id', $2 || g) || ${changes})).*
+    FROM homes_listings l, generate_series(1, $3::int) g WHERE l.id = $1`, [listingId, prefix, count, ...params]);
+}
+
+function interceptDatabase(db: AppDatabase, handlers: Partial<Pick<AppDatabase, "query" | "queryOne" | "execute" | "transaction" | "withAdvisoryLock">>): AppDatabase {
+  return new Proxy(db, { get(target, key) {
+    const value = handlers[key as keyof typeof handlers] ?? Reflect.get(target, key);
+    return typeof value === "function" ? value.bind(target) : value;
+  } });
+}
+
+const refreshEffects = (db: AppDatabase, subscriptionId: string) => db.query(`SELECT m.listing_id, m.listing_version, m.subscription_version, m.lister_participant_id, m.status, m.eligibility_digest, m.reason_json,
+    m.annual_total_minor_units, m.distance_km, m.travel_evidence_id, a.status AS alert, a.route_id, o.priority, o.next_attempt_at, o.ordering_sequence,
+    o.canonical_payload_json::jsonb - 'alertId' - 'matchId' AS payload,
+    (SELECT jsonb_agg(jsonb_build_array(e.event_type, e.source_event_id, e.metadata_json)) FROM homes_connection_events e WHERE e.subject_id = a.id) AS events
+  FROM homes_matches m LEFT JOIN homes_match_alerts a ON a.match_id = m.id LEFT JOIN outbox_commands o ON o.id = a.outbox_command_id
+  WHERE m.subscription_id = $1 ORDER BY m.listing_id, m.listing_version`, [subscriptionId]);
+
+test("MV-05 a search refresh reads homes in pages and has the same effects as checking every home on its own", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const listing = await seedListing(db, "+2348000000601", "Gwarinpa, Abuja", 9.0765, 7.3986);
+    const search = await seedSearch(db, "+2348000000602", "Gwarinpa", 4_000_000_00, true);
+    const elsewhere = await seedSearch(db, "+2348000000603", "Maitama", 4_000_000_00, true);
+    await copyListings(db, listing.id, "bulk-", 1000, `CASE g % 100
+      WHEN 0 THEN '{}'
+      WHEN 1 THEN '{"rent_minor_units":450000000,"rental_costs_json":null}'
+      WHEN 2 THEN '{"rental_costs_json":null}'
+      WHEN 3 THEN '{"rental_costs_json":null}'
+      WHEN 4 THEN jsonb_build_object('owner_participant_id', $4::text)
+      WHEN 5 THEN '{"tenant_id":"another-tenant"}'
+      WHEN 6 THEN '{"status":"withdrawn"}'
+      WHEN 7 THEN '{"expires_at":"2026-08-03T12:30:00.000Z"}'
+      WHEN 8 THEN '{"apartment_type":"Studio"}'
+      WHEN 9 THEN '{"availability_date":"2026-12-01"}'
+      ELSE '{"area_label":"Wuse, Abuja","latitude":9.3,"longitude":7.9}' END::jsonb`, [search.participantId]);
+    // Copies ending in 2 cost too much only because of their fee; copies ending in 3 still fit.
+    await db.execute(`INSERT INTO homes_listing_fees (id, tenant_id, listing_id, owner_participant_id, label, amount_minor_units, currency, cadence, due_timing, source_event_id, created_at, updated_at)
+      SELECT 'fee-' || id, tenant_id, id, owner_participant_id, 'Service', CASE WHEN right(id, 1) = '2' THEN 100000000 ELSE 10000000 END, 'NGN', 'one_time', 'upfront', 'fee', created_at, updated_at
+      FROM homes_listings WHERE id LIKE 'bulk-%' AND rental_costs_json IS NULL`);
+    await db.execute(`INSERT INTO homes_travel_evidence (id, tenant_id, listing_id, subscription_id, evidence_type, provider, travel_mode, duration_minutes, observed_at, fresh_until, provider_reference_hash, created_at)
+      SELECT 'travel-' || id, tenant_id, id, $1, 'provider_route_time', 'stub', 'driving', CASE WHEN id < 'bulk-00500' THEN 20 ELSE 90 END, '2026-08-03T12:50:00.000Z', '2026-08-03T14:00:00.000Z', id, '2026-08-03T12:50:00.000Z'
+      FROM homes_listings WHERE id LIKE 'bulk-%00'`, [search.id]);
+
+    const rolledBack = async (change: string | undefined, run: (tx: AppDatabase) => Promise<{ eligible: { listingId: string; eligibilityDigest: string }[]; queuedAlerts: number }>) => {
+      let seen: { matches: string[][]; queuedAlerts: number; effects: unknown[] } | undefined;
+      await assert.rejects(db.transaction(async (tx) => {
+        if (change) await tx.execute(`UPDATE homes_search_subscriptions SET ${change} WHERE id = $1`, [search.id]);
+        const result = await run(tx);
+        seen = { matches: result.eligible.map((match) => [match.listingId, match.eligibilityDigest]), queuedAlerts: result.queuedAlerts, effects: await refreshEffects(tx, search.id) };
+        throw new Error("roll back");
+      }), /roll back/);
+      return seen!;
+    };
+    const pin = "reference_latitude = 9.0765, reference_longitude = 7.3986, reference_location_source = 'whatsapp_pinned_location', reference_location_event_id = 'pin'";
+    for (const [label, change, expected] of [
+      ["area, package budget and fees", undefined, 21],
+      ["rent-only budget", "fee_treatment = 'rent_only'", 31],
+      ["map pin and distance", `${pin}, max_distance_km = 5`, 21],
+      ["travel time", "desired_travel_minutes = 30, travel_mode = 'driving'", 4],
+      ["hard requirements", "hard_requirements = 'lift'", 0],
+      ["paused", "status = 'paused'", 0],
+      ["no consent", "notification_consent = FALSE, notification_consent_at = NULL, notification_consent_event_id = NULL", 0],
+      ["expired", "expires_at = '2026-08-03T12:59:00.000Z'", 0],
+    ] as const) {
+      const reference = await rolledBack(change, async (tx) => {
+        // Copies ending above 10 repeat the same far-away home, so one per hundred is enough here.
+        const homes = await tx.query<{ id: string }>("SELECT id FROM homes_listings WHERE tenant_id = 'neo-homes' AND (id NOT LIKE 'bulk-%' OR right(id, 2) <= '10') ORDER BY id");
+        const result = { eligible: [] as Awaited<ReturnType<typeof evaluateHomesListingMatches>>["eligible"], queuedAlerts: 0 };
+        for (const home of homes) {
+          const one = await evaluateHomesListingMatches(tx, { ...refreshInput(search.id), listingId: home.id });
+          result.eligible.push(...one.eligible); result.queuedAlerts += one.queuedAlerts;
+        }
+        return result;
+      });
+      const refreshed = await rolledBack(change, (tx) => evaluateHomesSearchMatches(tx, refreshInput(search.id)));
+      assert.equal(refreshed.matches.length, expected, label);
+      assert.deepEqual(refreshed, reference, label);
+    }
+
+    let statements = 0;
+    const counted = interceptDatabase(db, {
+      query: (sql, params) => { statements += 1; return db.query(sql, params) as never; },
+      queryOne: (sql, params) => { statements += 1; return db.queryOne(sql, params) as never; },
+      execute: (sql, params) => { statements += 1; return db.execute(sql, params); },
+    });
+    const published = (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM homes_listings WHERE tenant_id = 'neo-homes' AND status = 'published' AND expires_at > '2026-08-03T13:00:00.000Z'"))!.count;
+    assert.equal(published, 971);
+    assert.deepEqual(await evaluateHomesSearchMatches(counted, refreshInput(elsewhere.id)), { eligible: [], queuedAlerts: 0 });
+    assert.equal(statements, 6, "two pages of three reads, however many homes are published");
+  } finally { await db.close(); }
+});
+
+test("MV-05 a search refresh includes homes at the edges of a page", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const listing = await seedListing(db, "+2348000000651", "Gwarinpa, Abuja", 9.0765, 7.3986);
+    const search = await seedSearch(db, "+2348000000652", "Gwarinpa", 4_000_000_00, true, "rent_only");
+    await copyListings(db, listing.id, "edge-", 1000, `'{"area_label":"Wuse, Abuja","latitude":9.3,"longitude":7.9}'::jsonb`);
+    await db.execute("UPDATE homes_listings SET status = 'withdrawn' WHERE id = $1", [listing.id]);
+    const ids = (await db.query<{ id: string }>("SELECT id FROM homes_listings WHERE status = 'published' ORDER BY id")).map((row) => row.id);
+    assert.equal(ids.length, 1000);
+    const edges = [ids[0]!, ids[499]!, ids[500]!, ids[999]!];
+    await db.execute("UPDATE homes_listings SET area_label = 'Gwarinpa, Abuja', latitude = 9.0765, longitude = 7.3986 WHERE id = ANY($1::text[])", [edges]);
+    const refreshed = async (sourceEventId: string) => (await evaluateHomesSearchMatches(db, refreshInput(search.id, sourceEventId))).eligible.map((match) => match.listingId);
+    assert.deepEqual(await refreshed("two-full-pages"), edges);
+    await db.execute("UPDATE homes_listings SET status = 'withdrawn' WHERE id = ANY($1::text[])", [ids.slice(500)]);
+    assert.deepEqual(await refreshed("one-full-page"), edges.slice(0, 2));
+  } finally { await db.close(); }
+});
+
+test("MV-05 a search refresh leaves earlier matches alone when their home no longer qualifies", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const listing = await seedListing(db, "+2348000000611", "Gwarinpa, Abuja", 9.0765, 7.3986);
+    const search = await seedSearch(db, "+2348000000612", "Gwarinpa", 4_000_000_00, true, "rent_only");
+    assert.equal((await evaluateHomesSearchMatches(db, refreshInput(search.id))).queuedAlerts, 1);
+    const rows = async () => [await db.query("SELECT * FROM homes_matches"), await db.query("SELECT * FROM homes_match_alerts"), await db.query("SELECT * FROM outbox_commands")];
+    const before = await rows();
+    for (const change of ["rent_minor_units = 900000000", "version = version + 1", "status = 'withdrawn'"]) {
+      await db.execute(`UPDATE homes_listings SET ${change} WHERE id = $1`, [listing.id]);
+      assert.deepEqual(await evaluateHomesSearchMatches(db, refreshInput(search.id, "later-refresh")), { eligible: [], queuedAlerts: 0 }, change);
+      assert.deepEqual(await rows(), before, change);
+    }
+  } finally { await db.close(); }
+});
+
+test("MV-05 a search refresh rechecks homes and the search that change while it runs", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const listing = await seedListing(db, "+2348000000621", "Gwarinpa, Abuja", 9.0765, 7.3986);
+    const search = await seedSearch(db, "+2348000000622", "Gwarinpa", 4_000_000_00, true, "rent_only");
+    await copyListings(db, listing.id, "home-", 5, "CASE WHEN g = 5 THEN '{\"rent_minor_units\":450000000}' ELSE '{}' END::jsonb");
+    const refreshWhile = (sourceEventId: string, change: () => Promise<unknown>) => {
+      let changed = false;
+      return evaluateHomesSearchMatches(interceptDatabase(db, { query: async (sql, params) => {
+        const rows = await db.query(sql, params);
+        if (!changed && /FROM homes_listings /.test(sql) && rows.length > 1) { changed = true; await change(); }
+        return rows as never;
+      } }), refreshInput(search.id, sourceEventId));
+    };
+    const pause = await refreshWhile("paused-during", () => db.execute("UPDATE homes_search_subscriptions SET status = 'paused' WHERE id = $1", [search.id]));
+    assert.deepEqual(pause, { eligible: [], queuedAlerts: 0 });
+    assert.equal((await db.query("SELECT id FROM homes_matches")).length, 0);
+    await db.execute("UPDATE homes_search_subscriptions SET status = 'active' WHERE id = $1", [search.id]);
+
+    const edited = await refreshWhile("edited-during", async () => {
+      await db.execute("UPDATE homes_listings SET status = 'withdrawn', version = version + 1 WHERE id = 'home-00001'");
+      await db.execute("UPDATE homes_listings SET rent_minor_units = 450000000, version = version + 1 WHERE id = 'home-00002'");
+      await db.execute("UPDATE homes_listings SET rent_minor_units = 340000000, version = version + 1 WHERE id = 'home-00003'");
+      await db.execute("UPDATE homes_listings SET rent_minor_units = 350000000, version = version + 1 WHERE id = 'home-00005'");
+    });
+    assert.deepEqual(new Map(edited.eligible.map((match) => [match.listingId, [match.listingVersion - listing.version, match.annualTotalMinorUnits]])),
+      new Map([["home-00003", [1, 340000000]], ["home-00004", [0, 350000000]], [listing.id, [0, 350000000]]]));
+    assert.equal(edited.queuedAlerts, 3);
+    // A home that starts to qualify after its page was read is found by the next refresh.
+    const next = await evaluateHomesSearchMatches(db, refreshInput(search.id, "next-refresh"));
+    assert.equal(next.queuedAlerts, 1);
+    assert.ok(next.eligible.some((match) => match.listingId === "home-00005"));
+  } finally { await db.close(); }
+});
+
+test("MV-05 overlapping and interrupted search refreshes alert once for each home", { timeout: 30_000 }, async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const schema = (await db.queryOne<{ schema: string }>("SELECT current_schema() AS schema"))!.schema;
+  const other = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: false });
+  try {
+    const listing = await seedListing(db, "+2348000000631", "Gwarinpa, Abuja", 9.0765, 7.3986);
+    await copyListings(db, listing.id, "home-", 11);
+    const counts = (subscriptionId: string) => db.queryOne(`SELECT COUNT(DISTINCT m.id)::int AS matches, COUNT(DISTINCT m.listing_id)::int AS homes, COUNT(DISTINCT a.id)::int AS alerts,
+        COUNT(DISTINCT o.id)::int AS commands, COUNT(DISTINCT e.id)::int AS events
+      FROM homes_matches m LEFT JOIN homes_match_alerts a ON a.match_id = m.id LEFT JOIN outbox_commands o ON o.id = a.outbox_command_id
+      LEFT JOIN homes_connection_events e ON e.subject_id = a.id WHERE m.subscription_id = $1`, [subscriptionId]);
+    const once = { matches: 12, homes: 12, alerts: 12, commands: 12, events: 12 };
+
+    const shared = await seedSearch(db, "+2348000000632", "Gwarinpa", 4_000_000_00, true);
+    const both = await Promise.all([evaluateHomesSearchMatches(db, refreshInput(shared.id, "first")), evaluateHomesSearchMatches(other, refreshInput(shared.id, "second"))]);
+    assert.deepEqual(both.map((result) => result.eligible.length), [12, 12]);
+    assert.equal(both[0].queuedAlerts + both[1].queuedAlerts, 12);
+    assert.deepEqual(await counts(shared.id), once);
+
+    // The connection drops at the sixth home: before its first write, then just after it.
+    for (const [cut, phone] of [["before", "+2348000000633"], ["after", "+2348000000634"]] as const) {
+      const dropped = await seedSearch(db, phone, "Gwarinpa", 4_000_000_00, true);
+      let homes = 0;
+      const drop = async (transaction: AppDatabase) => {
+        const { pid, matches } = (await transaction.queryOne<{ pid: number; matches: number }>("SELECT pg_backend_pid() AS pid, COUNT(*)::int AS matches FROM homes_matches WHERE subscription_id = $1", [dropped.id]))!;
+        assert.equal(matches, cut === "before" ? 5 : 6, `${cut}: matches the lost connection could see`);
+        assert.equal((await other.queryOne<{ ended: boolean }>("SELECT pg_terminate_backend($1) AS ended", [pid]))?.ended, true);
+      };
+      const failing = interceptDatabase(db, { transaction: (action) => db.transaction(async (transaction) => {
+        homes += 1;
+        if (homes !== 6) return await action(transaction);
+        if (cut === "before") await drop(transaction);
+        return await action(interceptDatabase(transaction, { execute: async (sql, params) => {
+          const result = await transaction.execute(sql, params);
+          if (sql.includes("INSERT INTO homes_matches")) await drop(transaction);
+          return result;
+        } }));
+      }) });
+      await assert.rejects(evaluateHomesSearchMatches(failing, refreshInput(dropped.id, `dropped-${cut}`)), (error: Error) => error.name !== "AssertionError");
+      assert.deepEqual(await counts(dropped.id), { matches: 5, homes: 5, alerts: 5, commands: 5, events: 5 }, cut);
+      assert.equal((await evaluateHomesSearchMatches(db, refreshInput(dropped.id, `retried-${cut}`))).queuedAlerts, 7);
+      assert.deepEqual(await counts(dropped.id), once);
+    }
+  } finally { await other.close(); await db.close(); }
+});
+
+test("MV-05 resuming a search on WhatsApp matches homes that are already published", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const listing = await seedListing(db, "+2348000000641", "Gwarinpa, Abuja", 9.0765, 7.3986);
+    const phone = "+2348000000642";
+    const search = await seedSearch(db, phone, "Gwarinpa", 4_000_000_00, true);
+    const scope = { tenantId: "neo-homes", actorId: phone, participantId: search.participantId, subscriptionId: search.id, conversationIdentity: `homes-primary:${phone}` };
+    const pause = await stageHomesSearchAction(db, { ...scope, action: "pause_search", expectedVersion: search.version, sourceEventId: "pause-review", traceId: "pause-review", expiresAt: "2026-08-03T12:30:00.000Z" });
+    const paused = await confirmHomesSearchAction(db, { ...scope, action: "pause_search", token: pause.token, confirmationEventId: "pause", traceId: "pause" });
+    const resume = await stageHomesSearchAction(db, { ...scope, action: "resume_search", expectedVersion: paused.version, sourceEventId: "resume-review", traceId: "resume-review", expiresAt: "2026-08-03T12:30:00.000Z" });
+    const resumed = await processHomesConversation(db, {
+      tenantId: "neo-homes", conversationIdentity: scope.conversationIdentity, routeId: "homes-primary", sourceEventId: "resume", traceId: "resume",
+      event: { eventId: "resume", providerMessageId: "resume", fromPhoneNumber: phone, messageType: "interactive", body: resume.token, rawPayload: {},
+        channelAddress: { businessAccountId: "waba-homes", phoneNumberId: "phone-homes" } },
+      provider: mockWhatsAppProvider, now: "2026-08-03T12:05:00.000Z",
+    });
+    assert.equal(resumed.outcome, "homes_search_active");
+    assert.deepEqual((await refreshEffects(db, search.id)).map((row) => [row.listing_id, row.alert, row.priority, (row.payload as { toPhoneNumber: string }).toPhoneNumber]), [[listing.id, "pending", 100, phone]]);
   } finally { await db.close(); }
 });
 

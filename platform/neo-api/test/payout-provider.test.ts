@@ -9,7 +9,7 @@ test("Paystack payout adapter creates a verified recipient and keeps queued tran
   const requests: Array<{ path: string; body?: Record<string, unknown> }> = [];
   globalThis.fetch = (async (url, init) => {
     const path = new URL(String(url)).pathname;
-    requests.push({ path, ...(init?.body ? { body: JSON.parse(String(init.body)) as Record<string, unknown> } : {}) });
+    requests.push({ path, ...(init?.body ? { body: JSON.parse(await new Response(init.body).text()) as Record<string, unknown> } : {}) });
     if (path === "/transferrecipient" && init?.method === "POST") return paystackResponse({ recipient_code: "RCP_verified", name: "Neo Seller" });
     if (path === "/transferrecipient/RCP_verified") return paystackResponse({ recipient_code: "RCP_verified", name: "Neo Seller", type: "nuban", currency: "NGN", active: true, details: { account_name: "NEO SELLER", account_number: "0123456789", bank_name: "Test Bank", bank_code: "058" } });
     if (path === "/transfer") return paystackResponse({ reference: "neo-transfer-reference", status: "pending", transfer_code: "TRF_1" });

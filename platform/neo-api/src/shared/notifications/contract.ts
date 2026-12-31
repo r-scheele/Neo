@@ -1,8 +1,9 @@
 export const DEFAULT_NOTIFICATION_TIMEZONE = "Africa/Lagos";
-export const NOTIFICATION_PURPOSES = ["task_updates", "job_updates", "price_drop_alerts", "apartment_match_alerts", "scholarship_match_alerts"] as const;
+export const NOTIFICATION_PURPOSES = ["task_updates", "job_updates", "price_drop_alerts", "apartment_match_alerts", "scholarship_match_alerts", "item_match_alerts"] as const;
 export type NotificationPurpose = typeof NOTIFICATION_PURPOSES[number];
 
 type NotificationEvent =
+  | { eventType: "item_match"; data: { count: number; reference: string } }
   | { eventType: "task_progress"; data: { phase: "started" | "completed" | "no_change"; count: number } }
   | { eventType: "task_action_required"; data: { action: "review" | "provide_input" } };
 
@@ -68,6 +69,15 @@ export function hasOnlyKeys(value: unknown, keys: readonly string[]): boolean {
     && Object.keys(value).every((key) => keys.includes(key));
 }
 
+export function itemMatchVersion(intent: NotificationIntent): number | undefined {
+  if (intent.eventType !== "item_match" || intent.purpose !== "item_match_alerts" || intent.sensitivity !== "public"
+    || intent.priority !== "normal" || intent.taskId || intent.workspaceId || !["immediate", "daily_digest"].includes(intent.delivery.mode)
+    || !hasOnlyKeys(intent.data, ["count", "reference"]) || intent.data.count !== 1
+    || intent.supersedeKey !== intent.data.reference) return;
+  const key = /^item-match:([0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}):([1-9]\d*):(0|[1-9]\d*)$/.exec(intent.deduplicationKey);
+  if (key && key[1] === intent.data.reference && Number.isSafeInteger(Number(key[2]))) return Number(key[2]);
+}
+
 export function validateNotificationIntent(intent: NotificationIntent): NotificationIntent & { timezone: string } {
   const bad = () => new Error("Invalid notification intent.");
   if (!hasOnlyKeys(intent, [
@@ -94,7 +104,9 @@ export function validateNotificationIntent(intent: NotificationIntent): Notifica
   } else if (!["immediate", "daily_digest", "weekly_digest"].includes(delivery.mode) || "at" in delivery) {
     throw bad();
   }
-  if (intent.eventType === "task_progress") {
+  if (intent.eventType === "item_match" || intent.purpose === "item_match_alerts") {
+    if (!itemMatchVersion(intent)) throw bad();
+  } else if (intent.eventType === "task_progress") {
     if (!hasOnlyKeys(intent.data, ["phase", "count"]) || !["started", "completed", "no_change"].includes(intent.data.phase)
       || !isInteger(intent.data.count, 0, 100_000) || (intent.data.phase === "no_change" && intent.data.count !== 0)) throw bad();
   } else if (intent.eventType === "task_action_required") {
