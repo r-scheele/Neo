@@ -1,3 +1,4 @@
+import { eraseParticipantDeliveries } from "../commerce/personal-delivery";
 import { eraseParticipantNotifications } from "./notifications/store";
 import { eraseLinkedHomesParticipant, HOMES_ERASURE_HOLD_DAYS, HOMES_STAFF_AUDIT_ENTITY_TYPES } from "../homes/homes-privacy";
 import { randomUUID } from "node:crypto";
@@ -163,6 +164,8 @@ const identityHandler = defineHandler({
         + (SELECT COUNT(*) FROM neo_job_daily_reports WHERE participant_id = $1)
         + (SELECT COUNT(*) FROM neo_demand_requests WHERE participant_id = $1)
         + (SELECT COUNT(*) FROM neo_demand_reviews WHERE participant_id = $1)
+        + (SELECT COUNT(*) FROM personal_delivery_arrangements WHERE buyer_id = $1 OR owner_id = $1)
+        + (SELECT COUNT(*) FROM platform_pending_confirmations WHERE domain = 'personal-delivery' AND actor_id = $1)
         + (SELECT COUNT(*) FROM platform_pending_confirmations WHERE domain = 'web-handoff' AND actor_id = $1)
         + (SELECT COUNT(*) FROM item_interest_challenges WHERE user_id=$1)
         + (SELECT COUNT(*) FROM item_interest_sessions WHERE user_id=$1)
@@ -195,6 +198,7 @@ const identityHandler = defineHandler({
     await eraseParticipantNotifications(db, subject.userId, now);
     await db.execute("DELETE FROM neo_job_daily_reports WHERE participant_id = $1", [subject.userId]);
     await eraseParticipantDemandRequests(db, subject.userId);
+    await eraseParticipantDeliveries(db, subject.userId);
     await db.execute("DELETE FROM platform_pending_confirmations WHERE domain = 'web-handoff' AND actor_id = $1", [subject.userId]);
     await db.execute("DELETE FROM item_interest_challenges WHERE user_id=$1", [subject.userId]);
     await db.execute("DELETE FROM item_interest_sessions WHERE user_id=$1", [subject.userId]);
@@ -277,6 +281,8 @@ const identityHandler = defineHandler({
         + (SELECT COUNT(*) FROM neo_job_daily_reports WHERE participant_id = $1)
         + (SELECT COUNT(*) FROM neo_demand_requests WHERE participant_id = $1)
         + (SELECT COUNT(*) FROM neo_demand_reviews WHERE participant_id = $1)
+        + (SELECT COUNT(*) FROM personal_delivery_arrangements WHERE buyer_id = $1 OR owner_id = $1)
+        + (SELECT COUNT(*) FROM platform_pending_confirmations WHERE domain = 'personal-delivery' AND actor_id = $1)
         + (SELECT COUNT(*) FROM platform_pending_confirmations WHERE domain = 'web-handoff' AND actor_id = $1)
         + (SELECT COUNT(*) FROM item_interest_challenges WHERE user_id=$1)
         + (SELECT COUNT(*) FROM item_interest_sessions WHERE user_id=$1)

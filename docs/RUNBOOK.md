@@ -154,6 +154,13 @@ curl -s -X POST http://127.0.0.1:9090/api/homes/access-passes/webhook \
 
 Then refresh the checkout screen in the app and tap Activate.
 
+## Personal delivery quotes (test only)
+
+Migration `203_personal_delivery_quotes.sql` adds four private tables and is additive. No route, worker or
+environment setting enables the feature. Check it with `NEO_TEST_POSTGRES_URL=<private database>
+node --test --import tsx test/personal-delivery.test.ts` from `platform/neo-api`. To roll back, stop calling the
+service; keep the tables and the erasure step.
+
 ## Database facts
 
 - Migrations run automatically at server start and live in `platform/neo-api/db/migrations`.
