@@ -3,21 +3,48 @@ import { createHmac, randomUUID } from "node:crypto";
 import test from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 import { channelRoutesById } from "../src/shared/platform/channel-routing";
-import { whatsappRouteDirectoryFromEnv } from "../src/shared/whatsapp-routing";
+import { configuredStagingWhatsAppRoute, whatsappRouteDirectoryFromEnv } from "../src/shared/whatsapp-routing";
 import { sweepPropertyWatches } from "../../../whatsapp/neo-commerce/src/property-watch-sweep";
 import { publicHomesApartmentReference } from "../src/homes/homes-listings";
 import { evaluateHomesListingMatches } from "../src/homes/homes-matching";
 import { certifyPropertyRoute } from "./property-certification-fixture";
 import { seedListing } from "./homes-mobile-inspection-trust-fixture";
 import { createAppServer } from "../src/entry/dev-server";
+import { stagingPropertyQualification } from "../src/entry/property-delivery";
+import { loadProviderPricing } from "../src/shared/costs/pricing-import";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl } from "../src/shared/db";
-import type { RuntimeEnv } from "../src/shared/env";
+import { readEnv, type RuntimeEnv } from "../src/shared/env";
 import type { WhatsAppOutboundMessage, WhatsAppProvider } from "../src/shared/whatsapp-contracts";
 import { createMetaWhatsAppProvider } from "../src/shared/whatsapp-provider";
 
 const phone = "+2348000000961";
 
-test("signed Karsana watch sends one mock match after consent across worker restart", async t => {
+const mapping = { routeId: "commerce-primary", tenantId: "neo", homesTenantId: "neo-homes", catalogue: "local",
+  accountId: "40001", addressId: "30001" };
+const evidence = { routeId: "commerce-primary", accountId: "40001", phoneNumberId: "30001", homesTenantId: "neo-homes",
+  verifiedAt: "2026-08-03T00:00:00Z", expiresAt: "2026-08-09T00:00:00Z" };
+const zeroRate = { provider: "Meta", product: "WhatsApp Business Platform", model: "",
+  operation: "service message (delivered, non-template inside open customer-service window)", market: "NG",
+  billingCategory: "messaging", unit: "delivered message", currency: "NGN", unitPrice: "0", tiers: [], freeAllowance: null,
+  effectiveFrom: "2026-08-01", effectiveTo: null, sourceUrl: "https://example.com/rate", verifiedOn: "2026-08-01",
+  confidence: "verified" as const };
+const stagingSource = {
+  ...Object.fromEntries(["PAYMENT", "LOGISTICS", "AI", "IDENTITY", "NIN", "UPLOAD"].map(name => [`MOCK_${name}_PROVIDER`, "true"])),
+  APP_ENV: "staging", STAGING_OPEN_ACCESS_ENABLED: "true", STAGING_SAVED_REQUESTS_ENABLED: "true",
+  STAGING_PRIVATE_TURNS_ENABLED: "true", APP_URL: "https://stage.example.test",
+  DATABASE_URL: "postgresql://localhost:5549/staging_fixture", AUTH_SESSION_SECRET: "synthetic-session-secret-for-testing",
+  PROVIDER_CERTIFICATION_ENVIRONMENT: "staging-test", PRODUCTION_FORBIDDEN_DB_HOSTS: "db.production.example.test",
+  PRODUCTION_FORBIDDEN_HOSTS: "production.example.test", PRODUCTION_FORBIDDEN_STORAGE_BUCKETS: "production-fixtures",
+  PRODUCTION_FORBIDDEN_WABA_IDS: "10001", PRODUCTION_FORBIDDEN_PHONE_NUMBER_IDS: "20001", STAGING_ALLOWED_RECIPIENT_PHONES: "",
+  CLOSED_BETA_PROVIDER_WRITES_ENABLED: "true", AUTOMATED_COMMERCE_WRITES_ENABLED: "true",
+  PAYSTACK_SECRET_KEY: "sk_test_synthetic_fixture", CLOSED_BETA_PHONE_NUMBERS: "", MOCK_WHATSAPP_PROVIDER: "false",
+  META_WHATSAPP_WEBHOOK_VERIFY_TOKEN: "synthetic-verify-token", META_CREDENTIAL_VERSION: "meta-staging-fixture",
+  META_WHATSAPP_ACCESS_TOKEN: "synthetic-access-token", META_WHATSAPP_PHONE_NUMBER_ID: "30001",
+  META_WHATSAPP_BUSINESS_ACCOUNT_ID: "40001",
+};
+
+// The staging case runs the server's own staging composition and qualification with a stub provider and synthetic evidence.
+for (const staging of [false, true]) test(`signed Karsana watch sends one ${staging ? "staging-composed" : "mock"} match after consent across worker restart`, async t => {
   t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T09:50:00Z") });
   const url = testPostgresDatabaseUrl();
   const schema = "neo_test_" + randomUUID().replaceAll("-", "");
@@ -27,20 +54,25 @@ test("signed Karsana watch sends one mock match after consent across worker rest
   await runMigrations(db);
 
   const secret = randomUUID();
-  const env: RuntimeEnv = {
+  let env: RuntimeEnv = {
     APP_ENV: "test", APP_URL: "http://127.0.0.1", DATABASE_URL: url, AUTH_SESSION_SECRET: randomUUID(), PROCESS_ROLE: "all",
     META_APP_SECRET: secret, META_WHATSAPP_PHONE_NUMBER_ID: "30001", META_WHATSAPP_BUSINESS_ACCOUNT_ID: "40001",
     NEO_NOTIFICATION_DISPATCH_ENABLED: true, NEO_WHATSAPP_ACCOUNT_TIMEZONE: "Africa/Lagos",
     MOCK_WHATSAPP_PROVIDER: true, MOCK_PAYMENT_PROVIDER: true, MOCK_LOGISTICS_PROVIDER: true,
     MOCK_AI_PROVIDER: true, MOCK_IDENTITY_PROVIDER: true, MOCK_UPLOAD_PROVIDER: true, RUN_LIVE_INTEGRATION_TESTS: false,
   };
-  const route = channelRoutesById(whatsappRouteDirectoryFromEnv(env)).get("commerce-primary");
+  if (staging) env = readEnv({ ...stagingSource, META_APP_SECRET: secret, STAGING_PRIVATE_HOMES_ROUTE: JSON.stringify(mapping),
+    STAGING_PROPERTY_ALERT_ZERO_CHARGE: JSON.stringify(evidence) });
+  const providerName = staging ? "meta" : "mock";
+  const route = channelRoutesById(whatsappRouteDirectoryFromEnv(env)).get("commerce-primary")
+    ?? (staging ? configuredStagingWhatsAppRoute(env) : undefined);
   assert.ok(route);
-  await certifyPropertyRoute(db, env, route, "mock", new Date().toISOString());
+  await certifyPropertyRoute(db, env, route, providerName, new Date().toISOString());
+  if (staging) await loadProviderPricing(db, [zeroRate]);
   const parser = createMetaWhatsAppProvider({ appSecret: secret, accessToken: "fixture", phoneNumberId: "30001" });
   const sent: WhatsAppOutboundMessage[] = [];
   const provider: WhatsAppProvider = {
-    name: "mock", verifyWebhookSignature: parser.verifyWebhookSignature,
+    name: providerName, verifyWebhookSignature: parser.verifyWebhookSignature,
     parseInboundWebhook: parser.parseInboundWebhook, parseInboundWebhookBatch: parser.parseInboundWebhookBatch,
     sendMessage(message) {
       assert.equal(message.toPhoneNumber, phone);
@@ -49,10 +81,13 @@ test("signed Karsana watch sends one mock match after consent across worker rest
     },
   };
   async function listen(pool: typeof db) {
-    const server = createAppServer({ db: pool, env, whatsappProvider: provider, savedRequestsEnabled: true,
-      privateTurnsEnabled: true, homesBrowseTenantId: "neo-homes", propertyDeliveryQualification: {
-        routeId: "commerce-primary", homesTenantId: "neo-homes", freeServiceMessage: async (_, input) => input.phone === phone,
-      } });
+    const server = createAppServer(staging
+      ? { db: pool, env, whatsappProvider: provider, workerEnabled: () => true,
+        propertyDeliveryQualification: stagingPropertyQualification(env) }
+      : { db: pool, env, whatsappProvider: provider, savedRequestsEnabled: true,
+        privateTurnsEnabled: true, homesBrowseTenantId: "neo-homes", propertyDeliveryQualification: {
+          routeId: "commerce-primary", homesTenantId: "neo-homes", freeServiceMessage: async (_, input) => input.phone === phone,
+        } });
     await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
     const stop = () => new Promise<void>(resolve => server.close(() => resolve()));
     const cleanup = shutdown;

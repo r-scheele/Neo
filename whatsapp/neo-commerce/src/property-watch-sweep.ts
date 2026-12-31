@@ -38,7 +38,7 @@ export async function sweepPropertyWatches(db: AppDatabase, target: PropertyWatc
   let failed = 0;
   for (const userId of people) {
     // One person's failure must not hold back the people after them. The next round tries again.
-    try { captures += await simulatePropertyWatchPass(db, { route, homesTenantId, userId, deliver: target.deliver }, now); }
+    try { captures += await simulatePropertyWatchPass(db, { route, homesTenantId, userId, deliver: target.deliver, covered: target.covered }, now); }
     catch { failed += 1; }
   }
   return { people: people.length, captures, failed, after: people.length === size ? people[size - 1]! : "" };

@@ -2,10 +2,10 @@ import { sweepPropertyWatches } from "../../../../whatsapp/neo-commerce/src/prop
 import { watchedRental } from "../../../../whatsapp/neo-commerce/src/property-watch-worker";
 import type { AppDatabase } from "../shared/db";
 import type { ItemAlertScope } from "../shared/durable-queue";
-import { privateHomesRoute, stagingCertificationEnvironment, type RuntimeEnv } from "../shared/env";
+import { privateHomesRoute, stagingCertificationEnvironment, stagingPropertyAlertEvidence, type RuntimeEnv } from "../shared/env";
 import { canonicalParticipantPhoneKeyOf } from "../shared/identity";
 import type { NotificationIntent } from "../shared/notifications/contract";
-import { serviceMessageUnchargeable } from "../shared/notifications/cost";
+import { estimateNotificationCost, serviceMessageUnchargeable } from "../shared/notifications/cost";
 import type { NotificationRuntime } from "../shared/notifications/dispatch";
 import { getNotificationPreferences, notificationParticipant, notificationRouteBinding } from "../shared/notifications/preferences";
 import { createNotificationWhatsAppAdapter } from "../shared/notifications/whatsapp";
@@ -23,6 +23,27 @@ export type PropertyDeliveryQualification = {
    */
   freeServiceMessage(tx: AppDatabase, input: { route: ChannelRoute; phone: string; at: string }): Promise<boolean>;
 };
+
+/**
+ * What the staging server passes in, from STAGING_PROPERTY_ALERT_ZERO_CHARGE. Besides unexpired evidence for this
+ * route it needs a current rate that is known to be zero: a missing or unreadable rate is not enough here.
+ */
+export function stagingPropertyQualification(env: RuntimeEnv): PropertyDeliveryQualification | undefined {
+  const evidence = stagingPropertyAlertEvidence(env);
+  if (!evidence) return;
+  const verified = Date.parse(evidence.verifiedAt);
+  const expires = Date.parse(evidence.expiresAt);
+  return {
+    routeId: evidence.routeId,
+    homesTenantId: evidence.homesTenantId,
+    async freeServiceMessage(tx, { route, phone, at }) {
+      const time = Date.parse(at);
+      if (route.routeId !== evidence.routeId || route.accountId !== evidence.accountId || route.addressId !== evidence.addressId
+        || !(verified <= time && time < expires)) return false;
+      return await estimateNotificationCost(tx, { provider: route.provider, phone, category: "service", occurredAt: new Date(time) }) === 0;
+    },
+  };
+}
 
 /** A send with a positive estimate is never made. */
 const unpriced = (minor: number | null) => minor === null || minor === 0;
@@ -109,7 +130,7 @@ export function composePropertyDelivery(db: AppDatabase, env: RuntimeEnv, routes
       : { ...(base.scope || { routeId: route.routeId, items: false }), properties: true }) satisfies ItemAlertScope | true,
     /** One bounded page of saved searches per call. It publishes notices; the notification worker sends them. */
     async sweep(now = new Date().toISOString()) {
-      const page = await sweepPropertyWatches(db, { route, homesTenantId, deliver: true }, now, { after });
+      const page = await sweepPropertyWatches(db, { route, homesTenantId, deliver: true, covered }, now, { after });
       after = page.after;
       return page;
     },

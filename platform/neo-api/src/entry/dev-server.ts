@@ -3,7 +3,7 @@ import { composeItemAlerts, type ItemAlertPermission } from "./item-alerts";
 import { composeReminderDelivery, type ReminderDeliveryPermission } from "./reminder-delivery";
 import { notificationQueue, type NotificationRuntime } from "../shared/notifications/dispatch";
 import { sweepNotificationDigests } from "../shared/notifications/store";
-import { composePropertyDelivery, type PropertyDeliveryQualification } from "./property-delivery";
+import { composePropertyDelivery, stagingPropertyQualification, type PropertyDeliveryQualification } from "./property-delivery";
 import { createNotificationWhatsAppAdapter } from "../shared/notifications/whatsapp";
 import { observeLogisticsProvider, observePaymentProvider, observePayoutProvider, observeWhatsAppProvider } from "../shared/provider-operations";
 import { purgeExpiredCanonicalIdentityProofs } from "../shared/identity";
@@ -1437,7 +1437,8 @@ if (import.meta.url === `file://${process.argv[1]}`) {
   catch (error) { await db.close(); throw error; }
   const server = createAppServer({ db, env, reminderDeliveryPermission: stagingReminderDelivery(stagingReminderPermission(env),
     stagingReminderBudgetPermission(env, process.env.STAGING_REMINDER_BUDGET_APPROVAL)),
-    itemAlertPermission: stagingItemAlertPermission(env, process.env.STAGING_ITEM_ALERT_APPROVAL) });
+    itemAlertPermission: stagingItemAlertPermission(env, process.env.STAGING_ITEM_ALERT_APPROVAL),
+    propertyDeliveryQualification: stagingPropertyQualification(env) });
   server.once("close", () => { void db.close(); });
 
   if (env.PROCESS_ROLE !== "web") console.log(`Neo worker lanes: ${env.WORKER_LANES ?? 1}`);

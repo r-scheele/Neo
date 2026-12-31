@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { privateHomesRoute, readEnv, stagingReminderPermission, validateEnvironmentIsolation, type AppEnv, type RuntimeEnv } from "../src/shared/env";
+import { privateHomesRoute, readEnv, stagingPropertyAlertEvidence, stagingReminderPermission, validateEnvironmentIsolation, type AppEnv, type RuntimeEnv } from "../src/shared/env";
 
 const mocks = [
   "MOCK_WHATSAPP_PROVIDER", "MOCK_PAYMENT_PROVIDER", "MOCK_LOGISTICS_PROVIDER",
@@ -211,6 +211,27 @@ test("staging reminders require a private route and exact no-charge evidence", (
     use: "due_reminder_service_message", routeId: evidence.routeId, addressId: evidence.phoneNumberId,
     accountId: evidence.accountId, verifiedAt: evidence.verifiedAt, expiresAt: evidence.expiresAt,
   });
+});
+
+test("apartment alert evidence names the exact private route and Homes tenant, and grants nothing else", () => {
+  const { routes, withToken } = stagingRoutes();
+  const mapping = { routeId: "commerce-primary", tenantId: "neo", homesTenantId: "homes-test", accountId: "10002", addressId: "20002" };
+  const base = { ...withToken, STAGING_PRIVATE_TURNS_ENABLED: "true", CLOSED_BETA_PHONE_NUMBERS: source.STAGING_ALLOWED_RECIPIENT_PHONES,
+    WHATSAPP_NUMBER_ROUTES: JSON.stringify([routes[0], { ...routes[1], tenantId: mapping.homesTenantId }]),
+    STAGING_PRIVATE_HOMES_ROUTE: JSON.stringify(mapping) };
+  const evidence = { routeId: "commerce-primary", accountId: "10002", phoneNumberId: "20002", homesTenantId: "homes-test",
+    verifiedAt: "2026-12-31T09:00:00Z", expiresAt: "2026-12-31T12:00:00Z" };
+  const configured = readEnv({ ...base, STAGING_PROPERTY_ALERT_ZERO_CHARGE: JSON.stringify(evidence) });
+  assert.equal(stagingPropertyAlertEvidence(configured)?.homesTenantId, "homes-test");
+  assert.equal(stagingReminderPermission(configured), undefined);
+  assert.equal(stagingPropertyAlertEvidence(readEnv(base)), undefined);
+  for (const change of [{ routeId: "homes-primary" }, { accountId: "other" }, { phoneNumberId: "other" }, { homesTenantId: "other" },
+    { verifiedAt: "yesterday" }, { expiresAt: evidence.verifiedAt }, { expiresAt: "2027-01-07T09:00:01Z" }, { extra: true }]) {
+    assert.throws(() => readEnv({ ...base, STAGING_PROPERTY_ALERT_ZERO_CHARGE: JSON.stringify({ ...evidence, ...change }) }),
+      /STAGING_PROPERTY_ALERT_ZERO_CHARGE/);
+  }
+  assert.throws(() => readEnv({ ...base, STAGING_PRIVATE_HOMES_ROUTE: "", STAGING_PROPERTY_ALERT_ZERO_CHARGE: JSON.stringify(evidence) }),
+    /STAGING_PROPERTY_ALERT_ZERO_CHARGE/);
 });
 
 test("private Homes watches require the approved staging pair", () => {

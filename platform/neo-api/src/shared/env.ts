@@ -117,6 +117,7 @@ export type RuntimeEnv = {
   STAGING_PRIVATE_TURNS_ENABLED?: boolean;
   STAGING_PRIVATE_HOMES_ROUTE?: string;
   STAGING_REMINDER_ZERO_CHARGE?: string;
+  STAGING_PROPERTY_ALERT_ZERO_CHARGE?: string;
   /** Owner sign-in, review and item pages on staging. */
   STAGING_PERSONAL_ITEMS_ENABLED?: boolean;
   /** An approved WhatsApp authentication template, as name:language. */
@@ -209,6 +210,7 @@ const OPTIONAL_STRING_FIELDS = [
   "STAGING_ACKNOWLEDGED_SHARED_WABA_ID",
   "STAGING_PRIVATE_HOMES_ROUTE",
   "STAGING_REMINDER_ZERO_CHARGE",
+  "STAGING_PROPERTY_ALERT_ZERO_CHARGE",
   "STAGING_OWNER_AUTH_TEMPLATE",
   "NEO_DOCUMENT_SCANNER_PATH",
   "NEO_PUBLIC_REGISTRATION_COPY",
@@ -761,6 +763,7 @@ export function hasStagingEnvironmentMarkers(source: EnvSource): boolean {
     || source.STAGING_PERSONAL_ITEMS_ENABLED?.trim().toLowerCase() === "true"
     || source.STAGING_PRIVATE_HOMES_ROUTE?.trim()
     || source.STAGING_REMINDER_ZERO_CHARGE?.trim()
+    || source.STAGING_PROPERTY_ALERT_ZERO_CHARGE?.trim()
     || source.STAGING_OWNER_AUTH_TEMPLATE?.trim()) return true;
   try {
     const routes: unknown = JSON.parse(source.WHATSAPP_NUMBER_ROUTES ?? "null");
@@ -835,6 +838,28 @@ export function stagingReminderPermission(env: RuntimeEnv) {
   } catch { return undefined; }
 }
 
+/**
+ * Zero-charge evidence for saved rental search alerts only. It names the exact private Commerce route, account,
+ * number and Homes tenant of STAGING_PRIVATE_HOMES_ROUTE, and permits no reminder or item alert.
+ */
+export function stagingPropertyAlertEvidence(env: RuntimeEnv) {
+  if (!env.STAGING_PROPERTY_ALERT_ZERO_CHARGE) return;
+  try {
+    const evidence = JSON.parse(env.STAGING_PROPERTY_ALERT_ZERO_CHARGE);
+    if (!evidence || Object.keys(evidence).length !== 6) return;
+    const mapping = privateHomesRoute(env);
+    const { verifiedAt, expiresAt } = evidence;
+    if (!mapping || mapping.routeId !== evidence.routeId || mapping.accountId !== evidence.accountId
+      || mapping.addressId !== evidence.phoneNumberId || mapping.homesTenantId !== evidence.homesTenantId
+      || !isUtcTimestamp(verifiedAt) || !isUtcTimestamp(expiresAt) || Date.parse(verifiedAt) >= Date.parse(expiresAt)
+      // A verification is good for at most a week. A longer one is a mistake, so startup says so.
+      || Date.parse(expiresAt) - Date.parse(verifiedAt) > 7 * 24 * 60 * 60 * 1000) return;
+    // Expiry is enforced at delivery, so it cannot take the server down.
+    return { routeId: mapping.routeId, accountId: mapping.accountId, addressId: mapping.addressId,
+      homesTenantId: mapping.homesTenantId, verifiedAt, expiresAt };
+  } catch { return undefined; }
+}
+
 /** The configured staging certification name, when startup accepts it. Provider evidence is recorded under it. */
 export function stagingCertificationEnvironment(env: RuntimeEnv) {
   const name = env.PROVIDER_CERTIFICATION_ENVIRONMENT;
@@ -845,6 +870,7 @@ export function validateEnvironmentIsolation(env: RuntimeEnv): string[] {
   const issues = new Set<string>();
   if (env.STAGING_REMINDER_ZERO_CHARGE && !stagingReminderPermission(env)) issues.add("STAGING_REMINDER_ZERO_CHARGE");
   if (env.STAGING_PRIVATE_HOMES_ROUTE && !privateHomesRoute(env)) issues.add("STAGING_PRIVATE_HOMES_ROUTE");
+  if (env.STAGING_PROPERTY_ALERT_ZERO_CHARGE && !stagingPropertyAlertEvidence(env)) issues.add("STAGING_PROPERTY_ALERT_ZERO_CHARGE");
   if (env.APP_ENV !== "staging") {
     if (env.STAGING_ALLOWED_RECIPIENT_PHONES?.length) issues.add("STAGING_ALLOWED_RECIPIENT_PHONES");
     if (env.STAGING_ACKNOWLEDGED_SHARED_WABA_ID) issues.add("STAGING_ACKNOWLEDGED_SHARED_WABA_ID");
