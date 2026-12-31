@@ -2,9 +2,9 @@
 
 import { createHmac, timingSafeEqual, randomUUID } from "node:crypto";
 
-import { issueInterestChallenge, issueOwnerChallenge, OwnerSessionError, signInPhoneProof,
-  verifyInterestChallenge, verifyOwnerChallenge, whatsAppPendingProof, type OwnerRoute } from "../commerce/owner-session";
-import { whatsAppSignInText, type WhatsAppSignInPurpose } from "../commerce/whatsapp-sign-in";
+import { RESEND_WINDOW_MS, signInPhoneProof,
+  verifyInterestChallenge, verifyOwnerChallenge, type OwnerRoute } from "../commerce/owner-session";
+import { REQUEST_SECONDS, signInRequest, type WhatsAppSignInPurpose } from "../commerce/whatsapp-sign-in";
 import type { AppDatabase } from "../shared/db";
 import { normalizeNigerianWhatsAppPhone } from "../shared/phone";
 import { maskNeoWebCsrf } from "./neo-web-csrf";
@@ -20,14 +20,11 @@ type Context = {
 };
 
 const FLOW = {
-  personal_item_owner: { path: "/sell", cookie: "neo_owner_signin", table: "commerce_web_challenges",
-    issue: issueOwnerChallenge, verify: verifyOwnerChallenge },
-  item_interest: { path: "/interest", cookie: "neo_interest_signin", table: "item_interest_challenges",
-    issue: issueInterestChallenge, verify: verifyInterestChallenge },
+  personal_item_owner: { path: "/sell", cookie: "neo_owner_signin", table: "commerce_web_challenges", verify: verifyOwnerChallenge },
+  item_interest: { path: "/interest", cookie: "neo_interest_signin", table: "item_interest_challenges", verify: verifyInterestChallenge },
 } as const;
-const COOKIE_SECONDS = 10 * 60;
 
-type Held = { id: string; phone: string; next: string };
+type Held = { id: string; started: number; phone: string; next: string };
 
 const mac = (context: Context, data: string) => createHmac("sha256", context.secret)
   .update(JSON.stringify(["whatsapp-browser", context.purpose, context.route.tenantId, context.route.routeId, data]))
@@ -49,8 +46,8 @@ function held(context: Context): { value: string; held: Held } | undefined {
 const setCookie = (context: Context, value: string, seconds: number) =>
   `${FLOW[context.purpose].cookie}=${value}; HttpOnly; Secure; SameSite=Lax; Path=${FLOW[context.purpose].path}; Max-Age=${seconds}`;
 
-function waitingPage(context: Context, number: string, id: string, cookie?: string): PageResponse {
-  const text = whatsAppSignInText(id);
+function waitingPage(context: Context, number: string, request: string, cookie?: string): PageResponse {
+  const text = "Sign in to Neo: " + request;
   return context.page(200, "Confirm in WhatsApp", `<h1>Confirm in WhatsApp</h1>
     <p>Send the message below to Neo from the number you entered. Neo replies with a link. Open it in this browser.</p>
     <p><a class="primary submit" href="https://wa.me/${number.replace(/\D/g, "")}?text=${encodeURIComponent(text)}">Open WhatsApp</a></p>
@@ -58,35 +55,29 @@ function waitingPage(context: Context, number: string, id: string, cookie?: stri
     <p>No reply within a minute? Send “hello” to Neo first, then start again here.</p>`, cookie);
 }
 
-/** Starts a challenge and sends nothing, so the page is the same for every number. */
+/** Prepares a request and sends nothing, so the page is the same for every number. */
 export async function startWhatsAppSignIn(context: Context, input: {
   whatsApp: WhatsAppSignIn; phoneNumber: string; next: string; allows?(phone: string): boolean;
 }): Promise<PageResponse | "invalid_phone_number" | "challenge_rate_limited"> {
   let phone: string;
   try { phone = normalizeNigerianWhatsAppPhone(input.phoneNumber); } catch { return "invalid_phone_number"; }
-  // An unlisted number gets the same page and nothing is stored.
-  if (input.allows && !input.allows(phone)) return waitingPage(context, input.whatsApp.number, randomUUID());
+  // No account lookup, message or quota charge until a matching signed inbound.
   const phoneProof = signInPhoneProof(context.secret, phone);
   const current = held(context)?.held;
-  if (current?.phone === phoneProof && current.next === input.next && await context.db.queryOne(
-    `SELECT 1 FROM ${FLOW[context.purpose].table}
-      WHERE id = $1 AND code_proof = $2 AND consumed_at IS NULL AND expires_at > now()
-        AND id = (SELECT id FROM ${FLOW[context.purpose].table}
-                   WHERE phone_proof = $3 ORDER BY created_at DESC, id DESC LIMIT 1)`,
-    [current.id, whatsAppPendingProof(context.secret, current.id), phoneProof])) {
-    // A second press keeps the message already in the person's WhatsApp working.
-    return waitingPage(context, input.whatsApp.number, current.id);
-  }
-  try {
-    const { challengeId } = await FLOW[context.purpose].issue(context.db,
-      { route: context.route, secret: context.secret, delivery: "whatsapp", phoneNumber: phone });
-    const data = Buffer.from(JSON.stringify({ id: challengeId, phone: phoneProof, next: input.next })).toString("base64url");
-    return waitingPage(context, input.whatsApp.number, challengeId,
-      setCookie(context, `${data}.${mac(context, data)}`, COOKIE_SECONDS));
-  } catch (error) {
-    if (!(error instanceof OwnerSessionError) || error.code !== "challenge_rate_limited") throw error;
-    return "challenge_rate_limited";
-  }
+  const now = Date.now();
+  // Check only this browser's signed draft. A phone-wide lookup would expose other browsers' activity.
+  const reuse = current?.phone === phoneProof && current.next === input.next
+    && now >= current.started && now - current.started < REQUEST_SECONDS * 1000
+    && (now - current.started < RESEND_WINDOW_MS || !await context.db.queryOne(
+      `SELECT 1 FROM ${FLOW[context.purpose].table} WHERE id = $1 AND created_at <= $2`,
+      [current.id, new Date(now - RESEND_WINDOW_MS).toISOString()]));
+  const start = reuse ? current : { id: randomUUID(), started: now, phone: phoneProof, next: input.next };
+  const binding = input.allows && !input.allows(phone) ? randomUUID() : phoneProof;
+  const request = signInRequest(context.secret, context.route, context.purpose, binding, start.id, start.started);
+  if (reuse) return waitingPage(context, input.whatsApp.number, request);
+  const data = Buffer.from(JSON.stringify(start)).toString("base64url");
+  return waitingPage(context, input.whatsApp.number, request,
+    setCookie(context, `${data}.${mac(context, data)}`, REQUEST_SECONDS));
 }
 
 /** GET signs nobody in. The link's secret stays in the address fragment, which the server never receives. */

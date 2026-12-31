@@ -1,3 +1,4 @@
+import { stagingItemAlertPermission, stagingReminderBudgetPermission, stagingReminderDelivery } from "./item-alert-budget";
 import { composeItemAlerts, type ItemAlertPermission } from "./item-alerts";
 import { composeReminderDelivery, type ReminderDeliveryPermission } from "./reminder-delivery";
 import { notificationQueue, type NotificationRuntime } from "../shared/notifications/dispatch";
@@ -77,7 +78,8 @@ import {
   createCertifiedPaymentProvider,
   createCertifiedPayoutProvider,
   createCertifiedUploadStorage,
-  createCertifiedWhatsAppProvider,
+  createChatUploadStorage,
+  canQueueSignInLink, createCertifiedWhatsAppProvider,
   providerCertificationGate,
   providerCertificationHealth,
   providerCertificationTargetsFromEnv,
@@ -255,12 +257,20 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
   const commerceAccessPolicy = commerceWhatsAppAccessPolicy(env);
   const homesBetaPolicy = homesClosedBetaPolicy(env);
   const uploadStorage = createCertifiedUploadStorage(db, rawUploadStorage, providerCertificationGate(env, certificationTargets.object_storage), staging ? undefined : betaPolicy);
+  const chatUploadStorage = createChatUploadStorage(db, rawUploadStorage, providerCertificationGate(env, certificationTargets.object_storage), env, betaPolicy);
   const payoutProvider = createCertifiedPayoutProvider(db, observePayoutProvider(rawPayoutProvider), providerCertificationGate(env, certificationTargets.payout));
   const logisticsProvider = createCertifiedLogisticsProvider(db, observeLogisticsProvider(rawLogisticsProvider), providerCertificationGate(env, certificationTargets.logistics), staging ? undefined : betaPolicy);
   // Open staging lifts the recipient restriction. The sender guard still excludes production numbers.
   const whatsappProvider = stageProvider(createCertifiedWhatsAppProvider(db, observeWhatsAppProvider(rawWhatsAppProvider),
     providerCertificationGate(env, certificationTargets.whatsapp), commerceAccessPolicy),
   env.META_WHATSAPP_PHONE_NUMBER_ID);
+  // Open staging only: a sign-in link that the send guard is certain to refuse is not queued as a dead letter.
+  const signInNumber = env.WHATSAPP_DELIVERY_MODE === "outbox" ? commerceAccessPolicy.openStaging?.signIn?.phoneNumberId : undefined;
+  const canQueueLink = signInNumber ? async (tx: AppDatabase, phoneNumber: string) => {
+    const queue = await canQueueSignInLink(tx, providerCertificationGate(env, certificationTargets.whatsapp), signInNumber, phoneNumber);
+    if (!queue) observability.log({ event: "staging.sign_in_link_not_queued", level: "info", ...deployment });
+    return queue;
+  } : undefined;
   const homesSearchHandler = createHomesSearchAgentHandler({
     refreshMatches: async ({ db: searchDb, session, search }) => {
       const route = whatsappRoutesById.get(session.routeId);
@@ -292,7 +302,10 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
         db,
         observeWhatsAppProvider(provider),
         providerCertificationGate(env, whatsappCertificationTargetsByRouteId.get(routeId)!),
-        closedBetaPolicyForDomain(route?.domain, { commerce: commerceAccessPolicy, homes: homesBetaPolicy }),
+        closedBetaPolicyForDomain(route?.domain, { commerce: commerceAccessPolicy, homes: homesBetaPolicy })
+          // A registration number has no tester lane of its own. Open staging lets it answer whoever messaged it, and only that.
+          ?? (route?.domain === NEO_REGISTRATION_DOMAIN && route.enabled && route.environment === "staging" && commerceAccessPolicy.openStaging
+            ? { ...commerceAccessPolicy, openStaging: {} } : undefined),
         env.APP_ENV === "staging" && env.STAGING_OPEN_ACCESS_ENABLED && env.STAGING_PERSONAL_ITEMS_ENABLED
           && route?.enabled && route.domain === "commerce" && route.environment === "staging"
           ? async message => message.channelAddress?.routeId === routeId && message.channelAddress.phoneNumberId === route.addressId
@@ -303,7 +316,7 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
     ];
   }));
   const personalItems = stagingPersonalItems({
-    env, routes: [...whatsappRoutesById.values()], providers: whatsappProvidersByRouteId, storage: uploadStorage,
+    env, routes: [...whatsappRoutesById.values()], providers: whatsappProvidersByRouteId, storage: chatUploadStorage,
     onDeliveryFailure: () => observability.log({ event: "staging.owner_code_delivery_failed", level: "warn", ...deployment }),
   });
   if (personalItems) input = { ...input, ...personalItems };
@@ -459,7 +472,7 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
     publishedFlows: declaredCommerceFlows(env, whatsappRoutesById.values()),
     identityHashSecret: env.AUTH_SESSION_SECRET,
     ninVerificationProvider,
-    uploadStorage,
+    uploadStorage: chatUploadStorage,
     payoutProvider,
     payoutTransfersEnabled: env.PAYOUT_TRANSFERS_ENABLED,
     paymentRefundsEnabled: env.PAYMENT_REFUNDS_ENABLED,
@@ -1294,6 +1307,7 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
         paymentProvider,
         logisticsProvider,
         whatsappProvider,
+        canQueueSignInLink: canQueueLink,
         sellerCatalogImportProvider: input.sellerCatalogImportProvider,
       });
 
@@ -1398,7 +1412,9 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     }
   }
   catch (error) { await db.close(); throw error; }
-  const server = createAppServer({ db, env, reminderDeliveryPermission: stagingReminderPermission(env) });
+  const server = createAppServer({ db, env, reminderDeliveryPermission: stagingReminderDelivery(stagingReminderPermission(env),
+    stagingReminderBudgetPermission(env, process.env.STAGING_REMINDER_BUDGET_APPROVAL)),
+    itemAlertPermission: stagingItemAlertPermission(env, process.env.STAGING_ITEM_ALERT_APPROVAL) });
   server.once("close", () => { void db.close(); });
 
   if (env.PROCESS_ROLE !== "web") console.log(`Neo worker lanes: ${env.WORKER_LANES ?? 1}`);

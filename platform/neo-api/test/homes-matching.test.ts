@@ -1813,6 +1813,73 @@ test("erasure before dispatch suppresses both jobs", async (context) => {
   } finally { await db.close(); }
 });
 
+test("public staging sends a Homes match photo only for that seeker's confirmed interest on that route", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
+  const { createCertifiedWhatsAppProvider } = await import("../src/shared/provider-certification");
+  const { homesClosedBetaPolicy } = await import("../src/shared/closed-beta");
+  const { receiveInboxEvent } = await import("../src/shared/durable-queue");
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const sent: WhatsAppOutboundMessage[] = [];
+  const raw: WhatsAppProvider = { ...mockWhatsAppProvider, sendMessage(message) { sent.push(message); return { providerMessageId: `wamid.photo-${sent.length}` }; } };
+  const gate = createCertifiedWhatsAppProvider(db, raw, { required: true, target: { environment: "staging-test", capability: "whatsapp", provider: "meta",
+    adapterVersion: "meta-v1", credentialVersion: "v1", callbackUrl: "https://staging.example.test/webhooks/whatsapp" } },
+  homesClosedBetaPolicy({ APP_ENV: "staging", STAGING_OPEN_ACCESS_ENABLED: true } as import("../src/shared/env").RuntimeEnv));
+  const channelAddress = { businessAccountId: "waba-homes", phoneNumberId: "phone-homes", routeId: "homes-primary" };
+  const seeker = "+2348000000096";
+  const turn = async (body: string, sequence: number) => await processHomesConversation(db, {
+    tenantId: "neo-homes", conversationIdentity: `homes-primary:${seeker}`, routeId: "homes-primary", sourceEventId: `photo-${sequence}`,
+    traceId: `trace-photo-${sequence}`, event: { eventId: `photo-${sequence}`, providerMessageId: `photo-${sequence}`, fromPhoneNumber: seeker,
+      messageType: "interactive", body, rawPayload: {}, channelAddress }, provider: raw, now: new Date(Date.UTC(2026, 7, 3, 17, sequence)).toISOString(),
+  });
+  try {
+    const listing = await seedListing(db, "+2348000000095", "Gwarinpa, Abuja", 9.0765, 7.3986);
+    await seedSearch(db, seeker, "Gwarinpa, Abuja", 4_000_000_00, true);
+    await db.execute("UPDATE homes_listings SET matched_media_permission=TRUE WHERE id=$1", [listing.id]);
+    const match = (await evaluateHomesListingMatches(db, { tenantId: "neo-homes", listingId: listing.id, routeId: "homes-primary", channelAddress, sourceEventId: "photo-match", traceId: "trace-photo-match", now: "2026-08-03T16:00:00.000Z" })).eligible[0]!;
+    const review = await turn(`homes:interest:${match.id}`, 1);
+    const token = review.message.interactive?.type === "button" ? review.message.interactive.buttons[0]?.id : undefined;
+    assert.equal((await turn(token!, 2)).outcome, "homes_interest_expressed");
+    const id = (await db.queryOne<{ id: string }>("SELECT id FROM outbox_commands WHERE idempotency_key LIKE 'homes-match-media:%'"))!.id;
+    await db.execute("UPDATE outbox_commands SET status='processing' WHERE id=$1", [id]);
+    const command = await getOutboxCommand<HomesDomainNotificationCommandPayload>(db, id);
+    const deliver = () => deliverHomesDomainNotification(db, command, gate, storage, { baseUrl: "https://homes.test", secret: "test-homes-native-secret" });
+    const refused = /disabled because/;
+    await assert.rejects(deliver(), refused, "no stored message asked for it");
+    // The signed message that confirmed the interest, as the inbox holds it. The database judges its age.
+    const { event } = await receiveInboxEvent(db, { provider: "meta", eventType: "whatsapp_message", providerEventId: "photo-confirm",
+      conversationKey: `homes-primary:${seeker}`, domain: "homes", tenantId: "neo-homes", payload: {} });
+    await db.execute(`UPDATE inbox_events SET id='photo-2', occurred_at = to_char((now() - interval '1 minute') AT TIME ZONE 'UTC',
+      'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') WHERE id=$1`, [event.id]);
+    await deliver();
+    assert.equal(sent.at(-1)?.messageType, "image");
+    const photo = sent.at(-1)!;
+    const again = async (patch: Partial<WhatsAppOutboundMessage>) => await gate.prepareMessageSend!({ ...photo, ...patch });
+    await again({});
+    await assert.rejects(again({ toPhoneNumber: "+2348000000095" }), refused, "wrong recipient");
+    await assert.rejects(again({ channelAddress: { ...channelAddress, routeId: "homes-other" } }), refused, "cross route");
+    for (const [label, sql] of [
+      ["a different request", "UPDATE platform_pending_confirmations SET confirmation_event_id='photo-1' WHERE action_type='express_interest'"],
+      ["a confirmation of some other interest", "UPDATE platform_pending_confirmations SET subject_id='other-interest' WHERE action_type='express_interest'"],
+      ["interest never confirmed", "UPDATE platform_pending_confirmations SET status='awaiting_confirmation' WHERE action_type='express_interest'"],
+      ["interest withdrawn", "UPDATE homes_interests SET status='withdrawn'"],
+      ["another tenant's message", "UPDATE inbox_events SET tenant_id='neo' WHERE id='photo-2'"],
+      ["another route's message", `UPDATE inbox_events SET conversation_key='homes-other:${seeker}' WHERE id='photo-2'`],
+      ["another match", "UPDATE outbox_commands SET canonical_payload_json=jsonb_set(canonical_payload_json::jsonb,'{matchId}','\"other\"')::text WHERE idempotency_key LIKE 'homes-match-media:%'"],
+      ["window closed", "UPDATE inbox_events SET occurred_at='2026-01-01T00:00:00.000Z' WHERE id='photo-2'"],
+    ] as const) {
+      await assert.rejects(db.transaction(async tx => {
+        await tx.execute(sql);
+        const inside = createCertifiedWhatsAppProvider(tx, raw, { required: true, target: { environment: "staging-test", capability: "whatsapp", provider: "meta",
+          adapterVersion: "meta-v1", credentialVersion: "v1", callbackUrl: "https://staging.example.test/webhooks/whatsapp" } },
+        homesClosedBetaPolicy({ APP_ENV: "staging", STAGING_OPEN_ACCESS_ENABLED: true } as import("../src/shared/env").RuntimeEnv));
+        await inside.prepareMessageSend!(photo);
+      }), refused, label);
+    }
+    await again({});
+  } finally { await db.close(); }
+});
+
 test("MV-05 the interest and mutual-consent introduction loop completes through Homes WhatsApp actions", async (context) => {
   context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
   const db = openTestDatabase();

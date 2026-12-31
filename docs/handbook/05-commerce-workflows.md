@@ -191,8 +191,8 @@ The person enters a WhatsApp number, then a 6-digit code. Signing in uses the ex
 
 Open staging sends no sign-in code, because any browser could ask for one and each would cost money. `/sell` and `/interest` there work like this (`src/commerce/whatsapp-sign-in.ts`):
 
-1. The person enters their number. Nothing is sent. The page sets a cookie for that one attempt and offers a WhatsApp message, `Sign in to Neo: <id>`.
-2. The person sends it from that number. Neo replies once with a link that lasts up to 5 minutes. The message and the reply are not stored in chat.
+1. The person enters their number. Nothing is sent. The page sets a browser cookie and offers a signed WhatsApp message valid for 10 minutes. Starting again in the same browser for the same number and destination keeps an unsent draft until its original expiry. After a link is issued, a new request is available after the one-minute cooldown. Opening another browser cannot use up the number’s allowance or replace an issued link.
+2. The person sends it from that number. Only a matching direct message can issue a link. Selling and buying share a one-minute cooldown and five issues per 15 minutes. Neo replies once with a link that lasts up to 5 minutes. The message and the reply are not stored in chat.
 3. The person opens the link in the same browser and presses **Sign in**. It needs both the cookie and the link, so a forwarded link does nothing. Opening the link alone signs nobody in.
 
 A number with no eligible account, a forwarded message, another sender or an older attempt gets no reply. A first-time person sends Neo “hello” first. `PUBLIC_WHATSAPP_PHONE_NUMBER` must be the staging number; without it these pages stay off on open staging. Staging with a tester list keeps the code sign-in.

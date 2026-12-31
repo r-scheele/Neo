@@ -7,7 +7,9 @@ Tracks #84, #86, #91, #961 and #1012. Keep local checks separate from live deliv
 Staging release `686b09db` was healthy with public customer access and private saves on, both customer
 lists empty and a current worker heartbeat. The Meta number matched the configured public number and
 reported connected. Template management returned 403. No new inbound conversation had been observed
-since the rollout. That release predates the explicit staging access field checked below.
+since the rollout. After a rollback to `686b09db`, both URL checks fail because that build omits
+`whatsappMocked` and `publicTesting.stagingOpenAccess`. Check the deployed commit, worker heartbeat,
+public access settings and a real WhatsApp reply before judging the rollback.
 
 ## 1. Reminder-only deployment
 
@@ -63,7 +65,7 @@ Native buttons on replies to a customer message need neither the dispatch flag n
 | --- | --- | --- |
 | Sign in, publish, item pages, interest | Open staging uses WhatsApp confirmation in the initiating browser | Match `PUBLIC_WHATSAPP_PHONE_NUMBER` to the staging sender and enable personal items |
 | Staff approval | An existing super admin must first message Neo Test, use `/admin/claim` within 24 hours, then grant eight-hour review access at `/admin/personal-items/access` (#1011) | #975 owner; an existing super admin must be able to sign in |
-| Match alerts | The entry point supplies no `itemAlertPermission`, so they stay off | Notification owner |
+| Match alerts | The server reads `STAGING_ITEM_ALERT_APPROVAL`. Alerts stay off without a matching recorded budget and delivery checks | Notification owner |
 | Delivery | Test delivery pages run only on local and test | No staging path yet |
 | Apartment step | Template has `HOMES_ENABLED=false` | Property watch owner (#535) |
 
