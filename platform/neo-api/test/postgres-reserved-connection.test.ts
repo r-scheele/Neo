@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { connect, createServer, type AddressInfo, type Socket } from "node:net";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
+import { Worker } from "node:worker_threads";
 import { bindReservedConnection, openDatabase, openTestDatabase, testPostgresDatabaseUrl } from "../src/shared/db";
 
 const code = (expected: string) => (error: Error & { code?: string }) => error.code === expected;
@@ -189,4 +190,32 @@ test("a dead network under the reserved connection does not hold up closing", { 
   clearTimeout(timer);
   network.end();
   assert.equal(result, "closed");
+});
+
+test("a request the closing database never answers fails instead of waiting forever", { timeout: 60_000 }, async (context) => {
+  const db = openTestDatabase();
+  await db.query("SELECT 1");
+  // The worker is ended without ever reading this one request, as when it is sent just as closing finishes.
+  let dropped!: () => void;
+  const lost = new Promise<void>((resolve) => { dropped = resolve; });
+  const post = Worker.prototype.postMessage;
+  context.mock.method(Worker.prototype, "postMessage", function (this: Worker, ...args: Parameters<Worker["postMessage"]>) {
+    if ((args[0] as { sql?: string }).sql === "SELECT 'never delivered'") return dropped();
+    return post.apply(this, args);
+  });
+  const settles = async (work: Promise<unknown>) => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const limit = new Promise<string>((resolve) => { timer = setTimeout(resolve, 5_000, "still waiting"); });
+    try { return await Promise.race([work.then((value) => typeof value === "string" ? value : "resolved", (error: Error) => error.message), limit]); }
+    finally { clearTimeout(timer); }
+  };
+  const outcome = db.query("SELECT 'never delivered'").then(() => "resolved", (error: Error) => error.message);
+  await lost;
+  await db.close();
+  const closed = "Postgres database is closed.";
+  assert.equal(await settles(outcome), closed, "sent while closing");
+  assert.equal(await settles(db.query("SELECT 1")), closed, "query after close");
+  assert.equal(await settles(db.transaction(async () => {})), closed, "transaction after close");
+  assert.equal(await settles(db.withAdvisoryLock(`closed-${randomUUID()}`, async () => {})), closed, "lock after close");
+  assert.equal(await settles(db.close()), "resolved", "closing twice");
 });

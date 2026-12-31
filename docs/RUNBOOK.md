@@ -64,6 +64,14 @@ The mock WhatsApp provider returns the verification code in the challenge
 response, and the sign-in screen fills it automatically. Use a canonical number
 that exists in the database; the local demo participant is `0800 000 0071`.
 
+## Database requests after close
+
+When the PostgreSQL worker exits, unanswered requests and new requests fail with
+"Postgres database is closed." A missing reply does not prove a write rolled back.
+Check the saved state before retrying a write. Calling close again after shutdown
+returns immediately. From `platform/neo-api`, run
+`node --import tsx --test test/postgres-reserved-connection.test.ts`.
+
 ## Personal item owner sign-in (`/sell`, local and test only)
 
 `npm run dev` does not serve `/sell`: it supplies no delivery adapter. A composition must pass `ownerSession: { delivery, routes }` to `createAppServer`, with a mock `delivery.deliver` and one enabled Commerce WhatsApp route. See [Selling one personal item](handbook/05-commerce-workflows.md#selling-one-personal-item) for the other conditions and the refusals.
