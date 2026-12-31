@@ -1,3 +1,4 @@
+import { FIND_ANOTHER, findAnotherResponse } from "./find-another";
 import { publicItemResponse } from "./public-item";
 import type { PublicItemSite } from "../commerce/public-item";
 import { neoProviderRegistryResponse } from "./neo-provider-registry";
@@ -477,9 +478,18 @@ export async function webResponseForRequest(
   request?: WebRequestContext,
 ): Promise<WebResponse | undefined> {
   const url = new URL(requestUrl ?? "/", applicationUrl(env));
-  if (url.pathname.startsWith("/i/")) {
+  if (url.pathname.startsWith("/i/") || (request?.publicItems && url.pathname === FIND_ANOTHER)) {
     if (!request?.publicItems || !["local", "test"].includes(env.APP_ENV)) return undefined;
-    return publicItemResponse(db, request.publicItems, method ?? "", url.pathname);
+    const interest = env.MOCK_WHATSAPP_PROVIDER && env.AUTH_SESSION_SECRET?.trim()
+      && request.publicItems.origin === new URL(applicationUrl(env)).origin ? request.itemInterest : undefined;
+    if (url.pathname === FIND_ANOTHER) {
+      if (!interest || url.search || (method !== "GET" && method !== "POST")) return undefined;
+      return findAnotherResponse(db, env, request.publicItems, interest, method, {
+        body: bodyText(rawBody), contentType: request.contentType, cookie: request.cookie,
+        origin: request.origin, fetchSite: request.fetchSite,
+      }, pageShell);
+    }
+    return publicItemResponse(db, request.publicItems, method ?? "", url.pathname, interest, env.APP_ENV);
   }
   const resolveNeoSession: NeoProgrammeSessionResolver = request?.resolveNeoSession
     ?? ((seller) => resolveNeoProgrammeSession(db, seller, request?.cookie, env.AUTH_SESSION_SECRET));
@@ -516,7 +526,7 @@ export async function webResponseForRequest(
     const owner = await ownerSessionResponse(db, env, new URL(applicationUrl(env)).origin, method, url.pathname, request.ownerSession, {
       body: textBody, contentType: request.contentType, cookie: request.cookie, origin: request.origin, fetchSite: request.fetchSite,
       formProof: request.formProof, rawBody: Buffer.isBuffer(rawBody) ? rawBody : undefined,
-    }, pageShell);
+    }, pageShell, request.publicItems);
     if (owner) return owner;
   }
   const brandHosts = neoBrandHostnames(env);

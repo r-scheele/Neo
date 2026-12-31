@@ -34,8 +34,8 @@ const labels = {
 };
 type Target = { alias: string; version: number };
 type State =
-  | { action: "start"; target?: Target }
-  | { action: "verify"; target?: Target; challenge: string }
+  | { action: "start"; target?: Target; findAnother?: true }
+  | { action: "verify"; target?: Target; findAnother?: true; challenge: string }
   | { action: "signout" }
   | { action: "contact"; exchangeId: string }
   | { action: "create"; target: Target; offer: boolean; amountKobo?: number; receipt?: string }
@@ -51,7 +51,7 @@ function cookie(name: string, value: string, seconds: number) {
 }
 
 export async function interestResponse(db: AppDatabase, env: RuntimeEnv, method: string | undefined, query: URLSearchParams,
-  site: InterestSite, request: PageRequest, shell: (title: string, body: string) => string, origin: string): Promise<PageResponse | undefined> {
+  site: InterestSite, request: PageRequest, shell: (title: string, body: string) => string, origin: string, findAnother?: true): Promise<PageResponse | undefined> {
   const secret = env.AUTH_SESSION_SECRET;
   if (!secret || !env.MOCK_WHATSAPP_PROVIDER || !["test", "local"].includes(env.APP_ENV)) return;
   const route = await resolveOwnerRoute(db, site.routes, env.APP_ENV);
@@ -92,9 +92,11 @@ export async function interestResponse(db: AppDatabase, env: RuntimeEnv, method:
       <input type="hidden" name="state" value="${data}"><input type="hidden" name="csrf" value="${maskNeoWebCsrf(proof(data, login))}">
       ${fields}<button class="primary" type="submit">${label}</button></form>`;
   };
-  const signIn = (target?: Target) => page("Sign in to connect", `<p>Use your Neo WhatsApp number. It stays private.</p>
-    <section>${form({ action: "start", target }, "Get a code", '<label>WhatsApp number<input name="phone" type="tel" required maxlength="32"></label>')}</section>`,
+  const signIn = (target?: Target) => page(findAnother ? "Sign in to find another item" : "Sign in to connect", `<p>Use your Neo WhatsApp number. It stays private.</p>
+    <section>${form({ action: "start", target, findAnother }, "Get a code", '<label>WhatsApp number<input name="phone" type="tel" required maxlength="32"></label>')}</section>`,
     200, { "Set-Cookie": cookie("neo_interest_nonce", nonce, 3600) });
+  // Only the server can request this handoff. Never carry a destination or search terms.
+  if (findAnother) return method === "GET" && !query.size ? signIn() : deny();
   const linkFor = (target: Target) => site.links && { ...site.links, alias: target.alias };
   if (method === "GET") {
     const alias = query.get("alias");
@@ -168,7 +170,7 @@ export async function interestResponse(db: AppDatabase, env: RuntimeEnv, method:
       try {
         const issued = await issueInterestChallenge(db, { route, secret, delivery: site.delivery, phoneNumber: fields.get("phone")! });
         return page("Enter your code", `<p>If this number has a Neo account, its code lasts 10 minutes.</p><section>
-          ${form({ action: "verify", challenge: issued.challengeId, target: state.target }, "Sign in",
+          ${form({ action: "verify", challenge: issued.challengeId, target: state.target, findAnother: state.findAnother }, "Sign in",
             '<label>6-digit code<input name="code" required inputmode="numeric" pattern="[0-9]{6}"></label>')}</section>`);
       } catch (error) {
         if (!(error instanceof OwnerSessionError)) throw error;
@@ -178,7 +180,7 @@ export async function interestResponse(db: AppDatabase, env: RuntimeEnv, method:
     if (!exact("code")) return deny();
     const signed = await verifyInterestChallenge(db, { route, secret, challengeId: state.challenge, code: fields.get("code")!, previousToken: token });
     if (!signed) return deny();
-    const next = state.target ? `?alias=${state.target.alias}&version=${state.target.version}` : "";
+    const next = state.findAnother ? "/find-another" : state.target ? `?alias=${state.target.alias}&version=${state.target.version}` : "";
     return redirect("/interest" + next, cookie("neo_interest", signed.token, OWNER_SESSION_TTL_MS / 1000));
   }
   if (!token || !("error" in login)) return deny();

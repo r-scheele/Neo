@@ -90,6 +90,12 @@ To switch it off, stop supplying the composition. Keep the two tables and their 
 
 Apply migration 205. Pass `publicItems: { tenantId: "neo", origin: "http://127.0.0.1:5968" }` to the local test server, replacing the origin with the actual loopback origin. No environment setting turns it on. After owner confirmation, the stable path is `/i/{alias}` and the exact path is `/i/{alias}/v/{version}`. Never substitute a private reference. The optional matcher resolver is `publicItemLink(site)` under the caller's existing locks. Leave it unset without the page. No alert delivery is enabled here.
 
+For local owner sharing, enable `ownerSession.links` and set `APP_URL` to the public site origin. The enabled owner route must match the site tenant. Open a published item at `/sell`, choose **Share**, then **Copy link**. Each same-origin POST checks the owner session, revision, current approval and version before returning a link. The sold or expired notice remains a separate opt-in. Run `NEO_BROWSER_FIXTURE_EVIDENCE=/tmp/neo-copy node --import tsx --test test/owner-publication.test.ts` with the same setup below to verify the clipboard and stale refusals.
+
+For **Prepare card**, configure the local owner image processor and storage and publish a photo approved by staff. The first approved, processed photo is the only image used. The browser builds a 1080 × 1350 PNG, checks the alias and version after rendering and checks again before each download or share. Text-only items keep **Copy link**. The owner browser test above saves the preview, PNG and refusal screenshots. The same test file checks that withdrawing approval while paused keeps both old URLs and Copy link unavailable after reapproval and resume, whether the proposed price was pending, rejected or approved. It simulates a cancelled share sheet and never posts to a service.
+
+For **Ask to connect**, set the same loopback origin in `APP_URL` and `publicItems.origin`. Configure mock WhatsApp, a session secret and `itemInterest` with mock delivery, one enabled Commerce WhatsApp route for this environment and tenant, and `links: { lookupPublicReference, resolvePublicItem }` from `commerce/public-item`. Omitting the callbacks hides the link. The buyer signs in separately at `/interest`.
+
 The worker removes up to 100 closed links per cleanup pass, about every 30 seconds when running with the composition. Status requires `allowStatus: true` on the confirmed web submission. Access checks apply even when cleanup stops. A busy row gives a temporary refusal. No previous content is served. For rollback, omit the composition and resolver, keep the migration and erasure handling, and run `purgeClosedItemLinks` during local cleanup.
 
 From `platform/neo-api` with Node 24, mock providers and a private PostgreSQL 17 test URL in `NEO_TEST_POSTGRES_URL`, run `NEO_BROWSER_FIXTURE_EVIDENCE=/tmp/neo-item-check node --import tsx --test test/public-item.test.ts`. This includes Chromium desktop and mobile screenshots under `public-item`.
@@ -278,6 +284,9 @@ The separate `mock` verifier is required for contact verification and disclosure
 adapters out of deployed environments. To check both people on loopback with test data, run
 `NEO_BROWSER_FIXTURE_EVIDENCE=/tmp/interest-check node --test --import tsx test/item-interest-http.test.ts`
 with local Playwright Chromium installed. It uses fixture link callbacks and writes screenshots.
-The route does not handle `/interest/find-another`.
+With the same mock setup, open a permitted sold or expired notice and click **Find another**.
+Buyer sign-in returns only to `/interest/find-another` with no query. Enter fresh criteria and
+review, then discard or confirm. Run `NEO_BROWSER_FIXTURE_EVIDENCE=/tmp/item-check node --test --import tsx test/public-item.test.ts`
+to check both notices, blank fields, cancellation, silent confirmation and repeat submissions.
 Keep new approaches and disclosure disconnected during rollback. Preserve the tables and
 the ability to revoke, block, report and erase records.

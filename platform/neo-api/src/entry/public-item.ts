@@ -1,4 +1,6 @@
 import type { AppDatabase } from "../shared/db";
+import { buyerRoute, FIND_ANOTHER } from "./find-another";
+import type { InterestSite } from "./item-interest";
 import { localItemSite, readPublicItem, type PublicItemSite } from "../commerce/public-item";
 import { escapeHtml } from "./neo-programme-pages";
 import type { WebResponse } from "./web";
@@ -50,7 +52,8 @@ function page(status: number, content: string, until?: Date): WebResponse {
 
 const unavailable = () => page(404, "<h1>Listing unavailable</h1>");
 
-export async function publicItemResponse(db: AppDatabase, site: PublicItemSite, method: string, path: string): Promise<WebResponse> {
+export async function publicItemResponse(db: AppDatabase, site: PublicItemSite, method: string, path: string,
+  interest: InterestSite | undefined, environment: string): Promise<WebResponse> {
   if (method !== "GET" || !localItemSite(site)) return unavailable();
   if (path === "/i/item.css") return { status: 200, contentType: "text/css", headers, body: css };
   if (path === "/i/item.js") return { status: 200, contentType: "text/javascript", headers, body: script };
@@ -61,8 +64,14 @@ export async function publicItemResponse(db: AppDatabase, site: PublicItemSite, 
     const view = await db.transaction(tx => readPublicItem(tx, site.tenantId, alias, route[2] ? Number(route[2]) : undefined));
     if (!view) return unavailable();
     if (view.state === "changed") return page(200, `<h1>This listing has changed</h1><p>Check the latest details before deciding.</p><a href="/i/${alias}">View current listing</a>`, view.validUntil);
-    if (view.state !== "current") return page(200, view.state === "sold" ? "<h1>This item has sold</h1>" : "<h1>This listing has expired</h1>", view.validUntil);
+    const buyer = await buyerRoute(db, site, interest, environment);
+    if (view.state !== "current") {
+      const status = view.state === "sold" ? "This item has sold" : "This listing has expired";
+      return page(200, `<h1>${status}</h1>${buyer ? `<p><a href="${FIND_ANOTHER}">Find another</a></p>` : ""}`, view.validUntil);
+    }
     const { item } = view;
+    // The interest route accepts versions of up to nine digits.
+    const connect = buyer && item.version <= 999_999_999;
     const price = BigInt(item.priceKobo);
     const specs = [item.model !== item.name && item.model, item.variant, item.size, item.storageGB && item.storageGB + " GB",
       item.batteryHealthPercent !== undefined && item.batteryHealthPercent + "% battery health"].filter(Boolean).join(" · ");
@@ -72,7 +81,8 @@ export async function publicItemResponse(db: AppDatabase, site: PublicItemSite, 
       <h1>${escapeHtml(item.name)}</h1><strong>₦${(price / 100n).toLocaleString("en-NG")}.${String(price % 100n).padStart(2,"0")}</strong>
       <dl>${row("Details", specs)}${row("Faults", item.faults.join(", ") || "None reported")}
       ${row("Quantity", String(item.quantity))}${row("Collection", item.fulfilment === "either" ? "Pickup or delivery" : item.fulfilment)}
-      ${row("Expires", expires + " WAT")}</dl><small>Availability can change. Any delivery fee is separate.</small>`, view.validUntil);
+      ${row("Expires", expires + " WAT")}</dl><small>Availability can change. Any delivery fee is separate.</small>
+      ${connect ? `<p><a href="/interest?alias=${alias}&amp;version=${item.version}">Ask to connect</a></p>` : ""}`, view.validUntil);
   } catch {
     return page(503, "<h1>Try again shortly</h1>");
   }
