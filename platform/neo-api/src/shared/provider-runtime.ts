@@ -1,4 +1,5 @@
 import { applyNotificationIngressForEvent, applyVerifiedNotificationIngress, recordNotificationIngress, verifiedNotificationIngress, withLegacyNotificationPolicy, type VerifiedNotificationIngress } from "./notifications/preferences";
+import { claimRetentionSend, isCheckoutReminder, receiveVerifiedRetentionStatuses, releaseRetentionSend, retentionCallbackData, retentionSendUnproven } from "./retention-notifications";
 import { receiveVerifiedNotificationStatuses } from "./notifications/whatsapp";
 import { recordNotificationQueueFailure } from "./notifications/dispatch";
 import { isNotificationTap, isStaffOwnedConversation, resolveNotificationTap } from "./notifications/taps";
@@ -245,10 +246,24 @@ export async function deliverWhatsAppOutboxCommand(
     throw error;
   }
 
+  let retentionToken: string | undefined;
   if (command.aggregateType === "retention_notification") {
+    let unproven = false;
+    let reasonCode = "no_longer_wanted";
     const blocked = await withLegacyNotificationPolicy(db, command.aggregateId, async (tx, optedOut) => {
+      // Command before delivery, the order STOP and receipts also take.
+      await tx.queryOne("SELECT id FROM outbox_commands WHERE id = $1 FOR UPDATE", [command.id]);
       const current = await getOutboxCommand(tx, command.id);
-      if (!optedOut || current.status !== "processing") return optedOut || current.status !== "processing";
+      if (current.status !== "processing") return true;
+      if (await isCheckoutReminder(tx, command.id)) {
+        if (!optedOut) return false;
+        reasonCode = "opted_out";
+      } else {
+        retentionToken = optedOut ? undefined : await claimRetentionSend(tx, command);
+        if (retentionToken) return false;
+        // Cancelling would lose the unknown outcome. It goes to reconciliation instead, without another send.
+        if (await retentionSendUnproven(tx, command.id)) { unproven = true; return false; }
+      }
       await tx.execute(
         `UPDATE outbox_commands SET status = 'cancelled', error_type = 'NotificationOptOut',
            lease_owner = NULL, lease_expires_at = NULL, updated_at = $2 WHERE id = $1 AND status = 'processing'`,
@@ -256,7 +271,8 @@ export async function deliverWhatsAppOutboxCommand(
       );
       return true;
     }).catch(() => { throw new TransientProviderError("Retention notification policy requires a retry."); });
-    if (blocked) return { providerReference: `cancelled:${command.id}`, response: { reasonCode: "opted_out" } };
+    if (blocked) return { providerReference: `cancelled:${command.id}`, response: { reasonCode } };
+    if (unproven) throw new AmbiguousProviderError("An earlier saved search alert attempt has no proved outcome.");
   }
 
   let delivery;
@@ -264,9 +280,19 @@ export async function deliverWhatsAppOutboxCommand(
     delivery = await provider.sendMessage({
       ...command.payload.message,
       ...(homesMediaUrl ? { mediaUrl: homesMediaUrl } : {}),
-      commandContext: { commandId: command.id, idempotencyKey: command.idempotencyKey, attempt: command.attempts, timeoutMs: 10_000, traceId: command.traceId },
+      commandContext: { commandId: command.id, idempotencyKey: command.idempotencyKey, attempt: command.attempts, timeoutMs: 10_000, traceId: command.traceId,
+        ...(retentionToken ? { statusCallbackData: retentionCallbackData(retentionToken) } : {}) },
     });
   } catch (error) {
+    // A saved search alert retries only after an explicit 4xx rejection (408 is a timeout). Every other failure
+    // waits for reconciliation, so it is never resent on its own and its outcome can still be recorded.
+    if (retentionToken) {
+      if (!(error instanceof ProviderResponseError && error.status !== undefined
+        && error.status >= 400 && error.status < 500 && error.status !== 408)) {
+        throw new AmbiguousProviderError(error instanceof Error ? error.message : "WhatsApp delivery outcome is unknown.");
+      }
+      await releaseRetentionSend(db, command.id, retentionToken);
+    }
     if (error instanceof ProviderResponseError) throw error;
     if (isAmbiguousProviderFailure(error)) {
       throw new AmbiguousProviderError(error instanceof Error ? error.message : "WhatsApp delivery outcome is unknown.");
@@ -503,8 +529,11 @@ export async function receiveWhatsAppCallback(db: AppDatabase, input: WhatsAppCa
       db, receipts, input.channelRoutes, input.environment, input.now ?? new Date().toISOString(), input.rawBody,
       input.whatsappAccountTimeZone,
     ).catch(() => { throw new WebhookReceiptError(503, "WhatsApp notification receipts could not be recorded."); });
+    const retentionStatus = await receiveVerifiedRetentionStatuses(
+      db, receipts, input.channelRoutes, input.environment, input.now ?? new Date().toISOString(),
+    ).catch(() => { throw new WebhookReceiptError(503, "WhatsApp saved search receipts could not be recorded."); });
     if (isMetaWhatsAppNonMessageWebhook(input.rawBody)) {
-      if (statusEvent || applicationStatus || (notificationStatus && input.receiveApplicationStatuses)) return statusEvent;
+      if (statusEvent || applicationStatus || ((notificationStatus || retentionStatus) && input.receiveApplicationStatuses)) return statusEvent;
       return await receiveIgnoredWhatsAppDelivery(db, input, "non_message_waba_update");
     }
   }

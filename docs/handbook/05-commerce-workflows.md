@@ -11,6 +11,12 @@ saved only on confirmation (a search that finds nothing offers **Save request**)
 are confirmed first. Only a tap on Neo's current button acts. It grants no alert consent. It is not
 available on staging or production. See [private product requests](../neo-core/PRIVATE-DEMAND-REQUESTS.md).
 
+Match alerts for a saved request are a separate, per-request choice with their own consent. The backend rules
+exist, but no page or chat offers them yet. STOP silences every request, and consenting again restores none.
+For older saved search alerts the final send claim is the cutoff: a STOP saved after it cannot recall that one
+attempt, but nothing is sent again, and an unknown result is settled only by WhatsApp's signed delivery receipt, and otherwise stays unknown.
+See [turning alerts on](../neo-core/PRIVATE-DEMAND-REQUESTS.md#turning-alerts-on-backend-only).
+
 ## Personal items
 
 In WhatsApp, send “I want to start selling” for private guidance. An uncaptioned photo outside an active task prompts Buy or Sell. For voice notes, type the request instead. Receipts, returns and existing merchant uploads stay in their own workflows. Cancel closes the personal prompt and leaves shopping choices available. The session keeps only the prompt type for this step. Ordinary chat history still applies. No listing, photo transfer or website link is created. Check this in WhatsApp Lab by sending Publish and Cancel, then selecting a result from the earlier search.

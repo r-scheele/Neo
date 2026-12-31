@@ -270,6 +270,22 @@ const AGGREGATE = "command.aggregate_type || ':' || command.aggregate_id";
 const SENDING = `SELECT command.id, ${AGGREGATE} AS aggregate, ${RECIPIENT} AS person FROM outbox_commands command
   WHERE command.status = 'processing' AND command.lease_expires_at > $1`;
 
+/**
+ * Retention alerts queue per buyer, in lanes: each saved search, and all checkout reminders together. A lane with
+ * an unknown outcome may wait for ever, so it holds back only itself, including whatever is queued behind it.
+ */
+const retentionLane = (delivery: string) =>
+  `CASE WHEN ${delivery}.trigger_type = 'quote_expiry' THEN 'checkout' ELSE ${delivery}.saved_intent_id END`;
+const HELD_BY_ANOTHER_LANE_UNKNOWN = `(earlier.aggregate_type = 'retention_notification' AND EXISTS (
+  SELECT 1 FROM buyer_notification_deliveries later
+    JOIN buyer_notification_deliveries held ON held.outbox_command_id = earlier.id
+    JOIN outbox_commands unknown ON unknown.aggregate_type = earlier.aggregate_type AND unknown.aggregate_id = earlier.aggregate_id
+    JOIN buyer_notification_deliveries lost ON lost.outbox_command_id = unknown.id
+  WHERE later.outbox_command_id = command.id
+    AND ${retentionLane("later")} IS DISTINCT FROM ${retentionLane("held")}
+    AND ${retentionLane("lost")} IS NOT DISTINCT FROM ${retentionLane("held")}
+    AND unknown.status = 'reconciling' AND unknown.ordering_sequence <= earlier.ordering_sequence))`;
+
 export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, options: {
   now?: string; leaseMs?: number; includeScheduledActions?: boolean; browserWorkspaceId?: string; includeNotifications?: boolean;
   /** Aggregates and people the other lanes of this process hold. When given, the claim also keeps clear of other processes. */
@@ -304,6 +320,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
                    AND COALESCE(earlier.error_type IN ('ProviderOutcomeClosedUnknown', 'ErasedAttemptClosedUnknown'), FALSE)
                  )))
                AND NOT (command.command_type = 'whatsapp_send' AND earlier.status = 'dead_letter')
+               AND NOT ${HELD_BY_ANOTHER_LANE_UNKNOWN}
            )`;
       const inOrder = "ORDER BY command.priority, command.created_at, command.ordering_sequence";
       const claim = async (only: string, busy: string[], ...picked: unknown[]) => await transaction.queryOne<OutboxRow>(
@@ -376,6 +393,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
            AND NOT (earlier.status = 'pending' AND earlier.next_attempt_at > $1)
            AND NOT (earlier.status = 'dead_letter' AND earlier.reconciliation_status = 'failed')
            AND NOT (command.command_type = 'whatsapp_send' AND earlier.status = 'dead_letter')
+           AND NOT ${HELD_BY_ANOTHER_LANE_UNKNOWN}
        )
        ORDER BY command.priority ASC, command.created_at ASC, command.ordering_sequence ASC LIMIT 1`,
       [now, now, options.includeScheduledActions === true],
@@ -1207,6 +1225,11 @@ export async function resolveOutboxReconciliation(
   const lateMessageDelivery = input.outcome === "succeeded" && before.status === "dead_letter"
     && (before.commandType === NEO_APPLICATION_MESSAGE || before.commandType === NEO_NOTIFICATION);
   if (before.status !== "reconciling" && !lateMessageDelivery) throw new Error("Only reconciling outbox commands can be resolved.");
+  // A saved search alert is settled only by its provider receipt, never by a supplied reference or note.
+  if (before.aggregateType === "retention_notification" && !input.evidence?.verified && !await db.queryOne(
+    "SELECT 1 FROM buyer_notification_deliveries WHERE outbox_command_id = $1 AND trigger_type = 'quote_expiry'", [id])) {
+    throw new Error("Saved search alerts are reconciled only from a verified provider receipt.");
+  }
   const note = required(input.note, "Reconciliation note");
   const now = input.now ?? new Date().toISOString();
   let providerReference: string | undefined;

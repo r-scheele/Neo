@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { legacyAlertOverlap } from "../neo-core/demand-alerts";
 import { listDemandCandidates, lockCurrentDemand, withinPriceCeiling, type DemandRequirements } from "../neo-core/demand-requests";
 import { enqueueMatch, MATCH_CONTRACT, MATCH_DOMAIN, type MatchJob } from "../neo-core/item-match-jobs";
 import type { AppDatabase } from "../shared/db";
@@ -232,6 +233,8 @@ export function itemMatchRelevance(approved: Approval, publicItemLink: PublicIte
         AND expires_at > clock_timestamp() AND requirements->>'notify' IN ('each_match','daily_digest') ORDER BY id`, [participantId]);
     for (const request of requests) {
       const pair = { participantId, reference, itemVersion, requestId: request.id, requestVersion: request.version };
+      // An older saved search for the same thing may have appeared since the choice. One alert route only.
+      if ((await legacyAlertOverlap(tx, participantId, request.id)).length) continue;
       if (await currentMatch(tx, pair, approved)) return (await currentLink(tx, publicItemLink, reference, itemVersion)) ?? null;
     }
   };
