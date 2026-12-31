@@ -76,7 +76,7 @@ import { itemDeliveryIntent, itemDeliveryTurn } from "./item-delivery-turn";
 import { itemInterestIntent, itemInterestReply, type InterestDestination } from "./item-interest-turn";
 import { publicHousingSearch } from "../../../platform/neo-api/src/homes/public-housing-search";
 import { browsePersonalItem } from "../../../platform/neo-api/src/commerce/item-matching";
-import { buyerWant, handleSavedRequestTurn, savedRequestIntent, savedRequestProduct } from "./saved-requests";
+import { buyerWant, handleSavedRequestTurn, priceTrackOffer, savedRequestIntent, savedRequestProduct } from "./saved-requests";
 import { applyNotificationCommand, hasAppliedNotificationStop, notificationCommandReply, parseNotificationCommand } from "../../../platform/neo-api/src/shared/notifications/preferences";
 import { bindChoices, choiceSubjectVersion, isBoundControlId, resolveBoundChoice, tappedLabel } from "./commerce-bound-choices";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -703,7 +703,7 @@ export async function ingestWhatsAppWebhook(
     && event.body?.startsWith("saved-request:") ? event.body : undefined;
   const savedRequestPrompt = event.messageType === "text" && !event.forwarded && existingSession
     ? activeConversationMetadata(readChatMetadata(existingSession), existingSession.lastMessageAt, now).savedRequestPrompt : undefined;
-  const canNavigate = commerceEnabled && !event.forwarded && !event.referredProduct && !event.flowResponse && !event.catalogOrder && !event.location
+  const navigationAllowed = commerceEnabled && !event.referredProduct && !event.flowResponse && !event.catalogOrder && !event.location
     && !input.lateEvent && !conversationSupportHold && !lexicalSupportRequested && !explicitSupportInteraction
     && !notificationControl && !savedIntentChoice && !hasSensitiveIdentityEvent(event)
     && (!existingUserIdentity || existingUserIdentity.identity_state === "active")
@@ -713,19 +713,22 @@ export async function ingestWhatsAppWebhook(
     && !event.forwarded && event.channelRoute?.enabled && event.channelRoute.domain === "commerce"
     && (!existingUserIdentity || existingUserIdentity.identity_state === "active") ? parseNotificationCommand(event.body) : undefined;
   const stop = !input.lateEvent && (command?.kind === "stop_all" || command?.kind === "stop_purpose" || command?.kind === "stop_marketing") ? command : undefined;
+  const canNavigate = navigationAllowed && !event.forwarded;
   const clarifyCancel = canNavigate && event.messageType === "text" && /^i no want again[.!?]*$/i.test(event.body?.trim() ?? "");
   const homesSearch = canNavigate && event.messageType === "text" && isHousingSearch(event.body);
   const channel = event.channelRoute;
-  const personalRoute = canNavigate && channel?.enabled && channel.domain === "commerce" && channel.channel === "whatsapp"
+  const eligibleRoute = navigationAllowed && channel?.enabled && channel.domain === "commerce" && channel.channel === "whatsapp"
     && ["local", "test", "staging"].includes(channel.environment);
+  const personalRoute = eligibleRoute && !event.forwarded;
   const siteMatches = personalRoute && input.interestSite && channel.tenantId === input.interestSite.tenantId
     && channel.routeId === input.interestSite.routeId;
   const interestTurn = siteMatches && itemInterestIntent(event);
   const clarifyItem = personalRoute && event.messageType === "text" && /^i fit get am (?:in|around|near) .+[?!.]*$/i.test(event.body?.trim() ?? "");
   const deliveryTurn = personalRoute && input.savedRequestsEnabled && itemDeliveryIntent(event) && (event.messageType === "text"
     || (boundChoice.kind === "matched" && boundChoice.tapped));
-  const privateEnabled = Boolean(personalRoute && input.privateTurnsEnabled
+  const privateRouteEnabled = Boolean(eligibleRoute && input.privateTurnsEnabled
     && privateRouteAllowed(channel, event.fromPhoneNumber, input.stagingCommerceEnv));
+  const privateEnabled = privateRouteEnabled && !event.forwarded;
   const activityTurn = personalRoute && (input.savedRequestsEnabled || privateEnabled) && activityIntent(event);
   const canRoutePrivateTurn = personalRoute && !activityTurn && !command && !interestTurn && !deliveryTurn
     && !activeShopNameChange && !requestedPostPurchaseOperation && !savedRequestControl
@@ -740,7 +743,13 @@ export async function ingestWhatsAppWebhook(
   }
   const canStartPrivateTurn = canRoutePrivateTurn && privateEnabled;
   let privateTurn = canStartPrivateTurn ? await preparePrivateTurn(db, event, now, input) : undefined;
-  if (canStartPrivateTurn && !privateTurn && existingSession?.userId && !savedRequestPrompt && outsideShopIntent(event)
+  const savedRequestsOpen = Boolean(input.savedRequestsEnabled) && commerceEnabled && !input.lateEvent && !conversationSupportHold
+    && !lexicalSupportRequested && !explicitSupportInteraction && !notificationControl && !hasSensitiveIdentityEvent(event)
+    && (!existingUserIdentity || existingUserIdentity.identity_state === "active");
+  const priceSearch = canStartPrivateTurn && !privateTurn && savedRequestsOpen && !savedRequestPrompt
+    && event.messageType === "text" && isWatchRequest(event.body ?? "") && existingSession && routeConversationIdentity
+    ? await previousPriceSearch(db, existingSession, event, now) : undefined;
+  if (!priceSearch && canStartPrivateTurn && !privateTurn && existingSession?.userId && !savedRequestPrompt && outsideShopIntent(event)
       && leavesWorkflowsAlone(existingSession, undefined, now)
       && !parseBuyerProductReference(event.body) && !parseBuyerGoalTerminalRequest(event.body)
       && !parseBuyerWorkflowReference(event.body) && !parseSellerWorkflowReference(event.body)) {
@@ -749,9 +758,16 @@ export async function ingestWhatsAppWebhook(
       ? presentPrivateReply("shopping", shop) : expiredPrivateReply("shopping");
   }
   // A price follow-up without a usable search must not fall through to a purchase lookup.
-  if (canStartPrivateTurn && !privateTurn && !savedRequestPrompt && event.messageType === "text" && isWatchRequest(event.body ?? "")) {
+  // A forward may receive a refusal, but must never enter a private lookup. Keep any open draft intact.
+  const forwardedPrice = event.forwarded && privateRouteEnabled;
+  // In a draft, “Watch, Casio, price under …” lists item details. Let the draft validate them.
+  const watchDetails = savedRequestPrompt && /^watch\s*[,;][^,;]+[,;]\s*price\b/i.test(event.body?.trim() ?? "");
+  if (!priceSearch && !privateTurn && !watchDetails && (canStartPrivateTurn || forwardedPrice)
+      && event.messageType === "text" && isWatchRequest(event.body ?? "")) {
     privateTurn = async () => presentPrivateReply("shopping", {
-      body: "I can’t track that price. Nothing was saved and no alert was set.",
+      body: savedRequestPrompt
+        ? "I can’t track that price. No alert was set. You can still send the missing details for your request."
+        : "I can’t track that price. Nothing was saved and no alert was set.",
     });
   }
   // An old tap must not become a catalogue query when private shopping is switched off.
@@ -766,6 +782,7 @@ export async function ingestWhatsAppWebhook(
     || (want.requirements.priceCeiling && !await buyerMessageMatchesCatalogue(db, want.requirements.product))) ? want : undefined;
   const listingIntent = personalListingIntent(event.body, Boolean(personalRoute && input.savedRequestsEnabled));
   const savedRequestTurn = {
+    offer: priceSearch,
     alertsAvailable: Boolean(input.itemAlertsAvailable),
     body: event.body,
     controlId: savedRequestControl,
@@ -778,9 +795,6 @@ export async function ingestWhatsAppWebhook(
   // A saved request turn is private: it never reaches the planner or a model, even when it cannot be acted on now.
   const savedRequestOwned = !navigation && Boolean(input.savedRequestsEnabled) && commerceEnabled && !savedIntentChoice
     && Boolean(savedRequestIntent(savedRequestTurn));
-  const savedRequestsOpen = Boolean(input.savedRequestsEnabled) && commerceEnabled && !input.lateEvent && !conversationSupportHold
-    && !lexicalSupportRequested && !explicitSupportInteraction && !notificationControl && !hasSensitiveIdentityEvent(event)
-    && (!existingUserIdentity || existingUserIdentity.identity_state === "active");
   const savedRequest = savedRequestsOpen && savedRequestOwned;
   const photoChoice = privateEnabled && boundChoice.kind === "matched" && boundChoice.reply.startsWith("photo:")
     ? boundChoice.reply.slice("photo:".length) : undefined;
@@ -880,7 +894,7 @@ export async function ingestWhatsAppWebhook(
             ? groundBuyerPaymentMethodPlan(planned)
           : groundConcreteBuyerDiscoveryPlan(planned, event.body);
   const explicitOrderTracking = canStartPrivateTurn && event.messageType === "text" && /^track (?:my )?order[.!?]?$/i.test(event.body?.trim() ?? "");
-  if (!navigation && (buyerItemTrackingRequested || explicitOrderTracking) && isPlainOrderTrackingRead(event.body)) {
+  if (!navigation && !priceSearch && (buyerItemTrackingRequested || explicitOrderTracking) && isPlainOrderTrackingRead(event.body)) {
     plan = groundConcreteBuyerDiscoveryPlan({
       ...plan,
       intent: "order_tracking",
@@ -1136,7 +1150,7 @@ export async function ingestWhatsAppWebhook(
     if (categoryResolution.kind === "matched" && !(await isCategoryBrowsePromptCurrent(transaction, session))) {
       throw new Error("Conversation state conflict; retry this inbox event.");
     }
-    if (boundChoice.kind === "matched" && session.stateVersion !== existingSession?.stateVersion) {
+    if ((boundChoice.kind === "matched" || priceSearch) && (session.id !== existingSession?.id || session.stateVersion !== existingSession.stateVersion)) {
       throw new Error("Conversation state conflict; retry this inbox event.");
     }
     turnChoices.sessionId = session.id;
@@ -2201,7 +2215,7 @@ export async function ingestWhatsAppWebhook(
       nextMetadata = metadata;
       commerceState = previousCommerceState;
       const saved = (await handleSavedRequestTurn(transaction, {
-        ...savedRequestTurn, participantId: user.id,
+        ...savedRequestTurn, participantId: user.id, previousBody: priceSearch ? previousInboundBody : undefined,
         offer: metadata.buyerDiscovery?.recommendations?.length ? undefined : metadata.buyerDiscovery?.saveOffer, tenantId: event.channelRoute?.tenantId ?? "neo",
         routeBinding: routeConversationIdentity ?? session.id, inboundEventId: event.eventId,
       }))!;
@@ -9412,6 +9426,36 @@ async function insertOrderContextMessage(
 
 function readChatMetadata(session: ChatSessionRecord): ChatMetadata {
   return (session.metadata ?? {}) as ChatMetadata;
+}
+
+// Only a completed Save request button from the immediately preceding search on this number qualifies.
+async function previousPriceSearch(db: AppDatabase, session: ChatSessionRecord, event: WhatsAppInboundWebhookEvent, now: string) {
+  const route = event.channelRoute;
+  if (!route?.accountId || !route.addressId || !session.userId || session.phoneNumber !== event.fromPhoneNumber || session.automationStatus === "paused"
+      || !session.latestProcessedEventId || isInactiveConversation(session.lastMessageAt, now)) return;
+  const { buyerDiscovery, presentation } = readChatMetadata(session);
+  const offer = buyerDiscovery?.saveOffer;
+  const choice = presentation?.choiceOffer;
+  if (!offer || buyerDiscovery.recommendations?.length || !presentation?.choiceMessageId || !choice) return;
+  const button = choice.controls.find(c => c.kind === "choice"
+    && choice.interaction.choices[c.choiceIndex]?.action.args.reply === `saved-request:offer:${offer.id}`);
+  if (!button) return;
+  const previous = await db.queryOne<{ body: string }>(
+    `SELECT i.body FROM message_events i
+     JOIN message_events o ON o.chat_session_id = i.chat_session_id AND o.created_at = i.created_at
+     JOIN outbox_commands c ON c.id = o.raw_payload::jsonb->>'commandId'
+     JOIN users u ON u.id = $3 AND u.phone_number = $4 AND u.identity_state = 'active'
+     WHERE i.chat_session_id = $1 AND i.direction = 'inbound' AND i.message_type = 'text'
+       AND o.direction = 'outbound' AND o.id = $2 AND o.provider_message_id NOT LIKE 'superseded:%'
+       AND c.status = 'completed' AND c.tenant_id = $5 AND c.canonical_payload_json::jsonb @> $6::jsonb
+       AND NOT EXISTS (SELECT 1 FROM message_events later WHERE later.chat_session_id = $1 AND later.created_at > o.created_at)`,
+    [session.id, presentation.choiceMessageId, session.userId, event.fromPhoneNumber, route.tenantId,
+      JSON.stringify({ sourceEventId: session.latestProcessedEventId, message: {
+        toPhoneNumber: event.fromPhoneNumber,
+        channelAddress: { routeId: route.routeId, businessAccountId: route.accountId, phoneNumberId: route.addressId },
+        interactive: { buttons: [{ id: button.controlId }] },
+      } })]);
+  return priceTrackOffer(event.body, offer, previous?.body) ? offer : undefined;
 }
 
 async function latestInboundMessageBody(db: AppDatabase, chatSessionId: string): Promise<string | undefined> {

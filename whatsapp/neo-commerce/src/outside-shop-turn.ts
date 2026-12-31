@@ -16,11 +16,11 @@ const SHOP = new RegExp(`\\b(${Object.keys(SHOPS).join("|")})\\b`, "i");
 const CART_REQUEST = /(?:^|[.!;,]\s*|\b(?:and|then)\s+)(?:(?:please|pls|plz|abeg|kindly|ok(?:ay)?|yes|oya|now|also|just|can you|could you|would you|will you|help me|great|so|alright|all right|sure|fine|cool|nice|good|then|hi|hello|i want(?: you)? to|i(?:'|’)?d (?:like|love)(?: you)? to|i would (?:like|love)(?: you)? to)[\s,]+)*(?:add|put)\b(?!\s+together\b)[^.?!]{0,60}\b(?:cart|basket)\b/i;
 // Asking to be told about a price later. A search that also mentions one is still a search, so it must open the message.
 const POLITE = String.raw`(?:(?:please|pls|plz|abeg|kindly|ok(?:ay)?|yes|oya|now|also|just|can you|could you|would you|will you|help me|great|so|alright|all right|sure|fine|cool|nice|good|then|hi|hello|i want(?: you)? to|i(?:'|’)?d (?:like|love)(?: you)? to|i would (?:like|love)(?: you)? to)[\s,]+)*`;
-const WATCH = String.raw`(?:(?:track|watch|monitor|follow)\b[^.?!]{0,60}?\bprices?\b|(?:tell|alert|notify|message|ping|let)\b[^.?!]{0,60}?(?:\bprices?\b[^.?!]{0,30}?\b(?:drops?|falls?|reduces?d?|changes?|goe?s? down|is (?:under|below))\b|\b(?:gets?|is|becomes?) cheaper\b|\bgoe?s? on sale\b))`;
+const WATCH = String.raw`(?:(?:track|watch|monitor|follow)\b[^.?!]{0,60}?\bprices?\b|(?:tell|alert|notify|message|ping|let)\b[^.?!]{0,60}?(?:\bprices?\b[^.?!]{0,30}?\b(?:drops?|falls?|reduces?d?|changes?|goe?s? (?:down|under|below)|(?:is|gets?) (?:under|below))\b|\b(?:gets?|is|becomes?) cheaper\b|\bgoe?s? on sale\b))`;
 const WATCH_REQUEST = new RegExp(String.raw`^\s*${POLITE}${WATCH}`, "i");
 const ALSO_WATCH = new RegExp(String.raw`(?:[.!;,]\s*|\b(?:and|then|also)\s+)${POLITE}${WATCH}`, "i");
-const WATCH_WORDS = new Set(("track watch monitor follow price prices drop drops fall falls reduce reduces reduced change changes go goes down "
-  + "get gets is become becomes sale tell alert notify message ping let know if when on under below cheaper keep also later").split(" "));
+const WATCH_WORDS = new Set(("track watch monitor follow price prices drop drops fall falls reduce reduces reduced change changes go goe goes down "
+  + "get gets is become becomes sale tell alert notify message ping let know if when on under below cheaper keep also later fee fees cost costs charge charges including include").split(" "));
 const QUESTION = /^\s*(?:(?:ok(?:ay)?|so|and|but|please|abeg)[\s,]+)*(?:did|do|does|why|what|how|when|where|who|have|has|had|is|are|was|were)\b/i;
 // “it” or “them” points back at the searched item only when the new word describes it: a colour, size or fit.
 const REFERS_BACK = /\b(?:it|its|them|they|that one|this one|the one|ones)\b/i;
@@ -38,19 +38,26 @@ const FILLER = new Set(("a an the my your this that these those it its them they
 const REFUSAL = /\b(?:don'?t|don’t|do not|never)\b[^.?!]{0,20}\b(?:add|put)\b/i;
 const QUANTITIES = ["one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"];
 const NUMBER = `(\\d{1,2}|${QUANTITIES.join("|")})`;
-// “add two”, “quantity 2” or “two pairs”.
-const QUANTITY = new RegExp(`\\b(?:(?:add|put)\\s+(?:the\\s+)?${NUMBER}|(?:quantity|qty)(?:\\s+of)?[\\s:]*${NUMBER}|${NUMBER}\\s+pairs?)\\b`, "i");
+// Up to ten, so a shoe size is never read as a count.
+const FEW = `(10|[1-9]|${QUANTITIES.join("|")})`;
+// “add two”, “quantity 2”, “two pairs”, “add it x2” or “cart, two please”. “Poco X6” and “black one please” are not counts.
+const QUANTITY = new RegExp(`\\b(?:(?:add|put)\\s+(?:the\\s+)?${NUMBER}|(?:quantity|qty)(?:\\s+of)?[\\s:]*${NUMBER}|${NUMBER}\\s+pairs?|(?:add|put)\\s+(?:it|them|this|that)\\s+x\\s*${NUMBER}|(?:cart|basket)[\\s,]+(?:x\\s*${NUMBER}|${FEW}[\\s,]+please))\\b`, "i");
+// A message that is only a quantity, answering Neo's cart reply.
+const QUANTITY_ONLY = new RegExp(`^\\s*(?:x\\s*${NUMBER}|${NUMBER}\\s*x|${FEW}(?:\\s+(?:pairs?|of (?:them|it|those)))?[\\s,]+(?:please|pls|plz|abeg)|make (?:it|that) ${NUMBER})\\s*[.!]?\\s*$`, "i");
+const CART_REPLY = /^(?:Size [\d.]+ noted\. )?I can’t add items to /;
 const FOOTWEAR = /\b(?:shoes?|sneakers?|trainers?|boots?|sandals?|loafers?|slippers?|heels?)\b/i;
 const PRICE_LIMIT = /\b(?:under|below|less than|not more than|at most|max(?:imum)?|budget(?: is| of)?)\s*(?:₦|ngn\s*|n)?\d[\d,.]*\s*k?\b/i;
 const SIZE_GIVEN = /\bsize\s*(\d{2}(?:\.5)?)\b/i;
-const TYPED_SIZE = /^\s*size\s*(\d{2}(?:\.5)?)\s*[.!]?\s*$/i;
+// “size 43”, “size 43 please” or “43 please”; only an answer while Neo's size question is open.
+const TYPED_SIZE = /^\s*(?:size\s*(\d{2}(?:\.5)?)(?:[\s,]+(?:please|pls|plz|abeg))?|(3[89]|4[0-5])[\s,]+(?:please|pls|plz|abeg))\s*[.!]?\s*$/i;
+const typedSize = (text: string) => { const match = TYPED_SIZE.exec(text); return match?.[1] ?? match?.[2]; };
 const SIZES = ["38", "39", "40", "41", "42", "43", "44", "45"];
 const ID = "shop:size:";
 const SIZE_PROMPT = /Which size do you wear\? Choose below|^Size [\d.]+ noted\. I can’t add items/;
 const HISTORY_MS = 24 * 60 * 60 * 1000;
 
 // A search typed to Neo itself, naming no shop.
-const PLAIN_SEARCH = /^\s*(?:(?:please|kindly)\s+)?(?:find|search for|i(?:['’]m| am) looking for)\b/i;
+const PLAIN_SEARCH = /^\s*(?:(?:please|kindly)\s+)?(?:find|search for|i(?:['’]m| am) looking for|i need(?!\s+(?:to|help|a (?:refund|return)|support)\b)|show me(?!\s+(?:everything|all|what|how|where|when|why)\b))\b/i;
 
 type Row = { direction: string; message_type: string; body: string | null; provider_message_id: string };
 
@@ -59,15 +66,19 @@ const isCartRequest = (text: string) => CART_REQUEST.test(text) && !REFUSAL.test
 // An order named outright belongs to order tracking, whatever else the message says.
 const OWN_ORDER = /\b(?:(?:my|the|this|that)\s+(?:\p{L}+\s+)?orders?|track(?:ing)?\s+orders?|order\s*(?:#|number|no\b|status))/iu;
 
+// What delivery or paying costs is not an item's price. A “delivery bag” or “payment terminal” is an item.
+const OTHER_PRICE = /\b(?:price|fee|cost|charge)s?\s+(?:of|for)\s+(?:(?:the|my)\s+)?(?:delivery|shipping|payment)(?:\s+(?:fee|cost|charge)s?)?(?=\s*(?:$|[.!?,;]|(?:drops?|falls?|reduces?|goe?s|changes?|is|gets?|becomes?|to|in|for|and|when|if|please)\b))|\b(?:delivery|shipping|payment)(?:\s+(?:price|fee|cost|charge)s?)+\b/gi;
+
 /** A request to be told about a price. The caller still has to leave forwarded messages alone. */
-export const isWatchRequest = (text: string) => WATCH_REQUEST.test(text) && !OWN_ORDER.test(text) && !/\bneo\b/i.test(text);
+export const isWatchRequest = (text: string) => WATCH_REQUEST.test(text.replace(OTHER_PRICE, " "))
+  && !OWN_ORDER.test(text) && !/\bneo\b/i.test(text);
 
 /** Cheap routing test, no I/O. True does not mean this module will answer. */
 export function outsideShopIntent(event: WhatsAppInboundWebhookEvent): boolean {
   if (event.forwarded) return false;
   const body = event.body ?? "";
   if (event.messageType === "interactive") return body.startsWith(ID);
-  return isCartRequest(body) || isWatchRequest(body) || TYPED_SIZE.test(body);
+  return isCartRequest(body) || isWatchRequest(body) || TYPED_SIZE.test(body) || QUANTITY_ONLY.test(body);
 }
 
 const choiceId = (sender: string, requestId: string, size: string) =>
@@ -180,17 +191,26 @@ export async function outsideShopTurn(
   // A typed size answers Neo's own size question only while that question is the last thing Neo said.
   if (TYPED_SIZE.test(typed) && !SIZE_PROMPT.test(rows.find(row => row.direction === "outbound")?.body ?? "")) return undefined;
   const answering = event.messageType === "interactive" || TYPED_SIZE.test(typed);
+  // “x2” or “two please” counts only while the cart reply is the last thing Neo said.
+  const counting = event.messageType === "text" && QUANTITY_ONLY.test(typed);
+  if (counting && !CART_REPLY.test(rows.find(row => row.direction === "outbound")?.body ?? "")) return undefined;
   let request = { text: typed, id: event.providerMessageId };
   let before = rows;
-  if (answering) {
+  let newer: Row[] = [];
+  if (answering || counting) {
     const at = rows.findIndex(row => row.direction === "inbound" && CART_REQUEST.test(row.body ?? ""));
     if (at < 0 || !isCartRequest(rows[at].body!)) return undefined;
     request = { text: rows[at].body!, id: rows[at].provider_message_id };
     before = rows.slice(at + 1);
+    newer = rows.slice(0, at).filter(row => row.direction === "inbound");
   }
-  const chosen = event.messageType === "interactive"
-    ? SIZES.find(size => choiceId(event.fromPhoneNumber, request.id, size) === typed)
-    : TYPED_SIZE.exec(typed)?.[1];
+  const sizeIn = (text: string) => SIZES.find(size => choiceId(event.fromPhoneNumber, request.id, size) === text)
+    ?? typedSize(text);
+  // A size already given for this request still stands when only the quantity follows.
+  const chosen = counting ? newer.map(row => sizeIn(row.body ?? "")).find(Boolean)
+    : event.messageType === "interactive"
+      ? SIZES.find(size => choiceId(event.fromPhoneNumber, request.id, size) === typed)
+      : typedSize(typed);
   if (answering && !chosen) return undefined;
 
   const current = currentSearch(request.text, before);
@@ -203,13 +223,15 @@ export async function outsideShopTurn(
   const price = texts.map(text => PRICE_LIMIT.exec(text)?.[0]).find(Boolean);
   const pages = itemPages(shop, current.rows);
   const noWatch = `I can’t watch prices on ${shop}, so nothing is being tracked and I won’t send a price alert.`;
-  if (!answering && !isCartRequest(typed)) {
+  if (!answering && !counting && !isCartRequest(typed)) {
     const check = pages.length === 1 ? pages[0] : `the item on ${shop}`;
     return { body: [noWatch, [`You asked: “${short(named)}”.`, price && !named.includes(price) ? `Price limit you gave: ${price}.` : ""].filter(Boolean).join(" "),
       `To check the price, open ${check} again later.`].join("\n\n") };
   }
 
-  const word = QUANTITY.exec(request.text)?.slice(1).find(Boolean)?.toLowerCase();
+  // The latest quantity said for this request wins.
+  const word = [typed, ...newer.map(row => row.body ?? "").filter(text => QUANTITY_ONLY.test(text)), request.text]
+    .map(text => (QUANTITY_ONLY.exec(text) ?? QUANTITY.exec(text))?.slice(1).find(Boolean)?.toLowerCase()).find(Boolean);
   const quantity = word ? (QUANTITIES.indexOf(word) + 1 || Number(word)) : undefined;
   const set = quantity ? `set the quantity to ${quantity}` : "choose how many";
   const cannot = `I can’t add items to a ${shop} cart, and nothing has been added to any cart.`;
@@ -228,7 +250,7 @@ export async function outsideShopTurn(
   const kept = [`You asked: “${short(named)}”.`, photo ? "I also have the photo you sent in this chat." : "",
     price && !named.includes(price) ? `Price limit you gave: ${price}.` : "",
     quantity ? `Quantity you want: ${quantity}.` : ""].filter(Boolean).join(" ");
-  const size = texts.map(text => SIZE_GIVEN.exec(text)?.[1]).find(Boolean);
+  const size = texts.map(text => SIZE_GIVEN.exec(text)?.[1] ?? typedSize(text)).find(Boolean);
   // Neo's own reply to a photo is often the only place the item is put into words.
   const footwear = [...texts, ...current.rows.map(row => row.body ?? "")].some(text => FOOTWEAR.test(text));
   const listSizes = footwear && !size;

@@ -57,12 +57,12 @@ function customerServer(env: ReturnType<typeof readEnv>) {
     const port = (server.address() as { port: number }).port;
     return {
       close: () => new Promise<void>(resolve => server.close(() => resolve())),
-      async send(phone: string, input: string | { id: string; title: string }) {
+      async send(phone: string, input: string | { id: string; title: string }, forwarded = false) {
         const payload = typeof input === "string" ? { type: "text", text: { body: input } }
           : { type: "interactive", interactive: { type: "button_reply", button_reply: input } };
         const body = JSON.stringify({ object: "whatsapp_business_account", entry: [{ id: source.META_WHATSAPP_BUSINESS_ACCOUNT_ID,
           changes: [{ field: "messages", value: { messaging_product: "whatsapp", metadata: { phone_number_id: source.META_WHATSAPP_PHONE_NUMBER_ID },
-            messages: [{ id: "wamid." + randomUUID(), timestamp: String(Math.floor(Date.now() / 1000)), from: phone.slice(1), ...payload }] } }] }] });
+            messages: [{ id: "wamid." + randomUUID(), timestamp: String(Math.floor(Date.now() / 1000)), from: phone.slice(1), ...(forwarded ? { context: { forwarded: true } } : {}), ...payload }] } }] }] });
         const before = sent.length;
         const signature = "sha256=" + createHmac("sha256", source.META_APP_SECRET).update(body).digest("hex");
         const response = await fetch("http://127.0.0.1:" + port + "/webhooks/whatsapp", {
@@ -102,12 +102,113 @@ test("signed private follow-ups take precedence over order tracking", async t =>
 
   await send("Find me black sneakers under ₦20,000.");
   const price = await send("Track the price for me.");
-  assert.match(price.text, /nothing is being tracked.*black sneakers/is);
+  assert.match(price.text, /can’t track prices or send a price alert.*black sneakers, below ₦20,000.*nothing is saved yet/is);
+  assert.ok(price.controls?.type === "button" && price.controls.buttons.some(b => b.title === "Save request"));
   assert.doesNotMatch(price.text, /orders purchased/i);
   assert.match((await send("Track my order")).text, /orders purchased/i);
   assert.match((await send("Track the price for me.")).text, /can’t track that price/i);
   assert.match((await send("Show me everything I’m tracking.")).text, /drink water/i);
   assert.match((await send("Stop monitoring the apartment.")).text, /can’t check property watches.*nothing was changed/i);
+});
+
+test("a forwarded price question cannot trigger a private reply when private turns are disabled", async t => {
+  const db = openTestDatabase();
+  const start = customerServer(readEnv({ ...source, STAGING_PRIVATE_TURNS_ENABLED: "false" }));
+  let app: Awaited<ReturnType<typeof start>> | undefined;
+  t.after(async () => { await app?.close(); await db.close(); });
+  await runMigrations(db);
+  app = await start(db);
+  const price = await app.send("+2348100101297", "Track the price for me.", true);
+  assert.doesNotMatch(price.text, /can’t track that price|save request/i);
+  assert.deepEqual(await db.query("SELECT state FROM neo_demand_requests"), []);
+});
+
+for (const forwarded of [true, false]) {
+  test(`price question during ${forwarded ? "a forward" : "a saved request draft"} never opens orders`, async t => {
+    const db = openTestDatabase();
+    let app: Awaited<ReturnType<ReturnType<typeof customerServer>>> | undefined;
+    t.after(async () => { await app?.close(); await db.close(); });
+    await runMigrations(db);
+    app = await customerServer(readEnv({ ...source, STAGING_PRIVATE_TURNS_ENABLED: "true" }))(db);
+    const phone = "+2348100101297";
+    await app.send(phone, forwarded ? "Find me black sneakers under ₦20,000." : "Save request: black sneakers, under ₦20,000");
+    const price = await app.send(phone, "Track the price for me.", forwarded);
+    assert.match(price.text, /can’t track/i);
+    assert.doesNotMatch(price.text, /orders|save request/i);
+    assert.equal(price.controls, undefined);
+    assert.deepEqual(await db.query("SELECT state FROM neo_demand_requests"), forwarded ? [] : [{ state: "draft" }]);
+    if (!forwarded) {
+      const review = await app.send(phone, "used, Tanke only");
+      assert.ok(review.controls?.type === "button" && review.controls.buttons.some(b => b.title === "Confirm"), review.text);
+      assert.match(review.text, /black sneakers/i);
+      assert.deepEqual(await db.query("SELECT state FROM neo_demand_requests"), [{ state: "draft" }]);
+    }
+  });
+}
+
+test("watch details during a draft are not a price alert request", async t => {
+  const db = openTestDatabase();
+  const start = customerServer(readEnv({ ...source, STAGING_PRIVATE_TURNS_ENABLED: "true" }));
+  let app: Awaited<ReturnType<typeof start>> | undefined;
+  t.after(async () => { await app?.close(); await db.close(); });
+  await runMigrations(db);
+  app = await start(db);
+  const phone = "+2348100101297";
+  const draft = await app.send(phone, "Save request: Casio watch");
+  assert.match(draft.text, /still needed/i);
+  const details = await app.send(phone, "Watch, Casio, price under ₦20,000");
+  assert.doesNotMatch(details.text, /can’t track|price alert|orders purchased/i);
+  assert.match(details.text, /send only details/i);
+  assert.match((await app.send(phone, "Watch the price for me.")).text, /can’t track/i);
+  const review = await app.send(phone, "used, Tanke only, under ₦20,000");
+  assert.match(review.text, /Casio watch.*20,000/is);
+  assert.ok(review.controls?.type === "button" && review.controls.buttons.some(b => b.title === "Confirm"), review.text);
+  assert.deepEqual(await db.query("SELECT state FROM neo_demand_requests"), [{ state: "draft" }]);
+});
+
+test("only the immediately offered search can become a private draft, and only Confirm saves it", async t => {
+  const db = openTestDatabase();
+  const start = customerServer(readEnv({ ...source, STAGING_PRIVATE_TURNS_ENABLED: "true" }));
+  let server: Awaited<ReturnType<typeof start>> | undefined;
+  t.after(async () => { await server?.close(); await db.close(); });
+  await runMigrations(db);
+  const app = server = await start(db);
+  const phone = "+2348100101297";
+  const send = (body: string | { id: string; title: string }) => app.send(phone, body);
+  const search = "Find me black sneakers under ₦20,000.";
+  const track = "Track the price for me.";
+  await send(search);
+  const other = await app.send("+2348100101298", track);
+  assert.doesNotMatch(other.text, /sneakers|save request/i);
+  await send("What can you do?");
+  assert.doesNotMatch((await send(track)).text, /save request/i);
+  await send(search);
+  await db.execute("UPDATE chat_sessions SET last_message_at=$1 WHERE phone_number=$2", [new Date(Date.now() - 3600000).toISOString(), phone]);
+  assert.doesNotMatch((await send(track)).text, /save request/i);
+  for (const path of ["{message,channelAddress,routeId}", "{message,interactive,buttons,0,id}"]) {
+    await send(search);
+    const changed = await db.execute(
+      `UPDATE outbox_commands SET canonical_payload_json = jsonb_set(canonical_payload_json::jsonb, $1::text[], '"unrelated"')::text
+       WHERE canonical_payload_json::jsonb->>'sourceEventId' = (SELECT latest_processed_event_id FROM chat_sessions WHERE phone_number=$2)`,
+      [path, phone]);
+    assert.equal(Number(changed.changes), 1);
+    assert.doesNotMatch((await send(track)).text, /save request/i);
+  }
+  await send(search);
+  const price = await send(track);
+  assert.ok(price.controls?.type === "button", price.text);
+  const save = price.controls.buttons.find(b => b.title === "Save request");
+  assert.ok(save);
+  assert.deepEqual(await db.query("SELECT state FROM neo_demand_requests"), []);
+  assert.match((await send(save)).text, /not saved yet/i);
+  const review = await send("used, Tanke only");
+  assert.ok(review.controls?.type === "button", review.text);
+  const confirm = review.controls.buttons.find(b => b.title === "Confirm");
+  assert.ok(confirm, review.text);
+  assert.deepEqual(await db.query("SELECT state FROM neo_demand_requests"), [{ state: "draft" }]);
+  await send(confirm);
+  assert.deepEqual(await db.query("SELECT state, requirements->>'notify' AS notify FROM neo_demand_requests"),
+    [{ state: "active", notify: "none" }]);
 });
 
 test("open staging keeps two new WhatsApp customers separate across follow-up, confirmation and restart", async t => {

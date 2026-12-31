@@ -268,3 +268,108 @@ test("explicit order tracking is never a price watch request", () => {
     assert.equal(outsideShopIntent(event(body)), false, body);
   }
 });
+
+test("a price follow-up after “I need” or “show me” says nothing is tracked", async t => {
+  const { session, ask } = await fixture(t);
+  const ada = await session("s-ada", "ada", ADA);
+  for (const search of ["I need black sneakers under ₦20,000", "Show me black sneakers"]) {
+    await ada(search);
+    for (const body of ["track the price", "alert me if the price goes below 300k"]) {
+      assert.equal(isWatchRequest(body), true, body);
+      assert.match((await ask(event(body)))?.body ?? "", /nothing is being tracked/, `${search}: ${body}`);
+    }
+  }
+  for (const other of ["I need help", "I need a refund", "Show me everything I’m tracking", "Show me my listings"]) {
+    await ada(other);
+    assert.equal(await ask(event("track the price")), undefined, other);
+  }
+});
+
+test("delivery and payment prices are not item price watches", () => {
+  for (const body of ["track the delivery price", "tell me when the delivery fee price drops", "alert me if the price of delivery goes down",
+    "monitor the shipping price", "watch the payment price", "let me know when the price for shipping changes"]) {
+    assert.equal(isWatchRequest(body), false, body);
+    assert.equal(outsideShopIntent(event(body)), false, body);
+  }
+  assert.equal(isWatchRequest("tell me when the price drops with free delivery"), true);
+});
+
+test("“x2” and “two please” after the cart reply set the quantity, keeping a chosen size", async t => {
+  const { session, ask } = await fixture(t);
+  const ada = await session("s-ada", "ada", ADA);
+  await ada("Find black sneakers on Jumia");
+  assert.equal(await ask(event("two please")), undefined, "no cart reply yet");
+  const request = event("add it to my cart");
+  const first = await ask(request);
+  await ada(request.body!, "inbound", "text", request.providerMessageId);
+  await ada(first!.body, "outbound");
+  for (const body of ["x2", "2x", "two please", "2 pairs please", "make it 2"]) {
+    assert.equal(outsideShopIntent(event(body)), true, body);
+    const reply = await ask(event(body));
+    assert.match(reply?.body ?? "", /Quantity you want: 2\./, body);
+    assert.deepEqual(reply!.choices, first!.choices, body);
+  }
+  await ada("x2");
+  await ada((await ask(event("x2")))!.body, "outbound");
+  const tap = event(first!.choices![5]!.id, { messageType: "interactive" });
+  const sized = await ask(tap);
+  assert.match(sized!.body, /^Size 43 noted\..*set the quantity to 2/s);
+  await ada(tap.body!, "inbound", "interactive");
+  await ada(sized!.body, "outbound");
+  assert.match((await ask(event("three please")))!.body, /^Size 43 noted\..*set the quantity to 3/s);
+  await ada("Here is something else.", "outbound");
+  assert.equal(await ask(event("x2")), undefined, "Neo has moved on");
+  for (const body of ["add it to my cart x2", "add it to my cart, two please"]) {
+    assert.match((await ask(event(body)))?.body ?? "", /Quantity you want: 2\./, body);
+  }
+});
+
+test("a size said as “43 please” is a size, not 43 pairs", async t => {
+  const { session, ask } = await fixture(t);
+  const ada = await session("s-ada", "ada", ADA);
+  await ada("Find black sneakers on Jumia");
+  assert.equal(await ask(event("43 please")), undefined, "no size question yet");
+  const request = event("add it to my cart");
+  const first = await ask(request);
+  await ada(request.body!, "inbound", "text", request.providerMessageId);
+  await ada(first!.body, "outbound");
+  for (const body of ["43 please", "size 43 please", "43, pls"]) {
+    const reply = await ask(event(body));
+    assert.match(reply?.body ?? "", /^Size 43 noted\./, body);
+    assert.doesNotMatch(reply!.body, /quantity to 43|Quantity you want/, body);
+  }
+  await ada("43 please");
+  await ada((await ask(event("43 please")))!.body, "outbound");
+  assert.match((await ask(event("two please")))!.body, /^Size 43 noted\..*set the quantity to 2/s);
+});
+
+test("model names and “the black one please” are not quantities", async t => {
+  const { session, ask } = await fixture(t);
+  const ada = await session("s-ada", "ada", ADA);
+  await ada("Find a Poco X6 on Jumia");
+  for (const body of ["add the Poco X6 to my cart", "add to my cart the Poco X6"]) {
+    assert.doesNotMatch((await ask(event(body)))?.body ?? "Quantity you want", /Quantity you want/, body);
+  }
+  await ada("Find black sneakers on Jumia");
+  assert.doesNotMatch((await ask(event("add the black one please to my cart")))!.body, /Quantity you want/);
+  for (const body of ["add it x2 to my cart", "add it to my cart x2", "add it to my cart, two please"]) {
+    assert.match((await ask(event(body)))?.body ?? "", /Quantity you want: 2\./, body);
+  }
+});
+
+test("delivery and payment items, and an item price asked with its delivery fee, are still watched", () => {
+  for (const body of ["track the price of the delivery bag", "track the price of the payment terminal", "track the price of the shipping container",
+    "track the price and delivery fee", "tell me when the price drops, including shipping cost"]) assert.equal(isWatchRequest(body), true, body);
+  for (const body of ["track the price of the delivery fee", "track the price of delivery to Lagos", "track the price of delivery for this", "tell me when the delivery fee drops"]) {
+    assert.equal(isWatchRequest(body), false, body);
+  }
+});
+
+test("the reply to a price watch with a delivery fee still says nothing is tracked", async t => {
+  const { session, ask } = await fixture(t);
+  const ada = await session("s-ada", "ada", ADA);
+  await ada("Find a delivery bag on Jumia");
+  for (const body of ["track the price of the delivery bag", "track the price and delivery fee", "tell me when the price drops, including shipping cost"]) {
+    assert.match((await ask(event(body)))?.body ?? "", /nothing is being tracked/, body);
+  }
+});
