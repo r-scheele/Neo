@@ -8,7 +8,7 @@ import {
 } from "../durable-queue";
 import type { ChannelRoute } from "../platform/channel-routing";
 import { defineDomainQueueRegistration } from "../platform/domain-queue";
-import { notificationCategory, type NotificationIntent } from "./contract";
+import { itemMatchVersion, notificationCategory, type NotificationIntent } from "./contract";
 import { estimateNotificationCost, recordNotificationCost } from "./cost";
 import { guardNotificationContent } from "./disclosure";
 import { loadJobReportCopy, type JobReportCopy } from "./job-report";
@@ -31,6 +31,7 @@ type SendInput = {
   intents: readonly NotificationIntent[]; eligibility: SendEligibility;
   /** Loaded from the saved snapshot when this send is a job report. */
   report?: JobReportCopy;
+  itemLink?: string;
 };
 
 export type NotificationAdapter = {
@@ -60,6 +61,8 @@ export type NotificationRuntime = {
   adapters: ReadonlyMap<string, NotificationAdapter>;
   clock?: () => string;
   maxTemplateAgeMs?: number;
+  /** Under the buyer lock. Undefined means stale, null means no current public link. */
+  stillRelevant?: (tx: AppDatabase, buyer: string, reference: string, version: number) => Promise<string | null | undefined>;
   hasEntitlement?: (db: AppDatabase, intent: NotificationIntent, now: string) => Promise<boolean>;
   hasBudget?: (db: AppDatabase, intents: readonly NotificationIntent[], cost: Cost, now: string) => Promise<boolean>;
   onSendOutcome?: (observation: SendObservation) => void | Promise<void>;
@@ -159,7 +162,23 @@ export async function dispatchNotification(db: AppDatabase, command: OutboxComma
       return;
     }
     return await prepareAttempt(tx, command, current, participant.phone, runtime, clock);
-  }, { requireTopLevel: true })).catch(retryBeforeSend);
+  }, { requireTopLevel: true })).catch(async error => {
+    if (!(error instanceof MatchBusy)) return retryBeforeSend(error);
+    if (command.attempts < command.maxAttempts) throw new TransientProviderError("Matching records busy.");
+    await db.withAdvisoryLock(participantLock, () => db.transaction(async tx => {
+      const now = clock();
+      if (!await canUseClaim(tx, command, now)) return;
+      const current = await loadDelivery(tx, command.id);
+      if (current?.id !== delivery.id || current.participant_id !== delivery.participant_id
+        || !["queued", "deferred"].includes(current.state)) return;
+      if (await tx.queryOne("SELECT 1 FROM neo_notification_attempts WHERE delivery_id=$1 AND state <> 'rejected'", [current.id])) return;
+      await tx.execute(`UPDATE neo_notification_intents SET suppressed_reason='match_busy'
+        WHERE delivery_id=$1 AND purpose='item_match_alerts' AND suppressed_reason IS NULL`, [current.id]);
+      if (await tx.queryOne("SELECT 1 FROM neo_notification_intents WHERE delivery_id=$1 AND suppressed_reason IS NULL", [current.id])) {
+        await deferOutboxCommand(tx, command as OutboxCommand, now, now);
+      } else await finishWithoutSend(tx, command, current.id, "suppressed", "match_busy", now);
+    }, { requireTopLevel: true }));
+  });
   if (!prepared) return;
   const dispatchAt = clock();
   const leaseExpired = dispatchAt >= (command.leaseExpiresAt ?? "");
@@ -246,6 +265,30 @@ export async function dispatchNotification(db: AppDatabase, command: OutboxComma
   await Promise.resolve().then(() => runtime.onSendOutcome?.(observation)).catch(() => undefined);
 }
 
+class MatchBusy extends Error {}
+
+// Read without locking notification rows. A busy owner rolls back the whole preparation.
+async function checkMatches(tx: AppDatabase, delivery: NotificationDeliveryRow, runtime: NotificationRuntime) {
+  const links = new Map<string, string | null | undefined>();
+  const matches = await tx.query<StoredNotificationIntent & { deduplication_key: string; supersede_key: string }>(
+    `SELECT id, intent, deduplication_key, supersede_key FROM neo_notification_intents WHERE delivery_id=$1 AND participant_id=$2
+      AND purpose='item_match_alerts' AND suppressed_reason IS NULL ORDER BY supersede_key, ordinal`,
+    [delivery.id, delivery.participant_id]);
+  for (const { id, intent, deduplication_key, supersede_key } of matches) {
+    const version = itemMatchVersion(intent);
+    if (!version || !runtime.stillRelevant || intent.eventType !== "item_match"
+      || deduplication_key !== intent.deduplicationKey || supersede_key !== intent.supersedeKey
+      || intent.participantId !== delivery.participant_id || intent.routeId !== delivery.route_id) continue;
+    try {
+      links.set(id, await runtime.stillRelevant(tx, delivery.participant_id, intent.data.reference, version));
+    } catch (error) {
+      if ((error as { code?: string } | null)?.code === "55P03") throw new MatchBusy();
+      throw error;
+    }
+  }
+  return links;
+}
+
 async function prepareAttempt(
   tx: AppDatabase, command: OutboxCommand<unknown, string>, delivery: NotificationDeliveryRow, phone: string,
   runtime: NotificationRuntime, clock: () => string,
@@ -254,6 +297,7 @@ async function prepareAttempt(
   const adapter = runtime.adapters.get(delivery.route_id);
   const routeValid = Boolean(route?.enabled && route.channel === "whatsapp" && route.environment === runtime.environment);
   const identityValid = (await notificationParticipant(tx, delivery.participant_id))?.phone === phone;
+  const links = await checkMatches(tx, delivery, runtime);
   const items = await tx.query<StoredNotificationIntent & { superseded: boolean }>(
     `SELECT item.id, item.intent, item.suppressed_reason, item.seen_at,
       EXISTS (SELECT 1 FROM neo_notification_intents newer
@@ -263,7 +307,8 @@ async function prepareAttempt(
      FROM neo_notification_intents item WHERE item.delivery_id = $1 AND item.participant_id = $2 ORDER BY item.ordinal FOR UPDATE`,
     [delivery.id, delivery.participant_id],
   );
-  const first = items[0]?.intent;
+  const first = (items.find(item => !item.suppressed_reason && item.intent.eventType !== "item_match")
+    ?? items.find(item => !item.suppressed_reason) ?? items[0])?.intent;
   if (!first) return await finishWithoutSend(tx, command, delivery.id, "suppressed", "no_eligible_items", clock());
   const preferences = await getNotificationPreferences(tx, first.participantId);
   const grant = await getNotificationPermission(tx, first.participantId, "purpose", first.purpose);
@@ -286,6 +331,7 @@ async function prepareAttempt(
     && (!task.deadline || task.deadline.getTime() > Date.parse(now))
     && (!route || task.originTenant === route.tenantId));
   const allowed: StoredNotificationIntent["intent"][] = [];
+  let itemLink: string | undefined;
   let lastReason = "no_eligible_items";
   for (const item of items) {
     let reason = item.suppressed_reason ?? notificationSuppression({
@@ -300,6 +346,12 @@ async function prepareAttempt(
     if (!reason && preferences.deliveryPreference === "action_required" && item.intent.priority !== "action_required") {
       // In a mixed digest keep the normal items in history without putting them in the send.
       reason = "delivery_preference";
+    }
+    if (!reason && item.intent.eventType === "item_match") {
+      const link = links.get(item.id);
+      if (!window || route?.domain !== "commerce" || first.eventType !== "item_match") reason = "destination_unavailable";
+      else if (!link) reason = link === null ? "no_public_link" : "match_stale";
+      else itemLink ??= link;
     }
     if (!reason) allowed.push(item.intent);
     else {
@@ -369,20 +421,27 @@ async function prepareAttempt(
   if (!route || !adapter || decisionTime >= (command.leaseExpiresAt ?? "")) return;
   const attemptId = randomUUID();
   const eligibility = decision.eligibility;
-  const prepared = adapter.prepare({ attemptId, deliveryId: delivery.id, toPhoneNumber: phone, route, intents: allowed, eligibility, report });
+  const prepared = adapter.prepare({ attemptId, deliveryId: delivery.id, toPhoneNumber: phone, route, intents: allowed, eligibility, report, ...(itemLink && { itemLink }) });
   const disclosure = await guardNotificationContent(tx, {
     eventId: delivery.id, tenantId: route.tenantId, participantId: first.participantId, ...prepared.content,
   });
   if (!disclosure.allowed) return await finishWithoutSend(tx, command, delivery.id, "suppressed", "disclosure_blocked", decisionTime);
   const offer = prepared.offer === undefined ? null : JSON.stringify(prepared.offer);
   if (offer && Buffer.byteLength(offer) > 8192) throw new Error("Notification offer exceeds the storage limit.");
-  await tx.execute(
+  // Verified receipts commit independently of the buyer lock. Fence the marker in the same statement.
+  const marker = await tx.execute(
     `INSERT INTO neo_notification_attempts (id, delivery_id, claim, provider, account_id, address_id, environment,
        mode, state, estimated_minor, currency, started_at, updated_at)
-     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'started', $9, $10, $11, $11)`,
+     SELECT $1, $2, $3, $4, $5, $6, $7, $8, 'started', $9, $10, $11, $11
+     WHERE $12::text IS NULL OR NOT EXISTS (SELECT 1 FROM neo_notification_ingress WHERE phone=$12)`,
     [attemptId, delivery.id, command.leaseOwner, route.provider, route.accountId, route.addressId, route.environment,
-      eligibility.mode, cost.estimatedMinor, cost.currency, decisionTime],
+      eligibility.mode, cost.estimatedMinor, cost.currency, decisionTime, itemLink ? phone : null],
   );
+  if (!marker.changes) {
+    await updateDelivery(tx, delivery.id, "deferred", "inbox_pending", decisionTime);
+    await deferOutboxCommand(tx, command as OutboxCommand, new Date(Date.parse(decisionTime) + 1_000).toISOString(), decisionTime);
+    return;
+  }
   await tx.execute("UPDATE neo_notification_deliveries SET offer = $2 WHERE id = $1", [delivery.id, offer]);
   return {
     ...prepared, attemptId, taskId: first.taskId, category: notificationCategory(first.purpose), windowOpen: eligibility.mode === "in_session",
