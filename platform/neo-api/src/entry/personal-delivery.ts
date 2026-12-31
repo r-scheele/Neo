@@ -1,5 +1,5 @@
 // Private web pages for a test delivery (#967) between two people who agreed to discuss an item (#960).
-// Local and test only, behind the same sign-in as /interest. Nothing here reaches a courier or takes money.
+// Staging stops at a simulated quote. Only local and test fixtures can exercise booking.
 import { createHash, randomUUID } from "node:crypto";
 
 import { readItemInterest, withInterestBuyer } from "../commerce/item-interest";
@@ -15,7 +15,7 @@ import {
 import { SANDBOX_COURIER, sandboxDeliveryDeps } from "../commerce/personal-delivery-sandbox";
 import type { AppDatabase } from "../shared/db";
 import type { RuntimeEnv } from "../shared/env";
-import type { InterestSite } from "./item-interest";
+import { interestServes, type InterestSite } from "./item-interest";
 import { maskNeoWebCsrf } from "./neo-web-csrf";
 import { neoProgrammeFormProof, readNeoProgrammeForm } from "./neo-programme-session";
 import type { PageRequest, PageResponse } from "./personal-item-pages";
@@ -42,7 +42,9 @@ export async function deliveryResponse(db: AppDatabase, env: RuntimeEnv, method:
   site: InterestSite, request: PageRequest, shell: (title: string, body: string) => string, origin: string,
 ): Promise<PageResponse | undefined> {
   const secret = env.AUTH_SESSION_SECRET?.trim();
-  if (!site.testDelivery || !secret || !env.MOCK_WHATSAPP_PROVIDER || !["local", "test"].includes(env.APP_ENV)) return;
+  if (!secret || !interestServes(env, site)) return;
+  const quoteOnly = env.APP_ENV === "staging";
+  if (quoteOnly ? !site.staging?.simulatedQuotes || origin !== new URL(env.APP_URL).origin : !site.testDelivery) return;
   const route = await resolveOwnerRoute(db, site.routes, env.APP_ENV);
   if (!route) return;
   const cookies = request.cookie?.split(";").map(s => s.trim()).filter(s => s.startsWith("neo_interest=")) ?? [];
@@ -58,7 +60,8 @@ export async function deliveryResponse(db: AppDatabase, env: RuntimeEnv, method:
       .interest input,.interest select {padding:12px;width:100%;min-width:0;border:1px solid var(--line);border-radius:8px;font:inherit}
       .interest button {width:100%;margin:0}.interest a {color:var(--trust);font-weight:650}
       .interest p {line-height:1.5;margin:0}
-    </style><main class="interest"><p class="eyebrow">Test delivery</p><h1>${title}</h1><p><strong>${TEST_BOOKING_NOTICE}</strong></p>${body}</main>
+    </style><main class="interest"><p class="eyebrow">${quoteOnly ? "Simulated delivery quote" : "Test delivery"}</p><h1>${title}</h1><p><strong>${quoteOnly
+      ? "Simulation only. Use fictional details. No payment, booking or dispatch." : TEST_BOOKING_NOTICE}</strong></p>${body}</main>
     <script>addEventListener("pagehide",()=>document.querySelector(".interest")?.replaceChildren());
     addEventListener("pageshow",e=>{if(e.persisted)location.replace("/interest")})</script>`),
   });
@@ -66,8 +69,14 @@ export async function deliveryResponse(db: AppDatabase, env: RuntimeEnv, method:
   const deny = () => page("Unavailable", '<p><a href="/interest">Back to conversations</a></p>', 404);
   if (!/^[A-Za-z0-9_-]{43}$/.test(token)) return method === "GET" ? signIn() : deny();
   // Only resolves who is signed in. Every delivery operation checks that this person is one of the two.
-  const userId = await withInterestBuyer(db, session, async (_tx, actorId) => actorId);
-  if (!userId) return method === "GET" ? signIn() : deny();
+  const userId = await withInterestBuyer(db, session, async (tx, actorId) => {
+    if (site.staging) {
+      const user = await tx.queryOne<{ phone_number: string }>("SELECT phone_number FROM users WHERE id=$1", [actorId]);
+      if (!user || !site.staging.allows(user.phone_number)) return;
+    }
+    return actorId;
+  });
+  if (!userId) return !quoteOnly && method === "GET" ? signIn() : deny();
   const actor = { tenantId: route.tenantId, userId };
   const deps = sandboxDeliveryDeps(secret);
   // Confirmations are bound to this signed-in browser session.
@@ -86,7 +95,7 @@ export async function deliveryResponse(db: AppDatabase, env: RuntimeEnv, method:
     `<label>${label}<input name="${name}" type="${type}" required maxlength="300" value="${escape(value)}"></label>`;
 
   async function show(exchangeId: string): Promise<PageResponse> {
-    const mine = (await listDeliveryBookings(db, actor, 20)).filter(booking => booking.exchangeId === exchangeId);
+    const mine = quoteOnly ? [] : (await listDeliveryBookings(db, actor, 20)).filter(booking => booking.exchangeId === exchangeId);
     const booked = mine.map(booking => `<section><h2>Test booking ${booking.reference.slice(0, 8)}</h2>
       <p>Status: ${escape((booking.trackingStatus ?? booking.state).replaceAll("_", " "))}</p>
       <p>Delivery fee ${money(booking.feeKobo)}, paid by the ${booking.payer}.</p>
@@ -96,6 +105,7 @@ export async function deliveryResponse(db: AppDatabase, env: RuntimeEnv, method:
     // A live booking stays visible and cancellable after the item sells or the conversation ends.
     if (mine.some(booking => !["not_booked", "cancelled"].includes(booking.state))) return page("Delivery", booked + conversation);
     const interest = await readItemInterest(db, session, exchangeId, site.mock);
+    if (quoteOnly && (!interest?.item || interest.state !== "accepted" || !interest.amountKobo)) return deny();
     if (interest?.item?.fulfilment === "pickup") {
       return page("Delivery", "<section><p>The owner listed this item for pickup only, so delivery can't be arranged.</p></section>" + conversation);
     }
@@ -109,7 +119,7 @@ export async function deliveryResponse(db: AppDatabase, env: RuntimeEnv, method:
     const terms = view.terms;
     const point = view.myPoint;
     const addressForm = `<section><h2>${view.role === "owner" ? "Where to collect" : "Where to deliver"}</h2>
-      <p>Only you see your address and contact. The other person sees your area.</p>
+      <p>${quoteOnly ? "Only you see your test address and contact." : "Only you see your address and contact. The other person sees your area."}</p>
       ${form({ action: "point", exchangeId }, "Save my address", input("Area", "area", "text", point?.area)
         + input("Contact for the courier", "contact", "text", point?.contact) + input("Address", "address", "text", point?.address)
         + input("Directions", "directions", "text", point?.directions))}</section>`;
@@ -123,15 +133,16 @@ export async function deliveryResponse(db: AppDatabase, env: RuntimeEnv, method:
         + input("Weight (grams)", "weightGrams", "number") + input("Collect after (Nigeria time)", "collectAfter", "datetime-local")
         + input("Collect before (Nigeria time)", "collectBefore", "datetime-local"))}</section>`;
     const ready = terms && view.areas.pickup && view.areas.destination;
+    const priceLabel = quoteOnly ? "Get simulated quote" : "Get test prices";
     const approval = !ready ? "<section><p>Both addresses and the parcel details are needed before prices.</p></section>"
-      : `<section><h2>Get test prices</h2><p>From ${escape(view.areas.pickup!)} to ${escape(view.areas.destination!)}.</p>
-        ${view.approvedByBoth ? form({ action: "quotes", exchangeId }, "Get test prices")
+      : `<section><h2>${quoteOnly ? "Delivery details" : priceLabel}</h2><p>${quoteOnly ? "Both private addresses are saved." : `From ${escape(view.areas.pickup!)} to ${escape(view.areas.destination!)}.`}</p>
+        ${view.approvedByBoth ? form({ action: "quotes", exchangeId }, priceLabel)
           : view.approvedByMe ? "<p>You approved. Waiting for the other person.</p>"
           : form({ action: "review-terms", exchangeId }, "Review and approve these details")}</section>`;
     const quotes = view.quotes.map(quote => `<section><h2>${money(quote.feeKobo)}</h2><p>${escape(quote.window)}</p>
       <p>Buyer pays ${money(quote.buyerKobo)} in total. Owner pays ${money(quote.ownerKobo)}. Simulated amounts.</p>
-      ${form({ action: "review-booking", exchangeId, quoteId: quote.id }, "Approve this price")}
-      ${view.role === "owner" ? form({ action: "review-dispatch", exchangeId, quoteId: quote.id }, "Book test delivery") : ""}</section>`).join("");
+      ${quoteOnly ? `<p>Valid until ${localTime(quote.validUntil)} (Nigeria time).</p>` : form({ action: "review-booking", exchangeId, quoteId: quote.id }, "Approve this price")}
+      ${!quoteOnly && view.role === "owner" ? form({ action: "review-dispatch", exchangeId, quoteId: quote.id }, "Book test delivery") : ""}</section>`).join("");
     return page("Delivery", `${interest?.item ? `<p>${escape(interest.item.name)}</p>` : ""}${booked}${termsForm}${addressForm}${approval}${quotes}
       ${form({ action: "close", exchangeId }, "Stop arranging delivery")}${conversation}`);
   }
@@ -158,6 +169,8 @@ export async function deliveryResponse(db: AppDatabase, env: RuntimeEnv, method:
   if ("error" in checked) return deny();
   // Signed by us for this session.
   const state = JSON.parse(Buffer.from(data, "base64url").toString()) as State;
+  // Even an authentic booking form from another mode cannot enter the staging action handlers.
+  if (quoteOnly && !["terms", "point", "review-terms", "confirm-terms", "quotes", "close"].includes(state.action)) return deny();
   const fields = checked.form;
   const exact = (...names: string[]) => fields.size === names.length + 2
     && ["state", "csrf", ...names].every(name => fields.getAll(name).length === 1);
@@ -187,7 +200,7 @@ export async function deliveryResponse(db: AppDatabase, env: RuntimeEnv, method:
       if (!(error instanceof DeliveryUnavailableError)) throw error;
     });
     // Typed details must also match the version on screen, or they would overwrite a newer change.
-    if (!current || ((state.action === "terms" || state.action === "point") && current.revision !== state.revision)) {
+    if (!current || ((quoteOnly || state.action === "terms" || state.action === "point") && current.revision !== state.revision)) {
       return page("Not done", `<section><p>This page was out of date, so nothing changed.</p></section>${back(exchangeId)}`, 409);
     }
     const id = arrangementId;
@@ -217,7 +230,9 @@ export async function deliveryResponse(db: AppDatabase, env: RuntimeEnv, method:
         return done();
       case "review-terms": {
         const shown = await reviewDeliveryQuoteTerms(db, deps, actor, id, sessionId);
-        return review("Approve delivery details", `<p>From ${escape(shown.areas.pickup)} to ${escape(shown.areas.destination)}.
+        return review("Approve delivery details", `<p>${quoteOnly
+          ? `Simulated quote for ${shown.terms.package.lengthCm}×${shown.terms.package.widthCm}×${shown.terms.package.heightCm} cm, ${shown.terms.package.weightGrams} g. Collection from ${localTime(shown.terms.collectAfter)} to ${localTime(shown.terms.collectBefore)} (Nigeria time).`
+          : `From ${escape(shown.areas.pickup)} to ${escape(shown.areas.destination)}.`}
           Agreed item price ${money(shown.terms.itemSubtotalKobo)}. ${shown.terms.payer === "buyer" ? "Buyer" : "Owner"} pays delivery.
           Both addresses are used to get test prices.</p>`, { action: "confirm-terms", exchangeId, token: shown.token });
       }

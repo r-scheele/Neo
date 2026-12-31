@@ -439,7 +439,20 @@ Courier booking happens after the relevant confirmation and through the provider
 
 Address-change and rescheduling requests in post-purchase support are human-reviewed support subjects. They do not directly mutate a live courier booking.
 
-## Delivery between two people (test only)
+## Simulated delivery quotes on staging
+
+With staging personal items enabled, the signed-in buyer and owner can open **Simulate delivery quote**
+from their accepted conversation with an agreed price and delivery available. Use fictional details.
+Either person saves the parcel size, weight, payer and collection window. Each saves their own test address
+and contact. Even the area stays private. Both review and confirm before either can get a simulated quote.
+Changing an address or terms invalidates both approvals and the quote.
+
+Check with 500 g and a ₦330,000 item paid by the buyer, with the buyer covering delivery. The in-process
+simulation shows ₦2,000 delivery and ₦332,000 total. No courier, payment, booking or dispatch is available.
+Stop arranging delivery to clear the details. Staging also removes abandoned details after 24 hours
+without running the test booking worker. Production does not serve this page.
+
+## Delivery between two people (local and test booking)
 
 `platform/neo-api/src/commerce/personal-delivery.ts` lets the buyer and owner of a personal item agree delivery
 terms, compare test prices and run a test booking (ENG-PLAN-0967). The private pages are at

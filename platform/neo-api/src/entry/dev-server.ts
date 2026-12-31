@@ -41,6 +41,7 @@ import { interestServes } from "./item-interest";
 import { publicItemLink, servedItemSite, purgeClosedItemLinks, type PublicItemSite } from "../commerce/public-item";
 import { isWhatsAppSignInReply, isWhatsAppSignInText, whatsAppSignInReply, type WhatsAppSignInSite } from "../commerce/whatsapp-sign-in";
 import { stagingPersonalItems, stagingPersonalItemsOn } from "./staging-personal-items";
+import { purgeAbandonedDeliveries } from "../commerce/personal-delivery";
 import { runSandboxDeliveries } from "../commerce/personal-delivery-sandbox";
 import { purgeExpiredDemandReviews } from "../neo-core/demand-requests";
 import { createNeoProgrammeSandboxPaystackProvider, NeoProgrammePaymentError, receiveNeoProgrammePaymentWebhook } from "../neo-core/programme-payment-intents";
@@ -575,6 +576,12 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
           && (input.publicItems.deployed ? stagingPersonalItemsOn(env) : env.APP_ENV === "local" || env.APP_ENV === "test")) {
           await purgeClosedItemLinks(db).catch((error: unknown) => {
             if (env.APP_ENV !== "test") console.error("Item link cleanup failed", durableWorkerFailureCode(error));
+          });
+        }
+        // Retain cleanup even if staging stops offering quotes. Never run bookings here.
+        if (env.APP_ENV === "staging") {
+          await purgeAbandonedDeliveries(db).catch((error: unknown) => {
+            console.error("Delivery quote cleanup failed", durableWorkerFailureCode(error));
           });
         }
         if (input.itemInterest?.testDelivery && env.MOCK_WHATSAPP_PROVIDER && env.AUTH_SESSION_SECRET

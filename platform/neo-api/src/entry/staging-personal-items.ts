@@ -63,6 +63,6 @@ export function stagingPersonalItems(input: {
     ownerSession: { delivery, routes: [route], images, links: true, staging: { allows }, whatsApp },
     whatsAppSignIn: whatsApp && { origin: new URL(env.APP_URL).origin, routes: [route], allows },
     publicItems: { tenantId: route.tenantId, origin: new URL(env.APP_URL).origin, deployed: true },
-    itemInterest: { delivery, routes: [route], links: { lookupPublicReference, resolvePublicItem }, staging: { allows }, whatsApp },
+    itemInterest: { delivery, routes: [route], links: { lookupPublicReference, resolvePublicItem }, staging: { allows, simulatedQuotes: true }, whatsApp },
   };
 }

@@ -20,7 +20,7 @@ import type { PageRequest, PageResponse } from "./personal-item-pages";
 export type InterestSite = Pick<OwnerSessionComposition, "delivery" | "routes"> & {
   links?: Omit<InterestLink, "alias">;
   mock?: MockContactVerifier;
-  staging?: { allows(phone: string): boolean };
+  staging?: { allows(phone: string): boolean; simulatedQuotes?: true };
   /** Local and test only: serves the test delivery pages at /interest/delivery. */
   testDelivery?: boolean;
   /** Set where no code template is available: sign-in is confirmed by the person's own WhatsApp message. */
@@ -168,9 +168,12 @@ export async function interestResponse(db: AppDatabase, env: RuntimeEnv, method:
         <details><summary>${row.verified ? "Change contact" : "Verify a contact"}</summary>
         <p>Changing your contact removes both approvals.</p>
         ${form({ action: "contact", exchangeId }, "Verify contact", '<label>Contact number with country code<input type="tel" required name="contact"></label><label>Test code<input required name="code" inputmode="numeric"></label>')}</details></section>`;
+      const quote = site.staging?.simulatedQuotes && row.state === "accepted" && row.amountKobo && row.item.fulfilment !== "pickup"
+        ? `<section><a href="/interest/delivery?conversation=${exchangeId}">Simulate delivery quote</a>
+          <p>Test only. No payment or courier booking.</p></section>` : "";
       return page("Conversation", `<section>${summary(row.item)}<p>Reference · ${exchangeId.slice(0, 8)}</p>
         <p>${row.amountKobo ? "Proposed price · " + money(row.amountKobo) : "Request to connect"}</p>${terms}
-        ${row.state === "pending" ? reply : "<p>You both agreed to discuss.</p>"}</section>${row.state === "accepted" ? contacts : ""}
+        ${row.state === "pending" ? reply : "<p>You both agreed to discuss.</p>"}</section>${quote}${row.state === "accepted" ? contacts : ""}
         <section><details><summary>Outcome and safety</summary>
         ${button("outcome", `<label>Private outcome<select name="outcome">${row.owner ? '<option value="sold">Sold</option>' : '<option value="bought">Bought</option>'}<option value="no_deal">No deal</option></select></label>`)}
         ${report}
