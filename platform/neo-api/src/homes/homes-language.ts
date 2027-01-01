@@ -41,8 +41,8 @@ export function extractHomesInitialDemandCriteria(body: string, now: string | un
 
 export function extractHomesFollowUpDemandCriteria(body: string, now: string | undefined, context: HomesDemandContext = {}): HomesDemandCriteriaExtraction {
   const result: HomesInitialDemandCriteria = {};
-  const hard=body.match(/\b(?:must(?: have| be)?|non-negotiable|require)\s+([^.;!?]{1,500})/i);if(hard)result.hardRequirements=hard[1].trim();
-  const preference=body.match(/\b(?:I )?prefer(?:ably)?\s+([^.;!?]{1,500})/i);if(preference)result.preferences=preference[1].trim();
+  const hard=body.match(/\b(?:must(?: have| be)?|non-negotiable|require)\s+([^.;!?]{1,500})/i);
+  const preference=body.match(/\b(?:(?:I )?prefer(?:ably)?|(?:(?:a|my) )?preference (?:for|is)|ideally(?!,?\s+(?:i|we|my|our)\b))[,:]?\s+([^.;!?]{1,500})/i);
   const apartment = body.match(/\b((?:studio|duplex|bungalow|self[- ]contain(?:ed)?)|(?:(?:one|two|three|four|1|2|3|4)[- ]*bed(?:room)?)(?:\s+(?:flat|apartment|house|home|duplex|bungalow))?|(?:flat|apartment|house|home|duplex|bungalow))\b/i);
   if (apartment) result.apartmentType = apartment[1].trim();
 
@@ -57,7 +57,11 @@ export function extractHomesFollowUpDemandCriteria(body: string, now: string | u
     const amount = amounts.find(({ at }) => at > start && at < area.end);
     result.areaLabel = (amount ? body.slice(start, amount.start).replace(/,[^,]*$|\s+(?:for|at|with|of)\s*$/i, "") : area.label).replace(/,\s*(?:i|we|my|our|they|it)\b.*$/i, "").trim();
   }
-  if (proximityReference) {
+  const budgetStart = Object.keys(budget).length ? (after: number) => amounts.find(({ at }) => at > after)?.start : () => undefined;
+  if (hard) result.hardRequirements = statedWish(body, hard, budgetStart).replace(/[\s,]+(?:(?:and|but)\s+)?(?:i(?:['’]d)?\s+)?(?:prefer(?:ably)?|ideally)\b.*$/is, "");
+  const wish = preference && statedWish(body, preference, budgetStart, area, apartment?.[0]);
+  if (wish) result.preferences = wish;
+  if (proximityReference && !result.preferences?.toLowerCase().includes(proximityReference.toLowerCase())) {
     result.preferences = [result.preferences, `Close to ${proximityReference}`].filter(Boolean).join("; ");
   }
 
@@ -137,7 +141,9 @@ const requirementBreak = /\b(?:no|not|without|excluding|including|direct|availab
 // Stop the location before the condition without consuming it from the budget reply.
 const conditionLead = String.raw`(?:if|unless|once|assuming|provided|as long as|subject to|depending on|pending(?=[ \t]+[a-z])|after[ \t]+(?:approval|(?:(?!(?:and|but)\b)[a-z][a-z'’-]*[ \t]+)*approved))\b`;
 const locationCondition = String.raw`(?:[ \t]*,[ \t]*|[ \t]+)${conditionLead}`;
-const directLocation = new RegExp(String.raw`\b(?:around|in)\s+([A-Za-z][A-Za-z0-9 ,.'-]{1,60}?)(?=${locationCondition}|\s*(?:[.!?;\r\n]|,\s*(?:(?:and|but|with)\s+)?(?:(?:must|prefer|require)\b|my\s+(?:entire\s+)?budget|entire\s+budget|annual\s+rent|monthly\s+rent|rent\b|total\b|upfront\b|it\b|nothing\s+pass|no\s+pass|under|below|max(?:imum)?|budget|up\s+to|when|by|immediately|this\s+month|next\s+month|close|near|within)|\s+(?:(?:with|and)\s+)?(?:(?:must|prefer|require)\b|my\s+(?:entire\s+)?budget|entire\s+budget|annual\s+rent|monthly\s+rent|rent\b|total\b|upfront\b|nothing\s+pass|no\s+pass|under|below|max(?:imum)?|budget|up\s+to|when|by|immediately|this\s+month|next\s+month|close|near|within)\b|$))`, "i");
+// Words that open a wish about the home. “In an estate” likewise describes the home and never names its area.
+const wishLead = String.raw`(?:must|prefer\w*|ideally|require)`;
+const directLocation = new RegExp(String.raw`\b(?:around|in)\s+(?!an?\s)([A-Za-z][A-Za-z0-9 ,.'-]{1,60}?)(?=${locationCondition}|\s*(?:[.!?;\r\n]|(?:\(|\s[-–—]\s)\s*(?:${wishLead}\b|in\s+an?\s)|,\s*in\s+an?\s|,\s*(?:(?:and|but|with)\s+)?(?:${wishLead}\b|my\s+(?:entire\s+)?budget|entire\s+budget|annual\s+rent|monthly\s+rent|rent\b|total\b|upfront\b|it\b|nothing\s+pass|no\s+pass|under|below|max(?:imum)?|budget|up\s+to|when|by|immediately|this\s+month|next\s+month|close|near|within)|\s+(?:(?:with|and)\s+)?(?:${wishLead}\b|my\s+(?:entire\s+)?budget|entire\s+budget|annual\s+rent|monthly\s+rent|rent\b|total\b|upfront\b|nothing\s+pass|no\s+pass|under|below|max(?:imum)?|budget|up\s+to|when|by|immediately|this\s+month|next\s+month|close|near|within)\b|$))`, "i");
 // “I need a flat in Karsana for ₦3m a year”: directLocation has no way past a ₦. This last resort reads a place only when
 // the whole message is a request for one home in one named place at one price. Otherwise the person is asked.
 // A bare “House in Kano for ₦3m” may be a remark, so it fills an empty area but never replaces a saved one.
@@ -170,6 +176,26 @@ function locationSpan(match: RegExpMatchArray | null): LocationSpan | undefined 
   const label = raw.trimEnd();
   const start = match.index ?? 0;
   return { label, start, end: start + match[0].length - (raw.length - label.length) };
+}
+
+// “…, my budget is”, “ for”, “ and rent of”: what leads into an amount, not part of the wish before it.
+const budgetLeadIn = /(?:^|[\s,]+)(?:(?:and|but|with|for|at|around|about|like|up to|under|below|max(?:imum)?|my|our|the|a|annual|yearly|monthly|total|budget|rent|limit|price|package|is|of)[\s:,]*)*$/i;
+
+// In “I prefer to pay ₦3m” the amount is the wish itself.
+const payVerbEnd = new RegExp(String.raw`\b${pay}$`, "i");
+
+/** The words of a stated wish, without the budget, the area or the home type that the same sentence goes on to give. */
+function statedWish(body: string, match: RegExpMatchArray, budgetStart: (after: number) => number | undefined, area?: LocationSpan, home?: string): string {
+  const all = match[1]!.trim(), start = match.index! + match[0].length - match[1]!.length, end = start + match[1]!.length;
+  const amount = budgetStart(start);
+  const beforeBudget = amount !== undefined && amount < end ? body.slice(start, amount).replace(budgetLeadIn, "") : "";
+  let text = beforeBudget && !payVerbEnd.test(beforeBudget) ? beforeBudget : all;
+  if (area && area.start >= start && area.start < start + text.length) {
+    const before = body.slice(start, area.start).replace(/[\s,]+$/, ""), after = body.slice(area.end, start + text.length).replace(home ?? "", "");
+    if (before && !/[\p{L}\d]/u.test(after)) text = before;
+    if (home && before.replace(/^an?\s+/i, "").toLowerCase() === home.toLowerCase()) return "";
+  }
+  return text.includes("(") ? text.trim() : text.replace(/\)\s*$/, "").trim();
 }
 
 const directSearchLead = /^\s*(?:please[,\s]+)?(?:(?:(?:i|we)\s+)?(?:need|want|find|dey find)|(?:(?:i am|i['’]m|we are|we['’]re)\s+)?(?:looking|searching) for)\s+(?:an?\s+|the\s+)?(?:(?:un)?furnished\s+)?$/i;
