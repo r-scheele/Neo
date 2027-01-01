@@ -1846,7 +1846,7 @@ async function sellerWebResponse(
         return redirectResponse(returnTo);
       }
       const message = handoffReturn
-        ? "This sign-in link has already been used or has expired. To get a new one in WhatsApp, send “Show my orders” and open your order, or send “Update handoff”."
+        ? "This sign-in link has already been used or has expired. To get a new one in WhatsApp, send “View orders” and open your order, or send “Update handoff”."
         : error instanceof Error ? error.message : "Magic link failed.";
       return { status: 400, contentType: "text/html; charset=utf-8", body: renderSellerClaimPage(message) };
     }
@@ -3113,7 +3113,7 @@ export function renderSellerHandoffUnusablePage(whatsappPhoneNumber?: string, us
     ? ["This handoff link has already been used", "A courier handoff point was saved with it. Saving does not accept an order.",
       "If your order is still waiting, choose Accept order in WhatsApp."]
     : ["This handoff link can’t be used", "It may have expired or been replaced by a newer one, or the order may have changed. Nothing was saved or accepted just now.",
-      "In WhatsApp, send “Show my orders” and open the order again to get a new link."];
+      "In WhatsApp, send “View orders” and open the order again to get a new link."];
   return pageShell(
     "Courier handoff link",
     `<main class="seller-shell">

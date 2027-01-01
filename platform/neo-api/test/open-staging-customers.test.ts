@@ -17,6 +17,7 @@ import type { WhatsAppInboundWebhookEvent, WhatsAppOutboundMessage } from "../sr
 import { commerceWhatsAppAccessPolicy } from "../src/shared/closed-beta";
 import { canQueueSignInLink, createCertifiedWhatsAppProvider, providerCertificationGate, providerCertificationTargetsFromEnv } from "../src/shared/provider-certification";
 import { createMetaWhatsAppProviderFromEnv } from "../src/shared/whatsapp-provider";
+import { seedExistingSeller } from "./support/existing-seller";
 
 const source = {
   ...Object.fromEntries(["PAYMENT", "LOGISTICS", "AI", "IDENTITY", "NIN", "UPLOAD"].map((name) => [`MOCK_${name}_PROVIDER`, "true"])),
@@ -86,10 +87,13 @@ function customerServer(env: ReturnType<typeof readEnv>) {
   };
 }
 
+const SHOP_OWNER = "+2348100101298";
+
 test("signed help shows reminders and apartment search only where enabled", async t => {
   const db = openTestDatabase();
   t.after(() => db.close());
   await runMigrations(db);
+  await seedExistingSeller(db, SHOP_OWNER);
   const mapping = {
     routeId: "commerce-primary", tenantId: "neo", homesTenantId: "neo-homes", catalogue: "local",
     accountId: source.META_WHATSAPP_BUSINESS_ACCOUNT_ID, addressId: source.META_WHATSAPP_PHONE_NUMBER_ID,
@@ -111,9 +115,13 @@ test("signed help shows reminders and apartment search only where enabled", asyn
         for (const question of ["Help", "Menu"]) {
           assert.equal((await app.send("+2348100101295", question)).text, text);
         }
-        for (const option of ["Find products", "Cancel an order", "refund", "return", "payout", "person on the Neo team", "delete your Neo data"]) {
+        for (const option of ["Find products", "Cancel an order", "refund", "return", "person on the Neo team", "delete your Neo data"]) {
           assert.ok(text.includes(option), option);
         }
+        // Shop work is described only to someone who owns a shop.
+        assert.doesNotMatch(text, /payout|your customers|your shop/i);
+        const owned = (await app.send(SHOP_OWNER, "What can you do?")).text;
+        for (const option of ["payout", "your customers", "your shop"]) assert.ok(owned.includes(option), option);
         assert.doesNotMatch(text, /(?:register|create|open|start) (?:as a seller|a shop)/i);
         assert.equal(/list an item you want to sell without opening a shop/i.test(text), config !== shopOnly);
         assert.match(text, /WhatsApp delivery.*not guaranteed/i);
