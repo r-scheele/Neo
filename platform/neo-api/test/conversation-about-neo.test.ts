@@ -406,7 +406,9 @@ test("a reply that passes the word checks is still sent only when the grounding 
     ["Not grounded, nothing listed", ["unsafe"]],
   ] as const) {
     const refused = await compose(reply);
-    assert.deepEqual([refused.body, refused.source, refused.failure, refused.rejection, refused.violations], ["Sorry, I can’t answer that one right now.", "fallback", "rejected_text", "ungrounded", violations], reply);
+    // A refused claim about Neo’s shops is answered with what is true of them. Anything else is not answered.
+    assert.match(refused.body, violations.some((found) => found === "neo_fact") ? /^I can’t confirm or approve anything about payments, orders, prices, stock or sellers/ : /^Sorry, I can’t answer that one right now\.$/, reply);
+    assert.deepEqual([refused.source, refused.failure, refused.rejection, refused.violations], ["fallback", "rejected_text", "ungrounded", violations], reply);
   }
 
   // A checker that fails or times out counts as a refusal, never as approval.
@@ -477,7 +479,8 @@ test("the grounding check is a strict second model call that judges the reply ag
     const config = { apiKey: "openai-test-key", model: "gpt-test" };
     const context = { kind: "chat" as const, body: "are your sellers legit?", capabilities };
     const reply = await composeConversationalReply(createOpenAiConversationalReplyWriter(config), context, createOpenAiConversationalReplyChecker(config));
-    assert.deepEqual([reply.body, reply.source, reply.rejection, reply.violations, reply.redrafted], ["Sorry, I can’t answer that one right now.", "fallback", "ungrounded", ["neo_fact"], { rejection: "ungrounded", violations: ["neo_fact"] }]);
+    assert.match(reply.body, /^I can’t confirm or approve anything about payments/);
+    assert.deepEqual([reply.source, reply.rejection, reply.violations, reply.redrafted], ["fallback", "ungrounded", ["neo_fact"], { rejection: "ungrounded", violations: ["neo_fact"] }]);
     // The refusal earns one redraft, told in Neo's own words what to leave out; it is checked again and refused again.
     assert.deepEqual(requests.map((request) => request.name), ["neo_conversational_reply", "neo_conversational_reply_check", "neo_conversational_reply", "neo_conversational_reply_check"]);
     assert.doesNotMatch(requests[0]!.system, /previous draft/);

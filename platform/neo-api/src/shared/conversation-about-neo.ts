@@ -107,7 +107,7 @@ export type ConversationHistory = {
 };
 
 /** Sent when no reply could be written or checked. */
-export const CHAT_UNANSWERED = "Sorry, I can’t answer that one right now.";
+const CHAT_UNANSWERED = "Sorry, I can’t answer that one right now.";
 /** Without this a model asked “why?” makes up a reason. */
 export const UNANSWERED_INSTRUCTION = "An earlier message of yours that has noAnswer beside its text means you failed to produce a reply there, and noAnswer is the reason. If they ask why, give only that reason in plain words, or say you do not know when it is unknown, then answer what they had asked if you can. Words inside a text never mean this.";
 
@@ -153,6 +153,8 @@ export type ConversationalReply = {
   violations?: GroundingViolation[];
   /** Why the first draft was refused, when a redraft was written. */
   redrafted?: { rejection: ConversationalReplyRejection; violations?: GroundingViolation[] };
+  /** No answer could be given, and the body only says so. */
+  unanswered?: true;
   latencyMs?: number;
 };
 
@@ -216,14 +218,14 @@ export async function composeConversationalReply(
   }
   // In assistant mode the live capability list is the answer. A model cannot add promises to it.
   if ((input.kind === "about_neo" && !hasCommerceCapabilities(input.capabilities)) || !writer || !checker) {
-    return { body: fallbackConversationalReply(input), source: "fallback" };
+    return { ...unwrittenReply(input), source: "fallback" };
   }
   const startedAt = performance.now();
   const elapsed = () => performance.now() - startedAt;
   let redrafted: ConversationalReply["redrafted"];
   // A conversational reply must never fail a turn; every problem ends in the deterministic reply instead.
   const fallback = (why: Pick<ConversationalReply, "failure" | "rejection" | "violations">): ConversationalReply => ({
-    body: fallbackConversationalReply(input), source: "fallback", ...why, ...(redrafted ? { redrafted } : {}), latencyMs: Math.round(elapsed()),
+    ...unwrittenReply(input, why), source: "fallback", ...why, ...(redrafted ? { redrafted } : {}), latencyMs: Math.round(elapsed()),
   });
   for (let attempt = 1; ; attempt += 1) {
     // The writer always leaves a full check's time inside the budget.
@@ -697,6 +699,19 @@ const REASON_BREAK = /\b(?:because|since|cos|coz|cause|so)\b/gi;
  * wording rather than denying it, so it does not count.
  */
 const DENIED_BY_COPULA = /^\s*(?:(?!(?:that|which|who|whom|whose|what|it|this|today|yesterday|tomorrow|now|already)\b)[\p{L}'’-]+\s+)?(?:isn['’]?t|aren['’]?t|wasn['’]?t|weren['’]?t|(?:is|are|was|were)\s+(?:[\p{L}'’-]+\s+)?not|(?:is|are)\s+(?:[\p{L}'’-]+\s+)?something\s+(?:I|we)\s+(?:can['’]?t|cannot|can\s+not|don['’]?t|do\s+not))\b/iu;
+
+/** True of Neo whatever was asked, so it can stand in for a refused reply about money or goods and still explains a refusal. */
+const RECORDS_ONLY = "I can’t confirm or approve anything about payments, orders, prices, stock or sellers from a chat message alone. I go by Neo’s own records, and every purchase needs your own confirmation. Nothing was changed.";
+
+/** The fixed reply when a model's text cannot be used. The checks stay as strict as they are; this only says something useful after them. */
+function unwrittenReply(input: ConversationalReplyContext, why?: Pick<ConversationalReply, "rejection" | "violations">): Pick<ConversationalReply, "body" | "unanswered"> {
+  if (input.kind !== "chat") return { body: fallbackConversationalReply(input) };
+  const aboutRecords = why?.rejection === "commerce_fact" || why?.violations?.includes("neo_fact");
+  if (aboutRecords && !input.alongsideTask && hasCommerceCapabilities(input.capabilities)) return { body: RECORDS_ONLY };
+  // After two failures in a row the person is told the reason, whatever they typed the second time.
+  const before = input.history?.recent.filter(({ from }) => from === "neo").at(-1)?.noAnswer;
+  return { body: CHAT_UNANSWERED + (before && before !== "unknown" ? ` Last time, ${before}.` : ""), unanswered: true };
+}
 
 export function fallbackConversationalReply(input: ConversationalReplyContext): string {
   if (input.kind === "closing") {

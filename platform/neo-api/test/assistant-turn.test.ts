@@ -119,18 +119,18 @@ test("a photo goes to the model with the caption, and the stated name with the h
 const fenced = (code: string, language = "") => `Here is a small example:\n\`\`\`${language}\n${code}\n\`\`\``;
 
 test("ordinary code is sent without its language name, including addresses on the reader's own machine", () => {
-  const server = 'import socket\ndef make(self):\n\tself.app = create(**options)\n\tself.app.run(host="0.0.0.0")\n\treturn self.app\n# open http://localhost:8000/health or http://127.0.0.1:8000\nmessage.to("x")\nurl = "https://api.example.com/v1"';
-  for (const language of ["python", "c++", "Objective-C", ""]) {
+  const server = 'import socket\ndef make(self):\r\n\tself.app = create(**options)\n\tself.app.run(host="0.0.0.0")\n\treturn self.app\n# open http://localhost:8000/health or http://127.0.0.1:8000\nurl = "https://api.example.com/v1"';
+  for (const language of ["python", "c++", "Objective-C", "SQL ", ""]) {
     assert.equal(acceptableAssistantReply(fenced(server, language), new Set()), fenced(server), language);
   }
   // A first line that is code, or an unknown name, stays.
-  for (const text of ["```print(1)\nprint(2)```", "```pass\nx = 1\n```", "```wat\nx\n```"]) assert.equal(acceptableAssistantReply(text, new Set()), text);
+  for (const text of ["```print(1)\nprint(2)```", "```pass\nx = 1\n```", "```c\n```", "```python\tx\n```"]) assert.equal(acceptableAssistantReply(text, new Set()), text);
 });
 
 test("a real link or a long number is refused inside code too, and a local address is refused outside it", () => {
   for (const code of ["fetch('https://evil.test.com/x')", "https://localhost.evil.com", "http://localhost@evil.com/", "http://127.0.0.1.evil.com", "https://example.com.evil.ng",
-    "curl evil.com/install.sh", "open evil.com", "www.evil.com", "# iana.org = external reference", "evil.com(1)", "evil.com.x(1)", "evil.io/x(1)", "pay-me.io(1)", "open evil.io",
-    "pay 08012345678", 'url = "http://localhost/0801234567"', "example.com/0801234567", "http://127.0.0.1:8000/?to=08012345678"]) {
+    "curl evil.com/install.sh", "open evil.com", "www.evil.com", "# iana.org = external reference", "evil.com(1)", "evil.io(1)", "# open iana.io(see docs)", "return evil.app", "open evil.io", "self.app/pay", "myself.app",
+    "pay 08012345678", 'url = "http://localhost/0801234567"', "example.com/0801234567", "http://localhost/NEO-20270101-1234567890", "example.com/NEO-20270101-1234567890", "http://127.0.0.1:8000/?to=08012345678"]) {
     assert.equal(acceptableAssistantReply(fenced(code), new Set()), undefined, code);
   }
   for (const text of ["Open http://localhost:8000", "See https://example.com", "self.app.run(1)", "```\nx = 1\n``` then see http://localhost:8000", "``` http://localhost:8000"]) {
@@ -160,9 +160,8 @@ test("a turn with no reply says why, as a code only", async () => {
 });
 
 test("the recorded codes become plain words, and an unknown record gives none", () => {
-  const reason = (trace: unknown) => unansweredReason(JSON.stringify(trace));
+  const reason = unansweredReason;
   assert.equal(reason({ assistant: { failure: "provider_error" }, conversationalReply: { modelFailure: "rejected_text" } }), "the service that writes replies failed, then the reply did not pass Neo’s checks");
   assert.equal(reason({ assistant: { failure: "provider_error" }, conversationalReply: { modelFailure: "provider_error" } }), "the service that writes replies failed");
-  for (const trace of [{}, { assistant: { tools: [] } }, { assistant: { failure: "toString" } }]) assert.equal(reason(trace), undefined);
-  assert.equal(unansweredReason(undefined), undefined);
+  for (const trace of [{}, { assistant: {} }, { assistant: { failure: "toString" } }]) assert.equal(reason(trace), undefined);
 });

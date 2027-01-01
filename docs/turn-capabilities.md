@@ -74,14 +74,19 @@ Offering a capability is not permission to act. Each handler checks ownership, v
 5. `withinCapabilities` and the remaining rules check the answer.
 6. An ordinary question is answered by the assistant turn, which has read-only tools. A reply may carry a short code example.
    Inside a code block, and nowhere else, an address on the reader's own machine (`localhost`) or a reserved example address
-   (`example.com`) is allowed. Every other link must come from a search in that turn. Long numbers are refused in code too. A known
-   language name after the opening backticks is removed, because WhatsApp shows it as code. A reply over 1,500 characters is refused.
-   When the assistant gives nothing, the decision record keeps a short code (`assistant.failure` in `tool_results_json`, such as
-   `provider_error`, `timed_out` or `refused_length`) and no text. If the chat reply fails as well, the person gets “Sorry, I can’t
-   answer that one right now.” On the next turn that history entry carries a `noAnswer` field with the recorded reason in plain words,
-   or `unknown`. The models are told to give no other reason. It is a field, so no message can imitate it. Code: `assistant-turn.ts`
-   (`reviewAssistantReply`, `unansweredReason`). Tests: `assistant-turn.test.ts`, `conversation-about-neo.test.ts` and the “no answer
-   could be given” test in `whatsapp.test.ts`.
+   (`example.com`) is allowed when it holds no long number, and so are names that start with `self.`, `this.` or `cls.`. Every other
+   link or name that looks like a site must come from a search in that turn, so code with a name such as `config.app` is still
+   refused. A known language name of two letters or more after the opening backticks is removed, because WhatsApp shows it as code.
+   A reply over 1,500 characters is refused. When the assistant gives nothing, the decision record keeps a short code
+   (`assistant.failure` in `tool_results_json`, such as `provider_error`, `timed_out` or `refused_length`) and no text.
+   If the chat reply fails as well, the person gets “Sorry, I can’t answer that one right now.”, with the recorded reason when it is the
+   second time in a row, and the decision keeps that message's id as `unansweredMessageId`. On the next turn the history entry for that
+   message carries a `noAnswer` field with the reason in plain words, or `unknown`, and the models are told to give no other reason. No
+   wording can create that field. When the chat reply was refused because it claimed something about payments, orders, stock or sellers, the person
+   is told instead that Neo goes by its own records, that every purchase needs their own confirmation and that nothing was changed. The
+   checks on model text are not looser for it. Code: `assistant-turn.ts` (`reviewAssistantReply`, `unansweredReason`) and
+   `conversation-about-neo.ts` (`unwrittenReply`). Tests: `assistant-turn.test.ts`, `conversation-about-neo.test.ts`, and the “no answer
+   could be given” and “standing approval” tests in `whatsapp.test.ts`.
 7. One transaction reads the session again, saves the inbound message, runs the handler, saves the reply and the decision, and
    updates the session. A `seller` label is not saved for someone without a shop.
 

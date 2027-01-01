@@ -1,6 +1,6 @@
 import { isWithheldMessage, WITHHELD_IDENTITY_MESSAGE, WITHHELD_MESSAGE } from "../../../platform/neo-api/src/shared/secret-redaction";
 import { jobMatchesReply, jobRequest, latestJobReportReply } from "./job-report-presentation";
-import { createOpenAiAssistant, unansweredReason, type AssistantTool, type AssistantTurnFailure, type AssistantTurnInput, type AssistantTurnResult, type AssistantTurnRunner }from "../../../platform/neo-api/src/shared/assistant-turn";
+import { createOpenAiAssistant, unansweredReason, type UnansweredTrace, type AssistantTool, type AssistantTurnFailure, type AssistantTurnInput, type AssistantTurnResult, type AssistantTurnRunner }from "../../../platform/neo-api/src/shared/assistant-turn";
 import { assertStagingCommerceWrite, stagingCommerceWriteRefusal } from "../../../platform/neo-api/src/commerce/staging-writes";
 import { neoBrand } from "../../../platform/neo-api/src/shared/brand";
 import { confirmedChoices, type FeatureChoice } from "../../../platform/neo-api/src/shared/confirmed-features";
@@ -63,7 +63,7 @@ import { COMMERCE_PLANNER_SCHEMA_VERSION, CONVERSATION_INTENT_TYPES, CONVERSATIO
 import type { ChatIntent, ChatRoleContext, ConversationReplyMode, ConversationAction, ConversationPlanner, ConversationPlannerInput, ConversationPlan, OpenAiConversationPlannerConfig, CatalogueAiProvider, ChatSessionRecord, MessageEventRecord, BuyerRecommendation, WebhookEventRow, BuyerReturnMetadata, ExternalBuyerRecommendation, BuyerDiscoveryMetadata, ChatMetadata, SellerRegistrationMetadata, ProductCreationMetadata, SellerOrdersMetadata, SellerCustomersMetadata, WhatsAppOutboundMessageContent, ChatSessionRow, MessageEventRow, ConversationToolExecutionSnapshot, CatalogueDraft } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
 import { optional, required, DEFAULT_OPENAI_API_BASE_URL, DEFAULT_OPENAI_CONVERSATION_MODEL, createOpenAiConversationPlannerProvider, mockWhatsAppProvider, verifyAndParseWhatsAppWebhook, redactSensitiveIdentityEvent, isSensitiveIdentityMessage, shortText, assertMessageType, requireMessageContent, outboundMessageBody, isSensitiveStructuredKey, stringValue, numberValue, arrayValue, recordValue, positiveInteger } from "../../../platform/neo-api/src/shared/whatsapp-provider";
 import { composeGreetingReply, createOpenAiGreetingWriter, fallbackGreeting, normalizeGreetingText, type GreetingReply } from "../../../platform/neo-api/src/shared/conversation-greeting";
-import { CHAT_UNANSWERED, claimsFollowUp, UNSAVED_FOLLOW_UP, asksAboutWebAccess, CONVERSATIONAL_ACTS, CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, CONVERSATIONAL_REPLY_PROMPT_VERSION, composeConversationalReply, createOpenAiConversationalReplyChecker, createOpenAiConversationalReplyWriter, fallbackConversationalReply, type ConversationalAct, type ConversationalReply, type ConversationalReplyContext, type ConversationHistory, type NeoCapability, checkClarificationQuestion, type ClarificationQuestionCheck } from "../../../platform/neo-api/src/shared/conversation-about-neo";
+import { claimsFollowUp, UNSAVED_FOLLOW_UP, asksAboutWebAccess, CONVERSATIONAL_ACTS, CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, CONVERSATIONAL_REPLY_PROMPT_VERSION, composeConversationalReply, createOpenAiConversationalReplyChecker, createOpenAiConversationalReplyWriter, fallbackConversationalReply, type ConversationalAct, type ConversationalReply, type ConversationalReplyContext, type ConversationHistory, type NeoCapability, checkClarificationQuestion, type ClarificationQuestionCheck } from "../../../platform/neo-api/src/shared/conversation-about-neo";
 import { composeWebLookupReply, detectWebLookupRequest, formatWebLookupUnavailableReply, type WebLookupProvider, type WebLookupReplyResult } from "../../../platform/neo-api/src/shared/conversation-web-lookup";
 import { commerceChatCapabilities } from "./commerce-capabilities";
 import { capabilitiesForTurn, offeredVocabulary, plannerInstructions, withinCapabilities } from "../../../platform/neo-api/src/shared/turn-capabilities";
@@ -3592,6 +3592,7 @@ export async function ingestWhatsAppWebhook(
         ? { conversationalReply: { kind: preparedConversationalReply.kind, used: conversationalReplySent, ...(preparedConversationalReply.alongsideTask ? { alongsideTask: true } : {}), source: preparedConversationalReply.source, modelFailure: preparedConversationalReply.failure, modelRejection: preparedConversationalReply.rejection, modelViolations: preparedConversationalReply.violations, redrafted: preparedConversationalReply.redrafted, modelLatencyMs: preparedConversationalReply.latencyMs, promptVersion: CONVERSATIONAL_REPLY_PROMPT_VERSION, checkPromptVersion: CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, capabilityIds: chatCapabilities.map((capability) => capability.id) } }
         : {}),
       ...(answeredTurn ? { assistant: { tools: answeredTurn.toolsUsed, latencyMs: answeredTurn.latencyMs } } : assistantFailure ? { assistant: { failure: assistantFailure } } : {}),
+      ...(conversationalReplySent && preparedConversationalReply?.unanswered && outboundMessage ? { unansweredMessageId: outboundMessage.id } : {}),
       ...(preparedWebLookupReply
         ? { webLookup: { used: webLookupReplySent, provider: input.webLookupProvider?.name ?? "unconfigured", source: preparedWebLookupReply.source, reason: preparedWebLookupReply.reason, sourceCount: preparedWebLookupReply.sourceUrls.length, sourceUrls: preparedWebLookupReply.sourceUrls } }
         : {}),
@@ -9934,20 +9935,18 @@ async function readConversationHistory(db: AppDatabase, chatSessionId: string, p
     ),
   ]);
   if (!latest.length) return undefined;
-  const answered = latest.find((row) => row.direction === "outbound");
-  // A reply carries its message's timestamp and a later id, and the decision names that message.
-  const decision = answered?.body === CHAT_UNANSWERED ? await db.queryOne<{ tool_results_json: string }>(
-    `SELECT tool_results_json FROM conversation_decisions WHERE message_event_id = (SELECT id FROM message_events
-       WHERE chat_session_id = $1 AND created_at = $2 AND direction = 'inbound' AND id <= $3 ORDER BY id DESC LIMIT 1)
-     ORDER BY created_at DESC LIMIT 1`,
-    [chatSessionId, answered.created_at, answered.id],
-  ) : undefined;
+  // A failure is known by the message its decision names, never by what a message says.
+  const failures = new Map((await db.query<{ trace: string }>(
+    `SELECT tool_results_json AS trace FROM conversation_decisions
+     WHERE chat_session_id = $1 AND created_at >= $2 AND tool_results_json LIKE '%"unansweredMessageId"%'`,
+    [chatSessionId, latest.at(-1)!.created_at],
+  )).map(({ trace }) => JSON.parse(trace) as UnansweredTrace).map((trace) => [trace.unansweredMessageId, unansweredReason(trace) ?? "unknown"]));
   const names = named.map((row) => row.body).filter((body) => NAME_STATEMENT.test(body.trim())).slice(0, 3).reverse();
   return {
     firstMessage: first?.body,
     ...(names.length ? { aboutThemselves: names } : {}),
     recent: latest.reverse().map((row) => ({ from: row.direction === "inbound" ? "person" as const : "neo" as const, text: row.body,
-      ...(row.direction === "outbound" && row.body === CHAT_UNANSWERED ? { noAnswer: (row === answered && unansweredReason(decision?.tool_results_json)) || "unknown" } : {}) })),
+      ...(failures.has(row.id) ? { noAnswer: failures.get(row.id) } : {}) })),
   };
 }
 

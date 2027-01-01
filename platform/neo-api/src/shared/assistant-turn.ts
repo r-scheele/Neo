@@ -41,10 +41,11 @@ const FAILURE_WORDS: Record<AssistantTurnFailure | "rejected_text" | "check_erro
   rejected_text: "the reply did not pass Neo’s checks", check_error: "the reply could not be checked",
 };
 
-/** Why a turn ended without an answer, from its decision record. Undefined when nothing was recorded. */
-export function unansweredReason(toolResults: string | undefined): string | undefined {
-  const trace = toolResults ? JSON.parse(toolResults) as { assistant?: { failure?: string }; conversationalReply?: { modelFailure?: string } } : undefined;
-  const reasons = [trace?.assistant?.failure, trace?.conversationalReply?.modelFailure]
+/** What a decision record keeps about a turn that ended without an answer. */
+export type UnansweredTrace = { assistant?: { failure?: string }; conversationalReply?: { modelFailure?: string }; unansweredMessageId?: string };
+/** Why that turn ended without an answer. Undefined when nothing was recorded. */
+export function unansweredReason(trace: UnansweredTrace): string | undefined {
+  const reasons = [trace.assistant?.failure, trace.conversationalReply?.modelFailure]
     .flatMap((code) => code && Object.hasOwn(FAILURE_WORDS, code) ? [FAILURE_WORDS[code as keyof typeof FAILURE_WORDS]] : []);
   return [...new Set(reasons)].join(", then ") || undefined;
 }
@@ -185,20 +186,18 @@ export function createOpenAiAssistant(config: {
 }
 
 const CODE_BLOCK = /(```[\s\S]*?```)/;
-/** Only a known language name is dropped, so a first line of code never is. */
-const LANGUAGE_LINE = /^```(?:python3?|py|javascript|js|jsx|typescript|ts|tsx|node|java|kotlin|swift|c|cpp|c\+\+|csharp|cs|c#|objective-c|go|golang|rust|ruby|rb|php|perl|r|scala|dart|lua|bash|sh|shell|zsh|powershell|sql|html|css|scss|xml|json|ya?ml|toml|ini|te?xt|plaintext|console|diff|dockerfile|makefile|nginx|graphql|markdown|md) *\n/i;
+/** A known language name of two letters or more, alone beside the opening backticks. Anything else there is kept as code. */
+const LANGUAGE_LINE = /^```(?:python3?|py|javascript|js|jsx|typescript|ts|tsx|node|java|kotlin|swift|cpp|c\+\+|csharp|cs|c#|objective-c|go|golang|rust|ruby|rb|php|perl|scala|dart|lua|bash|sh|shell|zsh|powershell|sql|html|css|scss|xml|json|ya?ml|toml|ini|te?xt|plaintext|console|diff|dockerfile|makefile|nginx|graphql|markdown|md) *(?=\r?\n)/i;
 /** Addresses on the reader's own machine, or reserved for examples. They are usual in code and lead nowhere else. */
 const LOCAL_HOST = /^(?:(?:.+\.)?localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|(?:.+\.)?example\.(?:com|org|net)|.+\.(?:example|test|invalid))$/i;
-const isLocal = (url: string) => URL.canParse(url) && LOCAL_HOST.test(new URL(url).hostname);
-/** “self.app” and “message.to(” are names in code. “evil.com(” is still read as a site. */
-const isCodeName = (name: string, next: string) => /^(?:self|this|cls)\./.test(name) || (!/[/-]|\.(?:com|net|org|ng|africa|xyz|biz)$/i.test(name) && /^(?:\.[a-z_]\w*)*[([]/i.test(next));
+const isLocal = (url: string) => URL.canParse(url) && LOCAL_HOST.test(new URL(url).hostname) && !LONG_NUMBER_PATTERN.test(url);
 
 /** The last guard on model text: only links a search returned, and no claim to have acted or to be made by someone else. */
 export function reviewAssistantReply(value: string, sourceUrls: ReadonlySet<string>): { text: string } | { refusal: AssistantReplyRefusal } {
   // Every second part is a code block, which keeps its indentation and its own characters, such as “**” in Python.
-  const parts = value.replace(/(?!\u200D)\p{Cf}|[\u2028\u2029]|(?![\n\t])\p{Cc}/gu, "").split(CODE_BLOCK)
-    .map((part, index) => index % 2 ? part.replace(LANGUAGE_LINE, "```\n")
-      : part.replace(/\t/g, "").replace(/\[([^\]\n]*)\]\((https?:\/\/[^\s)]+)\)/g, "$1 $2").replace(/\*\*/g, ""));
+  const parts = value.replace(/(?!\u200D)\p{Cf}|[\u2028\u2029]|(?![\r\n\t])\p{Cc}/gu, "").split(CODE_BLOCK)
+    .map((part, index) => index % 2 ? part.replace(LANGUAGE_LINE, "```")
+      : part.replace(/[\r\t]/g, "").replace(/\[([^\]\n]*)\]\((https?:\/\/[^\s)]+)\)/g, "$1 $2").replace(/\*\*/g, ""));
   const text = parts.join("").trim();
   if (!text) return { refusal: "refused_empty" };
   if (text.length > MAXIMUM_REPLY_LENGTH) return { refusal: "refused_length" };
@@ -208,12 +207,11 @@ export function reviewAssistantReply(value: string, sourceUrls: ReadonlySet<stri
   for (const [index, part] of parts.entries()) {
     const code = index % 2 === 1;
     if ((part.match(URL_PATTERN) ?? []).some((url) => !searched(url) && !(code && isLocal(url)))) return { refusal: "refused_link" };
-    const words = part.replace(URL_PATTERN, " ");
-    if ([...words.matchAll(BARE_LINK_PATTERN)].some((match) => !hosts.has(match[0].toLowerCase())
-      && !(code && (isLocal(`http://${match[0]}`) || isCodeName(match[0], words.slice(match.index + match[0].length)))))) return { refusal: "refused_link" };
+    // “self.app” is a name in code. Any other dotted name that could be a site is refused there too.
+    if ((part.replace(URL_PATTERN, " ").match(BARE_LINK_PATTERN) ?? []).some((name) => !hosts.has(name.toLowerCase())
+      && !(code && (isLocal(`http://${name}`) || /^(?:self|this|cls)\.[\w.]+$/.test(name))))) return { refusal: "refused_link" };
   }
-  // A number inside a link a search returned belongs to that page. Inside any other address it is only a number.
-  const prose = text.replace(URL_PATTERN, (url) => searched(url) ? " " : url);
+  const prose = text.replace(URL_PATTERN, " ");
   if (LONG_NUMBER_PATTERN.test(prose.replace(ORDER_NUMBER_PATTERN, " "))) return { refusal: "refused_number" };
   return claimsNeoDidOrMadeSomething(prose) ? { refusal: "refused_claim" } : { text };
 }
