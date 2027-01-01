@@ -1,5 +1,5 @@
 import type { AppDatabase } from '../../../platform/neo-api/src/shared/db';
-import { AmbiguousProviderError, ProviderResponseError, startSingleSend, TransientProviderError, type OutboxCommand } from '../../../platform/neo-api/src/shared/durable-queue';
+import type { OutboxCommand } from '../../../platform/neo-api/src/shared/durable-queue';
 import type { UploadStorage } from '../../../platform/neo-api/src/shared/uploads';
 import type { WhatsAppProvider, WhatsAppOutboundMessage } from '../../../platform/neo-api/src/shared/whatsapp-contracts';
 import { publicHomesAreaLabel } from '../../../platform/neo-api/src/homes/homes-listings';
@@ -8,6 +8,7 @@ import { dispatchHomesMatchAlert, dispatchHomesListerConsentNotification, dispat
 import { homesMediaPreview } from './homes-native-media';
 import { retireShownHomesOffer } from './homes-offers';
 
+/** The worker passes a provider that sends each notice at most once and tells from an error whether it was sent, see `sendHomesNoticeOnce`. */
 export async function deliverHomesDomainNotification(db: AppDatabase, command: OutboxCommand<HomesDomainNotificationCommandPayload>, provider: WhatsAppProvider, storage?: UploadStorage, mediaConfig?: { baseUrl: string; secret: string }, options?: { urgencyAccessEnabled?: boolean }): Promise<{ providerReference: string; response?: unknown }> {
   // Before any dispatch transaction: the journal write must not wait on the locks a send holds.
   // An introduction resolves its number at send time, so it names the recipient instead.
@@ -19,21 +20,10 @@ export async function deliverHomesDomainNotification(db: AppDatabase, command: O
     if (!await homesRentalCostNotificationAllowed(db, command as OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "rental_cost_change" }>>)) return { providerReference: `rental-cost-change:${command.id}:suppressed` };
     const send = await prepareHomesSend(provider, { toPhoneNumber: payload.toPhoneNumber, messageType: "text", body: "An apartment you expressed interest in has changed its rental costs. Review its current itemised Total package and charges paid separately before confirming anything further.", channelAddress: payload.channelAddress,
       commandContext: { commandId: command.id, idempotencyKey: command.idempotencyKey, attempt: command.attempts, timeoutMs: 10000, traceId: command.traceId } });
-    // Asked again after the send guard's reads and as the last read before the call, so a STOP that arrived meanwhile still
-    // counts. If either of these fails, nothing was sent and the notice is tried again.
-    const allowed = await startSingleSend(db, command)
-      .then(() => homesRentalCostNotificationAllowed(db, command as OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "rental_cost_change" }>>))
-      .catch(() => { throw new TransientProviderError("Rental cost notice needs a retry. Nothing was sent."); });
-    if (!allowed) return { providerReference: `rental-cost-change:${command.id}:suppressed` };
-    try {
-      const result = await send();
-      return { providerReference: result.providerMessageId, response: result.rawPayload };
-    } catch (error) {
-      // Only a 4xx answer proves that Meta did not take it. 408 is a timeout, and `sendOnce` reports a 421 as unknown. After
-      // anything else it may have arrived.
-      if (error instanceof ProviderResponseError && error.status !== undefined && error.status >= 400 && error.status < 500 && error.status !== 408) throw error;
-      throw new AmbiguousProviderError("The outcome of this rental cost notice is unknown.", error instanceof AmbiguousProviderError ? error.providerReference : undefined);
-    }
+    // Asked again after the send guard's reads and as the last read before the call, so a STOP that arrived meanwhile still counts.
+    if (!await homesRentalCostNotificationAllowed(db, command as OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "rental_cost_change" }>>)) return { providerReference: `rental-cost-change:${command.id}:suppressed` };
+    const result = await send();
+    return { providerReference: result.providerMessageId, response: result.rawPayload };
   }
   if (command.payload.kind === "match_media") return await deliverHomesMatchMedia(db, command as OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "match_media" }>>, provider, storage, mediaConfig);
   if (command.payload.kind === "lister_consent") return await deliverListerConsentNotification(db, command as OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "lister_consent" }>>, provider);

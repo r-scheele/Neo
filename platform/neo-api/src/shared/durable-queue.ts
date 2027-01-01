@@ -346,22 +346,24 @@ const AGGREGATE = "command.aggregate_type || ':' || command.aggregate_id";
  * have arrived, so only proof of success settles it. It is never sent again, and so it holds nothing back.
  */
 const REPLACEMENT_KEY = ":(flow_failure_fallback|text_fallback)$";
-/** Tells a person that the rental costs of a home changed. One that may have arrived is not sent again either. */
-const RENTAL_COST_KEY = "^homes-cost-change:";
-/** The commands that follow this rule. Each saves a mark before its send, see `startSingleSend`. */
+/** The commands that follow this rule: these replies and every Homes notice. Each saves a mark before its send, see `startSingleSend`. */
 export const isSentOnce = (command: { commandType: string; idempotencyKey: string }) =>
   (command.commandType === "whatsapp_send" && new RegExp(REPLACEMENT_KEY).test(command.idempotencyKey))
-    || (command.commandType === "domain_notification" && new RegExp(RENTAL_COST_KEY).test(command.idempotencyKey));
+    || command.commandType === "domain_notification";
 const sentOnce = (command: string) => `((${command}.command_type = 'whatsapp_send' AND ${command}.idempotency_key ~ '${REPLACEMENT_KEY}')
-  OR (${command}.command_type = 'domain_notification' AND ${command}.idempotency_key ~ '${RENTAL_COST_KEY}'))`;
+  OR ${command}.command_type = 'domain_notification')`;
 const UNKNOWN_SINGLE_SEND = "This WhatsApp message may have arrived. It cannot be replayed or marked unsent without verified provider evidence.";
 
 /** A command still carrying the mark was being sent by a worker that never settled it. */
+export const singleSendStarted = (command: OutboxCommand): boolean =>
+  isSentOnce(command) && Boolean(command.response) && typeof command.response === "object" && "dispatchState" in (command.response as object);
+
+// The mark is kept, so the worker that made it can still settle this with the provider's answer.
+const unprovedSend = (command: OutboxCommand) =>
+  new AmbiguousProviderError("An earlier send of this message has no proved outcome.", undefined, command.response);
+
 export function refuseSecondSend(command: OutboxCommand): void {
-  if (isSentOnce(command) && command.response && typeof command.response === "object" && "dispatchState" in command.response) {
-    // The mark is kept, so the worker that made it can still settle this with the provider's answer.
-    throw new AmbiguousProviderError("An earlier send of this message has no proved outcome.", undefined, command.response);
-  }
+  if (singleSendStarted(command)) throw unprovedSend(command);
 }
 
 /** Saved before the send, so a crash after the provider takes the message cannot lead to a second one. */
@@ -1077,7 +1079,10 @@ async function settleOutboxFailure(db: AppDatabase, command: OutboxCommand, erro
           // The claim is locked. Release the marker and schedule the retry in one transaction.
           await tx.execute("UPDATE outbox_commands SET response_json = NULL WHERE id = $1", [command.id]);
         }
-        return await failOutboxCommand(tx, await getOutboxCommand(tx, command.id), error, time);
+        const current = await getOutboxCommand(tx, command.id);
+        // The mark of a worker that never settled outlives any other error, such as a failed read. Its send stays unknown.
+        const unknown = singleSendStarted(current) && !(error instanceof AmbiguousProviderError);
+        return await failOutboxCommand(tx, current, unknown ? unprovedSend(current) : error, time);
       }, { error });
     } catch (failure) {
       if (usesDurableOutboxDispatch(command)) {

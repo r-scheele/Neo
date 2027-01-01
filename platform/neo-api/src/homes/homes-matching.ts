@@ -383,10 +383,12 @@ if (alert.status === "suppressed") return { providerReference: `homes-alert:${co
 if (alert.status === "delivered") return { providerReference: `homes-alert:${command.payload.alertId}:delivered` };
 const staffOwned = await db.queryOne("SELECT t.id FROM homes_operations_tasks t JOIN homes_match_alerts a ON a.recipient_participant_id=t.participant_id AND a.tenant_id=t.tenant_id WHERE a.id=$1 AND t.kind='support' AND t.status='claimed'", [command.payload.alertId]);
 if (staffOwned) { await db.execute("UPDATE homes_match_alerts SET status='suppressed',error_code='staff_owned',updated_at=$1 WHERE id=$2", [new Date().toISOString(),command.payload.alertId]); return { providerReference: `homes-alert:${command.payload.alertId}:staff-owned` }; }
+// Another alert for this home counts when it may have arrived: its send is marked or unknown, whatever became of its search since.
 const duplicate = current && await db.queryOne(`SELECT a.id FROM homes_match_alerts a JOIN homes_matches m ON m.id=a.match_id AND m.tenant_id=a.tenant_id
   LEFT JOIN outbox_commands o ON o.id=a.outbox_command_id
   WHERE a.tenant_id=$1 AND a.recipient_participant_id=$2 AND m.listing_id=$3 AND m.listing_version=$4 AND a.id<>$5
-    AND (a.status IN ('delivered','reconciling') OR (a.status='pending' AND o.status='reconciling')) LIMIT 1`, [command.tenantId, alert.recipient_participant_id, current.listingId, current.listingVersion, command.payload.alertId]);
+    AND (a.status IN ('delivered','reconciling') OR o.status='reconciling'
+      OR o.response_json::jsonb ->> 'dispatchState' = 'started') LIMIT 1`, [command.tenantId, alert.recipient_participant_id, current.listingId, current.listingVersion, command.payload.alertId]);
 const recipientPhone = await db.queryOne<{ canonical_phone: string }>("SELECT canonical_phone FROM homes_participants WHERE id=$1 AND tenant_id=$2", [alert.recipient_participant_id, command.tenantId]);
 const preference = await db.queryOne<{ enabled: boolean }>("SELECT enabled FROM homes_mobile_notification_preferences WHERE tenant_id=$1 AND participant_id=$2 AND kind='match_alert'", [command.tenantId, alert.recipient_participant_id]);
 now = new Date().toISOString();

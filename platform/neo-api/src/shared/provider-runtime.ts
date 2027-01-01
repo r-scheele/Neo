@@ -37,7 +37,7 @@ import { type HomesDomainNotificationCommandPayload } from "../homes/homes-match
 import { completeMerchantNinVerification, type NinVerificationProvider } from "./nin-verification";
 import type { UploadStorage } from "./uploads";
 import { HOMES_ACCESS_STANDARD_ALERT_DELAY_MINUTES } from "../homes/mobile-access-passes/access-pass-entitlements";
-import { AmbiguousProviderError, DeferredCommandError, ProviderResponseError, TransientProviderError, enqueueOutboxCommand, getOutboxCommand, inboxEventPrivacyErased, isAmbiguousProviderFailure, isSentOnce, isRetryableDurablePreDispatchDatabaseError, isRetryablePostgresError, receiveInboxEvent, resolveOutboxReconciliation, refuseSecondSend, startSingleSend, type DeliveryMode, type InboxEvent, type OutboxCommand } from "./durable-queue";
+import { AmbiguousProviderError, DeferredCommandError, ProviderResponseError, TransientProviderError, enqueueOutboxCommand, getOutboxCommand, inboxEventPrivacyErased, isAmbiguousProviderFailure, isSentOnce, isRetryableDurablePreDispatchDatabaseError, isRetryablePostgresError, receiveInboxEvent, resolveOutboxReconciliation, refuseSecondSend, singleSendStarted, startSingleSend, type DeliveryMode, type InboxEvent, type OutboxCommand } from "./durable-queue";
 import { deliverPaymentInitializationCommand, recoverPaymentInitializationCommand, type PaymentInitializeCommandPayload, type PaymentProvider, type PaymentProviderInitiation, type PaymentWebhookEvent } from "./payments";
 import { deliverPaymentRefundCommand, processPaymentAdjustmentInboxEvent, type PaymentRefundCommandPayload } from "../commerce/payment-adjustments";
 import type { PaymentAdjustmentWebhookEvent, PaymentProviderEvent } from "./payments";
@@ -413,6 +413,50 @@ function bindHomesAllowance(command: OutboxCommand, wait: HomesAllowanceWait, ch
         : new TransientProviderError("Homes message allowance needs a retry.");
       throw wait.blocked;
     }
+  };
+}
+
+/**
+ * Sends a Homes notice at most once. The mark is saved after the allowance and the send guard, outside the delivery's
+ * transaction, so it stays when that transaction is lost. `failure` says what an error of the delivery means for the send.
+ */
+function sendHomesNoticeOnce(db: AppDatabase, command: OutboxCommand, provider: WhatsAppProvider, requireAllowance: () => Promise<void>) {
+  // In a transaction, because only that is ended on the reserved connection when its time is up.
+  const mark = bindReservedConnection(() => db.transaction((tx) => startSingleSend(tx, command)));
+  let step: "before" | "marked" | "sending" | "refused" = "before";
+  let reference: string | undefined;
+  let refusal: unknown;
+  const prepareMessageSend = async (message: WhatsAppOutboundMessage) => {
+    await requireAllowance();
+    const send = await provider.prepareMessageSend?.(message) ?? (() => provider.sendMessage(message));
+    step = "marked";
+    await mark();
+    return async () => {
+      step = "sending";
+      try {
+        const delivery = await send();
+        reference = delivery.providerMessageId;
+        return delivery;
+      } catch (error) {
+        // Only these prove that Meta did not take it. 408 is a timeout, and `sendOnce` reports a 421 as unknown.
+        if (error instanceof TransientProviderError || (error instanceof ProviderResponseError
+          && error.status !== undefined && error.status >= 400 && error.status < 500 && error.status !== 408)) {
+          step = "refused";
+          refusal = error;
+        }
+        throw error;
+      }
+    };
+  };
+  return {
+    provider: { ...provider, prepareMessageSend, async sendMessage(message: WhatsAppOutboundMessage) { return await (await prepareMessageSend(message))(); } },
+    failure(error: unknown): unknown {
+      if (step === "before") return error;
+      if (step === "refused") return refusal;
+      if (step === "marked") return new TransientProviderError("Homes notice needs a retry. Nothing was sent.");
+      return new AmbiguousProviderError("The outcome of this Homes notice is unknown.",
+        reference ?? (error instanceof AmbiguousProviderError ? error.providerReference : undefined));
+    },
   };
 }
 
@@ -1276,6 +1320,10 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         if (matchAlert && typed.response === HOMES_MATCH_QUOTA_SETTLEMENT) {
           return await settleHomesMatchAlertQuotaDenial(db, typed, matchAlert.alertId);
         }
+        // The delivery was saved with its alert, so only the command was left to finish.
+        if (matchAlert && singleSendStarted(typed) && await db.queryOne(
+          "SELECT 1 FROM homes_match_alerts WHERE id = $1 AND tenant_id = $2 AND outbox_command_id = $3 AND status = 'delivered'",
+          [matchAlert.alertId, typed.tenantId, typed.id])) return { providerReference: `homes-alert:${matchAlert.alertId}:delivered` };
         // Before the switch below, which would record an unknown send as done.
         refuseSecondSend(typed);
         if (!dependencies.homesEnabled || !dependencies.homesMatchingEnabled) return;
@@ -1288,24 +1336,15 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         const requireAllowance = bindHomesAllowance(typed, wait, () => matchAlert
           ? requireHomesMatchAlertAllowance(db, typed)
           : requireWhatsAppMessageAllowance(db, typed));
+        const once = sendHomesNoticeOnce(db, typed, provider, requireAllowance);
         try {
-          return await deliverHomesDomainNotification(db, typed, {
-            ...provider,
-            async sendMessage(message) {
-              await requireAllowance();
-              return await provider.sendMessage(message);
-            },
-            async prepareMessageSend(message) {
-              await requireAllowance();
-              return await provider.prepareMessageSend?.(message) ?? (() => provider.sendMessage(message));
-            },
-          }, dependencies.uploadStorage, { baseUrl: dependencies.appUrl ?? "", secret: dependencies.identityHashSecret ?? "" }, { urgencyAccessEnabled: dependencies.homesUrgencyAccessEnabled });
+          return await deliverHomesDomainNotification(db, typed, once.provider, dependencies.uploadStorage, { baseUrl: dependencies.appUrl ?? "", secret: dependencies.identityHashSecret ?? "" }, { urgencyAccessEnabled: dependencies.homesUrgencyAccessEnabled });
         } catch (error) {
           if (error instanceof HomesMatchAlertQuotaDenied && matchAlert) {
             return await settleHomesMatchAlertQuotaDenial(db, typed, matchAlert.alertId);
           }
           // A restart also drops the delivery's own connection. That error must not hide that nothing was sent.
-          throw wait.blocked ?? error;
+          throw wait.blocked ?? once.failure(error);
         }
       },
     },

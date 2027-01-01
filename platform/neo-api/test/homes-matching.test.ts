@@ -356,7 +356,7 @@ async function checkMatchAlertQuotaRecovery(context: TestContext, interruption?:
     }
     if (interruption === "before suppression" || interruption === "during deferral") {
       assert.equal(afterDenial.status, "processing");
-      assert.equal(afterDenial.leaseOwner, "interrupted");
+      assert.match(afterDenial.leaseOwner ?? "", /^interrupted:/, "each claim has its own owner");
       assert.equal(afterDenial.attempts, afterDenial.maxAttempts);
       assert.ok(afterDenial.leaseExpiresAt);
     } else {
