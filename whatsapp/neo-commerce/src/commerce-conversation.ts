@@ -12475,7 +12475,7 @@ async function personalSaleGuidance(db: AppDatabase, event: WhatsAppInboundWebho
   }
   if (intent === "sell" || (prompt && /^sell$/i.test(text))) {
     const entry = event.channelRoute && await ownerEntry?.(event.channelRoute);
-    if (entry) return { prompt: "private", body: `Sign in to enter your item and photos for review. Nothing from this chat is copied or published.\n${entry}` };
+    if (entry) return { prompt: "private", body: `Sign in to enter your item and upload photos separately for review. Nothing from this chat is copied or published.\n${entry}` };
     return { prompt: "private", body: "Personal listings aren’t available here yet. To prepare privately, check the item’s condition, faults and asking price." };
   }
   // Keep item descriptions out of the planner. A bare year isn't a price, and "used" can be a verb.

@@ -74,7 +74,7 @@ See [turning alerts on](../neo-core/PRIVATE-DEMAND-REQUESTS.md#turning-alerts-on
 
 ## Personal items
 
-In WhatsApp, send “I want to start selling” for private guidance. An uncaptioned photo outside an active task prompts Buy or Sell. For voice notes, type the request instead. Receipts, returns and existing merchant uploads stay in their own workflows. Cancel closes the personal prompt and leaves shopping choices available. The session keeps only the prompt type for this step. Ordinary chat history still applies. No listing or photo transfer is created. A configured owner site can supply a plain sign-in link. Check this in WhatsApp Lab by sending Publish and Cancel, then selecting a result from the earlier search.
+In WhatsApp, send “I want to start selling” for private guidance. An uncaptioned photo outside an active task prompts Buy or Sell. When Sell opens the owner sign-in link, upload photos separately on the site. The original chat photo stays out of the listing. For voice notes, type the request instead. Receipts, returns and existing merchant uploads stay in their own workflows. Cancel closes the personal prompt and leaves shopping choices available. The session keeps only the prompt type for this step. Ordinary chat history still applies. No listing or photo transfer is created. A configured owner site can supply a plain sign-in link. Check this in WhatsApp Lab by sending Publish and Cancel, then selecting a result from the earlier search.
 
 For an existing shop owner, “abeg i wan sell product now now” starts a product draft and asks for the name. Without a shop, the same message offers a private listing and opens no shop.
 
