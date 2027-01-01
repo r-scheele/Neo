@@ -221,7 +221,7 @@ function readEditWish(text: string, area: string, now: string | undefined, saved
     if (whole.read) { use(said, whole.read); continue; }
     // “With a balcony” or “and a borehole” on the next line goes on with the last wish.
     if (!whole.amount && /^(?:with|and\s+an?)\s+\S/i.test(sentence)) { use(sentence, { criteria: { [last]: sentence } }); continue; }
-    for (const part of said.split(/,\s*(?!\d)(?:(?:and|but|then|so)\s+)?|(?<!\bbetween\s[^,]*)\s+(?:and|but|then|so)\s+|\s+for\s+(?=an?\s)|\s+(?=with\s+an?\s)/i).filter(Boolean)) {
+    for (const part of said.split(/,\s*(?!\d)(?:(?:and|but|then|so)\s+)?|(?<!\bbetween\s+(?:[^\s,]+\s+)?[^\s,]+)\s+(?:and|but|then|so)\s+|\s+for\s+(?=an?\s)|\s+(?=with\s+an?\s)/i).filter(Boolean)) {
       // “My budget” left over from “my budget for a 3 bedroom flat is ₦5m” says nothing by itself.
       if (/^(?:(?:my|our|the)\s+)?(?:budget|rent)$/i.test(part)) continue;
       const { read, amount } = readWholePart(part, now, savedPeriod);
@@ -382,11 +382,16 @@ const capitalisedName = /^[A-Z][\w'’-]*(?:,? (?:[A-Z][\w'’-]*|\d{1,2}))*$/;
 
 // “Lekki in an estate” and “Lekki in good condition”: the area, then words about the home.
 const descriptionTail = /[\s,]+in\s+(?:an?\s|(?:very\s+)?(?:good|great|excellent|perfect|decent|nice|clean|fair)\s+(?:condition|shape)\b).*$/i;
-// Where someone says they live or work now, right before “in”: “I stay”, “my office is”, “I have a flat”.
-const livesOrWorks = /(?:\b(?:stays?|staying|lives?|living|works?|working|resides?|based|office|job|shop|business)(?:\s+(?:is|now|currently|here))*|\b(?:i|we)(?:\s+(?:am|are)|['’](?:m|re))(?:\s+(?:now|currently))?|\b(?:have|has)\s+an?\s+(?:[\w-]+\s+){0,3}?(?:flat|apartment|house|home|duplex|bungalow|place))\s+$/i;
-const notWanted = /(?:\b(?:not|no)|n['’]?t)\s+(?:want|need|looking\s+for)\s+(?:an?\s+)?(?:[\w-]+\s+){1,3}$/i;
+// A whole clause right before “in” that says where someone lives or works now: “I stay”, “my office is”, “I have a flat”.
+const livesOrWorks = new RegExp(String.raw`^\s*(?:(?:hi|hello|hey|neo|good\s+\w+|please|abeg|actually|currently|now|right\s+now)\s+)*(?:(?:i|we|he|she|they|(?:my|our)\s+[\w-]+)(?:\s+(?:currently|now|still|dey))*\s+`
+  + String.raw`(?:(?:am|are|is)(?:\s+(?:currently|now|still|staying|living|working|based|located))*|stays?|lives?|works?|resides?|(?:have|has)\s+an?\s+(?:[\w-]+\s+){0,3}?(?:flat|apartment|house|home|duplex|bungalow|place))|(?:i['’]?m|we['’]?re)(?:\s+(?:currently|now|still|staying|living|working|based))*)\s+$`, "i");
+const notWanted = /(?:(?:\b(?:not|no|no\s+longer)|n['’]?t)\s+(?:(?:really|ever)\s+)?(?:want|need|looking\s+for)\s+(?:an?\s+)?(?:[\w-]+\s+){1,3}|^\s*(?:not|no\s+(?:flat|house|apartment|place))\s+)$/i;
 const requestWord = /\b(?:need|want|find|looking|searching|like|prefer|you)\b/i;
-const requestedHome = new RegExp(String.raw`\b(?:need|want|would\s+like|(?:find|get)(?:\s+me)?|(?:looking|searching)\s+for)\s+(?:(?:to\s+(?:find|get|rent|see)|an?|another|new|nice|clean|cheap|affordable|decent|good|small|big|furnished|unfurnished|serviced|modern)\s+)*(?:${dwelling.source}|accommodation|property)(?:\s+(?:for|to)\s+(?:rent|let|lease))?\s+(?=(?:in|around)\s)`, "gi");
+const homeInPlace = new RegExp(String.raw`${dwelling.source}\s+(?:in|around)\s`, "i");
+// “Around here”, “in that area”, “in two weeks” and “in quiet environment” name no new place.
+const noNewPlace = /^(?:here|there|this|that|the\s+same|same|next|phase)\b/i;
+const notInName = /\b(?:the|same|any|area|place|environment|neighbou?rhood|location|condition|shape|weeks?|days?|months?|years?|time|hurry|quiet|calm|safe|secure|peaceful|good|nice|clean)\b/;
+const requestedHome = new RegExp(String.raw`\b(?:need|want|would\s+like|(?:find|get)(?:\s+me)?|(?:looking|searching)\s+for)\s+(?:(?:to\s+(?:find|get|rent|see)|an?|another|some|mini|newly|built|spacious|standard|luxury|new|nice|clean|cheap|affordable|decent|good|small|big|furnished|unfurnished|serviced|modern)\s+)*(?:${dwelling.source}|accommodation|property|(?:(?:one|two|three|four|five|\d+)\s+)?(?:flats|rooms|houses|apartments))(?:\s+(?:for|to)\s+(?:rent|let|lease))?\s+(?=(?:in|around)\s)`, "gi");
 
 /**
  * “I stay in Kubwa. I need a flat in Gwarinpa”: the place of the home asked for, when the first place is only where someone lives or works, or is not wanted.
@@ -394,12 +399,15 @@ const requestedHome = new RegExp(String.raw`\b(?:need|want|would\s+like|(?:find|
  */
 function requestedLocation(body: string): { match: RegExpMatchArray | null; priced?: LocationSpan } | undefined {
   const first = body.search(/\b(?:in|around)\s/i), before = body.slice(0, Math.max(first, 0)).split(/[.!?;\n]/).pop()!;
-  if (!notWanted.test(before) && (!livesOrWorks.test(before) || requestWord.test(before))) return undefined;
-  const request = [...body.matchAll(requestedHome)].find(({ index }) => index > first && !/(?:\b(?:not|no|never|stop|stopped)\b|n['’]?t\b)[^.,;!?\n]*$/i.test(body.slice(0, index)));
-  if (!request) return undefined;
+  const clause = before.split(/,|\b(?:and|but|because|since|so|as|although|though)\b/i).pop()!;
+  // “I’m in need of a flat in Lekki” and “I’m in a hurry” do not say where someone lives.
+  if (!notWanted.test(before) && (!livesOrWorks.test(clause) || requestWord.test(before) || /^\w+\s+(?:need|search|dire|an?|the)\b/i.test(body.slice(first)))) return undefined;
+  const request = [...body.matchAll(requestedHome)].find(({ index }) => index > first && !/(?:\b(?:not|no|never|stop|stopped)\b|n['’]?t\b)(?:(?!\bbut\b)[^.,;!?\n])*$/i.test(body.slice(0, index)));
+  // “I am in Nigeria now, 2 bedroom flat in Yaba, …”: a home was already asked for before this one.
+  if (!request || homeInPlace.test(body.slice(first, request.index))) return undefined;
   const at = request.index + request[0].length, place = /^\w+\s+([^,.;!?\n₦]*)/.exec(body.slice(at))![1]!.replace(descriptionTail, "").trim();
-  // “I live in Lekki. I need a flat in good condition” or “in Phase 1” names no other area.
-  if (!place || notAPlace.test(place.split(" ")[0]!) || /^(?:an?\s|phase\b)/i.test(place)) return undefined;
+  // “I live in Lekki. I need a flat in good condition”, “around here” or “in Phase 1” names no other area.
+  if (!place || notAPlace.test(place.split(" ")[0]!) || /^an?\s/i.test(place) || noNewPlace.test(place) || (!/^[A-Z\d]/.test(place) && notInName.test(place.replace(/\s+(?:from|by|with|for)\s.*$/i, "")))) return undefined;
   const found = body.slice(at).match(directLocation), match = found?.index === 0 ? Object.assign(found, { index: at }) : null;
   if (match) return { match };
   const priced = homeAreaBeforeNaira(body.slice(request.index));
