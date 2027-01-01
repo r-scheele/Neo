@@ -1,3 +1,4 @@
+import { recordFocus, resolveFocus, type ConversationFocus } from "../../../platform/neo-api/src/shared/conversation-focus";
 import { createHash } from "node:crypto";
 import { isCanonicalParticipantContext, type CanonicalParticipantContext } from "../../../platform/neo-api/src/shared/identity";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
@@ -16,7 +17,9 @@ import {
   stageHomesSearchAction, updateHomesSearch, type HomesSearchSubscription,
 } from "../../../platform/neo-api/src/homes/homes-searches";
 
+export type TurnFocus = { sessionId: string; current?: ConversationFocus; next?: ConversationFocus };
 type Turn = {
+  focus?: TurnFocus;
   inboundEventId?: string;
   context?: CanonicalParticipantContext;
   registerWatch?: (tx: AppDatabase, watch: HomesSearchSubscription) => Promise<void>;
@@ -34,7 +37,8 @@ function interestIntent(text: string) {
   // Only references to the current topic qualify. A named subject must go through normal routing.
   const follow = words.replace(/^(?:please|pls|abeg) /, "").replace(/^(?:can|could|would|will) you /, "")
     .replace(/ (?:please|pls|abeg)$/, "").replace(/ for me$/, "");
-  if (/^check(?: (?:it|am|this|this one))?(?: (?:again|now))?$/.test(follow)
+  if (/^(?:anything new|any news)(?: yet)?$/.test(follow)
+      || /^check(?: (?:it|am|this|this one))?(?: (?:again|now))?$/.test(follow)
       || /^(?:any |what are the |what is the )?updates?(?: on (?:it|this|this one))?$/.test(follow)
       || /^(?:did you find|have you found|found) (?:anything|one|something)(?: yet)?$/.test(follow)) return "check";
   if (/^(?:notify|message|alert) me (?:about|on|for) (?:it|this|this one|this search)$/.test(follow)) return "request";
@@ -67,7 +71,7 @@ function kindScope(input: Intent | Turn, userId: string) {
   return { tenantId: input.homesBrowseTenantId!, actorId: userId, sessionId: propertyWatchIdentity(input, userId),
     subjectId: input.routeId, actionType: "property_kind" as const };
 }
-const editRent = /^actually[ ,]+make it\s+(₦\s*\d[\d,]*(?:\.\d+)?\s*(?:m|k|million)?)\s*[.!]?$/i;
+const editRent = /^(?:actually[ ,]+make it|(?:please )?(?:change|update|set|raise|lower|reduce) (?:my |the )?(?:apartment|rental|rent|flat) (?:budget|limit) to)\s+(₦\s*\d[\d,]*(?:\.\d+)?\s*(?:m|k|million)?)(?:\s+(?:a year|per year|yearly|annually))?\s*[.!]?$/i;
 const rentAnswer = /^(confirm rent|keep old rent)[.!]?$/i;
 const rentChange = defineDomainConfirmationRegistration<"homes", "change_rent", { version: number; amount: number }>({
   schemaVersion: "neo-domain-confirmation-registration-v1", domain: "homes", actionContractVersion: "property-rent-v1",
@@ -104,8 +108,8 @@ const stale = { body: "That option is no longer current. Send your home search a
 async function previousTurns(db: AppDatabase, input: Intent, limit: number, includeOlder = false) {
   const id = input.inboundEventId ?? input.context?.inboundEventId;
   if (!id || !input.userId || !input.now) return [];
-  return db.query<{ id: string; body: string | null; event_id: string; message_type: string; created_at: string }>(
-    `SELECT p.id, p.created_at, p.payload_json::jsonb->>'messageType' AS message_type, p.payload_json::jsonb->>'eventId' AS event_id, CASE WHEN p.status='completed' AND p.completed_at>=u.created_at AND p.created_at>=$6
+  return db.query<{ id: string; body: string | null; event_id: string; message_type: string; created_at: string; completed_at: string }>(
+    `SELECT p.id, p.created_at, p.completed_at, p.payload_json::jsonb->>'messageType' AS message_type, p.payload_json::jsonb->>'eventId' AS event_id, CASE WHEN p.status='completed' AND p.completed_at>=u.created_at AND p.created_at>=$6
         AND p.privacy_erased_at IS NULL AND (p.payload_json::jsonb->>'forwarded') IS DISTINCT FROM 'true'
         AND p.payload_json::jsonb->'channelRoute'=e.payload_json::jsonb->'channelRoute'
         THEN p.payload_json::jsonb->>'body' END AS body
@@ -116,7 +120,7 @@ async function previousTurns(db: AppDatabase, input: Intent, limit: number, incl
        AND e.conversation_key=$5 || ':' || (e.payload_json::jsonb->>'fromPhoneNumber')
        AND canonical_participant_phone_key(e.payload_json::jsonb->>'fromPhoneNumber')=$3
      ORDER BY p.occurred_at DESC,p.receipt_order DESC LIMIT $7`,
-    [id, input.userId, input.phone, input.tenantId, input.routeId, includeOlder ? "" : new Date(Date.parse(input.now) - 15 * 60000).toISOString(), limit]);
+    [id, input.userId, input.phone, input.tenantId, input.routeId, new Date(Date.parse(input.now) - (includeOlder ? 24 * 60 : 15) * 60000).toISOString(), limit]);
 }
 
 // “One” belongs to the immediately preceding rental request, never an older search after a topic switch.
@@ -128,8 +132,8 @@ async function afterRental(db: AppDatabase, input: Intent) {
 }
 
 async function current(db: AppDatabase, input: Intent) {
-  const rows = await db.query<{ id: string; participant_id: string; step: Step; user_id: string; version: number; updated_at: string }>(
-    `SELECT s.id,s.version,s.updated_at,s.participant_id,s.commerce_watch_step AS step,u.id AS user_id
+  const rows = await db.query<{ id: string; participant_id: string; step: Step; status: string; user_id: string; version: number; updated_at: string }>(
+    `SELECT s.id,s.version,s.status,s.updated_at,s.participant_id,s.commerce_watch_step AS step,u.id AS user_id
      FROM users u JOIN homes_participants p ON p.canonical_phone=u.phone_number
      JOIN homes_search_subscriptions s ON s.participant_id=p.id AND s.tenant_id=p.tenant_id
      WHERE u.identity_state='active' AND u.phone_number=$1 AND s.tenant_id=$2 AND (p.user_id IS NULL OR p.user_id=u.id) AND s.source_route_id=$3
@@ -165,7 +169,7 @@ async function nearbyAnswer(db: AppDatabase, input: Intent, saved?: Awaited<Retu
     if (!prior.body || row.updated_at > prior.created_at) return;
     if (earlier && !(Date.parse(prior.created_at) >= Date.parse(input.now) - 15 * 60000)) return;
     if (prior.message_type === "interactive") {
-      if (!buttons(row, "results").some(b => b.title === "Nearby areas" && b.id === prior.body)) return;
+      if (![...buttons(row, "results"), ...propertyActivityChoices(row)].some(b => b.title === "Nearby areas" && b.id === prior.body)) return;
     } else {
       if (prior.message_type !== "text") return;
       if (!/^nearby areas$/i.test(prior.body.trim())) {
@@ -193,9 +197,23 @@ async function nearbyAnswer(db: AppDatabase, input: Intent, saved?: Awaited<Retu
   }
 }
 
+function otherHomeSearch(db: AppDatabase, userId: string, now: string) {
+  return db.queryOne(`SELECT 1 FROM homes_search_subscriptions s JOIN homes_participants p
+      ON p.id=s.participant_id AND p.tenant_id=s.tenant_id
+      WHERE p.user_id=$1 AND s.commerce_watch_step IS NULL AND s.status NOT IN ('expired','deleted')
+        AND (s.expires_at IS NULL OR s.expires_at>$2) LIMIT 1`, [userId, now]);
+}
+
 // A later status question may refer to the last rental conversation. It cannot revive an old button or consent.
 async function rentalContext(db: AppDatabase, input: Intent, row: Awaited<ReturnType<typeof current>>) {
   if (!row || !input.homesBrowseTenantId || !input.userId || row.step === "details" || row.step === "kind") return false;
+  if (input.focus?.current && input.now && interestIntent(input.text ?? "") === "check") {
+    return !row.ambiguous && resolveFocus({
+      now: input.now, focus: input.focus.current,
+      scope: { actorUserId: input.userId, chatSessionId: input.focus.sessionId, routeId: input.routeId, tenantId: input.homesBrowseTenantId },
+      references: [{ kind: "home", id: row.id, version: row.version }],
+    }).status === "current";
+  }
   // Consecutive questions can share context, but never skip a change of topic or an erased turn.
   const history = await previousTurns(db, input, 16, true);
   if (interestIntent(input.text ?? "") === "confusion"
@@ -208,18 +226,18 @@ async function rentalContext(db: AppDatabase, input: Intent, row: Awaited<Return
     return previous?.message_type !== "text" || interestIntent(previous.body ?? "") !== "check";
   });
   if (!prior?.body) return false;
+  // A skipped check cannot reselect a search that changed after the original question.
+  if (history[0] !== prior && Date.parse(row.updated_at) > Date.parse(prior.completed_at)) return false;
   const body = prior.body.trim();
   // Activity shows a section, not a record token. Never guess between displayed searches.
   if ((prior.message_type === "interactive" && body === "activity:homes")
       || (prior.message_type === "text" && /^home search details$/i.test(body))) {
     if (!(Date.parse(row.updated_at) <= Date.parse(prior.created_at))) return false;
-    return !await db.queryOne(`SELECT 1 FROM homes_search_subscriptions s JOIN homes_participants p
-      ON p.id=s.participant_id AND p.tenant_id=s.tenant_id
-      WHERE p.user_id=$1 AND s.commerce_watch_step IS NULL AND s.status NOT IN ('expired','deleted')
-        AND (s.expires_at IS NULL OR s.expires_at>$2) LIMIT 1`, [input.userId, prior.created_at]);
+    return !await otherHomeSearch(db, input.userId, prior.created_at);
   }
   if (prior.message_type === "interactive")
-    return buttons(row, "results").some(b => b.title === "Nearby areas" && b.id === body)
+    return propertyActivityChoices(row).some(b => b.id === body)
+      || buttons(row, "results").some(b => b.title === "Nearby areas" && b.id === body)
       || (row.step === "move" && buttons(row, "results").some(b => b.title === "Notify me" && b.id === body))
       // Saving the move-in choice advances the search by one version.
       || (row.step === "review" && buttons({ id: row.id, version: row.version - 1 }, "move").some(b => b.id === body))
@@ -237,8 +255,8 @@ async function rentalContext(db: AppDatabase, input: Intent, row: Awaited<Return
 
 function follows(step: Step, text: string) {
   if (cancel.test(text) || updates.test(text)) return true;
-  if (pause.test(text) && (step === "move" || step === "review")) return true;
-  if (step === "results" || step === "watching") {
+  if (pause.test(text) && step === "review") return true;
+  if (step === "results" || step === "watching" || step === "move") {
     if (pause.test(text) || editRent.test(text) || rentAnswer.test(text)) return true;
   }
   if (step === "watching") return resumeWatch(text);
@@ -278,6 +296,13 @@ const actions: Record<Step, string[]> = {
 };
 function buttons(search: Pick<HomesSearchSubscription, "id" | "version">, step: Step) {
   return actions[step].map(title => ({ title, id: "pw:" + hash(search.id, String(search.version), step, title).slice(0, 32) }));
+}
+
+export function propertyActivityChoices(search: { id: string; version: number; status: string; step: string | null }) {
+  const titles = search.step === "results" && search.status === "draft" ? ["Check now", "Nearby areas"]
+    : search.step === "watching" && search.status === "active" ? ["Check now", "Pause alerts"]
+    : search.step === "watching" && search.status === "paused" ? ["Check now"] : [];
+  return titles.map(title => ({ title, id: "pw:activity:" + hash(search.id, String(search.version), search.status, search.step!, title).slice(0, 32) }));
 }
 
 function summary(search: Partial<HomesSearchSubscription>) {
@@ -496,15 +521,29 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
     await completeDomainConfirmation(db, rentChange, { tenantId, id: claimed.id, now: input.now, result: { version: search.version } });
     return { body: "I updated your rent limit. " + summary(search) + (search.status === "paused" ? " Alerts remain paused." : "") };
   }
-  if (input.choiceId?.startsWith("pw:allow:") && row?.step === "review") {
+  if (input.choiceId?.startsWith("pw:activity:") && row) {
+    const action = propertyActivityChoices({ ...search, step: row.step }).find(c => c.id === input.choiceId);
+    if (!action || !search.areaLabel || !search.apartmentType || !search.maxRentMinorUnits
+        || await otherHomeSearch(db, input.userId, input.now)) return stale;
+    if (action.title === "Check now") return { body: await browse(db, search, input.now) };
+    text = action.title === "Pause alerts" ? "Pause my property alerts" : action.title;
+  } else if (input.choiceId?.startsWith("pw:allow:") && row?.step === "review") {
     text = "Allow alerts";
   } else if (input.choiceId && row) {
     const action = buttons(search, row.step).find(c => c.id === input.choiceId);
     if (!action) return stale;
     text = action.title;
   }
+  const remember = () => {
+    if (!input.focus) return;
+    const expiry = Date.parse(input.now) + 24 * 60 * 60_000;
+    input.focus.next = recordFocus({ actorUserId: input.userId, chatSessionId: input.focus.sessionId, tenantId, routeId: input.routeId },
+      { kind: "home", id: search.id, version: search.version },
+      new Date(search.expiresAt ? Math.min(expiry, Date.parse(search.expiresAt)) : expiry).toISOString());
+  };
   const step = async (value: Step, body: string): Promise<Reply> => {
     await db.execute("UPDATE homes_search_subscriptions SET commerce_watch_step=$2 WHERE id=$1", [search.id, value]);
+    if (value === "results") remember();
     const choices = buttons(search, value);
     if (value === "results" && !delivery) {
       return { body: body + " WhatsApp alerts aren’t available here yet. I saved your search as a draft. Ask “Any updates on the apartment?” to check again.",
@@ -516,6 +555,7 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
     if (!search.areaLabel || !search.apartmentType || !search.maxRentMinorUnits)
       return { body: "Your search is incomplete. Please send the area, apartment type and yearly rent limit." };
     if (interest === "check" || interest === "confusion") {
+      remember();
       const correction = interest === "confusion" ? "Sorry, I misunderstood. I checked your apartment search. " : "";
       return { body: correction + await browse(db, search, input.now) };
     }

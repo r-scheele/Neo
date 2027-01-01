@@ -58,7 +58,7 @@ export async function createSubmission(tx: AppDatabase, context: CanonicalPartic
     if (existing.input_digest !== inputDigest) throw new PublicationError("changed_key");
     return existing.reference;
   }
-  const item = await savePersonalItemDraft(tx, context, { faults: [], ...facts }, undefined, "web");
+  const item = await savePersonalItemDraft(tx, context, facts, undefined, "web");
   await tx.execute(`INSERT INTO personal_web_submissions(id,tenant_id,user_id,creation_key,input_digest,reference,draft_until)
     VALUES ($1,$2,$3,$4,$5,$6,clock_timestamp()+make_interval(days => $7::int))`,
   [randomUUID(), context.tenantId, userId, creationKey, inputDigest, item.reference, SUBMISSION_DAYS]);
@@ -68,7 +68,17 @@ export async function createSubmission(tx: AppDatabase, context: CanonicalPartic
 export async function listSubmissions(tx: AppDatabase, userId: string) {
   return await tx.query<{ reference: string; name: string | null; state: string }>(
     `SELECT s.reference, COALESCE(i.web_facts, i.facts)->>'name' AS name, i.state FROM personal_web_submissions s
-     JOIN neo_personal_items i ON i.reference = s.reference WHERE s.user_id = $1 ORDER BY s.created_at DESC LIMIT 50`, [userId]);
+     JOIN neo_personal_items i ON i.reference = s.reference WHERE s.user_id = $1 AND NOT (${LAPSED_CHAT_DRAFT})
+     ORDER BY s.created_at DESC LIMIT 50`, [userId]);
+}
+
+// Over `personal_web_submissions s` joined to `neo_personal_items i`.
+const LAPSED_CHAT_DRAFT = "i.state = 'draft' AND s.creation_key LIKE 'chat:%' AND s.draft_until <= clock_timestamp()";
+
+/** An unsent draft saved from chat ends after its 30 days: its owner can no longer open or change it. */
+export async function lapsedChatDraft(tx: AppDatabase, userId: string, reference: string): Promise<boolean> {
+  return Boolean(await tx.queryOne(`SELECT 1 FROM personal_web_submissions s JOIN neo_personal_items i ON i.reference = s.reference
+    WHERE s.reference = $1 AND s.user_id = $2 AND ${LAPSED_CHAT_DRAFT}`, [reference, userId]));
 }
 
 export async function readSubmission(tx: AppDatabase, userId: string, reference: string): Promise<Submission> {
@@ -104,6 +114,7 @@ export function proposedFacts(submission: Pick<Submission, "state" | "facts" | "
 }
 
 async function editable(tx: AppDatabase, userId: string, reference: string, revision: number) {
+  if (await lapsedChatDraft(tx, userId, reference)) throw new PublicationError("unavailable");
   const submission = await readSubmission(tx, userId, reference);
   if (submission.state !== "draft" || submission.revision !== revision) throw new PublicationError("stale");
   return submission;
@@ -155,13 +166,29 @@ async function saveDraft(tx: AppDatabase, context: CanonicalParticipantContext, 
   await savePersonalItemDraft(tx, context, patch, { reference: submission.reference, version: item!.version }, "web");
 }
 
-/** One fault per step, so twenty long labels never exceed one form's size limit. */
+/** The structured fields of a draft, from the owner's own form. */
+export async function changeDetails(tx: AppDatabase, context: CanonicalParticipantContext, userId: string,
+  reference: string, revision: number, patch: Partial<PersonalItemFacts>) {
+  const submission = await editable(tx, userId, reference, revision);
+  await saveDraft(tx, context, submission, patch);
+}
+
+/**
+ * One fault per step, so twenty long labels never exceed one form's size limit. `none` is the owner
+ * saying there are none; an unanswered draft has no list at all.
+ */
 export async function changeFaults(tx: AppDatabase, context: CanonicalParticipantContext, userId: string,
-  reference: string, revision: number, change: { add: string } | { remove: number }) {
+  reference: string, revision: number, change: { add: string } | { remove: number } | { none: true }) {
   const submission = await editable(tx, userId, reference, revision);
   const faults = submission.facts.faults ?? [];
-  await saveDraft(tx, context, submission, { faults: "add" in change
-    ? [...faults, change.add.trim()] : faults.filter((_, index) => index !== change.remove) });
+  // Neither action may drop an answer the owner did not ask to change.
+  if ("none" in change ? faults.length : "remove" in change && !(change.remove < faults.length)) {
+    throw new PublicationError("invalid");
+  }
+  const next = "add" in change ? [...faults, change.add.trim()]
+    : "remove" in change ? faults.filter((_, index) => index !== change.remove) : [];
+  // Taking the last fault off asks the question again; it does not answer "none".
+  await saveDraft(tx, context, submission, { faults: "remove" in change && !next.length ? undefined : next });
   await revise(tx, submission);
 }
 
@@ -246,7 +273,8 @@ export async function sweepPersonalUploads(db: AppDatabase, storage: UploadStora
  */
 export async function addImage(db: AppDatabase, images: { processor: PersonalImageProcessor; storage: UploadStorage },
   input: { userId: string; reference: string; revision: number; file: { data: Buffer; contentType: string } },
-  transact: (work: (tx: AppDatabase) => Promise<void>) => Promise<boolean>): Promise<boolean> {
+  transact: (work: (tx: AppDatabase) => Promise<void>) => Promise<boolean>,
+  withReservation: (reserve: () => Promise<void>) => Promise<void> = reserve => reserve()): Promise<boolean> {
   const { userId, reference, revision, file } = input;
   if (!file.data.length || file.data.length > MAX_IMAGE_BYTES || !IMAGE_TYPES.includes(file.contentType)) {
     throw new PublicationError("image");
@@ -261,7 +289,7 @@ export async function addImage(db: AppDatabase, images: { processor: PersonalIma
     id: randomUUID(), data, contentType, fileName: "item." + contentType.slice("image/".length).replace("jpeg", "jpg"),
   }));
   const ids = uploads.map(upload => upload.id);
-  await reserveUploads(db, userId, reference, uploads);
+  await withReservation(() => reserveUploads(db, userId, reference, uploads));
   let saved = false;
   try {
     saved = await transact(async tx => {

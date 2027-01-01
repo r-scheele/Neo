@@ -1,6 +1,6 @@
 import { fixtureIntent, fixtureReply } from "./fixture-turn";
 import { simulatedWatchRegistration } from "./property-watch-worker";
-import { propertyWatch, propertyWatchIntent, stopMonitoring } from "./property-watch";
+import { type TurnFocus, propertyWatch, propertyWatchIntent, stopMonitoring } from "./property-watch";
 import { taskConversation, taskConversationIntent } from "./task-conversation";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
 import type { RuntimeEnv } from "../../../platform/neo-api/src/shared/env";
@@ -9,7 +9,7 @@ import type { ChannelRoute } from "../../../platform/neo-api/src/shared/platform
 import type { WhatsAppInboundWebhookEvent } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
 import { presentPrivateReply, recordPrivateTurn, type PrivateReply, type PrivateWorkflow } from "./private-presentation";
 
-type Probe = { inboundEventId?: string; tenantId: string; routeId: string; phone: string; now: string; userId?: string; text?: string; choiceId?: string; homesBrowseTenantId?: string };
+type Probe = { focus?: TurnFocus; inboundEventId?: string; tenantId: string; routeId: string; phone: string; now: string; userId?: string; text?: string; choiceId?: string; homesBrowseTenantId?: string };
 type Turn = Probe & { registerWatch?: ReturnType<typeof simulatedWatchRegistration>; context: CanonicalParticipantContext; userId: string; eventId: string; deliveryAvailableAt?: (dueAt: string) => Promise<boolean>; deliveryAvailable?: boolean };
 type Handler = {
   accepts: (db: AppDatabase, input: Probe) => Promise<boolean>;
@@ -43,7 +43,8 @@ export function privateRouteAllowed(route: ChannelRoute, phone: string, staging?
 
 // Only an intent read may run before the inbox duplicate check. A tap is never inferred from typed text.
 export async function preparePrivateTurn(db: AppDatabase, event: WhatsAppInboundWebhookEvent, now: string,
-  options: PrivateTurnOptions & { provider?: { name: string }; assistantToolsEnabled?: boolean; stagingCommerceEnv?: RuntimeEnv; homesBrowseTenantId?: string; inboxEvent?: { id: string } }) {
+  options: PrivateTurnOptions & { focus?: TurnFocus; provider?: { name: string }; assistantToolsEnabled?: boolean; stagingCommerceEnv?: RuntimeEnv; homesBrowseTenantId?: string; inboxEvent?: { id: string } }
+): Promise<((tx: AppDatabase, userId: string, focus?: TurnFocus) => Promise<ReturnType<typeof presentPrivateReply>>) | undefined> {
   const route = event.channelRoute;
   const phone = canonicalParticipantPhoneKeyOf(event.fromPhoneNumber);
   if (!options.privateTurnsEnabled || !route || !phone || !privateRouteAllowed(route, phone, options.stagingCommerceEnv)) return;
@@ -68,7 +69,7 @@ export async function preparePrivateTurn(db: AppDatabase, event: WhatsAppInbound
   }
   const homesBrowseTenantId = route.environment !== "staging" ? options.homesBrowseTenantId
     : verifiedPrivateHomesRoute(options.privateHomesRoute, route)?.homesTenantId;
-  const probe = { inboundEventId: options.inboxEvent?.id, tenantId: route.tenantId, routeId: route.routeId, phone, userId: sender?.id, now, text, choiceId,
+  const probe = { focus: options.focus, inboundEventId: options.inboxEvent?.id, tenantId: route.tenantId, routeId: route.routeId, phone, userId: sender?.id, now, text, choiceId,
     homesBrowseTenantId };
   for (const workflow of ["property", "reminder"] as const) {
     const handler = handlers[workflow];
@@ -80,7 +81,7 @@ export async function preparePrivateTurn(db: AppDatabase, event: WhatsAppInbound
         : "I can’t check rentals on this number yet. Nothing was saved.";
       return async () => presentPrivateReply("property", { body });
     }
-    return async (tx: AppDatabase, userId: string) => {
+    return async (tx: AppDatabase, userId: string, focus?: TurnFocus) => {
       const context = canonicalEntryFromVerifiedRoute(route, phone, options.inboxEvent?.id);
       if (!context || (await resolveCanonicalParticipant(tx, context))?.userId !== userId) return expired(workflow);
       if (choiceId) {
@@ -104,7 +105,7 @@ export async function preparePrivateTurn(db: AppDatabase, event: WhatsAppInbound
         } catch { /* Keep alerts hidden when delivery cannot be verified. */ }
       }
       const deliveryAvailableAt = async (dueAt: string) => await options.reminderDeliveryAvailable?.(route, phone, dueAt, tx) === true;
-      const reply = await handler.reply(tx, { ...probe, userId, context, eventId: event.eventId, deliveryAvailable: !!registerWatch, registerWatch, deliveryAvailableAt });
+      const reply = await handler.reply(tx, { ...probe, focus, userId, context, eventId: event.eventId, deliveryAvailable: !!registerWatch, registerWatch, deliveryAvailableAt });
       return reply ? presentPrivateReply(workflow, reply) : expired(workflow);
     };
   }

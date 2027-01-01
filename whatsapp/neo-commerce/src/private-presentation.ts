@@ -9,6 +9,7 @@ const surfaces = {
   reminder: { prefix: "rt:", button: "My reminders" },
   property: { prefix: "pw:", button: "Choose an option" },
   shopping: { prefix: "shop:", button: "Choose size" },
+  listing: { prefix: "listing:", button: "My listings" },
 };
 export type PrivateWorkflow = keyof typeof surfaces;
 export type PrivateReply = {
@@ -32,7 +33,7 @@ export function presentPrivateReply(workflow: PrivateWorkflow, reply: PrivateRep
   const fallback = (reason: string): WhatsAppOutboundMessagePayload => {
     recordPrivateTurn(workflow, reason);
     const safe = choices.length <= L.listRows && choices.every(({ title }) =>
-      title.trim() && title.length <= 80 && !/[\r\n]|(?:rt|pw|shop|activity):/i.test(title));
+      title.trim() && title.length <= 80 && !/[\r\n]|(?:rt|pw|shop|activity|listing):/i.test(title));
     const labels = safe ? choices.map(({ title }) => title.trim()) : [];
     const hint = labels.length && new Set(labels.map(normalizeLabel)).size === labels.length
       ? "Reply with " + labels.map(label => "“" + label + "”").join(" or ") + "."
@@ -44,7 +45,8 @@ export function presentPrivateReply(workflow: PrivateWorkflow, reply: PrivateRep
   const ids = new Set<string>(), labels = new Set<string>();
   for (const { id, title, description } of choices) {
     const label = normalizeLabel(title);
-    if (!id.startsWith(prefix) || id.length <= prefix.length || id.length > 200 || /\s/.test(id) || ids.has(id)
+    const homeAction = workflow === "activity" && /^pw:activity:[a-f0-9]{32}$/.test(id);
+    if ((!homeAction && !id.startsWith(prefix)) || id.length <= prefix.length || id.length > 200 || /\s/.test(id) || ids.has(id)
       || !label || labels.has(label) || /[\r\n]/.test(title) || (description?.length ?? 0) > L.listRowDescription) {
       return fallback("invalid_choices");
     }

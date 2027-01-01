@@ -5,6 +5,7 @@ import {
   COMMERCE_CONVERSATION_DOMAIN_ADAPTER_VERSION,
   COMMERCE_CONVERSATION_TOOL_REGISTRATION,
 } from "../commerce/commerce-conversation-tools";
+import { validFocus, type ConversationFocus } from "./conversation-focus";
 import type { AppDatabase } from "./db";
 import type { GroundedBuyerDiscoveryResponse } from "./conversation-response";
 import {
@@ -158,6 +159,7 @@ export type ConversationCartItem = {
 };
 
 export type CommerceSessionState = {
+  focus?: ConversationFocus;
   buyer: {
     productQuery?: string;
     colour?: string;
@@ -325,6 +327,7 @@ function reduceCommerceConversationDecision(
   now: string,
 ): CommerceSessionState {
   const next = structuredClone(current ?? createCommerceSessionState(now));
+  if (!validFocus(next.focus, now)) delete next.focus;
   next.buyer.activeProductIds ??= [];
   next.buyer.cart ??= [];
   next.buyer.requestedVariants ??= [];
@@ -388,6 +391,7 @@ function synchronizeCommerceState(
   input: CommerceSessionStateUpdate,
 ): CommerceSessionState {
   const next = structuredClone(state);
+  if (!validFocus(next.focus, input.now)) delete next.focus;
   if (input.recommendations) next.buyer.activeProductIds = unique(input.recommendations.map((item) => item.productId));
   if (input.selected) next.buyer.selectedVariantId = input.selected.variantId;
   if (input.cartItems) {

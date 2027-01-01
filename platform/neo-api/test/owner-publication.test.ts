@@ -4,10 +4,13 @@ import test from "node:test";
 
 import { adminSessionCookie, createAdminAuthChallenge, verifyAdminAuthChallenge } from "../src/commerce/admin-auth";
 import { createUser } from "../src/commerce/commerce";
+import { readChatDraft, saveChatDraft } from "../src/commerce/chat-item-draft";
+import { changeFaults, readSubmission, changeDetails, PublicationError } from "../src/commerce/owner-publication";
 import { getPublicPersonalItem } from "../src/commerce/personal-items";
 import { createAppServer } from "../src/entry/dev-server";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 import type { RuntimeEnv } from "../src/shared/env";
+import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant } from "../src/shared/identity";
 import { createPrivacyDeletionRequest, reviewPrivacyRequest } from "../src/shared/privacy";
 import type { ChannelRoute } from "../src/shared/platform/channel-routing";
 
@@ -97,13 +100,14 @@ async function world(t: test.TestContext, links?: boolean, publicItems?: { origi
     return queue;
   };
 
-  const create = async (name = "Trainers") => {
+  const create = async (name = "Trainers", answerFaults = true) => {
     const home = (await owner.send("/sell")).body;
     const created = await owner.post(home, "/sell/items", { ...ITEM, name });
     assert.equal(created.status, 303);
     const path = created.location!;
     const reference = path.split("/").at(-1)!;
     const page = async () => (await owner.send(path)).body;
+    if (answerFaults) assert.equal((await owner.post(await page(), `${path}/no-faults`)).location, path);
     return {
       path, reference, page,
       live: () => getPublicPersonalItem(db, reference),
@@ -130,7 +134,7 @@ async function world(t: test.TestContext, links?: boolean, publicItems?: { origi
     return response.body;
   };
   const decisions = async () => (await db.queryOne<{ count: number }>("SELECT count(*)::int AS count FROM personal_web_decisions"))!.count;
-  return { db, env, sent, owner, admin, start, signedIn, decide, create, approve, prepare, answer, run, decisions };
+  return { db, env, sent, owner, admin, browser, start, signedIn, decide, create, approve, prepare, answer, run, decisions };
 }
 
 test("approve, preview, cancel, publish once and repeat after a restart", async t => {
@@ -636,3 +640,151 @@ for (const proposal of ["pending", "rejected", "approved"] as const) {
     await checkClosed();
   });
 }
+
+test("a chat draft opens prefilled after sign-in, and the owner finishes it", async t => {
+  const { db, browser, sent } = await world(t);
+  const context = canonicalEntryFromVerifiedRoute(
+    { routeId: "commerce-primary", tenantId: "neo", domain: "commerce", enabled: true }, OWNER)!;
+  const userId = (await resolveCanonicalParticipant(db, context))!.userId;
+  const { reference } = await db.transaction(tx => saveChatDraft(tx, context, userId, { creationKey: "consent-1",
+    fields: { name: "iPhone 13", priceKobo: 35_000_050, area: "Tanke Ilorin", condition: "used", storageGB: 128 } }));
+  const path = `/sell/items/${reference}`;
+
+  const phone = browser();
+  const turnedAway = await phone.send(path);
+  assert.equal(turnedAway.location, "/sell");
+  // Age the code the helper used, so a new one can be asked for.
+  await db.execute("UPDATE commerce_web_challenges SET created_at=$1", [new Date(Date.now() - 3_600_000).toISOString()]);
+  const started = await phone.post((await phone.send("/sell")).body, "/sell/start", { phoneNumber: OWNER });
+  const signedInAgain = await phone.post(started.body, "/sell/verify", { code: sent.at(-1)! });
+  assert.equal(signedInAgain.location, path, signedInAgain.body);
+
+  const page = (await phone.send(path)).body;
+  for (const shown of ['name="name" required maxlength="80" value="iPhone 13"', 'value="350000.5"', 'value="Tanke Ilorin"',
+    'value="used" selected', 'name="storageGB" inputmode="numeric" maxlength="5" value="128"']) assert.ok(page.includes(shown), shown);
+  // Nothing was answered for these, so nothing is filled in or chosen.
+  assert.ok(page.includes('name="quantity" inputmode="numeric" maxlength="6">'));
+  assert.doesNotMatch(page, /value="(pickup|no)" selected|NaN/);
+
+  // Saving an unfinished form keeps the unanswered ones unanswered.
+  const partial = { name: "iPhone 13", condition: "used", area: "Tanke Ilorin", price: "350000.50", quantity: "2", offers: "",
+    fulfilment: "", days: "", model: "", variant: "", size: "", storageGB: "128", battery: "" };
+  assert.equal((await phone.post(page, `${path}/details`, partial)).location, path);
+  const half = (await db.transaction(tx => readChatDraft(tx, userId, reference)))!;
+  assert.deepEqual(half.missing, ["acceptsOffers", "fulfilment", "durationDays", "faults"]);
+  assert.equal(half.fields.acceptsOffers, undefined);
+  const reloaded = (await phone.send(path)).body;
+  assert.doesNotMatch(reloaded, /value="(yes|no|pickup)" selected/);
+  assert.ok(reloaded.includes('value="2"'));
+  // The new item form still needs every answer.
+  const home = (await phone.send("/sell")).body;
+  assert.equal((await phone.post(home, "/sell/items", { ...ITEM, offers: "" })).status, 400);
+  const filled = { name: "iPhone 13", condition: "used", area: "Tanke Ilorin", price: "350000.50", quantity: "1", offers: "yes",
+    fulfilment: "pickup", days: "30", model: "", variant: "", size: "", storageGB: "", battery: "" };
+  const saved = await phone.post(reloaded, `${path}/details`, filled);
+  assert.equal(saved.location, path, saved.body);
+  const draft = (await db.transaction(tx => readChatDraft(tx, userId, reference)))!;
+  assert.deepEqual(draft.missing, ["faults"]);
+  assert.equal(draft.version, 3);
+  assert.equal(draft.fields.storageGB, undefined);
+  assert.equal(draft.fields.acceptsOffers, true);
+  assert.equal((await phone.post(page, `${path}/details`, filled)).status, 400);
+  assert.equal(await getPublicPersonalItem(db, reference), undefined);
+
+  // Another account that follows the same link gets nothing of it.
+  const other = browser();
+  await other.send(path);
+  const theirs = await other.post((await other.send("/sell")).body, "/sell/start", { phoneNumber: OTHER });
+  assert.equal((await other.post(theirs.body, "/sell/verify", { code: sent.at(-1)! })).location, path);
+  const refused = await other.send(path);
+  assert.equal(refused.status, 404);
+  assert.doesNotMatch(refused.body, /iPhone|Tanke/);
+  // The request is forgotten, so the next sign-in does not come back to the refusal.
+  assert.equal(other.jar.get("neo_owner_return"), "");
+});
+
+test("a chat draft past its 30 days cannot be opened or changed, even by a form already on screen", async t => {
+  const { db, owner } = await world(t);
+  const context = canonicalEntryFromVerifiedRoute(
+    { routeId: "commerce-primary", tenantId: "neo", domain: "commerce", enabled: true }, OWNER)!;
+  const userId = (await resolveCanonicalParticipant(db, context))!.userId;
+  const { reference } = await db.transaction(tx => saveChatDraft(tx, context, userId, { creationKey: "consent-2",
+    fields: { name: "Old radio", priceKobo: 500_000, area: "Tanke", condition: "used", quantity: 1, acceptsOffers: false,
+      fulfilment: "pickup", durationDays: 30 } }));
+  const path = `/sell/items/${reference}`;
+  const page = (await owner.send(path)).body;
+  assert.match(page, /Old radio/);
+  const stored = () => db.queryOne(`SELECT i.facts, i.version, s.revision,
+    (SELECT count(*)::int FROM personal_web_reviews r WHERE r.submission_id=s.id) AS reviews
+    FROM neo_personal_items i JOIN personal_web_submissions s ON s.reference=i.reference WHERE i.reference=$1`, [reference]);
+  await db.execute("UPDATE personal_web_submissions SET draft_until=now()-interval '1 second' WHERE reference=$1", [reference]);
+  const before = await stored();
+
+  for (const read of [path, `${path}/confirm`, `${path}/photo/0`]) {
+    const response = await owner.send(read);
+    assert.equal(response.status, 404, read);
+    assert.doesNotMatch(response.body, /Old radio/);
+  }
+  assert.doesNotMatch((await owner.send("/sell")).body, /Old radio/);
+  const filled = { name: "New radio", condition: "used", area: "Tanke", price: "1", quantity: "1", offers: "no",
+    fulfilment: "pickup", days: "30", model: "", variant: "", size: "", storageGB: "", battery: "" };
+  for (const [action, fields] of [["details", filled], ["faults", { fault: "Scratched" }], ["review", { textOnly: "yes" }]] as const) {
+    assert.equal((await owner.post(page, `${path}/${action}`, fields)).status, 404, action);
+  }
+  await assert.rejects(db.transaction(tx => changeDetails(tx, context, userId, reference, 1, { name: "New radio" })),
+    (error: unknown) => error instanceof PublicationError && error.code === "unavailable");
+  assert.deepEqual(await stored(), before);
+});
+
+test("faults stay unanswered until the owner says, and only then can staff be asked", async t => {
+  const { db, owner, create } = await world(t);
+  const context = canonicalEntryFromVerifiedRoute(
+    { routeId: "commerce-primary", tenantId: "neo", domain: "commerce", enabled: true }, OWNER)!;
+  const userId = (await resolveCanonicalParticipant(db, context))!.userId;
+  const { reference } = await db.transaction(tx => saveChatDraft(tx, context, userId, { creationKey: "consent-faults",
+    fields: { name: "Blender", priceKobo: 500_000, area: "Tanke", condition: "used", quantity: 1, acceptsOffers: false,
+      fulfilment: "pickup", durationDays: 30 } }));
+  const path = `/sell/items/${reference}`;
+  const page = async () => (await owner.send(path)).body;
+  const faults = async () => (await db.transaction(tx => readChatDraft(tx, userId, reference)))!.fields.faults;
+
+  assert.match(await page(), /<dt>Faults<\/dt><dd>Not answered<\/dd>/);
+  assert.equal((await owner.post(await page(), `${path}/review`, { textOnly: "yes" })).status, 400);
+  assert.equal(await faults(), undefined);
+
+  assert.equal((await owner.post(await page(), `${path}/faults`, { fault: "Loose lid" })).location, path);
+  assert.equal((await owner.post(await page(), `${path}/remove-fault`)).location, path);
+  // Taking a fault off does not say there are none.
+  assert.equal(await faults(), undefined);
+
+  assert.equal((await owner.post(await page(), `${path}/no-faults`)).location, path);
+  assert.deepEqual(await faults(), []);
+  const answered = await page();
+  assert.match(answered, /<dt>Faults<\/dt><dd>None listed<\/dd>/);
+  assert.doesNotMatch(answered, /\/no-faults"/);
+  assert.equal((await owner.post(answered, `${path}/review`, { textOnly: "yes" })).location, path);
+
+  // A web item starts unanswered too, and removing its last fault asks again.
+  const web = await create("Kettle", false);
+  assert.match(await web.page(), /<dt>Faults<\/dt><dd>Not answered<\/dd>/);
+  assert.equal((await owner.post(await web.page(), `${web.path}/review`, { textOnly: "yes" })).status, 400);
+  const asked = await web.page();
+  await owner.post(asked, `${web.path}/faults`, { fault: "Dented" });
+
+  // "No faults" never wipes listed faults: not from an older page, and not through the service.
+  const change = async (what: { none: true } | { remove: number }) => {
+    const { revision } = await readSubmission(db, userId, web.reference);
+    return db.transaction(tx => changeFaults(tx, context, userId, web.reference, revision, what));
+  };
+  const refused = (error: unknown) => error instanceof PublicationError && error.code === "invalid";
+  assert.equal((await owner.post(asked, `${web.path}/no-faults`)).status, 400);
+  await assert.rejects(change({ none: true }), refused);
+  assert.match(await web.page(), /<dt>Faults<\/dt><dd>Dented<\/dd>/);
+  await owner.post(await web.page(), `${web.path}/remove-fault`);
+  assert.match(await web.page(), /<dt>Faults<\/dt><dd>Not answered<\/dd>/);
+
+  // Nor does removing a fault that is not there undo an answer.
+  await owner.post(await web.page(), `${web.path}/no-faults`);
+  await assert.rejects(change({ remove: 0 }), refused);
+  assert.match(await web.page(), /<dt>Faults<\/dt><dd>None listed<\/dd>/);
+});

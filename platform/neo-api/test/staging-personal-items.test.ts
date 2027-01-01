@@ -448,7 +448,7 @@ test("a super admin gives and removes review access on the staging host", async 
   const seller = canonicalEntryFromVerifiedRoute({ tenantId: "neo", domain: "commerce", routeId: "commerce-primary" }, OUTSIDER)!;
   const reference = await db.transaction((tx) => createSubmission(tx, seller, "outsider", "grant-item", {
     name: "Trainers", condition: "used", area: "Tanke", priceKobo: 2500000, quantity: 1, acceptsOffers: false,
-    fulfilment: "pickup", durationDays: 30,
+    fulfilment: "pickup", durationDays: 30, faults: [],
   }));
   await requestReview(db, "outsider", reference, (await readSubmission(db, "outsider", reference)).revision, true);
 
@@ -663,6 +663,7 @@ async function reviewWorld(t: test.TestContext, change: Record<string, string> =
     { name: "Trainers", condition: "used", area: "Tanke", price: "25000", quantity: "1", offers: "no", fulfilment: "pickup", days: "30" })).status, 303);
   const { reference } = (await w.db.queryOne<{ reference: string }>("SELECT reference FROM neo_personal_items"))!;
   const path = "/sell/items/" + reference;
+  assert.equal((await submitter.page.post((await submitter.page.send(path)).body, path + "/no-faults", {})).status, 303);
   const png = await sharp({ create: { width: 64, height: 64, channels: 3, background: "#135048" } }).png().toBuffer();
   const formProof = /"x-neo-form-proof": "([^"]+)"/.exec((await submitter.page.send(path)).body)![1]!;
   await new Promise<void>((resolve, reject) => {

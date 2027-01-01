@@ -30,7 +30,7 @@ const OTHER = "+2348000000602";
 const actor = (phone: string) => canonicalEntryFromVerifiedRoute({ tenantId: "neo", domain: "commerce", routeId: "commerce-primary" }, phone)!;
 const basics: Partial<PersonalItemFacts> = {
   name: "Trainers", condition: "used", area: "Tanke", priceKobo: 2500000, quantity: 1, acceptsOffers: false,
-  fulfilment: "pickup", durationDays: 30,
+  fulfilment: "pickup", durationDays: 30, faults: [],
 };
 const code = (expected: PublicationError["code"]) => (error: unknown) => error instanceof PublicationError && error.code === expected;
 const PHOTO = Buffer.from("89504e470d0a1a0a-original-with-location", "utf8");
@@ -142,7 +142,7 @@ test("an approval of an earlier revision or policy, or older than a withdrawal, 
     await decideReview(db, reviewer.operator, { reviewId, decision: "approved" });
     return reviewId;
   };
-  const fault = async (change: { add: string } | { remove: number }) => {
+  const fault = async (change: { add: string } | { remove: number } | { none: true }) => {
     const { revision } = await item.read();
     await db.transaction(tx => changeFaults(tx, actor(OWNER), item.user, item.reference, revision, change));
   };
@@ -152,6 +152,8 @@ test("an approval of an earlier revision or policy, or older than a withdrawal, 
   const facts = (await item.read()).facts;
   await fault({ add: "Loose sole" });
   await fault({ remove: 0 });
+  assert.equal((await item.read()).facts.faults, undefined);
+  await fault({ none: true });
   assert.deepEqual((await item.read()).facts, facts);
   assert.equal((await item.read()).review?.current, false);
   await assert.rejects(publish(db, item), /approval/);

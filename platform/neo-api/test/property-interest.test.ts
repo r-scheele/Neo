@@ -87,6 +87,13 @@ test("signed interest follow-up describes the owned search and still requires ex
   const details = buttons.find(b => b.title === "Home search details");
   assert.ok(details);
   assert.match(await send(disabled, details.id, "interactive"), /Karsana.*3,000,000/is);
+  assert.deepEqual(buttons.map(b => b.title), ["Back to activity", "Check now", "Nearby areas"]);
+  const [, check, nearbyAction] = buttons;
+  assert.ok(check && nearbyAction);
+  assert.match(await send(disabled, check.id, "interactive"), /no published rentals.*Karsana/is);
+  assert.match(await send(disabled, nearbyAction.id, "interactive"), /which nearby area/i);
+  assert.doesNotMatch(await send(phone, check.id, "interactive"), /Karsana/i);
+  await send(disabled, details.id, "interactive");
   t.mock.timers.tick(60000);
   assert.match(await send(disabled, "Please create an alert for this"), /Karsana.*unavailable.*check/is);
   assert.deepEqual(buttons.map(b => b.title), ["Edit search", "Nearby areas"]);
@@ -137,6 +144,11 @@ test("signed interest follow-up describes the owned search and still requires ex
     t.mock.timers.tick(61000);
     assert.match(await send(phone, interest), /I can message/i);
   }
+  await send(phone, details.id, "interactive");
+  assert.deepEqual(buttons.map(b => b.title), ["Back to activity", "Check now", "Pause alerts"]);
+  const pauseAction = buttons[2]!;
+  assert.match(await send(phone, pauseAction.id, "interactive"), /paused.*saved/i);
+  assert.match(await send(phone, pauseAction.id, "interactive"), /no longer current/i);
   await send(phone, "Pause my property alerts");
   assert.match(await send(phone, interest), /paused/i);
   const paused = await searches();
@@ -212,6 +224,13 @@ test("signed interest follow-up describes the owned search and still requires ex
     assert.match(await send(repeated, "Are you watching for me?"), /draft.*Karsana/is);
   }
   assert.doesNotMatch(await send(repeated, "Are you watching for me?"), /Karsana|draft|move in/i);
+  const editing = "+2348019700098";
+  await send(editing, question);
+  assert.match(await send(editing, "Please create an alert for this."), /move in/i);
+  assert.match(await send(editing, "Change my apartment budget to ₦3,500,000 a year."), /Confirm rent/i);
+  assert.match(await send(editing, "Confirm rent"), /updated.*Karsana.*3,500,000/is);
+  assert.match(await send(editing, "Flexible"), /3,500,000.*Allow alerts/is);
+  assert.match(await send(editing, "Is my interest registered?"), /draft.*off/is);
   const activityOwner = "+2348019700071";
   await send(activityOwner, question);
   await send(activityOwner, "Home search details");
@@ -231,4 +250,24 @@ test("signed interest follow-up describes the owned search and still requires ex
   await db.execute(`UPDATE homes_search_subscriptions SET updated_at=$1, area_label='Wuse'
     WHERE participant_id IN (SELECT id FROM homes_participants WHERE canonical_phone=$2)`, [new Date().toISOString(), changed]);
   assert.doesNotMatch(await send(changed, "Please create an alert for this"), /Wuse|Karsana|move in/i);
+  const controls = "+2348019700074";
+  await send(controls, question);
+  await send(controls, details.id, "interactive");
+  const old = buttons[1]!;
+  const subscription = await db.queryOne<{id:string}>(`SELECT s.id FROM homes_search_subscriptions s
+    JOIN homes_participants p ON p.id=s.participant_id WHERE p.canonical_phone=$1`, [controls]);
+  assert.ok(subscription);
+  await db.execute("UPDATE homes_search_subscriptions SET version=version+1 WHERE id=$1", [subscription.id]);
+  assert.match(await send(controls, old.id, "interactive"), /no longer current/i);
+  await send(controls, details.id, "interactive");
+  const fresh = buttons[1]!;
+  await db.execute(`INSERT INTO homes_search_subscriptions(id,tenant_id,participant_id,conversation_identity,source_route_id,
+    source_event_id,status,apartment_type,area_label,created_at,updated_at,commerce_watch_step)
+    SELECT $1,tenant_id,participant_id,conversation_identity,source_route_id,$1,'paused',apartment_type,area_label,created_at,updated_at,'watching'
+    FROM homes_search_subscriptions WHERE id=$2`, [randomUUID(), subscription.id]);
+  await send(controls, details.id, "interactive");
+  assert.deepEqual(buttons.map(b => b.title), ["Back to activity"]);
+  assert.match(await send(controls, fresh.id, "interactive"), /more than one/i);
+  await db.execute("UPDATE homes_search_subscriptions SET expires_at=$1 WHERE id=$2", [new Date().toISOString(), subscription.id]);
+  assert.match(await send(controls, fresh.id, "interactive"), /no longer current/i);
 });

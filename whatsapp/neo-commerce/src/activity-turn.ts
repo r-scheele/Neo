@@ -3,7 +3,7 @@ import { describe as describeReminder } from "./task-conversation";
 import type { PrivateReply } from "./private-presentation";
 import { listReminders } from "../../../platform/neo-api/src/neo-core/reminders";
 import { getPublicPersonalItem, eligibleOwner } from "../../../platform/neo-api/src/commerce/personal-items";
-import { propertyWatchIdentity } from "./property-watch";
+import { propertyActivityChoices, propertyWatchIdentity } from "./property-watch";
 import { listDemandRequests } from "../../../platform/neo-api/src/neo-core/demand-requests";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
 import { canonicalEntryFromVerifiedRoute, canonicalParticipantPhoneKeyOf, resolveCanonicalParticipant } from "../../../platform/neo-api/src/shared/identity";
@@ -82,10 +82,11 @@ export async function activityView(tx: AppDatabase, event: WhatsAppInboundWebhoo
   }
 
   const homesSearches: string[] = [];
+  let homeActions: PrivateReply["choices"] = [];
   const homesListings: string[] = [];
   // A Commerce rental draft can precede the Homes account link. Only its bound conversation may see it.
-  for (const search of await tx.query<{ apartment_type: string | null; area_label: string | null; status: string; watch: boolean; max_rent_minor_units: string | null; max_rent_period: string | null; fee_treatment: string | null }>(
-    `SELECT s.apartment_type, s.area_label, s.status, s.max_rent_minor_units, s.max_rent_period, s.fee_treatment, s.commerce_watch_step IS NOT NULL AS watch
+  for (const search of await tx.query<{ id: string; version: number; step: string | null; apartment_type: string | null; area_label: string | null; status: string; max_rent_minor_units: string | null; max_rent_period: string | null; fee_treatment: string | null }>(
+    `SELECT s.id, s.version, s.commerce_watch_step AS step, s.apartment_type, s.area_label, s.status, s.max_rent_minor_units, s.max_rent_period, s.fee_treatment
      FROM homes_search_subscriptions s JOIN homes_participants p ON p.id=s.participant_id AND p.tenant_id=s.tenant_id
      WHERE (s.expires_at IS NULL OR s.expires_at>$2)
        AND ((s.commerce_watch_step IS NULL AND p.user_id=$1 AND s.status NOT IN ('expired','deleted'))
@@ -95,7 +96,9 @@ export async function activityView(tx: AppDatabase, event: WhatsAppInboundWebhoo
      ORDER BY s.updated_at DESC, s.id DESC`,
     [userId, now, homesBrowseTenantId ?? null, route.routeId, propertyWatchIdentity(route, userId),
       canonicalParticipantPhoneKeyOf(event.fromPhoneNumber)])) {
-    const status = search.status !== "draft" ? search.status : search.watch ? "saved search, no active alerts" : "not finished";
+    if (selected === searches && search.area_label && search.apartment_type && search.max_rent_minor_units)
+      homeActions = propertyActivityChoices(search);
+    const status = search.status !== "draft" ? search.status : search.step ? "saved search, no active alerts" : "not finished";
     const limit = selected === searches && search.max_rent_minor_units && search.max_rent_period
       ? ` · ${search.max_rent_period} limit ${formatNaira(Number(search.max_rent_minor_units))}${search.fee_treatment === "rent_only" ? " (rent only)" : ""}`
       : "";
@@ -148,7 +151,7 @@ export async function activityView(tx: AppDatabase, event: WhatsAppInboundWebhoo
   const detail = categories.find(category => category.choice === selected);
   if (detail) return {
     body: section(detail.choice.title, detail.lines) ?? "There’s nothing in this section right now.",
-    choices: [back],
+    choices: selected === searches && homesSearches.length === 1 ? [back, ...homeActions] : [back],
   };
   const sections = [
     section("Reminders", reminders),
