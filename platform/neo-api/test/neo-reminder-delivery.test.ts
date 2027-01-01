@@ -829,6 +829,9 @@ for (const cause of ["the database stays away past every try to put it back", "a
       await staged.tick(later());
     }
     assert.equal(staged.sends.length, 0, "nothing was handed to the provider");
+    console.log("OUTCOME " + JSON.stringify({ cause, sends: staged.sends.length, status: await f.status(occurrenceId), holds: await staged.holds(),
+      attempts: await f.db.query("SELECT state FROM neo_notification_attempts"),
+      queue: await f.db.query("SELECT status, attempts, error_type, reconciliation_status FROM outbox_commands WHERE command_type='neo_notification'") }));
     assert.notEqual((await f.status(occurrenceId))?.state, "unknown");
     assert.deepEqual((await staged.holds()).filter((hold) => hold.open), [], "no money stays held");
   }));
