@@ -329,11 +329,20 @@ test("a stated preference is saved apart from the area and survives follow-ups",
     assert.deepEqual((await say(phone, "Ideally next month")).saved, { ...kept, apartment_type: "House", move_in_start: "2027-02-01" });
     assert.deepEqual((await say(phone, "Actually in Gwarinpa, preferably with a balcony, budget ₦4m per year")).saved,
       { ...kept, apartment_type: "House", move_in_start: "2027-02-01", area_label: "Gwarinpa", preferences: "with a balcony", rent: 400_000_000 });
+    // A place Neo cannot read as a name never replaces the saved area, and the reply says so.
+    const unread = await say(phone, "I stay in Kubwa. I need a house in karu");
+    assert.equal(unread.saved?.area_label, "Gwarinpa"); assert.match(unread.reply, /I was not sure “karu” is an area, so I kept Gwarinpa\. To change it, send “Change the area to” and the name\./);
+    assert.match((await homesCanonicalSearchPlanner.capture({ text: "I stay in Kubwa. I need a house in karu", now: "2027-01-01T12:00:00Z", search: { areaLabel: "Lekki" } as HomesSearchSubscription, missingFields: [] })).clarification ?? "", /“karu”/, "the app says so too");
     // The area question takes a name, not a description of the home.
     const asked = "+2348000000098";
     await say(asked, "I need a one-bedroom apartment. Budget ₦3m per year");
     const described = await say(asked, "In an estate");
     assert.equal(described.saved?.area_label, null); assert.match(described.reply, /Which area do you want\?/);
+    // Nor the whole message, when Neo could not read the place in it.
+    for (const [message, words] of [["I stay in Kubwa. I need accommodation in gwarinpa", /not sure “gwarinpa” is an area/], ["I don't want to live in Kubwa. I need a place in good condition", /could not tell which area/]] as const) {
+      const again = await say(asked, message);
+      assert.equal(again.saved?.area_label, null, message); assert.match(again.reply, words); assert.match(again.reply, /Which area do you want\?/);
+    }
     assert.equal((await say(asked, "Ideally Karsana")).saved?.area_label, "Karsana");
     const { criteria } = await homesCanonicalSearchPlanner.capture({ text: "I’m looking for a one-bedroom apartment in Karsana, preferably in an estate. My budget is ₦3 million per year.", now: "2027-01-01T12:00:00Z", search: {} as HomesSearchSubscription, missingFields: [] });
     assert.deepEqual([criteria.areaLabel, criteria.preferences, criteria.apartmentType, criteria.maxRentMinorUnits], ["Karsana", "in an estate", "one-bedroom apartment", 300_000_000], "the app reads it the same way");
