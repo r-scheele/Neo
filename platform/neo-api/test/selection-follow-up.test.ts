@@ -15,7 +15,7 @@ import { createOpenAiConversationPlanner, getChatSession, ingestWhatsAppWebhook,
  */
 const SELLER = "+2348040000000";
 
-async function shop(t: TestContext, kind: "hosted" | "rule") {
+async function shop(t: TestContext, kind: "hosted" | "rule", stored = true) {
   const db = openTestDatabase();
   t.after(() => db.close());
   await runMigrations(db);
@@ -63,14 +63,17 @@ async function shop(t: TestContext, kind: "hosted" | "rule") {
       buyerDiscovery?: { selectedVariantId?: string; recommendations?: Array<{ variantId: string; title: string }> } };
     return { selected: found?.recommendations?.find((item) => item.variantId === found.selectedVariantId)?.title, shown: found?.recommendations?.map((item) => item.title) ?? [] };
   };
-  await say("show me serum", named("serum"));
+  // A plan that uses the search tool, as live plans do, also stores the result list that "the first one" is looked up in.
+  await say("show me serum", { ...named("serum"), ...(stored ? {} : { requiredTools: [] }) });
+  const lists = await db.queryOne<{ n: string }>("SELECT count(*) AS n FROM conversation_outcomes WHERE outcome_type = 'results'");
+  assert.equal(Number(lists!.n), stored ? 1 : 0);
   const [first, second] = (await picked()).shown;
   assert.ok(first && second, "two serums are listed");
   await say("2", { selectionIndex: 2 });
   assert.equal((await picked()).selected, second);
   return { db, say, picked, first, second, searches: () => searches };
 }
-const named = (productQuery: string) => ({ extractedEntities: { productQuery } });
+const named = (productQuery: string) => ({ extractedEntities: { productQuery }, intents: [{ type: "search_products", confidence: 0.99 }], requiredTools: ["search_products"] });
 
 // The path people are on: the hosted planner calls it shopping and names nothing.
 for (const kind of ["hosted", "rule"] as const) {
@@ -113,16 +116,34 @@ test("hosted planner: a position the shopper did not give never switches the pic
   for (const body of ["ok thanks", "lovely", "does that one come in blue glass", "was mine the third one sold today?"]) {
     await say(body, { selectionIndex: 1, requiredTools: ["search_products"] });
     assert.equal((await picked()).selected, second, body);
-    assert.equal(searches(), 0, body);
+    // "That one" is the pick, looked up again so its price and stock are current. Nothing else reads the catalogue.
+    if (!body.includes("that one")) assert.equal(searches(), 0, body);
   }
   // The shopper's own number wins over the planner's, and their own words for a position still switch.
   assert.match(await say("2", { selectionIndex: 1 }), new RegExp(second));
   assert.equal((await picked()).selected, second);
-  await say("The first one looks good. How do I pay?", { selectionIndex: 1 });
+  await say("The first one, please.", { selectionIndex: 2 });
   assert.equal((await picked()).selected, first);
   // A wrong position does not take over a question about group deals either.
-  assert.match(await say("is there a group deal?", { selectionIndex: 2 }), /active group deal/i);
+  for (const body of ["is there a group deal?", "any group deals?"]) assert.match(await say(body, { selectionIndex: 2 }), /active group deal/i, body);
 });
+
+// Talking about an option is not choosing it, even when the plan reads the same position.
+for (const stored of [true, false]) {
+  test(`hosted planner: a position inside a sentence keeps the pick and says how to switch (${stored ? "stored" : "no stored"} result list)`, async (t) => {
+    const { say, picked, first, second, searches } = await shop(t, "hosted", stored);
+    for (const body of ["Was the first one I bought refunded?", "The first one is not what I want.", "Was the first one made locally?", "How much is the first one?", "The first one looks good. How do I pay?"]) {
+      const reply = await say(body, { selectionIndex: 1 });
+      assert.equal((await picked()).selected, second, body);
+      assert.match(reply, new RegExp(`${second} is still your choice`), body);
+      assert.match(reply, new RegExp(`${first}, reply 1`), body);
+      assert.equal(searches(), 0, body);
+    }
+    // The number it offers does switch.
+    assert.match(await say("1"), new RegExp(first));
+    assert.equal((await picked()).selected, first);
+  });
+}
 
 test("hosted planner: a bare product it names is a new search, and an honest no-result when there is none", async (t) => {
   const { say, picked } = await shop(t, "hosted");

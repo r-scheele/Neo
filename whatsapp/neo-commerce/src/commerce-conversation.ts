@@ -1364,7 +1364,9 @@ export async function ingestWhatsAppWebhook(
     const selectsCurrentExternalRecommendation = supplySelectionIndex !== undefined
       && supplySelectionIndex > nativeRecommendationCount
       && supplySelectionIndex <= nativeRecommendationCount + externalRecommendationCount;
-    const candidateProductReference = commerceEnabled && boundedRequest && canUseBuyerReference && !selectsCurrentExternalRecommendation
+    // With a product picked, a sentence that only mentions a position is talk about it, not a new choice.
+    const mentionsPosition = hasPickedProduct(activeMetadata.buyerDiscovery) && boundedRequest?.kind === "ordinal" && !statedPosition(event.body);
+    const candidateProductReference = commerceEnabled && boundedRequest && canUseBuyerReference && !selectsCurrentExternalRecommendation && !mentionsPosition
       ? await resolveBoundedBuyerProductReference(transaction, { chatSessionId: session.id, message: event.body, now })
       : undefined;
     const boundedProductReference = candidateProductReference?.outcomeId ? candidateProductReference : undefined;
@@ -1900,7 +1902,7 @@ export async function ingestWhatsAppWebhook(
     decisionTrace.requiredTools = mergeRequiredConversationTools(decisionTrace.requiredTools, [
       ...(isPublicGroupDealSearch ? ["search_active_group_deals" as const] : []),
     ]);
-    const pickTurn = isBuyerDiscovery ? pickedProductTurn(metadata.buyerDiscovery, event.body, conversationDecisionChangesSearch(decisionTrace), route.selectionIndex) : undefined;
+    const pickTurn = isBuyerDiscovery ? pickedProductTurn(metadata.buyerDiscovery, event.body, conversationDecisionChangesSearch(decisionTrace)) : undefined;
     const picksAgain = Boolean(pickTurn?.position) && (!boundedProductReference || boundedProductReference.status === "resolved");
     if (pickTurn) decisionTrace.requiredTools = decisionTrace.requiredTools.filter((tool) => tool !== "search_products");
     const buyerMessageHasCatalogueMatch = isBuyerDiscovery && !pickTurn && await buyerMessageMatchesCatalogue(db, event.body);
@@ -6643,9 +6645,14 @@ async function advanceBuyerDiscovery(
     };
   }
 
-  const asksAboutPick = isContextualBuyerProductFollowUp(answer);
+  const mentioned = parseBuyerProductReference(answer);
+  const otherOption = mentioned?.kind === "ordinal" ? existing?.recommendations?.[mentioned.index - 1] : undefined;
+  const switchOffer = mentioned?.kind === "ordinal" && otherOption && otherOption.variantId !== selected?.variantId
+    ? `To switch to ${otherOption.title}, reply ${mentioned.index}.` : undefined;
+  const asksAboutPick = !switchOffer && isContextualBuyerProductFollowUp(answer);
   if (selected && existing && input.pickTurn && !input.pickTurn.position) {
     const body = asksAboutPick ? selectedProductContextBody(selected)
+      : switchOffer ? `${selected.title} is still your choice. ${switchOffer}`
       : `${selected.title} is still your choice. Do you want to go on with it, or look for something else? If something else, tell me what to find.`;
     const responseComposition = input.groundedResponseEnabled
       ? composeGroundedWorkflowResponse({
@@ -11337,15 +11344,23 @@ export function groundPrivacyDeletionReviewPlan(plan: ConversationPlan): Convers
 /** With a position, the shopper picks again from the same list. Without one, the pick stays. */
 type PickTurn = { position?: number };
 
+function hasPickedProduct(discovery: BuyerDiscoveryMetadata | undefined): boolean {
+  return discovery?.step === "selected" && Boolean(discovery.selectedVariantId);
+}
+
+/** The position when it is the whole message, such as "2" or "the first one, please". A sentence about a position gives none. */
+function statedPosition(body: string | undefined): number | undefined {
+  return buyerSelectionIndex(body?.trim().replace(/(?:,?\s+please)?[.!]*$/i, ""), undefined);
+}
+
 /**
- * What a message means once a product is picked. Only the shopper's own position picks again: a bare number, or words
- * such as "the first one" when the plan reads them the same way. A position only the planner supplies is not a choice. Only a plan that names a product, colour, size or price starts a new search.
+ * What a message means once a product is picked. Only a message that is a position picks again, and only a plan that
+ * names a product, colour, size or price starts a new search. Anything else keeps the pick, whatever position the plan gives.
  */
-function pickedProductTurn(discovery: BuyerDiscoveryMetadata | undefined, body: string | undefined, planChangesSearch: boolean, plannedPosition: number): PickTurn | undefined {
-  if (discovery?.step !== "selected" || !discovery.selectedVariantId || !optional(body) || isGroupDealSearch(body ?? "")) return undefined;
-  const said = parseBuyerProductReference(body);
-  const position = buyerSelectionIndex(body, undefined) ?? (said?.kind === "ordinal" && said.index === plannedPosition ? said.index : undefined);
-  if (position && discovery.recommendations?.length) return { position };
+function pickedProductTurn(discovery: BuyerDiscoveryMetadata | undefined, body: string | undefined, planChangesSearch: boolean): PickTurn | undefined {
+  if (!hasPickedProduct(discovery) || !optional(body) || isGroupDealSearch(body ?? "")) return undefined;
+  const position = statedPosition(body);
+  if (position && discovery?.recommendations?.length) return { position };
   return planChangesSearch ? undefined : {};
 }
 
@@ -15063,7 +15078,7 @@ function reviewComment(body: string | undefined): string | undefined {
 }
 
 function isGroupDealSearch(body: string): boolean {
-  return /\b(?:group\s+(?:buy|deal)|buy\b.*\btogether|famil(?:y|ies)\b.*\btogether)\b/i.test(body);
+  return /\b(?:group\s+(?:buys?|deals?)|buy\b.*\btogether|famil(?:y|ies)\b.*\btogether)\b/i.test(body);
 }
 
 function groupDealJoinRequest(body: string | undefined): string | undefined {

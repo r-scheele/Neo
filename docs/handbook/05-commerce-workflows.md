@@ -332,9 +332,11 @@ A picked product stays picked until the person asks for something else. The deci
 - A plan that names a product, colour, size or price starts a new search. If nothing matches, Neo says so for that product.
 - A plan that names none of these does not search the catalogue at all. "Ok thanks" keeps the pick, even when an item in stock is called "OK Thanks Mug".
   Neo says which product is still chosen and asks whether to go on or look for something else.
-- The shopper's own position picks again from the same list: "2" keeps the second product and "1" switches to the first. Words such
-  as "the first one looks good" count when the plan reads the same position. A position only the planner supplies never switches the pick.
-- Typing "add it to my cart" does not fill a cart. Neo explains how to add the chosen product. "Continue checkout" opens checkout with it.
+- A message that is only a position picks again from the same list: "2", "option 1" or "the first one, please". A sentence that
+  mentions one, such as "was the first one I bought refunded?", keeps the pick, and Neo says which number would switch.
+  A position only the planner supplies never switches the pick.
+- "That one" means the pick. Neo looks it up again, so its price and stock are current.
+- Typing "add it to my cart" does not fill a cart. Neo explains how to add the chosen product. "Continue checkout" opens checkout with it where checkout is switched on.
 
 The offline rule planner has no model to name a product. There, a request such as "find black shoes" counts as naming one, and a
 bare "black shoes" after a pick gets the question instead. That rule is not used with a live model.
