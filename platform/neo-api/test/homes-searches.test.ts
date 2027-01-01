@@ -381,6 +381,7 @@ test("an explicit change to a saved search is applied and named, and anything el
       ["Change the area to Lekki\nPreferably in an estate", { ...area, preferences: "in an estate" }, /preference from “parking” to “in an estate”/],
       ["Change my search to a flat in Lekki, preferably with a balcony, for ₦5m per year", { ...area, ...rent, preferences: "with a balcony" }, /area from Karsana to Lekki, rent limit from .* to ₦5,000,000 a year, and preference from/],
       ["Change my search to a flat in Lekki for ₦5m per year, must have a gate", { ...area, ...rent, hard_requirements: "a gate" }, /must-have from “.*borehole” to “a gate”/],
+      ["Change the area to “Lekki” for ₦5m per year, must have a place close to Shoprite", { ...area, ...rent, hard_requirements: "a place close to Shoprite" }, /must-have from “.*borehole” to “a place close to Shoprite”/],
       ["Change the area to Lekki and I prefer a place close to Shoprite", { ...area, preferences: "a place close to Shoprite" }, /area from Karsana to Lekki and preference from/],
     ];
     for (const step of ["date", "consent", "active"] as const) {

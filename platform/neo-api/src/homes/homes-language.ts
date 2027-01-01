@@ -95,7 +95,7 @@ const editMoveIn = /^move[- ]?in(?:\s+(?:date|day|month))?(?:\s+from\s+\S.{0,39}
 const editBudget = /^(.+?)(?:\s*,\s*|\s+)(?:(?:and|for|with|at)\s+)?(?:(?:change|set)\s+)?(?:(?:my|the|a)\s+)?(?:(?:budget|rent|limit)\s+)?(?:(?:to|of|is|under|up to)\s+)?((?:(?:₦|NGN|N)\s?\d[\d,.]*(?:\s?(?:k|m|million|thousand))?|\d[\d,.]*\s?(?:k|m|million|thousand))(?:\s+naira)?(?:\s*(?:\/|per|an?|every)?\s*(?:year|yr|annum|month|yearly|annually|monthly))?)$/i;
 const quotedArea = /^[“"]([^“”"]*\p{L}[^“”"]*)[”"]$/u;
 // “Lekki, preferably in an estate”: the area, then a wish that `extractHomesFollowUpDemandCriteria` reads. “I prefer it” is a remark.
-const editWish = /^([“"][^“”"]+[”"]|[^“”"]+?)(?:\s*[,.;(–—]\s*|\s+-\s+|\s+)(?:(?:and|with)\s+)?((?:(?:(?:i|we)(?:['’]d)?\s+(?:would\s+)?)?prefer(?:ably)?|ideally|(?:(?:i|we|it)\s+)?must\s+(?:have|be)|(?:i|we)\s+require)\b(?!\s+(?:it|that|this|there|them)\b).*)$/is;
+const editWish = /^([“"][^“”"]+[”"][^“”"]*?|[^“”"]+?)(?:\s*[,.;(–—]\s*|\s+-\s+|\s+)(?:(?:and|with)\s+)?((?:(?:(?:i|we)(?:['’]d)?\s+(?:would\s+)?)?prefer(?:ably)?|ideally|(?:(?:i|we|it)\s+)?must\s+(?:have|be)|(?:i|we)\s+require)\b(?!\s+(?:it|that|this|there|them)\b).*)$/is;
 const nameWord = /^(?:\p{Lu}[\p{L}'’.-]*|\d[\p{L}\d]*),?$/u;
 
 /** A change Neo could not read safely. `area` and `request` are what to offer when one name may have been meant. */
@@ -139,7 +139,9 @@ export function readHomesSearchEdit(body: string, now: string | undefined, saved
   if (wrongStart || !(quoted || areaLabel === saved.areaLabel || isName(label))) return unclear(likelyAreaName(areaLabel, saved.areaLabel, isName, now));
   const rent = budget ? extractHomesFollowUpDemandCriteria(`budget ${budget[2]}`, now) : undefined;
   // “Close to Shoprite” is saved as the preference. Asking for that location here would hold back the review of an active search.
-  const { criteria: { apartmentType: _wishedType, ...wished }, proximityReference: _landmark, ...questions }: HomesDemandCriteriaExtraction = wish ? extractHomesFollowUpDemandCriteria(`Change it to a home in ${areaLabel}, ${wish[2]}`, now) : { criteria: {} };
+  const { criteria: { apartmentType: _wishedType, ...wished }, proximityReference: landmark, ...questions }: HomesDemandCriteriaExtraction = wish ? extractHomesFollowUpDemandCriteria(`Change it to a home in ${areaLabel}, ${wish[2]}`, now) : { criteria: {} };
+  // “Must have a place close to Shoprite” is a must-have only, so it does not also replace the saved preference.
+  if (landmark && wished.hardRequirements?.includes(landmark) && wished.preferences === `Close to ${landmark}`) delete wished.preferences;
   // The wish names another area, a second price, or nothing Neo can save.
   if (wish && (wished.areaLabel !== areaLabel || !(wished.preferences || wished.hardRequirements)
     || rent && (questions.budgetQuestion || wished.maxRentMinorUnits || wished.maxUpfrontMinorUnits))) return unclear(areaLabel);
