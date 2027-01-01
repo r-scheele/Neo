@@ -7,7 +7,7 @@ import { createOrResumeHomesListingDraft } from "../src/homes/homes-listings";
 import { createOrResumeHomesSearchDraft } from "../src/homes/homes-searches";
 import { setHomesSearchAlertConsent } from "../src/homes/mobile-privacy-notifications/alert-consents";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
-import { claimNextOutboxCommand, receiveInboxEvent } from "../src/shared/durable-queue";
+import { claimNextOutboxCommand, getOutboxCommand, receiveInboxEvent, replayOutboxCommand, resolveOutboxReconciliation, runDurableWorkerOnce } from "../src/shared/durable-queue";
 import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant } from "../src/shared/identity";
 import { apartmentAlertsStopped, applyVerifiedNotificationIngress, notificationRouteBinding, parseNotificationCommand, recordNotificationIngress, setNotificationPurposeConsent } from "../src/shared/notifications/preferences";
 import { defineChannelRoute } from "../src/shared/platform/channel-routing";
@@ -65,16 +65,21 @@ async function fixture(t: TestContext, db: AppDatabase) {
     checks: requiredCertificationChecks("whatsapp").map(name => ({ name, status: "passed", observedAt: now, evidence: { drill: name } })),
   });
   // Each runs once: while the send guard reads its certification, or while the HTTP call is open.
+  // What `call` returns, if anything, is Meta's answer.
   const during: { guard?: () => Promise<unknown>; call?: () => Promise<unknown> } = {};
   const seen = { guard: 0, stopped: 0, calls: [] as number[] };
   const interrupt = async (point: "guard" | "call") => {
     const run = during[point];
     delete during[point];
-    if (run) { await run(); seen.stopped = performance.now(); }
+    if (!run) return;
+    const answer = await run();
+    seen.stopped = performance.now();
+    return answer;
   };
   t.mock.method(globalThis, "fetch", async () => {
     seen.calls.push(performance.now());
-    await interrupt("call");
+    const answer = await interrupt("call");
+    if (answer instanceof Response) return answer;
     return new Response(JSON.stringify({ messages: [{ id: `wamid.${randomUUID()}` }] }), { status: 200, headers: { "content-type": "application/json" } });
   });
   const queryOne = db.queryOne.bind(db);
@@ -122,13 +127,21 @@ async function fixture(t: TestContext, db: AppDatabase) {
     const result = await handlers.outbox(command as never) as { providerReference: string } | undefined;
     return result?.providerReference as string;
   };
+  /** One full worker run, a given time from now. It claims, sends and saves like the real worker. */
+  const tick = async (ms = 0, afterHandler?: () => void) => {
+    const { outbox } = await runDurableWorkerOnce(db, { inbox: async () => ({}), outbox: (command) => handlers.outbox(command as never) as never },
+      { workerId: `worker-${randomUUID()}`, now: new Date(Date.now() + ms).toISOString(), afterHandler });
+    return outbox;
+  };
+  const notices = async () => await db.query<{ status: string }>(
+    "SELECT status FROM outbox_commands WHERE idempotency_key LIKE 'homes-cost-change:%' ORDER BY ordering_sequence");
   const alert = () => db.queryOne<{ status: string; error_code: string | null }>("SELECT status, error_code FROM homes_match_alerts ORDER BY created_at DESC LIMIT 1");
   /** The app's own agreement route. */
   const agreeInApp = (sourceEventId: string) => setHomesSearchAlertConsent(db, {
     tenantId, participantId: participant.id, searchId: subscription.id, consent: true, sourceEventId });
   const timing = () => `STOP committed ${(seen.stopped - seen.guard).toFixed(1)} ms after the guard read began, ${seen.calls.length} provider call(s)`
     + (seen.calls.length ? ` at ${seen.calls.map((call) => (call - seen.guard).toFixed(1)).join(", ")} ms` : "");
-  return { db, userId, during, seen, receive, queue, deliver, alert, agreeInApp, dependencies, timing };
+  return { db, userId, listingId: listing.id, during, seen, receive, queue, deliver, tick, notices, alert, agreeInApp, dependencies, timing };
 }
 
 for (const kind of ["match alert", "rental cost change"] as const) {
@@ -245,4 +258,168 @@ test("one person's stop leaves another person's alerts alone", (t) => withHomes(
   await f.receive("STOP", true);
   assert.equal(await apartmentAlertsStopped(f.db, seeker), true);
   assert.equal(await apartmentAlertsStopped(f.db, "+2348000000401"), false);
+}));
+
+// A rental cost notice is sent at most once, whatever happens to the worker that sends it.
+const rental = "rental cost change";
+const later = [60_000, 180_000, 600_000, 86_400_000];
+const meta = (status: number, body: unknown) => new Response(JSON.stringify(body), { status, headers: { "content-type": "application/json" } });
+
+test(`${rental}: a worker that dies after Meta accepted it, before saving that, does not get it sent again`, (t) => withHomes(t, async (f) => {
+  await f.queue(rental);
+  // The handler returns Meta's answer and nothing saves it: the process is gone.
+  assert.match(await f.deliver(), /^wamid\./);
+  for (const ms of later) await f.tick(ms);
+  assert.equal(f.seen.calls.length, 1);
+  assert.deepEqual(await f.notices(), [{ status: "reconciling" }], "it stays visible as unknown");
+}));
+
+test(`${rental}: when saving Meta's answer fails, it is not sent again`, (t) => withHomes(t, async (f) => {
+  await f.queue(rental);
+  const settled = await f.tick(0, () => { throw new Error("Connection terminated unexpectedly: timeout"); });
+  assert.equal(settled?.status, "reconciling");
+  assert.match(settled.providerReference ?? "", /^wamid\./);
+  for (const ms of later) await f.tick(ms);
+  assert.equal(f.seen.calls.length, 1);
+}));
+
+test(`${rental}: a slow worker that lost its claim during the call still saves the one send`, (t) => withHomes(t, async (f) => {
+  await f.queue(rental);
+  f.during.call = AsyncResource.bind(async () => { assert.equal((await f.tick(60_000))?.status, "reconciling"); });
+  await f.tick();
+  assert.deepEqual(await f.notices(), [{ status: "completed" }]);
+  for (const ms of later) await f.tick(ms);
+  assert.equal(f.seen.calls.length, 1);
+}));
+
+for (const [name, answer] of [
+  ["times out", () => { throw Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" }); }],
+  ["answers without a message id", () => meta(200, {})],
+  ["answers 503", () => meta(503, { error: { message: "Service unavailable" } })],
+  ["answers 408", () => meta(408, { error: { message: "Request timeout" } })],
+  ["answers 421", () => meta(421, { error: { message: "Misdirected request" } })],
+] as const) {
+  test(`${rental}: when Meta ${name}, it may have arrived and is not sent again`, (t) => withHomes(t, async (f) => {
+    await f.queue(rental);
+    f.during.call = async () => answer();
+    await f.tick();
+    for (const ms of later) await f.tick(ms);
+    assert.equal(f.seen.calls.length, 1);
+    assert.deepEqual(await f.notices(), [{ status: "reconciling" }]);
+  }));
+}
+
+test(`${rental}: a worker that dies before sending leaves it to the next one`, (t) => withHomes(t, async (f) => {
+  await f.queue(rental);
+  assert.ok(await claimNextOutboxCommand(f.db, "dies-at-once"));
+  for (const ms of later) await f.tick(ms);
+  assert.equal(f.seen.calls.length, 1);
+  assert.deepEqual(await f.notices(), [{ status: "completed" }]);
+}));
+
+test(`${rental}: an unknown one stays unknown when Homes matching is switched off`, (t) => withHomes(t, async (f) => {
+  await f.queue(rental);
+  await f.deliver();
+  (f.dependencies as { homesMatchingEnabled: boolean }).homesMatchingEnabled = false;
+  for (const ms of later) await f.tick(ms);
+  assert.deepEqual(await f.notices(), [{ status: "reconciling" }]);
+}));
+
+for (const [name, mark] of [["the mark cannot be saved", true], ["the last STOP check cannot be read", false]] as const) {
+  test(`${rental}: when ${name}, nothing is sent and it is tried again`, (t) => withHomes(t, async (f) => {
+    await f.queue(rental);
+    f.during.guard = async () => {
+      const own = mark ? "execute" : "queryOne";
+      const original = f.db[own].bind(f.db) as (sql: string, params?: unknown[]) => Promise<never>;
+      let broken = true;
+      (f.db as unknown as Record<string, unknown>)[own] = async (sql: string, params?: unknown[]) => {
+        if (broken && sql.includes(mark ? "SET response_json = $1 WHERE id = $2" : "i.status='expressed'")) {
+          broken = false;
+          throw new Error("Connection terminated unexpectedly");
+        }
+        return await original(sql, params);
+      };
+    };
+    assert.equal((await f.tick())?.status, "retry");
+    assert.equal(f.seen.calls.length, 0);
+    for (const ms of later) await f.tick(ms);
+    assert.equal(f.seen.calls.length, 1);
+    assert.deepEqual(await f.notices(), [{ status: "completed" }]);
+  }));
+}
+
+test(`${rental}: a STOP saved with the mark still prevents it, and no mark is left`, (t) => withHomes(t, async (f) => {
+  await f.queue(rental);
+  f.during.guard = async () => {
+    const execute = f.db.execute.bind(f.db);
+    f.db.execute = (async (sql: string, params?: unknown[]) => {
+      const result = await execute(sql, params);
+      if (sql.includes("SET response_json = $1 WHERE id = $2")) { f.db.execute = execute; await f.receive("STOP"); }
+      return result;
+    }) as typeof f.db.execute;
+  };
+  const settled = await f.tick();
+  assert.match(settled?.providerReference ?? "", /:suppressed$/);
+  assert.equal(settled?.response, undefined);
+  assert.equal(f.seen.calls.length, 0);
+}));
+
+test(`${rental}: a clear temporary refusal is tried again and sent once`, (t) => withHomes(t, async (f) => {
+  await f.queue(rental);
+  f.during.call = async () => meta(429, { error: { message: "Rate limit hit", code: 130429 } });
+  assert.equal((await f.tick())?.status, "retry");
+  for (const ms of later) await f.tick(ms);
+  assert.equal(f.seen.calls.length, 2, "one refused, one accepted");
+  assert.deepEqual(await f.notices(), [{ status: "completed" }]);
+}));
+
+test(`${rental}: an unknown one cannot be replayed or marked unsent, and does not hold back the next change`, (t) => withHomes(t, async (f) => {
+  await f.queue(rental);
+  await f.deliver();
+  const unknown = await f.tick(60_000);
+  assert.equal(unknown?.status, "reconciling");
+  const actor = { actorType: "admin", actorId: "ops" } as const;
+  await assert.rejects(replayOutboxCommand(f.db, unknown.id, actor), /cannot be replayed/);
+  await assert.rejects(resolveOutboxReconciliation(f.db, unknown.id, { outcome: "failed", actor, note: "Looks unsent" }), /cannot be replayed/);
+  await f.db.execute("UPDATE homes_listings SET version = version + 1 WHERE id = $1", [f.listingId]);
+  const { version } = (await f.db.queryOne<{ version: number }>("SELECT version FROM homes_listings WHERE id = $1", [f.listingId]))!;
+  await queueHomesRentalCostChangeNotifications(f.db, { tenantId, listingId: f.listingId, listingVersion: version, routeId: route.routeId, channelAddress, traceId: "next" });
+  for (const ms of later) await f.tick(ms);
+  assert.equal(f.seen.calls.length, 2, "one send for each change");
+  assert.deepEqual(await f.notices(), [{ status: "reconciling" }, { status: "completed" }]);
+  assert.equal((await getOutboxCommand(f.db, unknown.id)).providerReference, undefined);
+}));
+
+test(`${rental}: two operators who replay a refused one at the same time do not get it sent twice`, (t) => withHomes(t, async (f) => {
+  await f.queue(rental);
+  f.during.call = async () => meta(400, { error: { message: "Bad request", code: 1 } });
+  const refused = await f.tick();
+  assert.equal(refused?.status, "dead_letter");
+  const actor = { actorType: "admin", actorId: "ops" } as const;
+  // The slow operator has read the refused notice and not yet put it back in the queue.
+  const queryOne = f.db.queryOne.bind(f.db);
+  let hasRead!: () => void; let goOn!: () => void;
+  const read = new Promise<void>((resolve) => { hasRead = resolve; });
+  const resumed = new Promise<void>((resolve) => { goOn = resolve; });
+  f.db.queryOne = (async (sql: string, params?: unknown[]) => {
+    const row = await queryOne(sql, params);
+    if (/FROM outbox_commands WHERE id = /.test(sql) && f.db.queryOne !== queryOne) { f.db.queryOne = queryOne; hasRead(); await resumed; }
+    return row;
+  }) as typeof f.db.queryOne;
+  const slow = replayOutboxCommand(f.db, refused.id, actor);
+  await read;
+  // The fast one replays it meanwhile. Meta takes it, but its answer never comes.
+  const fast = replayOutboxCommand(f.db, refused.id, actor).then(async () => {
+    f.during.call = async () => { throw Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" }); };
+    await f.tick();
+  });
+  const settled = Promise.allSettled([slow, fast]);
+  await Promise.race([fast.catch(() => undefined), new Promise((resolve) => setTimeout(resolve, 500))]);
+  goOn();
+  const results = await settled;
+  f.during.call ??= async () => { throw Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" }); };
+  for (const ms of later) await f.tick(ms);
+  assert.equal(results.filter(({ status }) => status === "fulfilled").length, 1, "only one replay counts");
+  assert.equal(f.seen.calls.length, 2, "one refused, one that may have arrived");
+  assert.deepEqual(await f.notices(), [{ status: "reconciling" }]);
 }));
