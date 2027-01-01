@@ -239,7 +239,7 @@ export async function processHomesDemandConversation(
       const sameLimit = amountInWish && limit && rentLimit(before) === rentLimit(draft) && packageLimit(before) === packageLimit(draft) && !change.budgetQuestion;
       const rest = [leftOut, sameLimit && `Your ${limit}. To change it, send “Change my budget to” and the amount.`].filter(Boolean).join(" ");
       note = [changedSearch(before, draft, !!edit), rest].filter(Boolean).join(" ");
-      shortNote = `I changed your search. This review shows all its details. ${rest}`.trim();
+      shortNote = [changedSearch(before, draft, !!edit, true), rest].filter(Boolean).join(" ");
       const clarification = clarificationPrompt(extracted);
       if (clarification) return response("homes_search_clarification_needed", withNote(note, { messageType: "text", body: clarification }), captured ? 1 : 0, draft.id);
       if (!captured) {
@@ -388,7 +388,7 @@ const moveWindow = (search: HomesSearchSubscription) => search.moveInStart && `$
 const quote = (text: string | undefined) => text && `“${text.length > 80 ? `${[...text].slice(0, 79).join("").trimEnd()}…` : text}”`;
 
 /** What a message replaced, read from the records before and after it, so a reply never claims a change that was not saved. */
-function changedSearch(before: HomesSearchSubscription, after: HomesSearchSubscription, explicit: boolean): string {
+function changedSearch(before: HomesSearchSubscription, after: HomesSearchSubscription, explicit: boolean, short = false): string {
   const switched = !!(rentLimit(before) || packageLimit(before)) && (!!rentLimit(before) !== !!rentLimit(after) || !!packageLimit(before) !== !!packageLimit(after));
   const budget = (search: HomesSearchSubscription) => [rentLimit(search) && `${rentLimit(search)} rent`, packageLimit(search)].filter(Boolean).join(" and ") || undefined;
   const details = ([["area", before.areaLabel, after.areaLabel], ["home type", before.apartmentType, after.apartmentType],
@@ -402,6 +402,7 @@ function changedSearch(before: HomesSearchSubscription, after: HomesSearchSubscr
   // A first value has nothing to compare with. Name it after an explicit change, or beside another change, so the reply is complete.
   const first = details.filter(([name, old, value]) => !old && value && (explicit ? name !== "area" || !pinned : said && /^(?:must-have|preference)$/.test(name)));
   const added = first.length ? `I saved ${new Intl.ListFormat("en").format(first.map(([name, , value]) => `the ${name} ${value}`))}.` : "";
+  if (short) return [said || added ? "I changed your search. This review shows its new details." : "", pin].filter(Boolean).join(" ");
   return [said, added, pin].filter(Boolean).join(" ");
 }
 

@@ -386,6 +386,9 @@ test("an explicit change to a saved search is applied and named, and anything el
       ["Change the area to Lekki, must have parking for ₦50k per month", { ...area, hard_requirements: "parking for ₦50k per month" }, /to “parking for ₦50k per month”\. Your rent limit is still ₦3,000,000 a year\./],
       ["Change the area to Lekki, preferably in an estate. I want a 3 bedroom flat for ₦5m per year", { ...area, ...rent, preferences: "in an estate", apartment_type: "3 bedroom flat" }, /home type from 2 bedroom flat to 3 bedroom flat, rent limit/],
       ["Change the area to Lekki, preferably in an estate. Stop alerts. Must have a place close to Shoprite", { ...area, preferences: "in an estate", hard_requirements: "a place close to Shoprite" }, /I could not use “Stop alerts” in this change, so I left it out\./],
+      ["Change the area to Lekki, preferably in an estate. Please stop alerts. Thanks a lot", { ...area, preferences: "in an estate" }, /I could not use “stop alerts” in this change/],
+      ["Change the area to Lekki, preferably in an estate. Budget ₦5m per year and make it a 3 bedroom flat, and stop alerts", { ...area, ...rent, preferences: "in an estate", apartment_type: "3 bedroom flat" }, /I could not use “stop alerts” in this change/],
+      ["Change the area to Lekki, must have parking\n₦50k per month", { ...area, hard_requirements: "parking" }, /I could not use “₦50k per month” in this change, so I left it out\. Your rent limit is still ₦3,000,000 a year\./],
       ["Change the area to Lekki\nMust have parking\nand a borehole", { ...area, hard_requirements: "parking, and a borehole" }, /to “parking, and a borehole”/],
       ["Change the area to Lekki, preferably in an estate, for ₦5m per year, must have a gate", { ...area, ...rent, preferences: "in an estate", hard_requirements: "a gate" }, /rent limit from .* to ₦5,000,000 a year/],
       ["Change the area to Lekki, preferably in an estate. Make it a 3 bedroom flat", { ...area, preferences: "in an estate", apartment_type: "3 bedroom flat" }, /home type from 2 bedroom flat to 3 bedroom flat/],
@@ -454,7 +457,7 @@ test("an explicit change to a saved search is applied and named, and anything el
     first = await turn(wordy, `Change my budget to ₦5m per year. ${long("green")}`);
     assert.match(first.reply, /preference from “quiet [^”]*…” to “green [^”]*…”/); assert.ok(first.buttons.length, "the review keeps its buttons");
     first = await turn(wordy, `Change the area to Lekki. ${long("lively")}. Must have ${"light ".repeat(39).trim()}. Stop alerts`);
-    assert.match(first.reply, /^I changed your search\. This review shows all its details\. I could not use “Stop alerts”/); assert.ok(first.buttons.length);
+    assert.match(first.reply, /^I changed your search\. This review shows its new details\. I could not use “Stop alerts”/); assert.ok(first.buttons.length);
     // A search saved before the area and the preference were read apart is repaired by naming the area again.
     for (const step of ["date", "consent", "active"] as const) {
       const { phone, before } = await open(step);

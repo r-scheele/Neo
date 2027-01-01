@@ -96,17 +96,18 @@ const editBudget = /^(.+?)(?:\s*,\s*|\s+)(?:(?:and|for|with|at)\s+)?(?:(?:change
 const quotedArea = /^[“"]([^“”"]*\p{L}[^“”"]*)[”"]$/u;
 // “Lekki, preferably in an estate”: the area, then a wish that `extractHomesFollowUpDemandCriteria` reads. “I prefer it” is a remark.
 const editWish = /^([“"][^“”"]+[”"][^“”"]*?|[^“”"]+?)(?:\s*[,.;(–—]\s*|\s+-\s+|\s+)(?:(?:and|with)\s+)?((?:(?:(?:i|we)(?:['’]d)?\s+(?:would\s+)?)?prefer(?:ably)?|ideally|(?:(?:i|we|it)\s+)?must\s+have|(?:it\s+)?must\s+be|(?:i|we)\s+require)\b(?!\s+(?:it|that|this|there|them)\b).*)$/is;
-// An amount on its own line with a period is the budget. Elsewhere the ordinary reader decides, so “parking for ₦50k per month” stays a wish.
-const priceAlone = /^(?:(?:for|at)\s+)?((?:₦|NGN|N)\s?\d[\d,.]*(?:\s?(?:k|m|million|thousand))?\s*(?:\/|per|an?|every)?\s*(?:year|yr|annum|month|yearly|annually|monthly))$/i;
+// An amount on its own may be the cost of the wish before it, so Neo does not use it as the budget.
+const amountAlone = /^(?:(?:for|at|under|below|up\s+to|max)\s+)?(?:(?:₦|NGN|N)\s?\d[\d,.]*|\d[\d,.]*\s?(?:k|m|million|thousand)\b)(?:\s?(?:k|m|million|thousand))?(?:\s*(?:\/|per|an?|every)?\s*(?:year|yr|annum|month|yearly|annually|monthly))?(?:\s+max)?$/i;
+const courtesy = /^(?:(?:please|pls|abeg|thanks|thank\s+you|and|also)\b(?:\s+(?:a\s+lot|so\s+much|very\s+much|in\s+advance|sir|ma|neo)\b)*[\s,]*)+/i;
 const wishBreak = /[.;!?](?=\s|$)|\n|(?:,\s*(?:and\s+)?|\s+and\s+)(?=(?:(?:i|we|it)\s+)?must\s+have\b)/i;
 const wishStart = /^(?:(?:and|also)\s+)?(?:(?:(?:i|we)(?:['’]d)?\s+(?:would\s+)?)?prefer|ideally|(?:(?:i|we|it)\s+)?must\s+have|(?:it\s+)?must\s+be|(?:i|we)\s+require)/i;
-const homeStart = /^(?:(?:and|also|please)[\s,]+)*(?:make\s+it|change\s+it\s+to|it\s+should\s+be|(?:i|we)\s+(?:now\s+)?(?:want|need))\s+(?:an?\s+)?(.+)$/i;
+const homeStart = /^(?:(?:make\s+it|change\s+it\s+to|it\s+should\s+be|(?:i|we)\s+(?:now\s+)?(?:want|need))\s+)?(?:an?\s+)?(.+)$/i;
 // Whole answers that are ordinary words, not names.
-const noName = /^(?:(?:any|some|no|every|what|where|which)(?:where|thing|ever)|any|none|here|there|soon|yes|no|ok|okay|sure|maybe|cheap|cheaper|closer|nearer|better)$/i;
+const noName = /^(?:(?:any|some|no|every|what|where|which)(?:where|thing|ever)|any|none|here|there|soon|later|elsewhere|town|work|yes|no|ok|okay|sure|maybe|cheap|cheaper|closer|nearer|better)$/i;
 const nameWord = /^(?:\p{Lu}[\p{L}'’.-]*|\d[\p{L}\d]*),?$/u;
 
 /** A change Neo could not read safely. `area` and `request` are what to offer when one name may have been meant. */
-/** `unread`: sentences Neo did not use. `amountInWish`: money that stayed in a wish, so the saved limit did not change. */
+/** `unread`: parts Neo did not use. `amountInWish`: money Neo did not read as the budget, so the saved limit did not change. */
 export type HomesSearchEdit = HomesDemandCriteriaExtraction & { unread?: string[]; amountInWish?: boolean };
 export type HomesUnclearEdit = { unclear: true; area?: string; request?: string };
 
@@ -154,39 +155,56 @@ export function readHomesSearchEdit(body: string, now: string | undefined, saved
   return { ...wished, ...rent, criteria: { ...wished.criteria, ...rent?.criteria, ...(home ? { apartmentType: changedHomeType(saved.apartmentType, home) } : {}), areaLabel } };
 }
 
-/** What follows the area: a wish, then any further sentences. Sentences with nothing to save, or that contradict an earlier one, are returned as `unread`. */
+/** “3 bedroom flat”, “I want a duplex” or “make it a 3 bedroom flat for ₦5m per year”, when that is the whole text. */
+function readHomeRequest(text: string, now: string | undefined): HomesDemandCriteriaExtraction | undefined {
+  const home = homeStart.exec(text)![1].replace(/bedrooms\b/i, "bedroom"), price = editBudget.exec(home), kind = price ? price[1] : home;
+  const { apartmentType } = extractHomesFollowUpDemandCriteria(kind, now).criteria;
+  if (apartmentType?.toLowerCase() !== kind.toLowerCase()) return undefined;
+  const budget = price ? extractHomesFollowUpDemandCriteria(`budget ${price[2]}`, now) : undefined;
+  return { ...budget, criteria: { ...budget?.criteria, apartmentType } };
+}
+
+/**
+ * What follows the area: a wish, then any further sentences. Every part is either used or returned in `unread`,
+ * so a reply can name it. A part that contradicts an earlier one is not used.
+ */
 function readEditWish(text: string, area: string, now: string | undefined): HomesSearchEdit | undefined {
   const all: HomesSearchEdit & { unread: string[] } = { criteria: {}, unread: [] };
-  const sentences = text.replace(/\b(St|Dr|Mr|Mrs|Rd)\.(?=\s)/g, "$1").split(wishBreak).map(part => part.trim()).filter(part => /[\p{L}\d]/u.test(part) && !/^(?:thanks|thank you|please|pls|abeg)\b.{0,20}$/i.test(part));
+  let amountLeft = false;
+  const use = (said: string, read: HomesDemandCriteriaExtraction | undefined): boolean => {
+    const { criteria, ...questions } = read ?? { criteria: {} }, isText = (key: string) => key === "preferences" || key === "hardRequirements";
+    if ((!Object.keys(criteria).length && !Object.keys(questions).length) || Object.keys(criteria).some(key => !isText(key) && key in all.criteria)) { all.unread.push(said); return false; }
+    for (const key of ["preferences", "hardRequirements"] as const) if (criteria[key] && all.criteria[key]) criteria[key] = `${all.criteria[key]}, ${criteria[key]}`;
+    Object.assign(all, questions, { criteria: { ...all.criteria, ...criteria } });
+    return true;
+  };
+  // “St. Mary” and “No. 5” are not the end of a sentence. “Main St.” is.
+  const sentences = text.replace(/(?<![A-Z]\w*\s)\b(St|Dr|Mr|Mrs)\.(?=\s+[A-Z])|\b(No)\.(?=\s+\d)/g, "$1$2").split(wishBreak).map(part => part.trim()).filter(part => /[\p{L}\d]/u.test(part));
+  let last: "preferences" | "hardRequirements" = "preferences";
   for (const [index, sentence] of sentences.entries()) {
-    const isWish = !index || wishStart.test(sentence), home = isWish ? undefined : homeStart.exec(sentence)?.[1].replace(/bedrooms\b/i, "bedroom");
-    // “With a balcony”, “and a borehole” or, after “caution fee”, “₦200k” on the next line goes on with the last wish.
-    const more = !isWish && (all.criteria.preferences || all.criteria.hardRequirements) && (/^(?:with|and\s+(?:an?|the))\s+\S/i.test(sentence) || feeBefore.test(sentences[index - 1]!) && /^(?:₦|NGN|N)\s?\d/i.test(sentence));
-    let read: HomesDemandCriteriaExtraction = { criteria: {} };
-    if (home) {
-      const price = editBudget.exec(home), kind = price ? price[1] : home;
-      const { apartmentType } = extractHomesFollowUpDemandCriteria(kind, now).criteria;
-      if (apartmentType?.toLowerCase() === kind.toLowerCase()) read = price ? extractHomesFollowUpDemandCriteria(`budget ${price[2]}`, now) : read;
-      if (apartmentType?.toLowerCase() === kind.toLowerCase()) read.criteria.apartmentType = apartmentType;
-    } else if (more) {
-      const last = all.criteria.hardRequirements && !/\bprefer|\bideally/i.test(sentences[index - 1]!) ? "hardRequirements" : all.criteria.preferences ? "preferences" : "hardRequirements";
-      read.criteria[last] = sentence;
-    } else {
+    if (!index || wishStart.test(sentence)) {
       // Other money stays in the wish, as when a limit is already saved.
-      const { criteria: { apartmentType: _mentioned, areaLabel, ...criteria }, proximityReference: landmark, ...questions } = extractHomesFollowUpDemandCriteria(isWish ? `Change it to a home in ${area}, ${sentence}` : sentence.replace(priceAlone, "budget $1"), now, { budgetKnown: true, areaKnown: true });
+      const { criteria: { apartmentType: _mentioned, areaLabel, ...criteria }, proximityReference: landmark, ...questions } = extractHomesFollowUpDemandCriteria(`Change it to a home in ${area}, ${sentence}`, now, { budgetKnown: true, areaKnown: true });
       // “Must have a place close to Shoprite” is a must-have only, so it does not also replace the saved preference.
       if (landmark && criteria.hardRequirements?.includes(landmark) && criteria.preferences === `Close to ${landmark}`) delete criteria.preferences;
-      if (isWish ? areaLabel === area && (criteria.preferences || criteria.hardRequirements) : !areaLabel) read = { ...questions, criteria };
+      const saved = use(sentence, areaLabel === area && (criteria.preferences || criteria.hardRequirements) ? { ...questions, criteria } : undefined);
+      if (!index && !saved) return undefined;
+      if (saved) last = criteria.hardRequirements ? "hardRequirements" : "preferences";
+      continue;
     }
-    const keys = Object.keys(read.criteria) as Array<keyof HomesInitialDemandCriteria>, isText = (key: string) => key === "preferences" || key === "hardRequirements";
-    if (!index && !keys.length) return undefined;
-    if ((!keys.length && Object.keys(read).length < 2) || keys.some(key => !isText(key) && key in all.criteria)) { all.unread.push(sentence); continue; }
-    for (const key of ["preferences", "hardRequirements"] as const) if (read.criteria[key] && all.criteria[key]) read.criteria[key] = `${all.criteria[key]}, ${read.criteria[key]}`;
-    const { criteria, ...questions } = read;
-    Object.assign(all, questions, { criteria: { ...all.criteria, ...criteria } });
+    // “With a balcony” or “and a borehole” on the next line goes on with the last wish.
+    if (/^(?:with|and\s+an?)\s+\S/i.test(sentence)) { use(sentence, { criteria: { [last]: sentence } }); continue; }
+    const said = sentence.replace(courtesy, "");
+    if (!said) continue;
+    const home = readHomeRequest(said, now);
+    if (home) { use(sentence, home); continue; }
+    for (const part of said.split(/,\s+(?:(?:and|but|then)\s+)?|\s+(?:and|but|then)\s+/i).filter(Boolean)) {
+      if (amountAlone.test(part)) { all.unread.push(part); amountLeft = true; continue; }
+      const { criteria: { apartmentType: _mentioned, areaLabel, ...criteria }, proximityReference: _landmark, ...questions } = extractHomesFollowUpDemandCriteria(part, now, { budgetKnown: true, areaKnown: true });
+      use(part, readHomeRequest(part, now) ?? (areaLabel ? undefined : { ...questions, criteria }));
+    }
   }
-  const { criteria } = all;
-  all.amountInWish = scanLocalValues([criteria.preferences, criteria.hardRequirements].filter(Boolean).join("; ")).amounts.length > 0;
+  all.amountInWish = amountLeft || scanLocalValues([all.criteria.preferences, all.criteria.hardRequirements].filter(Boolean).join("; ")).amounts.length > 0;
   return all;
 }
 
