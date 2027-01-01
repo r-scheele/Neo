@@ -89,7 +89,7 @@ type SearchRow = {
   max_rent_minor_units: string | number | null; max_rent_period: "monthly" | "annual" | null; fee_treatment: "rent_only" | "rent_plus_disclosed_fees" | null;
   move_in_start: string | null; move_in_end: string | null; max_distance_km: string | number | null; desired_travel_minutes: number | null;
   travel_mode: "driving" | "walking" | "transit" | null; notification_preference: "standard" | "instant" | null;
-  notification_consent: boolean; notification_consent_at?: string | null; version: number; expires_at: string | null; created_at: string; updated_at: string;
+  notification_consent: boolean; notification_consent_at?: string | null; notification_consent_event_id?: string | null; version: number; expires_at: string | null; created_at: string; updated_at: string;
 };
 type MatchRow = {
   id: string; tenant_id: string; listing_id: string; listing_version: number; subscription_id: string; subscription_version: number;
@@ -328,11 +328,11 @@ export async function evaluateHomesSearchMatches(db: AppDatabase, input: Matchin
 
 export async function homesRentalCostNotificationAllowed(db: AppDatabase, command: OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "rental_cost_change" }>>): Promise<boolean> {
  const payload = command.payload;
- const allowed = await db.queryOne<{ canonical_phone: string; notification_consent_at: string | null }>(`SELECT p.canonical_phone, s.notification_consent_at FROM homes_participants p JOIN homes_interests i ON i.tenant_id=p.tenant_id AND i.seeker_participant_id=p.id
+ const allowed = await db.queryOne<{ canonical_phone: string; at: string | null; eventId: string | null }>(`SELECT p.canonical_phone, s.notification_consent_at AS at, s.notification_consent_event_id AS "eventId" FROM homes_participants p JOIN homes_interests i ON i.tenant_id=p.tenant_id AND i.seeker_participant_id=p.id
       JOIN homes_search_subscriptions s ON s.id=i.subscription_id AND s.tenant_id=i.tenant_id JOIN homes_listings l ON l.id=i.listing_id AND l.tenant_id=i.tenant_id
       WHERE p.tenant_id=$1 AND p.id=$2 AND l.id=$3 AND l.status='published' AND l.version >= $4 AND i.status='expressed' AND s.notification_consent=TRUE AND s.status='active' AND (s.expires_at IS NULL OR s.expires_at > $5) AND (l.expires_at IS NULL OR l.expires_at > $5) ORDER BY s.notification_consent_at DESC NULLS LAST LIMIT 1`, [command.tenantId, payload.recipientParticipantId, payload.listingId, payload.listingVersion, new Date().toISOString()]);
  return Boolean(allowed && allowed.canonical_phone === payload.toPhoneNumber
-  && !await apartmentAlertsStopped(db, payload.toPhoneNumber, allowed.notification_consent_at));
+  && !await apartmentAlertsStopped(db, payload.toPhoneNumber, allowed));
 }
 
 export async function queueHomesMatchMediaNotifications(db: AppDatabase, input: {
@@ -412,7 +412,7 @@ const listing = await db.queryOne<MatchAlertListing>(
   );
 if (!listing) throw new Error("Homes match listing is unavailable before delivery.");
 const stopped = async () => {
-  if (!await apartmentAlertsStopped(db, command.payload.toPhoneNumber, searchState.notification_consent_at ?? null)) return;
+  if (!await apartmentAlertsStopped(db, command.payload.toPhoneNumber, { at: searchState.notification_consent_at, eventId: searchState.notification_consent_event_id })) return;
   await db.execute("UPDATE homes_match_alerts SET status='suppressed',error_code='stopped',updated_at=$1 WHERE id=$2", [new Date().toISOString(), command.payload.alertId]);
   return { providerReference: `homes-alert:${command.payload.alertId}:suppressed` };
 };

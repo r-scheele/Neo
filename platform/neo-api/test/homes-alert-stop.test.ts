@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { AsyncResource } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import test, { type TestContext } from "node:test";
 import { confirmHomesInterest, evaluateHomesListingMatches, queueHomesRentalCostChangeNotifications, stageHomesInterest } from "../src/homes/homes-matching";
 import { createOrResumeHomesListingDraft } from "../src/homes/homes-listings";
@@ -8,7 +9,7 @@ import { createOrResumeHomesSearchDraft } from "../src/homes/homes-searches";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 import { claimNextOutboxCommand, receiveInboxEvent } from "../src/shared/durable-queue";
 import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant } from "../src/shared/identity";
-import { applyVerifiedNotificationIngress, notificationRouteBinding, parseNotificationCommand, recordNotificationIngress } from "../src/shared/notifications/preferences";
+import { apartmentAlertsStopped, applyVerifiedNotificationIngress, notificationRouteBinding, parseNotificationCommand, recordNotificationIngress, setNotificationPurposeConsent } from "../src/shared/notifications/preferences";
 import { defineChannelRoute } from "../src/shared/platform/channel-routing";
 import { createCertifiedWhatsAppProvider, recordProviderCertification, requiredCertificationChecks } from "../src/shared/provider-certification";
 import { observeWhatsAppProvider } from "../src/shared/provider-operations";
@@ -87,14 +88,18 @@ async function fixture(t: TestContext, db: AppDatabase) {
     homesEnabled: true, homesMatchingEnabled: true,
   } as unknown as Parameters<typeof createRuntimeWorkerHandlers>[1]);
 
-  const receive = AsyncResource.bind(async (body: string, apply = false) => {
-    await db.transaction(async (tx) => {
+  /** A message as the webhook stores it. WhatsApp gives whole seconds, so `sentAt` can be before it was received. */
+  const receive = AsyncResource.bind(async (body: string, apply = false, sentAt?: string) => {
+    return await db.transaction(async (tx) => {
       const { event } = await receiveInboxEvent(tx, { provider: "mock", eventType: "whatsapp_message", providerEventId: `${route.routeId}:${randomUUID()}`,
         conversationKey: `whatsapp:${seeker}`, occurredAt: new Date().toISOString(), payload: { body } });
       await recordNotificationIngress(tx, event, { phone: seeker, routeId: route.routeId, routeBinding: notificationRouteBinding(route),
-        occurredAt: event.createdAt, command: parseNotificationCommand(body) as never });
+        occurredAt: sentAt ?? event.createdAt, command: parseNotificationCommand(body) as never });
+      return event;
+    }).then(async (event) => {
+      if (apply) await applyVerifiedNotificationIngress(db, seeker);
+      return event;
     });
-    if (apply) await applyVerifiedNotificationIngress(db, seeker);
   });
   const queue = async (kind: Kind) => {
     const sourceEventId = randomUUID();
@@ -116,10 +121,12 @@ async function fixture(t: TestContext, db: AppDatabase) {
     return result.providerReference;
   };
   const alert = () => db.queryOne<{ status: string; error_code: string | null }>("SELECT status, error_code FROM homes_match_alerts ORDER BY created_at DESC LIMIT 1");
-  const agreeAgain = () => db.execute("UPDATE homes_search_subscriptions SET notification_consent_at = $1", [new Date(Date.now() + 1000).toISOString()]);
+  /** In the app the agreement has only a time. In WhatsApp it also names the message that gave it. */
+  const agree = (at = new Date().toISOString(), eventId = "app-consent") =>
+    db.execute("UPDATE homes_search_subscriptions SET notification_consent_at = $1, notification_consent_event_id = $2", [at, eventId]);
   const timing = () => `STOP committed ${(seen.stopped - seen.guard).toFixed(1)} ms after the guard read began, ${seen.calls.length} provider call(s)`
     + (seen.calls.length ? ` at ${seen.calls.map((call) => (call - seen.guard).toFixed(1)).join(", ")} ms` : "");
-  return { db, userId, during, seen, receive, queue, deliver, alert, agreeAgain, timing };
+  return { db, userId, during, seen, receive, queue, deliver, alert, agree, timing };
 }
 
 for (const kind of ["match alert", "rental cost change"] as const) {
@@ -175,7 +182,7 @@ for (const stop of ["STOP", "stop apartment alerts", "stop promotions"]) {
     await f.queue("match alert");
     assert.match(await f.deliver(), /:suppressed$/);
     assert.equal(f.seen.calls.length, 0);
-    await f.agreeAgain();
+    await f.agree();
     await f.db.execute("UPDATE homes_match_alerts SET status = 'pending', error_code = NULL");
     await f.db.execute("UPDATE outbox_commands SET status = 'pending', lease_owner = NULL, lease_expires_at = NULL WHERE command_type = 'domain_notification'");
     assert.match(await f.deliver(), /^wamid\./);
@@ -183,9 +190,66 @@ for (const stop of ["STOP", "stop apartment alerts", "stop promotions"]) {
   }));
 }
 
+for (const kind of ["match alert", "rental cost change"] as const) {
+  for (const stop of ["STOP", "stop apartment alerts", "stop promotions"]) {
+    test(`${kind}: ${stop} in the same second as the agreement still counts after START`, (t) => withHomes(t, async (f) => {
+      await f.agree();
+      // WhatsApp's whole seconds make the stop look earlier than the agreement it followed.
+      await f.receive(stop, true, new Date(Date.now() - 1000).toISOString());
+      await f.receive("START NOTIFICATIONS", true, new Date(Date.now()).toISOString());
+      await f.queue(kind);
+      assert.match(await f.deliver(), /:suppressed$/);
+      assert.equal(f.seen.calls.length, 0);
+    }));
+
+    test(`${kind}: ${stop} received after an agreement that was handled late still counts after START`, (t) => withHomes(t, async (f) => {
+      const yes = await f.receive("Yes, turn on alerts");
+      await f.receive(stop, true);
+      await f.receive("START NOTIFICATIONS", true);
+      await f.agree(new Date().toISOString(), yes.id);
+      await f.queue(kind);
+      assert.match(await f.deliver(), /:suppressed$/);
+      assert.equal(f.seen.calls.length, 0);
+    }));
+  }
+}
+
+test("an agreement in a message received after the stop brings alerts back", (t) => withHomes(t, async (f) => {
+  await f.receive("STOP", true);
+  await f.receive("START NOTIFICATIONS", true);
+  const yes = await f.receive("Yes, turn on alerts");
+  await f.agree(ago(hour), yes.id);
+  await f.queue("match alert");
+  assert.match(await f.deliver(), /^wamid\./);
+  assert.equal(f.seen.calls.length, 1);
+}));
+
+for (const stop of ["STOP", "stop promotions"]) for (const kind of ["match alert", "rental cost change"] as const) {
+  test(`${kind}: ${stop} applied before the upgrade counts, until the person agrees again`, (t) => withHomes(t, async (f) => {
+    await f.receive(stop, true);
+    await f.receive("START NOTIFICATIONS", true);
+    // The version before this one kept no order for apartment alerts.
+    await f.db.execute(stop === "STOP" ? "DELETE FROM neo_notification_permissions WHERE scope_key = 'apartment_match_alerts'"
+      : "UPDATE neo_notification_permissions SET stopped_receipt_order = NULL WHERE scope_key = 'apartment_match_alerts'");
+    await f.db.execute(readFileSync(new URL("../db/migrations/220_apartment_alert_stop_order.sql", import.meta.url), "utf8"));
+    await f.queue(kind);
+    assert.match(await f.deliver(), /:suppressed$/);
+    assert.equal(f.seen.calls.length, 0);
+    assert.equal(await apartmentAlertsStopped(f.db, seeker, { at: new Date().toISOString(), eventId: "app-consent" }), false);
+  }));
+}
+
+test("the upgrade leaves a person who never stopped alone", (t) => withHomes(t, async (f) => {
+  await f.receive("Hello", true);
+  await setNotificationPurposeConsent(f.db, f.userId, "apartment_match_alerts", true);
+  await f.db.execute(readFileSync(new URL("../db/migrations/220_apartment_alert_stop_order.sql", import.meta.url), "utf8"));
+  await f.queue("match alert");
+  assert.match(await f.deliver(), /^wamid\./);
+}));
+
 test("agreeing to alerts while STOP is still on does not send one", (t) => withHomes(t, async (f) => {
   await f.receive("STOP", true);
-  await f.agreeAgain();
+  await f.agree();
   await f.queue("match alert");
   assert.match(await f.deliver(), /:suppressed$/);
   assert.equal(f.seen.calls.length, 0);
