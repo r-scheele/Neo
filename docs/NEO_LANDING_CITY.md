@@ -31,7 +31,7 @@ The page is deliberately minimal: white, one accent, one main action, no picture
 - **Two lines.** From 64em everything hangs from the left edge and the middle of the page: titles on the left, what to do about them on the right.
 - **Space separates, lines do not.** No section background, side stripe or divider. Lines are kept for underlined links.
 - **Green means WhatsApp.** The green action colour appears only on things that open WhatsApp. Every other control is ink.
-- **Two typefaces.** Ojuju (display), drawn by the Nigerian type designer Chisaokwu Joboson, gives the page a voice from here; its heavy horizontals only work large, so nothing below 1.5rem uses it. Source Sans 3 (body) stays clear at small sizes. Both are SIL Open Font License and self-hosted in `platform/neo-api/assets/fonts/`; `SourceSans3-Naira.woff2` adds only ₦ for the parked chats (bring back its `@font-face` with them) and is named "Neo Naira" inside, because the licence reserves the name "Source". Weights are 400 and 700. An Arial fallback is narrowed to the same width so text hardly moves when the fonts arrive.
+- **One typeface.** The visitor's own system face, from `platform/neo-api/src/shared/typography.ts` (see `docs/NEO_BRAND_SYSTEM.md`, Typography). Weights are 400 and 600. No font is downloaded, and ₦ comes with the system face.
 - **Left out on purpose.** Dots between words, small labels above headings, gradients, glow, decorative numbers. `landing/tests/content.test.mjs` checks the ones that can be read from the source.
 - **Very few words.** A section is a title of two or three words and one short line. Cut a sentence before adding one.
 - **Plain English.** `landing/tests/content.test.mjs` rejects emoji, exclamation marks and stock marketing phrases.

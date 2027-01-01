@@ -1,3 +1,4 @@
+import { NEO_FONT_SANS } from "../shared/typography";
 import type { AppDatabase } from "../shared/db";
 import { buyerRoute, FIND_ANOTHER } from "./find-another";
 import type { InterestSite } from "./item-interest";
@@ -14,16 +15,16 @@ const headers = {
 };
 const css = `
 * { box-sizing:border-box }
-body { margin:0; background:#f5f5ef; color:#163833; font:1rem/1.5 system-ui,sans-serif }
+body { margin:0; background:#f5f5ef; color:#163833; font:1rem/1.5 ${NEO_FONT_SANS} }
 main { width:min(100% - 32px, 640px); margin:clamp(24px,7vh,76px) auto; overflow-wrap:anywhere }
 header { display:flex; align-items:center; justify-content:space-between; margin-bottom:20px }
-b { font-size:26px; letter-spacing:-1.5px }
+b { font-size:26px; font-weight:600; letter-spacing:-.01em }
 article { background:white; border:1px solid #dce3dc; padding:clamp(20px,5vw,40px); border-radius:22px }
-h1 { font-size:clamp(26px,5vw,36px); letter-spacing:-.035em; line-height:1.15; margin:12px 0 }
-strong { display:block; color:#08745b; font-size:clamp(24px,5vw,32px); letter-spacing:-.025em }
+h1 { font-size:clamp(26px,5vw,36px); font-weight:600; letter-spacing:-.01em; line-height:1.15; margin:12px 0 }
+strong { display:block; color:#08745b; font-size:clamp(24px,5vw,32px); font-weight:600; letter-spacing:-.01em }
 dl { margin:24px 0 12px }
 div { display:grid; grid-template-columns:36% 1fr; border-top:1px solid #e4e9e6; padding:12px 0; gap:12px }
-dd { margin:0; font-weight:550 }
+dd { margin:0; font-weight:600 }
 dt,small,header span { color:#506762 }
 small { display:block; font-size:.9rem }
 a { display:inline-block; background:#155c4d; color:white; padding:12px 18px; border-radius:10px }

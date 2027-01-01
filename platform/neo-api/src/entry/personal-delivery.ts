@@ -54,11 +54,11 @@ export async function deliveryResponse(db: AppDatabase, env: RuntimeEnv, method:
     status, headers, contentType: "text/html; charset=utf-8",
     body: shell(title, `<style>
       .interest {max-width:620px;margin:auto;padding:26px 18px;display:grid;gap:18px;overflow-wrap:anywhere}
-      .interest h1 {font-size:32px;letter-spacing:-.035em}.interest h2 {font-size:21px}
+      .interest h1 {font-size:32px}.interest h2 {font-size:21px}
       .interest section {background:white;border:1px solid var(--line);border-radius:16px;padding:18px;display:grid;gap:14px}
       .interest form,.interest label {display:grid;gap:10px;min-width:0}
       .interest input,.interest select {padding:12px;width:100%;min-width:0;border:1px solid var(--line);border-radius:8px;font:inherit}
-      .interest button {width:100%;margin:0}.interest a {color:var(--trust);font-weight:650}
+      .interest button {width:100%;margin:0}.interest a {color:var(--trust);font-weight:600}
       .interest p {line-height:1.5;margin:0}
     </style><main class="interest"><p class="eyebrow">${quoteOnly ? "Simulated delivery quote" : "Test delivery"}</p><h1>${title}</h1><p><strong>${quoteOnly
       ? "Simulation only. Use fictional details. No payment, booking or dispatch." : TEST_BOOKING_NOTICE}</strong></p>${body}</main>

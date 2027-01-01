@@ -85,11 +85,11 @@ export async function interestResponse(db: AppDatabase, env: RuntimeEnv, method:
     status, headers: { ...headers, ...extra }, contentType: "text/html; charset=utf-8",
     body: shell(title, `<style>
       .interest {max-width:620px;margin:auto;padding:26px 18px;display:grid;gap:18px;overflow-wrap:anywhere}
-      .interest h1 {font-size:32px;letter-spacing:-.035em}.interest h2 {font-size:21px}
+      .interest h1 {font-size:32px}.interest h2 {font-size:21px}
       .interest section {background:white;border:1px solid var(--line);border-radius:16px;padding:18px;display:grid;gap:14px}
       .interest form,.interest label,.interest details[open] {display:grid;gap:10px}
       .interest input,.interest select {padding:12px;width:100%;min-width:0;border:1px solid var(--line);border-radius:8px;font:inherit}
-      .interest button {width:100%;margin:0}.interest a,.interest summary {color:var(--trust);font-weight:650;cursor:pointer}
+      .interest button {width:100%;margin:0}.interest a,.interest summary {color:var(--trust);font-weight:600;cursor:pointer}
       .interest p {line-height:1.5;margin:0}.interest form,.interest section {min-width:0}
     </style><main class="interest"><p class="eyebrow">Private conversations</p><h1>${title}</h1>${body}</main>
     <script>addEventListener("pagehide",()=>document.querySelector(".interest")?.replaceChildren());

@@ -282,9 +282,9 @@ test("public legal pages describe privacy, terms, and deletion without exposing 
     assert.match(page, /<h1>[^<]+<\/h1>/);
     assert.match(page, /<html lang="en-NG">/);
     assert.match(page, /href="#main"[\s\S]*id="main"/);
-    // One look with the homepage: its two fonts, and none of the retired labels, blue, or panels.
-    assert.match(page, /\/assets\/fonts\/ojuju\/Ojuju\.woff2/);
-    assert.match(page, /\/assets\/fonts\/source-sans-3\/SourceSans3\.woff2/);
+    // One look with the homepage: the shared system type, and none of the retired labels, blue, or panels.
+    assert.match(page, /--neo-font-sans: -apple-system, BlinkMacSystemFont,/);
+    assert.doesNotMatch(page, /@font-face|\/assets\/fonts\//);
     assert.doesNotMatch(page, /neo-web-system\.css|class="eyebrow"|126b8e|Geist Sans/);
   }
 
@@ -333,13 +333,9 @@ test("parent page uses one Neo number and never a product number", async () => {
     assert.match(landingHtml, /<h1 id="hero-title">Get things done <span class="said">on WhatsApp\.<\/span><\/h1>/);
     assert.match(landingHtml, /rel="canonical" href="\/"/);
     assert.match(landingHtml, /href="\/docs"/);
-    const fonts = [...landingHtml.matchAll(/url\("(\/assets\/fonts\/[^"]+)"\)/g)].map((match) => match[1]);
-    assert.equal(fonts.length, 2);
-    for (const path of fonts) {
-      const font = await webResponseForRequest(db, testEnv, "GET", path);
-      assert.equal(font?.status, 200, path);
-      assert.equal(font?.contentType, "font/woff2");
-    }
+    // The server puts the shared type system into the page, and no font is downloaded.
+    assert.match(landingHtml, /--neo-font-sans: -apple-system, BlinkMacSystemFont,/);
+    assert.doesNotMatch(landingHtml, /__NEO_TYPOGRAPHY__|@font-face|\/assets\/fonts\//);
     const siteEnv = { ...testEnv, NEO_PARENT_SITE_URL: "https://withneo.app", NEO_COMMERCE_SITE_URL: "https://shop.withneo.app", NEO_HOMES_SITE_URL: "https://homes.withneo.app" };
     const missing = await webResponseForRequest(db, siteEnv, "GET", "/nothing-here", undefined, { hostname: "withneo.app" });
     assert.equal(missing?.status, 404);
@@ -402,9 +398,6 @@ test("parent page uses one Neo number and never a product number", async () => {
     for (const path of [
       "/assets/web/neo-web-system.css",
       "/assets/web/neo-scroll-motion.js",
-      "/assets/fonts/geist/Geist-Variable.woff2",
-      "/assets/fonts/geist/GeistMono-Variable.woff2",
-      "/assets/fonts/source-sans-3/SourceSans3.woff2",
       "/assets/brand/neo/neo-logo.png",
       "/assets/brand/neo/neo-mark.png",
       "/assets/brand/commerce/neo-commerce-logo.png",
