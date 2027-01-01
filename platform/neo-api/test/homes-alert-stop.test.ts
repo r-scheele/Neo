@@ -515,18 +515,11 @@ test("match alert: after that crash its delivery record claims nothing, and the 
   assert.equal((await delivery(f)).length, 1, "no second alert is created");
 }));
 
-test("match alert: while one may have arrived, the person's other search does not alert them to the same home", (t) => withHomes(t, async (f) => {
+// An edit hides the first alert, so the same home can be queued again, here from another search of the same person.
+for (const [when, settled] of [["at once", false], ["after it is known to be lost", true]] as const) test(`match alert: one that may have arrived still counts when its search is edited ${when}`, (t) => withHomes(t, async (f) => {
   await f.queue("match alert");
   await f.dies();
-  await f.queueFromSecondSearch();
-  for (const ms of [0, ...later, ...later]) await f.tick(ms);
-  assert.equal(f.seen.calls.length, 1);
-}));
-
-test("match alert: one that may have arrived still counts after its search is edited", (t) => withHomes(t, async (f) => {
-  await f.queue("match alert");
-  await f.dies();
-  await f.tick(60_000);
+  if (settled) await f.tick(60_000);
   const search = (await f.db.queryOne<{ id: string; participant_id: string; version: number }>("SELECT id, participant_id, version FROM homes_search_subscriptions"))!;
   await updateHomesSearch(f.db, { tenantId: homes, participantId: search.participant_id, subscriptionId: search.id, actorId: seeker, conversationIdentity: "homes:seeker", expectedVersion: search.version,
     sourceEventId: "edit", traceId: "edit", maxRentMinorUnits: 390000000, maxRentPeriod: "annual" });
