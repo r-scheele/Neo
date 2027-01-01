@@ -5,6 +5,9 @@ import { randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";
 import { ingestWhatsAppWebhook, mockConversationPlanner } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
 import type { ConversationPlan, ConversationPlanner } from "../src/shared/commerce-conversation-contracts";
+import { getOutboxCommand } from "../src/shared/durable-queue";
+import { createOutboxWhatsAppProvider, deliverWhatsAppOutboxCommand, type WhatsAppSendCommandPayload } from "../src/shared/provider-runtime";
+import { mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 import { createProduct, createProductVariant, publishProduct } from "../src/commerce/catalog";
 import { createAddress, createMerchant, createStore, createUser } from "../src/commerce/commerce";
 import { openTestDatabase, runMigrations } from "../src/shared/db";
@@ -21,14 +24,20 @@ let phones = 0;
 const person = () => "+23480111195" + String(phones++).padStart(2, "0");
 const SALE = "I want to sell my iPhone 13, 128GB, fairly used, for ₦350,000 around Tanke, Ilorin.";
 const OUT_OF_DATE = /out of date/;
+const photos: string[] = [];
+let receiptOrder = 0;
 
-async function send(phone: string, body: string, options: { tap?: boolean; image?: boolean; signIn?: boolean; event?: Partial<WhatsAppInboundWebhookEvent>; plan?: Partial<ConversationPlan> } = {}) {
+async function send(phone: string, body: string, options: { tap?: boolean; image?: boolean; signIn?: boolean; queued?: boolean; event?: Partial<WhatsAppInboundWebhookEvent>; plan?: Partial<ConversationPlan> } = {}) {
   const eventId = randomUUID();
   const planner: ConversationPlanner = { ...mockConversationPlanner, ...(options.plan
     ? { plan: input => ({ ...(mockConversationPlanner.plan(input) as ConversationPlan), ...options.plan }) } : {}) };
   const result = await ingestWhatsAppWebhook(db, {
     verifiedEvent: { eventId, providerMessageId: eventId, fromPhoneNumber: phone, channelRoute: alertRoute, body, rawPayload: {},
       messageType: options.tap ? "interactive" : options.image ? "image" : "text", media: options.image ? { kind: "image", id: eventId } : undefined, ...options.event },
+    // Queued replies wait in the outbox, as they do in production, instead of being sent at once.
+    ...(options.queued ? { provider: createOutboxWhatsAppProvider(db, mockWhatsAppProvider, { sourceEventId: eventId, aggregateId: phone, traceId: eventId }),
+      inboxEvent: { id: eventId, occurredAt: new Date().toISOString(), receiptOrder: ++receiptOrder } } : {}),
+    salePhoto: async (_tx, { media }) => { photos.push(media.id); return true; },
     conversationPlanner: planner, privateTurnsEnabled: true, savedRequestsEnabled: true, homesBrowseTenantId: "neo-homes",
     reminderDeliveryAvailable: async () => true, ownerEntry: async () => options.signIn === false ? undefined : "https://example.test/sell",
     identityHashSecret: "test-only-replay-key-of-enough-length", metaCatalogId: "catalog-1", addressFlowId: "flow-address", paymentFlowId: "flow-payment",
@@ -37,7 +46,7 @@ async function send(phone: string, body: string, options: { tap?: boolean; image
   const payload = result.outboundMessage?.rawPayload as WhatsAppOutboundMessagePayload;
   const controls = payload?.interactive;
   const buttons = controls?.type === "button" ? controls.buttons : [];
-  return { session: result.session, payload, text: result.outboundMessage?.body ?? "", id(title: string) {
+  return { session: result.session, payload, sent: result.outboundMessage, text: result.outboundMessage?.body ?? "", id(title: string) {
     const button = buttons.find(b => b.title === title);
     assert.ok(button, `${title} in: ${result.outboundMessage?.body}`);
     return button.id;
@@ -119,6 +128,70 @@ test("a bare cancel closes the sale after small talk, and asks when a reminder i
   await send(three, "Find me a laptop under 300k", { plan: SEARCH });
   await send(three, "Remind me in 2 hours to call Mum");
   assert.match((await send(three, "Cancel")).text, /Which do you want to cancel/);
+});
+
+test("a photo after the which-one-to-cancel question is not added to the sale", async () => {
+  for (const saved of [true, false]) {
+    const phone = person();
+    const preview = await send(phone, SALE);
+    if (saved) {
+      const draft = await send(phone, preview.id("Save private draft"), { tap: true });
+      assert.match((await send(phone, draft.id("Add photos"), { tap: true })).text, /Send one photo/);
+    }
+    await send(phone, "Remind me in 2 hours to call Mum");
+    const question = await send(phone, "Cancel");
+    assert.match(question.text, /Which do you want to cancel/);
+    assert.match((await send(phone, "", { image: true })).text, /buy or sell/i);
+    assert.deepEqual(photos, []);
+    // Both answers to the question still work.
+    assert.match((await send(phone, question.id("Cancel listing"), { tap: true })).text, saved ? /Discard this private draft/ : /closed this prompt/);
+  }
+});
+
+for (const between of ["I want to speak to a human agent", "Find me a 2 bedroom flat in Tanke under 500k", "What are you doing for me?"])
+test(`a loose price, area or cancel is not taken for the sale after “${between}”`, async () => {
+  const phone = person();
+  const preview = await send(phone, SALE);
+  await send(phone, between);
+  assert.doesNotMatch((await send(phone, "Around Oke Odo")).text, /iPhone/);
+  assert.doesNotMatch((await send(phone, "Actually make it ₦330k.")).text, /iPhone/);
+  assert.doesNotMatch((await send(phone, "Cancel")).text, /closed this prompt/);
+  await send(phone, preview.id("Save private draft"), { tap: true });
+  assert.deepEqual(await drafts(phone), [{ price: 35000000, state: "draft" }]);
+});
+
+test("a saved request waiting for details and an open sale keep to their own answers", async () => {
+  for (const tap of [true, false]) {
+    const phone = person();
+    const preview = await send(phone, SALE);
+    const request = await send(phone, "Save request: shoes");
+    const waiting = (session: typeof request.session) => (session.metadata as { savedRequestPrompt?: string }).savedRequestPrompt;
+    assert.ok(waiting(request.session), request.text);
+    const saved = await send(phone, tap ? preview.id("Save private draft") : "Save private draft", { tap });
+    assert.match(saved.text, /Private draft · iPhone 13/);
+    assert.equal(waiting(saved.session), waiting(request.session));
+    // The sale was the last thing said, so its own question is answered first.
+    const fault = await send(phone, "No faults");
+    assert.match(fault.text, /Faults: none/);
+    assert.equal(waiting(fault.session), waiting(request.session));
+    const details = await send(phone, "Size 42, under 40k");
+    assert.match(details.text, /shoes/i);
+    assert.doesNotMatch(details.text, /iPhone/);
+    assert.deepEqual(await drafts(phone), [{ price: 35000000, state: "draft" }]);
+  }
+});
+
+test("an out-of-date sale button does not replace a reply that is still being sent", async () => {
+  const phone = person();
+  const old = await send(phone, SALE);
+  await send(phone, "Actually make it ₦330k.");
+  const delivered = async (reply: Awaited<ReturnType<typeof send>>) => (await deliverWhatsAppOutboxCommand(db,
+    await getOutboxCommand<WhatsAppSendCommandPayload>(db, reply.sent!.providerMessageId!.replace(/^outbox:/, "")), mockWhatsAppProvider)).providerReference;
+  const waiting = await send(phone, "Find me a laptop under 300k", { plan: SEARCH, queued: true });
+  const tapped = await send(phone, old.id("Save private draft"), { tap: true, queued: true });
+  assert.equal(tapped.sent, undefined);
+  assert.doesNotMatch(await delivered(waiting), /^superseded:/);
+  assert.deepEqual(await drafts(phone), []);
 });
 
 test("sale buttons and labels work during a real checkout, which then carries on", async () => {
