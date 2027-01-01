@@ -18,7 +18,8 @@ import {
 } from "../../../platform/neo-api/src/homes/homes-searches";
 import { reminderReviewCancel } from "./task-conversation";
 
-export type TurnFocus = { sessionId: string; current?: ConversationFocus; next?: ConversationFocus };
+/** `shows` names the search version and the open question in Neo's reply. It is saved with that message, so a quote can be matched to it. */
+export type TurnFocus = { sessionId: string; current?: ConversationFocus; next?: ConversationFocus; shows?: string[] };
 type Turn = {
   focus?: TurnFocus;
   inboundEventId?: string;
@@ -164,6 +165,27 @@ const supply = (text: string) => isHomesSupplyIntent(text)
 const begins = (text: string) => !cancel.test(text) && isHousing(text) && (isHomesDemandIntent(text) || watch.test(text) || rentalBrief.test(text));
 const stale = { body: "That option is no longer current. Send your home search again." };
 
+const homeMark = (search: { id: string; version: number }) => `home:${search.id}:${search.version}`;
+const questionMark = (id: string) => "question:" + id;
+type Quoted = { body: string | null; marks: string[] };
+
+/**
+ * Neo's message that a typed reply quotes, with what it showed when it was sent. `undefined` when nothing is quoted.
+ * `body` is null when it is not a message Neo sent to this person here.
+ */
+async function quotedMessage(db: AppDatabase, input: Pick<Intent, "inboundEventId" | "context" | "tenantId" | "choiceId">): Promise<Quoted | undefined> {
+  const id = input.inboundEventId ?? input.context?.inboundEventId;
+  if (!id || input.choiceId) return;
+  const row = await db.queryOne<{ quoted: string | null; body: string | null; marks: string | null }>(
+    `SELECT e.payload_json::jsonb->>'quotedMessageId' AS quoted, m.body, m.parsed_intent AS marks FROM inbox_events e
+     LEFT JOIN (message_events m JOIN chat_sessions s ON s.id=m.chat_session_id)
+       ON m.provider=e.provider AND m.provider_message_id=e.payload_json::jsonb->>'quotedMessageId' AND m.direction='outbound'
+         AND s.tenant_id=e.tenant_id AND s.domain=e.domain
+         AND canonical_participant_phone_key(s.phone_number)=canonical_participant_phone_key(e.payload_json::jsonb->>'fromPhoneNumber')
+     WHERE e.id=$1 AND e.tenant_id=$2 AND e.domain='commerce' AND e.privacy_erased_at IS NULL`, [id, input.tenantId]);
+  return row?.quoted ? { body: row.body, marks: row.marks?.split(" ") ?? [] } : undefined;
+}
+
 async function previousTurns(db: AppDatabase, input: Intent, limit: number, includeOlder = false) {
   const id = input.inboundEventId ?? input.context?.inboundEventId;
   if (!id || !input.userId || !input.now) return [];
@@ -213,8 +235,8 @@ async function afterRental(db: AppDatabase, input: Intent) {
 type HomeTarget = { id: string; version: number };
 
 async function current(db: AppDatabase, input: Intent, target?: HomeTarget) {
-  const rows = await db.query<{ id: string; participant_id: string; step: Step; status: string; user_id: string; version: number; updated_at: string; complete: boolean }>(
-    `SELECT s.area_label IS NOT NULL AND s.apartment_type IS NOT NULL AND s.max_rent_minor_units IS NOT NULL AS complete,s.id,s.version,s.status,s.updated_at,s.participant_id,s.commerce_watch_step AS step,u.id AS user_id
+  const rows = await db.query<{ id: string; participant_id: string; step: Step; status: string; user_id: string; version: number; updated_at: string; complete: boolean; home: string }>(
+    `SELECT s.apartment_type||' in '||s.area_label AS home, s.area_label IS NOT NULL AND s.apartment_type IS NOT NULL AND s.max_rent_minor_units IS NOT NULL AS complete,s.id,s.version,s.status,s.updated_at,s.participant_id,s.commerce_watch_step AS step,u.id AS user_id
      FROM users u JOIN homes_participants p ON p.canonical_phone=u.phone_number
      JOIN homes_search_subscriptions s ON s.participant_id=p.id AND s.tenant_id=p.tenant_id
      WHERE u.identity_state='active' AND u.phone_number=$1 AND s.tenant_id=$2 AND (p.user_id IS NULL OR p.user_id=u.id) AND s.source_route_id=$3
@@ -347,11 +369,35 @@ async function rentalContext(db: AppDatabase, input: Intent, row: Awaited<Return
   return !!await nearbyAnswer(db, { ...input, text: body, now: prior.created_at }, row, history.slice(start, start + 6));
 }
 
-/** “Change the area to…” belongs to the saved search when it names a home or the chat is still about that search. */
+const namesSaved = (text: string) => [cancel, stopMonitoring, pause, resume, /^cancel watch[.!]?$/i].some(r => r.test(text))
+  || (editsHome(text) && !/^actually\b/i.test(text));
+/** Typed words that change the saved search, its alerts or its next step. Answers to an open question are matched to that question instead. */
+const changesSaved = (text: string, now: string | undefined) => namesSaved(text) || editRent.test(text) || editsSearch(text, now) || resumeWatch(text)
+  || findOne.test(text) || interestIntent(text) === "request" || /^(?:(?:okay,? )?(?:can you )?(?:please )?watch out\b.*|let me know when it.s available|edit search|flexible|\d{4}-\d{2}-\d{2})[.!?]?$/i.test(text);
+
+/** A marker counts only while the message, as delivered, still talks about the search. A generic failure text does not. */
+const showsSaved = (quoted: Quoted | undefined, row: { id: string; version: number }) => !!quoted?.marks.includes(homeMark(row))
+  && /\b(?:search|apartment|rent(?:als?)?|alerts?|watch(?:ing)?|move[ -]in)\b/i.test(quoted.body ?? "");
+
+/**
+ * What a change is about when it quotes a message. `current`: nothing is quoted, or the message showed this version of the saved search.
+ * `other`: an older version, another home or a message Neo cannot identify, so nothing may change. `elsewhere`: another subject.
+ */
+async function quotedSearch(db: AppDatabase, input: Intent, row: Awaited<ReturnType<typeof current>> | undefined): Promise<"current" | "other" | "elsewhere"> {
+  const text = input.text?.trim() ?? "";
+  if (input.choiceId || !row || row.ambiguous || row.step === "kind" || !changesSaved(text, input.now)) return "current";
+  const quoted = await quotedMessage(db, input);
+  if (!quoted || showsSaved(quoted, row)) return "current";
+  if (namesSaved(text) || quoted.marks.some(mark => /^(?:home|question):/.test(mark))) return "other";
+  if (quoted.body === null) return follows(row.step, text) || await rentalContext(db, input, row) ? "other" : "elsewhere";
+  return / in .+, up to ₦[\d,.]+ a year|\b(?:apartment|rentals?|home search|move in)\b/i.test(quoted.body) ? "other" : "elsewhere";
+}
+
+/** “Change the area to…” belongs to the saved search when it names a home, quotes that search or the chat is still about it. */
 async function editsSaved(db: AppDatabase, input: Intent, row: Awaited<ReturnType<typeof current>>) {
   const text = input.text?.trim() ?? "";
-  if (input.choiceId || !row || row.step === "kind" || (row.step === "details" && !row.complete) || !editsSearch(text, input.now)) return false;
-  return editsHome(text) || await rentalContext(db, input, row);
+  return !input.choiceId && !!row && row.step !== "kind" && (row.step !== "details" || row.complete) && editsSearch(text, input.now)
+    && (editsHome(text) || showsSaved(await quotedMessage(db, input), row) || await rentalContext(db, input, row));
 }
 
 function follows(step: Step, text: string) {
@@ -376,9 +422,13 @@ export async function propertyWatchIntent(db: AppDatabase, input: Intent): Promi
   if (stopMonitoring.test(text) || (stopLooking.test(text) && !cancel.test(text))) return true;
   if (interestIntent(text)) {
     if (!input.userId || !input.homesBrowseTenantId) return false;
-    return rentalContext(db, input, await current(db, input));
+    const row = await current(db, input), about = await quotedSearch(db, input, row);
+    return about === "other" || (about === "current" && await rentalContext(db, input, row));
   }
-  if (findOne.test(text)) return !!await afterRental(db, input);
+  if (findOne.test(text)) {
+    const about = await quotedSearch(db, input, input.userId && input.homesBrowseTenantId ? await current(db, input) : undefined);
+    return about === "other" || (about === "current" && !!await afterRental(db, input));
+  }
   if (supply(text) && isHousing(text)) return false;
   if (begins(text) || catalogue.test(text) || newRentalIntent(text)) return true;
   if (await nearbyAnswer(db, input)) return true;
@@ -390,7 +440,9 @@ export async function propertyWatchIntent(db: AppDatabase, input: Intent): Promi
         && (pending.confirmation.payload.version === 0 ? kindAnswer.test(text) : detailsAnswer(text))) return true;
   }
   const row = userId && await current(db, { ...input, userId });
-  return !!row && (follows(row.step, text) || await editsSaved(db, { ...input, userId }, row));
+  if (!row) return false;
+  const about = await quotedSearch(db, { ...input, userId }, row);
+  return about === "other" || (about === "current" && (follows(row.step, text) || await editsSaved(db, { ...input, userId }, row)));
 }
 
 const actions: Record<Step, string[]> = {
@@ -432,6 +484,7 @@ export async function reviewHomeFocus(db: AppDatabase, input: Intent & { userId:
   if (search.version !== row.version || search.status !== row.status || !search.areaLabel
       || !search.apartmentType || !search.maxRentMinorUnits) return clarify;
   const body = "Your home search is for a " + summary(search);
+  focus.shows = [homeMark(row)];
   if (purpose === "resume_home") {
     const expiry = Date.parse(now) + 24 * 60 * 60000;
     focus.next = recordFocus(scope, reference, new Date(search.expiresAt ? Math.min(expiry, Date.parse(search.expiresAt)) : expiry).toISOString());
@@ -530,6 +583,21 @@ const allowButton = (token: string) => ({ title: "Allow alerts", id: "pw:allow:"
 
 // Called inside the verified private inbound transaction. The sender cannot supply a catalogue or actor.
 export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply | undefined> {
+  const shown = { saved: false };
+  const reply = await propertyReply(db, input, shown);
+  if (!reply || !input.focus || !input.homesBrowseTenantId) return reply;
+  const questions = (await db.query<{ id: string; action_type: string; displayed_summary: string }>(
+    `SELECT id, action_type, displayed_summary FROM platform_pending_confirmations
+     WHERE tenant_id=$1 AND domain='homes' AND actor_id=$2 AND session_id=$3 AND status='awaiting_confirmation'`,
+    [input.homesBrowseTenantId, input.userId, propertyWatchIdentity(input, input.userId)])).filter(q => reply.body.includes(q.displayed_summary));
+  // A preview of another home or area shows its question, not the saved search. An out-of-date reply shows neither.
+  const person = shown.saved && reply !== stale && !questions.some(q => ["replace_search", "change_search"].includes(q.action_type)) && await notificationParticipant(db, input.userId);
+  const row = person ? await current(db, { ...input, phone: person.phone }) : undefined;
+  input.focus.shows = [...(row && !row.ambiguous ? [homeMark(row)] : []), ...questions.map(q => questionMark(q.id))];
+  return reply;
+}
+
+async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boolean }): Promise<Reply | undefined> {
   let text = input.text?.trim() ?? "";
   const tenantId = input.homesBrowseTenantId;
   if (stopLooking.test(text) && !cancel.test(text)) return { body: "I can’t safely match that request to a saved search. Nothing changed. Say “Show me everything I’m tracking” to review your searches. If you have one property watch and want to stop it, say “Cancel property watch”." };
@@ -563,9 +631,16 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
   const replacing = input.choiceId ? input.choiceId.startsWith("pw:replace:") : declining || replaceAnswer.test(text);
   if (replacing && (!row || row.status !== "draft" || row.ambiguous)) return stale;
   const interest = !input.choiceId && interestIntent(text);
-  if (interest && !await rentalContext(db, owner, row)) return;
+  const about = await quotedSearch(db, { ...owner, text }, row);
+  if (interest && about !== "other" && !await rentalContext(db, owner, row)) return;
   const editing = await editsSaved(db, { ...owner, text }, row);
   if (row?.ambiguous) return { body: "You have more than one apartment search. I can’t select one here. Nothing changed. Say “Show me everything I’m tracking” to review them." };
+  if (about === "elsewhere") return;
+  if (about === "other") {
+    shown.saved = true;
+    return { body: "Which home search do you mean? The message you replied to doesn’t show your current search, so nothing changed. That search is for a " + row!.home
+      + ". To change that one, send your request again without replying to a message." };
+  }
   if (stopping && !row) return { body: "I couldn’t find an apartment watch on this number. Nothing changed." };
   if (following) {
     const previous = await afterRental(db, owner);
@@ -642,6 +717,7 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
   const scope = { ...event, participantId: row ? row.participant_id : created!.participant.id,
     subscriptionId: row ? row.id : created!.subscription.id };
   let search = await getHomesSearchOwned(db, scope);
+  shown.saved = true;
   const rentScope = { tenantId, actorId: input.userId, subjectId: search.id, sessionId: conversationIdentity, now: input.now };
   const applyAction = async (action: "activate_search" | "pause_search" | "resume_search" | "delete_search") => {
     const review = await stageHomesSearchAction(db, { ...scope, action, expectedVersion: search.version, expiresAt });
@@ -666,6 +742,12 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
     await db.execute("UPDATE homes_search_subscriptions SET commerce_watch_step='results' WHERE id=$1", [search.id]);
     return true;
   };
+  // A typed answer that quotes a message counts only when that message showed this exact question and still holds its text
+  // as delivered. The same words in an older question do not count. Otherwise Neo shows the open question again.
+  const quoted = await quotedMessage(db, owner);
+  const otherQuestion = ({ confirmation }: { confirmation: { id: string; displayedSummary: string } }, choices: Reply["choices"]): Reply | undefined =>
+    !quoted || (quoted.marks.includes(questionMark(confirmation.id)) && quoted.body?.includes(confirmation.displayedSummary)) ? undefined
+      : { body: "The message you replied to doesn’t show the open question, so nothing changed. This is the question:\n" + confirmation.displayedSummary, choices };
   const resultChoices = () => buttons(search, "results").filter(choice => delivery || choice.title !== "Notify me");
   const remember = () => {
     if (!input.focus) return;
@@ -678,6 +760,8 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
     const pending = await findOpenDomainConfirmation(db, rentChange, { ...rentScope, actionType: "change_rent" });
     remember();
     if (!pending || pending.confirmation.expiresAt <= input.now || pending.confirmation.payload.version !== search.version) return stale;
+    const other = otherQuestion(pending, rentButtons(pending.token));
+    if (other) return other;
     const choice = rentButtons(pending.token).find(c => input.choiceId ? c.id === input.choiceId : text.toLowerCase().startsWith(c.title.toLowerCase()));
     if (!choice) return stale;
     const bound = { ...rentScope, token: pending.token };
@@ -700,6 +784,8 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
     const pending = await findOpenDomainConfirmation(db, searchChange, { ...rentScope, actionType: "change_search" });
     remember();
     if (!pending || pending.confirmation.expiresAt <= input.now || pending.confirmation.payload.version !== search.version) return stale;
+    const other = otherQuestion(pending, editButtons(pending.token));
+    if (other) return other;
     const choice = editButtons(pending.token).find(c => input.choiceId ? c.id === input.choiceId : text.toLowerCase().startsWith(c.title.toLowerCase()));
     if (!choice) return stale;
     const bound = { ...rentScope, token: pending.token };
@@ -756,17 +842,22 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
   let c = criteria;
   if (replacing) {
     const pending = await findOpenDomainConfirmation(db, prompts, replaceScope);
+    const other = pending && pending.confirmation.expiresAt > input.now && pending.confirmation.payload.version === search.version
+      && otherQuestion(pending, replaceButtons(pending.token));
+    if (other) return other;
     if (declining) {
       if (!pending || !await verifiedWatchTurn(db, input, person.phone)) return stale;
       await cancelDomainConfirmation(db, prompts, { ...replaceScope, token: pending.token });
       return { body: "I kept your original search. Alerts are unchanged." };
     }
-    // Only a token-bound button can resume after a separate reminder. Typed replies stay immediate.
-    const history = await previousTurns(db, owner, input.choiceId ? 16 : 1);
+    // Only a button or a reply to the exact preview can resume after another topic. Other typed answers stay immediate,
+    // apart from answers Neo refused because they quoted an older message.
+    const history = await previousTurns(db, owner, 16);
     const prior = history.find(turn => turn.message_type === "text" && turn.body
       && pending?.confirmation.idempotencyKey === replaceKey(turn.event_id, turn.body));
     if (!prior?.body) return stale;
-    // A tap identifies the exact preview, regardless of the intervening topic.
+    if (!input.choiceId && !quoted && history.slice(0, history.indexOf(prior)).some(turn => !replaceAnswer.test(turn.body?.trim() ?? ""))) return stale;
+    // A tap or a quote identifies the exact preview, regardless of the intervening topic.
     // Never resume across a refusal or a turn whose ownership cannot be verified.
     if (history.slice(0, history.indexOf(prior)).some(turn => !turn.body || refusesSave.test(turn.body))) return stale;
     if (!pending || pending.confirmation.expiresAt <= input.now || pending.confirmation.payload.version !== search.version
@@ -880,6 +971,7 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
       return { body: "Please include the new area, apartment type and yearly rent limit." + keep };
     const other = { tenantId, areaLabel: area, apartmentType: criteria.apartmentType, preferences: criteria.preferences,
       maxRentMinorUnits: amount, maxRentPeriod: "annual" as const, feeTreatment: "rent_only" as const };
+    shown.saved = false;
     return { body: await browse(db, other, input.now) + keep };
   }
   if (search.status === "paused" && (resumeWatch(text))) {
@@ -901,8 +993,10 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
     const pending = await findOpenDomainConfirmation(db, prompts, { ...rentScope, actionType: "property_watch" });
     if (!pending || pending.confirmation.expiresAt <= input.now || pending.confirmation.payload.version !== search.version) return stale;
     const ask = pending.confirmation.payload.askPermission === true;
+    const other = otherQuestion(pending, [...(ask ? [allowButton(pending.token)] : []), ...buttons(search, "review").slice(ask ? 1 : 0)]);
+    if (other) return other;
     if (ask && !input.choiceId && /^confirm watch$/i.test(text)) {
-      return { body: "To turn on apartment alerts and start this watch, choose “Allow alerts”. Nothing has changed yet.",
+      return { body: "To turn on apartment alerts and start this watch, choose “Allow alerts”. Nothing has changed yet.\n" + pending.confirmation.displayedSummary,
         choices: [allowButton(pending.token), ...buttons(search, "review").slice(1)] };
     }
     if (ask !== /^allow alerts$/i.test(text) || (!ask && permission !== true)
