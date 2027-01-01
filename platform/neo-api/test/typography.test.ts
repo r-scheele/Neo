@@ -4,12 +4,12 @@ import test from "node:test";
 
 /** Every file that writes a <style> block for a Neo web page. Add a new page here. */
 const PAGES = [
-  "entry/web.ts", "entry/neo-cost-admin.ts", "entry/neo-programme-pages.ts", "entry/neo-programme-reports.ts",
+  "entry/admin-shell.ts", "entry/web.ts", "entry/neo-programme-pages.ts", "entry/neo-programme-reports.ts",
   "entry/neo-public-registration.ts", "entry/public-item.ts", "shared/public-page.ts", "shared/whatsapp-lab.ts",
 ];
 /** Pages that add rules inside a shared shell; they take the type from it and may not set their own. */
 const SHELLED = [
-  "shared/documentation.ts", "shared/legal-pages.ts", "entry/item-interest.ts", "entry/owner-publication.ts",
+  "entry/neo-cost-admin.ts",  "shared/documentation.ts", "shared/legal-pages.ts", "entry/item-interest.ts", "entry/owner-publication.ts",
   "entry/personal-delivery.ts", "entry/personal-item-pages.ts",
 ];
 

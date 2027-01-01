@@ -347,7 +347,7 @@ test("newer signed pending evidence after a not-found poll cannot reopen dispatc
   const path = "/admin/payout-execution";
   const context = { cookie, payoutProvider: provider };
   const page = await webResponseForRequest(db, webEnv(), "GET", path, undefined, context);
-  assert.match(String(page?.body), /Poll provider/);
+  assert.match(String(page?.body), /Check transfer status/);
   assert.doesNotMatch(String(page?.body), /Replay after not-found/);
   const csrfToken = /name="csrfToken" value="([^"]+)"/.exec(String(page?.body))![1]!;
   const stalePost = new URLSearchParams({ action: "replay", attemptId: attempt!.id, note: "Stale form", csrfToken });
@@ -540,7 +540,11 @@ test("staff and sellers use the existing pages, roles and CSRF checks", async ()
   const support = await createUser(db, { phoneNumber: uniquePhone("87"), roles: ["support_admin"] });
   assert.equal((await request("POST", "/admin/payout-execution", { ...action, csrfToken: token(page?.body) }, await staff(support.phoneNumber)))?.status, 403);
   assert.equal((await getPayout(db, payout.id)).status, "failed");
-  assert.equal((await request("POST", "/admin/payout-execution", { ...action, csrfToken: token(page?.body) }, cookie))?.status, 303);
+  const reviewStep = await request("POST", "/admin/payout-execution", { ...action, csrfToken: token(page?.body) }, cookie);
+  assert.equal(reviewStep?.status, 200);
+  assert.match(String(reviewStep?.body), /Allow a new payout attempt\?/);
+  assert.equal((await getPayout(db, payout.id)).status, "failed");
+  assert.equal((await request("POST", "/admin/payout-execution", { ...action, csrfToken: token(page?.body), confirmed: "yes" }, cookie))?.status, 303);
 
   const seller = sellerSessionCookie(await verifySellerAuthChallenge(db, (await createSellerAuthChallenge(db, (await getUser(db, payout.userId)).phoneNumber)).token), SECRET);
   const sellerPage = await request("GET", "/seller/payouts", undefined, seller);

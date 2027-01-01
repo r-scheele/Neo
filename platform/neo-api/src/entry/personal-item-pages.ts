@@ -1,3 +1,4 @@
+import { adminPage } from "./admin-shell";
 import { changeReviewGrant, listReviewers, REVIEW_GRANT_HOURS, ReviewGrantError } from "../commerce/personal-review-grants";
 import { randomUUID } from "node:crypto";
 
@@ -560,6 +561,12 @@ async function image(storage: UploadStorage, upload: { storageKey: string; conte
 }
 
 const REVIEW_ACCESS_PATH = "/admin/personal-items/access";
+const DECIDED = { approved: "Item approved.", rejected: "Item rejected.", revoked: "Approval withdrawn." } as const;
+
+function staffDenied(view: (status: number, title: string, content: string) => PageResponse, signedIn: boolean, reason: string): PageResponse {
+  const heading = signedIn ? "You don't have access to this page" : "Sign in required";
+  return view(403, heading, `<h1>${heading}</h1><p class="error" role="alert">${reason}</p><p><a class="secondary button" href="/admin">${signedIn ? "Back to overview" : "Sign in"}</a></p>`);
+}
 
 /** A super admin gives or removes review access. The tenant is the configured route's, never the form's. */
 async function reviewAccessResponse(db: AppDatabase, input: {
@@ -568,18 +575,22 @@ async function reviewAccessResponse(db: AppDatabase, input: {
   const { shell, request, secret, tenantId } = input;
   const operator = { cookie: request.cookie, secret };
   const staff = await adminSessionContext(db, request.cookie, secret);
-  const denied = () => page(shell, 403, "Sign in required", `<h1>Sign in required</h1><p>Step up as a super admin first.</p>`);
+  const viewer = staff && { ...staff, personalItems: true };
+  const view = (status: number, title: string, content: string): PageResponse => ({
+    status, contentType: "text/html; charset=utf-8", headers: HEADERS, body: adminPage({ title, viewer, active: "personal-access", body: content }),
+  });
+  const denied = () => staffDenied(view, Boolean(staff), "Only super admins can manage reviewer access.");
   if (!staff) return denied();
   const proof = (userId: string, action: string) => neoProgrammeFormProof(secret, ["personal-review-grant", staff.session.id, userId, action]);
   const list = async (status: number, error?: string) => {
     const reviewers = await listReviewers(db, operator, tenantId);
     if (!reviewers) return denied();
-    return page(shell, status, "Reviewer access", `<h1>Reviewer access</h1>
+    return view(status, "Reviewer access", `<h1>Reviewer access</h1>
       ${error ? `<p class="error" role="alert">${error}</p>` : ""}
       <p>Access lets a super admin review personal items for ${REVIEW_GRANT_HOURS} hours. Nobody reviews their own item.</p>
       ${reviewers.map((reviewer) => {
         const action = reviewer.grantedUntil ? "revoke" : "grant";
-        return `<section class="summary"><h2>Number ending ${escape(reviewer.ending)}${reviewer.userId === staff.user.id ? " (you)" : ""}</h2>
+        return `<section class="seller-panel"><h2>Number ending ${escape(reviewer.ending)}${reviewer.userId === staff.user.id ? " (you)" : ""}</h2>
           <p>${reviewer.grantedUntil ? `Access until ${escape(reviewer.grantedUntil.toISOString().slice(0, 16).replace("T", " "))} UTC` : "No access"}</p>
           <form method="post" action="${REVIEW_ACCESS_PATH}">${hidden("csrf", maskNeoWebCsrf(proof(reviewer.userId, action)))}
           ${hidden("userId", reviewer.userId)}${hidden("action", action)}
@@ -612,37 +623,47 @@ export async function staffReviewResponse(db: AppDatabase, input: {
   const rest = input.path.startsWith(`${base}/`) ? input.path.slice(base.length) : "";
   const photo = /^\/media\/([0-9a-f-]{36})$/.exec(rest);
   const older = /^\/approved\/([1-9][0-9]{0,3})$/.exec(rest);
-  if (input.path !== base && !((photo || older) && input.method === "GET")) return undefined;
+  const done = /^\/decided\/(approved|rejected|revoked)$/.exec(rest);
+  if (input.path !== base && !((photo || older || done) && input.method === "GET")) return undefined;
+  const decided = done && !named ? DECIDED[done[1] as keyof typeof DECIDED] : "";
   const approvedPage = Number(older?.[1] ?? 1);
   const { shell, request, secret } = input;
   const operator: Operator = named ? { reviewer: named } : { cookie: request.cookie, secret };
   // What a form proof is bound to: the admin session, or the reviewer's own sign-in.
   const issued = named && await namedReviewerSignIn(db, named);
-  const sessionKey = named ? issued && `${named.token}:${issued}` : (await adminSessionContext(db, request.cookie, secret))?.session.id;
+  const staff = named ? undefined : await adminSessionContext(db, request.cookie, secret);
+  const sessionKey = named ? issued && `${named.token}:${issued}` : staff?.session.id;
+  const view = (status: number, title: string, content: string): PageResponse => named ? page(shell, status, title, content) : {
+    status, contentType: "text/html; charset=utf-8", headers: HEADERS,
+    body: adminPage({ title, viewer: staff && { ...staff, personalItems: true }, active: "personal-items", body: content }),
+  };
   const entries = sessionKey ? await reviewQueue(db, operator, approvedPage) : undefined;
-  if (!sessionKey || !entries) return page(shell, 403, "Sign in required", named
-    ? `<h1>Sign in required</h1><p>To review, <a href="/sell">sign out and sign in with WhatsApp again</a>.</p>`
-    : `<h1>Sign in required</h1><p>Step up as an admin first.</p>`);
+  if (!sessionKey || !entries) return named
+    ? page(shell, 403, "Sign in required", `<h1>Sign in required</h1><p>To review, <a href="/sell">sign out and sign in with WhatsApp again</a>.</p>`)
+    : staffDenied(view, Boolean(staff), "Reviewing personal items needs current reviewer access. A super admin can give it.");
   if (photo) {
     const upload = input.images && await canReviewPhoto(db, operator, photo[1]!)
       && await findPrivateUpload(db, photo[1]!);
-    return upload ? image(input.images!.storage, upload) : page(shell, 404, "Not found", "<h1>Not found</h1>");
+    return upload ? image(input.images!.storage, upload) : view(404, "Not found", "<h1>Not found</h1>");
   }
   const proof = (id: string) => neoProgrammeFormProof(secret, ["personal-review", sessionKey, id]);
   const queue = async (status: number, error?: string) => {
     const current = status === 200 ? entries : await reviewQueue(db, operator) ?? [];
     const more = current.filter(entry => entry.decision === "approved").length === APPROVED_PAGE;
-    return page(shell, status, "Personal item review", `<h1>Personal item review</h1>
+    return view(status, "Personal item review", `<h1>Personal item reviews</h1>
+      ${decided ? `<p class="success" role="status">${decided}</p>` : ""}
       ${error ? `<p class="error" role="alert">${error}</p>` : ""}
       ${named ? "" : `<p><a href="${REVIEW_ACCESS_PATH}">Reviewer access</a></p>`}
       ${current.length ? "" : "<p>Nothing to review.</p>"}
-      ${current.map(entry => `<section class="summary"><h2>${escape(entry.facts.name)} (${entry.decision})</h2>
+      ${current.map(entry => `<section class="summary seller-panel"><h2>${escape(entry.facts.name)} (${entry.decision})</h2>
         ${entry.publishedPriceKobo ? `<p>Price change. Published now at ${naira(entry.publishedPriceKobo)}.</p>` : ""}${summary(entry.facts)}
         ${(entry.facts.imageIds ?? []).map((id, index) => `<img src="${base}/media/${id}" alt="Proposed photo ${index + 1}">`).join("")}
         <form method="post" action="${base}">${hidden("csrf", maskNeoWebCsrf(proof(entry.id)))}${hidden("reviewId", entry.id)}
-        <label>Reason (shown to the owner) <input name="reason" maxlength="200"></label>
-        ${(entry.decision === "pending" ? [["approved", "Approve"], ["rejected", "Reject"]] : [["revoked", "Withdraw approval"]])
-          .map(([value, label]) => `<button class="primary submit" type="submit" name="decision" value="${value}">${label}</button>`).join("")}
+        <label>Reason (optional, shown to the owner) <textarea name="reason" rows="2" maxlength="200"></textarea></label>
+        <div class="actions">${entry.decision === "pending" ? `<button class="primary submit" type="submit" name="decision" value="approved">Approve</button>` : ""}
+        <details><summary>${entry.decision === "pending" ? "Reject" : "Withdraw approval"}</summary>
+          <p class="muted">${entry.decision === "pending" ? "The owner is told the item was not approved." : "This removes the approval, including any other waiting or current approval for the same item."}</p>
+          <button class="danger submit" type="submit" name="decision" value="${entry.decision === "pending" ? "rejected" : "revoked"}">${entry.decision === "pending" ? "Reject item" : "Withdraw approval"}</button></details></div>
         </form></section>`).join("")}
       ${approvedPage > 1 ? `<p><a href="${base}">Back to waiting reviews</a></p>` : ""}
       ${more ? `<p><a href="${base}/approved/${approvedPage + 1}">Older approvals</a></p>` : ""}`);
@@ -654,7 +675,7 @@ export async function staffReviewResponse(db: AppDatabase, input: {
   if (!form || !(decision === "approved" || decision === "rejected" || decision === "revoked")) return queue(403, "This page expired.");
   try {
     await decideReview(db, operator, { reviewId, decision, reason: form.get("reason") ?? undefined });
-    return redirect(base);
+    return redirect(named ? base : `${base}/decided/${decision}`);
   } catch (error) {
     const code = errorCode(error);
     if (!code) throw error;

@@ -119,6 +119,7 @@ import { declaredCommerceFlows } from "../shared/published-commerce-flows";
 import { isExecutionTraceId, REQUEST_ID_HEADER, requestCorrelationId } from "../shared/request-correlation";
 import { createQueueTelemetryWriter, queueOperationsHealth, readQueueTrace } from "../shared/queue-observability";
 import { adminSessionContext } from "../commerce/admin-auth";
+import { adminData, adminPage, type AdminViewer } from "./admin-shell";
 import { NeoTenantIsolationError } from "../neo-core/tenant-isolation";
 import type { CommerceSupplyOrchestrator } from "../commerce/commerce-supply";
 
@@ -150,6 +151,13 @@ function isOpaqueHoldId(id: string): boolean {
 }
 
 /** Stable, data-free code for a failed worker pass: a short error code when the error has one. */
+/** The browser view of /admin/operations/queues. `undefined` is a refusal, `null` a trace that was not found. */
+function adminQueuePage(viewer: AdminViewer | undefined, result: unknown): string {
+  return adminPage({ title: "System health", viewer, active: "queues", body: result === undefined
+    ? `<h1>${viewer ? "You don't have access to this page" : "Sign in required"}</h1><p><a class="secondary button" href="/admin">${viewer ? "Back to overview" : "Sign in"}</a></p>`
+    : `<h1>System health</h1><p class="lede">Queue and worker observations. A missing observation means the state is unknown, not healthy.</p><section class="seller-panel">${result === null ? "<p>Trace not found.</p>" : adminData(result)}</section>` });
+}
+
 export function durableWorkerFailureCode(error: unknown): string {
   const code = typeof error === "object" && error !== null && "code" in error ? (error as { code: unknown }).code : undefined;
   return typeof code === "string" && ["ECONNRESET", "ECONNREFUSED", "EPIPE", "ETIMEDOUT", "40001", "40P01", "53200"].includes(code) ? code : "unclassified";
@@ -549,6 +557,9 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
   let lastIdentityProofPurge = 0;
   let lastPersonalUploadSweep = 0;
   const ownerBodyTimeoutsMs = input.ownerBodyTimeoutsMs ?? { photo: 120_000, form: 10_000 };
+  // The admin navigation offers personal item reviews only where those pages are composed.
+  const servesPersonalItems = Boolean(input.ownerSession && (input.ownerSession.staging ? stagingPersonalItemsOn(env)
+    : (env.APP_ENV === "local" || env.APP_ENV === "test") && env.MOCK_WHATSAPP_PROVIDER));
   const ownerPhotoReads = new Map<string, number>();
   const checkpoint = () => {
     if (shuttingDown || input.workerEnabled?.() === false) return;
@@ -1001,7 +1012,9 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
       if (request.method === "GET" && url.pathname === "/admin/operations/queues") {
         const session = await adminSessionContext(db, cookie, env.AUTH_SESSION_SECRET);
         const headers = { "Cache-Control": "private, no-store" };
+        const page = headerValue(request.headers.accept)?.includes("text/html");
         if (session?.role !== "ops_admin" && session?.role !== "super_admin") {
+          if (page) { send(403, "text/html; charset=utf-8", adminQueuePage(session, undefined), headers); return; }
           send(403, "application/json", JSON.stringify({ ok: false, error: "Access denied." }), headers);
           return;
         }
@@ -1010,6 +1023,7 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
         const result = traceId === null
           ? await queueOperationsHealth(db, env.APP_ENV, undefined, [...platformTraceTenants])
           : await readQueueTrace(db, tenantId, traceId, { requireWorkspace: !platformTraceTenants.has(tenantId) });
+        if (page) { send(result ? 200 : 404, "text/html; charset=utf-8", adminQueuePage({ ...session, personalItems: servesPersonalItems }, result ?? null), headers); return; }
         send(result ? 200 : 404, "application/json", JSON.stringify(result ?? { error: "Trace not found." }), headers);
         return;
       }
@@ -1311,6 +1325,8 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
         hostname,
         authorization,
         cookie,
+        accept: headerValue(request.headers.accept),
+        personalItems: servesPersonalItems,
         resolveNeoSession,
         acceptLanguage: headerValue(request.headers["accept-language"]),
         contentType,

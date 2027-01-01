@@ -58,6 +58,7 @@ test("Phase 5 operations flow verifies, reconciles, resolves disputes, and gates
         },
         body: new URLSearchParams({
           csrfToken,
+          confirmed: "yes",
           decision: "approve",
           merchantId: merchant.merchantId,
           note: "Phase 5 E2E verified merchant documents.",
@@ -88,6 +89,7 @@ test("Phase 5 operations flow verifies, reconciles, resolves disputes, and gates
         },
         body: new URLSearchParams({
           csrfToken,
+          confirmed: "yes",
           decision: "confirm",
           paymentId: disputedCheckout.payment.id,
           reason: "Provider dashboard confirms the late settlement.",
@@ -125,6 +127,7 @@ test("Phase 5 operations flow verifies, reconciles, resolves disputes, and gates
         },
         body: new URLSearchParams({
           csrfToken,
+          confirmed: "yes",
           merchantResponse: "Merchant confirmed the wrong colour was packed.",
           resolution: "Approve replacement and keep the payout held until ops closes the case.",
           returnCaseId: returnCase.id,
