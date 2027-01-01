@@ -7,3 +7,5 @@ A return to Homes can restore focus from one current, owned search. An alert req
 Reminder hints ask for details. Unclear requests ask which activity to change. No hint authorizes a subscription, reminder, confirmation or outbound alert. The signed tests inject planner results locally and do not measure live model accuracy.
 
 The two read-only reply generators also check for common unsupported promises to monitor, notify or schedule. When detected, Neo says nothing was scheduled. This wording check is limited and cannot establish whether a task exists. Only an owned workflow can confirm a saved action.
+
+After returning to a single saved rental, try “Can you check again?” and then “Please create an alert for this.” Neo checks the current search reference again before offering an alert. If delivery is unavailable, the search can still be checked manually. A request alone never switches on alerts.

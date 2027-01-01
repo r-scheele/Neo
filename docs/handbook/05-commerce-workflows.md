@@ -44,6 +44,10 @@ Neo does not guess kick-off times for reminders before or after a match.
 For repeats, try “Every Friday at 6pm, remind me to send my report.” If the day
 is known but the time is missing, supply it in the next reply. **Show my reminders**
 lists reminders. Choose one to pause, resume, reschedule, snooze, finish or cancel.
+After discussing a sale or a home, “Pause that reminder”, “Change that reminder”
+or “Cancel that reminder” opens the list. Choose the reminder and then the action.
+“Cancel only my reminder” also opens the list, even after a restart.
+A saved reminder only changes time when you confirm the new time.
 **Forget this** discards the open reminder review without cancelling saved tasks.
 **My activity** includes reminders only on eligible routes. These commands do not
 grant permanent profile memory or cancel unrelated searches.
