@@ -205,6 +205,11 @@ test("support automation scope escalates safely without blocking unrelated work"
 });
 
 const ASKS_FOR_A_PERSON = [
+  "I'd like a live agent, thanks.",
+  "I need to report this to your support desk.",
+  "Get me a rep now!!!",
+  "I want to lodge a complaint with a human at Neo right away.",
+  "Somebody from your office should ring me ASAP",
   "I want to escalate this to your duty manager",
   "Please have someone from your office ring me about my account",
   "Oga bot rest small, make human take over",
@@ -275,6 +280,8 @@ const ASKS_FOR_A_PERSON = [
   "abeg give me una customer care number",
 ];
 const ONLY_MENTIONS_ONE = [
+  "In French, how do I ask to speak to a live agent?",
+  "Write a short skit where a robot asks to speak to a human",
   "I want to join the Neo support team",
   "Neo staff come from where?",
   "I would like a human to answer this riddle",
