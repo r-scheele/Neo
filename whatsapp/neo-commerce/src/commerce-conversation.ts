@@ -717,9 +717,10 @@ export async function ingestWhatsAppWebhook(
   const explicitSupportInteraction = supportStatusRequested || supportUpdateRequested;
   // The model call happens outside the transaction; the transaction reuses the reply only if the activity state it was written for still holds.
   const greetingActiveWorkflow = conversationSupportHold || (commerceEnabled && Boolean(existingSession && hasActiveGreetingWorkflow(existingSession, readChatMetadata(existingSession))));
-  // An idle seller gets the seller workspace summary instead of a greeting line, so the model is not asked.
-  const greetingShown = !commerceEnabled || !(existingSession?.roleContext === "seller" && !greetingActiveWorkflow);
-  const preparedGreeting = pureGreetingRequested && greetingShown && !input.lateEvent && conversationPlanner.greet
+  // An idle shop owner gets the shop summary instead of a greeting line, so the model is not asked.
+  const shopGreeted = pureGreetingRequested && commerceEnabled && existingSession?.roleContext === "seller" && !greetingActiveWorkflow
+    && Boolean(sender && await sellerWorkspace(db, sender.id));
+  const preparedGreeting = pureGreetingRequested && !shopGreeted && !input.lateEvent && conversationPlanner.greet
     ? await prepareModelGreeting(conversationPlanner.greet, {
         body: event.body ?? "",
         now,
@@ -2471,6 +2472,9 @@ export async function ingestWhatsAppWebhook(
       roleContext = commerceEnabled
         ? (session.roleContext === "unknown" ? roleContextForUser(user) : session.roleContext)
         : "unknown";
+      // An account can carry the seller role without a shop. With nothing open, it is greeted like anyone else.
+      const shop = roleContext === "seller" && !activeWorkflow ? await sellerWorkspace(transaction, user.id) : undefined;
+      if (roleContext === "seller" && !activeWorkflow && !shop) roleContext = roleWithoutShop(user);
       state = commerceEnabled ? session.state : "identified";
       nextMetadata = {
         ...metadata,
@@ -2487,16 +2491,17 @@ export async function ingestWhatsAppWebhook(
           ? session.roleContext === "buyer"
             ? buyerReturnLaterRecapMessage(session, metadata, greeting.body)
             : await activeWorkflowGreetingMessage(transaction, { session, user, metadata, prefix: greeting.body, appUrl: input.appUrl, now })
-          : roleContext === "seller"
+          : shop
             ? await sellerWorkspaceEntryMessage(transaction, {
                 user,
+                ...shop,
                 appUrl: input.appUrl,
                 attentionEnabled: input.retentionSellerAttentionEnabled === true,
                 returning: true,
               })
             : textInputPrompt(greeting.body);
       // Telemetry only for turns that actually show the greeting line (an idle seller sees the workspace summary instead).
-      if (!commerceEnabled || conversationHold || session.state === "buyer_order_confirmation_pending" || activeWorkflow || roleContext !== "seller") greetingSource = greeting.source;
+      if (!commerceEnabled || conversationHold || session.state === "buyer_order_confirmation_pending" || activeWorkflow || !shop) greetingSource = greeting.source;
       outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, content, now);
     } else if (categoryBrowseRequested) {
       const preserved = !isIdleForBuyerBrowse(session.state, activeMetadata);
@@ -3769,7 +3774,7 @@ export async function ingestWhatsAppWebhook(
 
     // No turn, whatever it was read as, leaves someone without a shop labelled as a seller.
     if (commerceEnabled && roleContext === "seller" && !ownsShop && !merchant) {
-      roleContext = user.roles.includes("buyer") ? "buyer" : "unknown";
+      roleContext = roleWithoutShop(user);
     }
     if (commerceEnabled && !user.roles.includes("buyer")
       && (isBuyerDiscovery || isOrderTracking || buyerOrderHistoryRequested || buyerReorderRequested || Boolean(savedIntentChoice))) {
@@ -9474,6 +9479,8 @@ async function advanceSellerRegistration(
     if (cancelled) {
       const workspace = await sellerWorkspaceEntryMessage(db, {
         user: input.user,
+        merchant,
+        store,
         appUrl: input.appUrl,
         attentionEnabled: input.attentionEnabled === true,
         returning: true,
@@ -9489,6 +9496,8 @@ async function advanceSellerRegistration(
     if (store.nameChangedAt) {
       const workspace = await sellerWorkspaceEntryMessage(db, {
         user: input.user,
+        merchant,
+        store,
         appUrl: input.appUrl,
         attentionEnabled: input.attentionEnabled === true,
         returning: true,
@@ -9512,6 +9521,8 @@ async function advanceSellerRegistration(
       });
       const workspace = await sellerWorkspaceEntryMessage(db, {
         user: input.user,
+        merchant: changed.merchant,
+        store: changed.store,
         appUrl: input.appUrl,
         attentionEnabled: input.attentionEnabled === true,
         returning: true,
@@ -9606,6 +9617,8 @@ async function advanceSellerRegistration(
   }
   const message = await sellerWorkspaceEntryMessage(db, {
     user: input.user,
+    merchant,
+    store,
     appUrl: input.appUrl,
     attentionEnabled: input.attentionEnabled === true,
     returning: true,
@@ -9625,11 +9638,16 @@ async function existingSellerMerchant(db: AppDatabase, user: UserRecord): Promis
   return merchant;
 }
 
+async function sellerWorkspace(db: AppDatabase, userId: string) {
+  const merchant = await merchantForOwner(db, userId);
+  const store = merchant && await storeForMerchant(db, merchant.id);
+  return merchant && store ? { merchant, store } : undefined;
+}
+
 async function existingSellerWorkspace(db: AppDatabase, user: UserRecord) {
-  const merchant = await existingSellerMerchant(db, user);
-  const store = await storeForMerchant(db, merchant.id);
-  if (!store) throw new Error("No existing store for this account.");
-  return { merchant, store };
+  const workspace = await sellerWorkspace(db, user.id);
+  if (!workspace) throw new Error("No existing store for this account.");
+  return workspace;
 }
 
 async function insertOutboundWhatsAppMessage(
@@ -11154,11 +11172,11 @@ function roleContextForUser(user: UserRecord): ChatRoleContext {
     return "seller";
   }
 
-  if (user.roles.includes("buyer")) {
-    return "buyer";
-  }
+  return roleWithoutShop(user);
+}
 
-  return "unknown";
+function roleWithoutShop(user: UserRecord): ChatRoleContext {
+  return user.roles.includes("buyer") ? "buyer" : "unknown";
 }
 
 function chatIntentValue(value: string | undefined): ChatIntent | undefined {
@@ -13767,26 +13785,18 @@ function buyerDiscoveryClarificationMessage(body: string, categories: CatalogueO
   return categories ? categoryBrowseMessage(categories, body) : textInputPrompt(body);
 }
 
-function sellerSetupCompleteMessage(): WhatsAppOutboundMessageContent {
-  return interactiveButtons("Send your first product with its price and stock. You can also attach a photo.", [
-    { id: "Add product", title: "Add product" },
-    { id: "View orders", title: "View orders" },
-  ]);
-}
-
 async function sellerWorkspaceEntryMessage(
   db: AppDatabase,
   input: {
     user: UserRecord;
+    merchant: MerchantRecord;
+    store: StoreRecord;
     appUrl?: string;
     attentionEnabled: boolean;
     returning: boolean;
   },
 ): Promise<WhatsAppOutboundMessageContent> {
-  const merchant = await merchantForOwner(db, input.user.id);
-  const store = merchant ? await storeForMerchant(db, merchant.id) : undefined;
-  if (!merchant || !store) return sellerSetupCompleteMessage();
-
+  const { merchant, store } = input;
   const [catalogue, payoutAccount, attention] = await Promise.all([
     catalogueSummaryForStore(db, store.id),
     activePayoutAccountForMerchant(db, merchant.id),
