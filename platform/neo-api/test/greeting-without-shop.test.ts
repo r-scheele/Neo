@@ -14,24 +14,27 @@ const db = openTestDatabase();
 before(async () => { await runMigrations(db); });
 after(async () => { await db.close(); });
 
+const WRITTEN = "Hey there! What do you need?";
+
 async function send(phone: string, body: string, messageType: "text" | "interactive" = "text") {
   const eventId = randomUUID();
-  let written = 0;
   const result = await ingestWhatsAppWebhook(db, {
     verifiedEvent: { eventId, providerMessageId: eventId, fromPhoneNumber: phone, channelRoute: alertRoute, messageType, body, rawPayload: {} },
-    conversationPlanner: { ...mockConversationPlanner, greet: async () => { written++; return "Hey there! What do you need?"; } },
+    conversationPlanner: { ...mockConversationPlanner, greet: async () => WRITTEN },
     privateTurnsEnabled: true, ownerEntry: async () => "https://example.test/sell",
   });
   const controls = (result.outboundMessage?.rawPayload as WhatsAppOutboundMessagePayload)?.interactive;
-  return { written, text: result.outboundMessage?.body ?? "", buttons: controls?.type === "button" ? controls.buttons : [] };
+  return { text: result.outboundMessage?.body ?? "", buttons: controls?.type === "button" ? controls.buttons : [] };
 }
 const role = async (phone: string) => (await db.query<{ role_context: string }>(
   "SELECT role_context FROM chat_sessions WHERE phone_number = $1 ORDER BY last_message_at DESC LIMIT 1", [phone]))[0]?.role_context;
+// Which writer the record of the latest turn names: "model" for the configured one, nothing for a shop summary.
+const source = async (phone: string) => JSON.parse((await db.query<{ trace: string }>(
+  `SELECT d.tool_results_json AS trace FROM conversation_decisions d JOIN chat_sessions s ON s.id = d.chat_session_id
+   WHERE s.phone_number = $1 ORDER BY d.created_at DESC LIMIT 1`, [phone]))[0].trace).greeting?.source;
 
 function plainGreeting(reply: Awaited<ReturnType<typeof send>>) {
-  assert.equal(reply.written, 1);
-  assert.match(reply.text, /\S/);
-  assert.doesNotMatch(reply.text, /product|stock|store|shop|order|setup/i);
+  assert.equal(reply.text, WRITTEN);
   assert.deepEqual(reply.buttons, []);
 }
 
@@ -58,6 +61,7 @@ test("hello is a plain greeting for a business record that never got a store", a
   await db.query("UPDATE chat_sessions SET role_context = 'seller' WHERE phone_number = $1", [phone]);
   plainGreeting(await send(phone, "Hello"));
   assert.equal(await role(phone), "unknown");
+  assert.equal(await source(phone), "model");
 });
 
 test("hello still opens the workspace of someone who has a shop", async () => {
@@ -67,6 +71,7 @@ test("hello still opens the workspace of someone who has a shop", async () => {
     const reply = await send(phone, "Hello");
     assert.match(reply.text, /^Welcome back to WhatsApp Shop 9004\./);
     assert.equal(await role(phone), "seller");
+    assert.equal(await source(phone), undefined);
   }
 });
 

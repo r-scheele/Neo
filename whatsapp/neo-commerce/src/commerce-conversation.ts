@@ -718,9 +718,9 @@ export async function ingestWhatsAppWebhook(
   // The model call happens outside the transaction; the transaction reuses the reply only if the activity state it was written for still holds.
   const greetingActiveWorkflow = conversationSupportHold || (commerceEnabled && Boolean(existingSession && hasActiveGreetingWorkflow(existingSession, readChatMetadata(existingSession))));
   // An idle shop owner gets the shop summary instead of a greeting line, so the model is not asked.
-  const shopGreeted = pureGreetingRequested && commerceEnabled && existingSession?.roleContext === "seller" && !greetingActiveWorkflow
-    && Boolean(sender && await sellerWorkspace(db, sender.id));
-  const preparedGreeting = pureGreetingRequested && !shopGreeted && !input.lateEvent && conversationPlanner.greet
+  const greetedShop = pureGreetingRequested && sender && existingSession?.roleContext === "seller" && !greetingActiveWorkflow
+    ? await sellerWorkspace(db, sender.id) : undefined;
+  const preparedGreeting = pureGreetingRequested && !greetedShop && !input.lateEvent && conversationPlanner.greet
     ? await prepareModelGreeting(conversationPlanner.greet, {
         body: event.body ?? "",
         now,
@@ -2473,7 +2473,7 @@ export async function ingestWhatsAppWebhook(
         ? (session.roleContext === "unknown" ? roleContextForUser(user) : session.roleContext)
         : "unknown";
       // An account can carry the seller role without a shop. With nothing open, it is greeted like anyone else.
-      const shop = roleContext === "seller" && !activeWorkflow ? await sellerWorkspace(transaction, user.id) : undefined;
+      const shop = roleContext === "seller" && !activeWorkflow ? greetedShop ?? await sellerWorkspace(transaction, user.id) : undefined;
       if (roleContext === "seller" && !activeWorkflow && !shop) roleContext = roleWithoutShop(user);
       state = commerceEnabled ? session.state : "identified";
       nextMetadata = {
