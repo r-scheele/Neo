@@ -362,6 +362,38 @@ export function diffConversationReplayTraces(
   };
 }
 
+/** Compare captured outputs only. This neither executes a candidate nor establishes delivery. */
+export function compareRecordedReplies(baseline: ConversationReplayTrace, candidate: ConversationReplayTrace) {
+  const diff = diffConversationReplayTraces(baseline, candidate);
+  if (!baseline.chatSessionId || !candidate.chatSessionId || baseline.chatSessionId === candidate.chatSessionId) {
+    throw new Error("Recorded comparison requires independent sessions.");
+  }
+  if (!diff.productionTurns || diff.productionTurns !== diff.candidateTurns) {
+    throw new Error("Recorded traces must have the same nonzero length.");
+  }
+  const maskedOrLinked = /\[redacted(?:-|\])|https?:\/\//i;
+  const replies = baseline.turns.map((turn, index) => {
+    const other = candidate.turns[index]!;
+    if (turn.versions.candidateAdapter || other.versions.candidateAdapter) {
+      throw new Error("Expected recorded sessions, not generated candidate traces.");
+    }
+    const input = turn.context.message;
+    // The recording strips URL secrets and masks personal data. Equal placeholders cannot prove alignment.
+    if (input.messageType !== "text" || !input.body?.trim() || maskedOrLinked.test(input.body)
+      || input.hasMedia || input.referredProduct || input.catalogueCart || input.flowType
+      || !same(input, other.context.message)) {
+      throw new Error(`Unmatched or unsupported recorded input at turn ${index + 1}.`);
+    }
+    const before = turn.response.message;
+    const after = other.response.message;
+    if (!before) return after ? "missing_baseline" : "missing_both";
+    if (!after) return "missing_candidate";
+    if (maskedOrLinked.test(before.body ?? "") || maskedOrLinked.test(after.body ?? "")) return "unverifiable";
+    return same(before, after) ? "same" : "changed";
+  });
+  return { mode: "recorded_comparison" as const, replies, diff };
+}
+
 export function parseConversationReplayEnvelope(value: string): ConversationReplayEnvelope {
   const parsed = JSON.parse(value) as ConversationReplayEnvelope;
   if (parsed.schemaVersion !== CONVERSATION_REPLAY_SCHEMA_VERSION) {

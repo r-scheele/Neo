@@ -313,6 +313,18 @@ Action replay additionally checks bound result evidence. Seller actions require 
 
 If a model, prompt, tool schema, policy, or response composer changes, replay can show the first layer where behavior diverges without reproducing a real side effect.
 
+### Compare recorded replies offline
+
+A direct reply can have a recorded message without grounded composition. Candidate replay reports that gap as unsupported. One unsupported turn prevents candidate replay of the full conversation. A recorded reply cannot reconstruct private records or controls.
+
+For evaluation, record the same ordered text inputs in two independent local mock sessions. Pass their exported traces to `compareRecordedReplies(baseline, candidate)` in `platform/neo-api/src/shared/conversation-replay.ts`. It verifies both traces and rejects empty, unequal, redacted, URL or non-text inputs.
+
+Only one recorded outbound message per turn is compared. The ordered `replies` statuses distinguish missing messages on either or both sides. When both messages exist, a redaction placeholder or HTTP(S) link in either body makes the comparison `unverifiable` because masking or removing URL parameters can hide differences. The layer diff compares stored evidence only and may include session and version differences.
+
+Matching text does not establish equivalent initial state, timing or fixtures. This check cannot verify additional replies, button payloads, delivery or correctness. It gives no candidate execution credit.
+
+Check with `node --import tsx --test test/recorded-replies.test.ts` from `platform/neo-api`.
+
 ### Interval replay
 
 `npm run ai:replay:interval -- --candidate-release <immutable-release>` selects each conversation whose latest envelope has not yet been checked against that release. The audit validates the complete envelope chain, re-executes supported turns with frozen facts, ignores version-label-only changes, records the first behavioral difference, and performs zero provider calls and zero Commerce writes.

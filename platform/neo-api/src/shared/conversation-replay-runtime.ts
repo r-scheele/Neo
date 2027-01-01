@@ -146,6 +146,11 @@ export function reexecuteConversationReplayTrace(
   for (const [index, productionTurn] of production.turns.entries()) {
     const previousTurn = production.turns[index - 1];
     const previousCandidateTurn = candidateTurns[index - 1];
+    // Direct replies record an outbound message but no grounded inputs to regenerate it.
+    if (productionTurn.response.message && productionTurn.response.composition === undefined
+      && !productionTurn.versions.responseComposer && !productionTurn.tools.actionBinding) {
+      throw new Error("Unsupported replay turn: recorded reply has no grounded response composition.");
+    }
     const purpose = replayPurpose(productionTurn);
     const sellerActionReceipt = purpose === "seller_protected_handoff_ready" ? trustedSellerActionReceipt(production, productionTurn, "open_seller_protected_handoff")
       : purpose?.startsWith("seller_customer_follow_up_") ? trustedSellerActionReceipt(production, productionTurn, "queue_seller_customer_follow_up")
