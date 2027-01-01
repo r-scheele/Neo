@@ -28,6 +28,7 @@ const registration = defineDomainConfirmationRegistration<"reminder-chat", "revi
 });
 const askDate = { body: "Which date? Send the reminder again with a future date in YYYY-MM-DD format and a time, like 5pm." };
 const stale = { outcome: "expired" as const, body: "That reminder option is no longer available. Type Show my reminders to check." };
+const movedOn = { outcome: "expired" as const, body: "That reminder changed after you opened it, so your new time was not saved. Type Show my reminders to check it." };
 const discard: Option = { action: "discard", title: "Cancel" };
 // “Can you remind me” opens a reminder only when a time follows; “…when Arsenal play” is a question.
 const polite = /^(?:(?:please|abeg) )?can you (?:please )?(?=remind me (?:in \w+ (?:mins?|minutes?|hours?|days?|weeks?)|at \d{1,2}(?::\d\d)?(?:\s*[ap]m)?|tomorrow|today|daily|every|\d{4}-)\b)/i;
@@ -201,6 +202,8 @@ export async function taskConversation(db: AppDatabase, input: Input): Promise<R
     if (!action && !choiceId && d) {
       if (!d.text && /^to /i.test(text)) return await review({ ...d, text: text.slice(3).trim() });
       if (d.text && !d.when && timeReply.test(s)) {
+        const { target } = d;
+        if (target && !(await listReminders(db, actor)).some(x => x.id === target.reminderId && x.version === target.expectedVersion)) return movedOn;
         const parsed = reminderRequest((d.date && /^(?:at |\d{1,2}\s*(?::|am|pm))/i.test(text) ? d.date + " " : "") + text, now, d.zone);
         if (parsed.needsDate) return askDate;
         if (parsed.text) return { body: "Please send just the new time, for example “tomorrow at 10am”." };
