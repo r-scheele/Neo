@@ -123,3 +123,101 @@ test("closed staging requires both lists before money is offered or held", () =>
   assert.equal(await reserve(closed, listed), true);
   assert.equal(await reserve(open, unlisted), true);
 }));
+
+const reminderFor = async (db: AppDatabase, phone: string, { minutesAgo = 0, snoozedFrom = null as string | null, kind = "once" } = {}) => {
+  const participantId = (await resolveCanonicalParticipant(db, canonicalEntryFromVerifiedRoute(route, phone)!))!.userId;
+  const taskId = randomUUID();
+  await db.transaction(async (tx) => {
+    // Only the reminder row matters here, so its task is not built.
+    await tx.execute("SET LOCAL session_replication_role = replica");
+    await tx.execute(`INSERT INTO neo_reminders (task_id, participant_id, route_id, request, snoozed_from, created_at)
+      VALUES ($1,$2,$3,$4,$5,$6)`, [taskId, participantId, route.routeId, JSON.stringify({ when: { kind } }), snoozedFrom,
+      new Date(Date.now() - minutesAgo * 60_000).toISOString()]);
+  });
+  return send({ intents: [{ eventType: "reminder", taskId, participantId }] as unknown as NotificationReservation["intents"] });
+};
+
+test("a one-time approval holds money for one send to one account, whatever becomes of it", () => withApproval(async (db, base) => {
+  const budget: ReminderBudget = { ...base, once: { recipient: listed } };
+  assert.equal(await recordReminderBudget(db, budget), true);
+  const permission = reminderBudgetPermission(budget);
+  const reserve = (value: NotificationReservation, phone = listed) => db.transaction((tx) => permission.reserve(tx, phone, value));
+  const allows = (phone = listed) => db.transaction((tx) => permission.allowsCost(tx, phone, 7));
+  assert.equal(await allows(), true);
+  assert.equal(await allows(unlisted), false, "another account is not offered it");
+  const theirs = await reminderFor(db, unlisted);
+  for (const [wrong, phone, why] of [
+    [theirs, unlisted, "another account"], [theirs, listed, "another account's reminder"],
+    [await reminderFor(db, listed, { minutesAgo: 5 }), listed, "confirmed before the approval"],
+    [await reminderFor(db, listed, { snoozedFrom: "earlier" }), listed, "a snoozed copy"],
+    [await reminderFor(db, listed, { kind: "daily" }), listed, "a repeating reminder"],
+    [send(), listed, "no reminder named"]] as const) {
+    assert.equal(await reserve(wrong, phone), false, why);
+  }
+  assert.equal((await db.query("SELECT id FROM neo_cost_reservations")).length, 0);
+
+  const first = await reminderFor(db, listed);
+  // The same reminder reached by two workers at once.
+  const rival = { ...first, deliveryId: randomUUID(), attemptId: randomUUID() };
+  // The first transaction stays open until the database reports the second waiting behind it, so the two overlap.
+  let commit = () => {};
+  const gate = new Promise<void>((resolve) => { commit = resolve; });
+  let winner = Promise.resolve();
+  const holding = new Promise<number>((resolve, reject) => {
+    winner = db.transaction(async (tx) => {
+      assert.equal(await permission.reserve(tx, listed, first), true);
+      resolve((await tx.queryOne<{ pid: number }>("SELECT pg_backend_pid() AS pid"))!.pid);
+      await gate;
+    });
+    winner.catch(reject);
+  });
+  let second: Promise<boolean> | undefined;
+  try {
+    const pid = await holding;
+    let settled = false;
+    const done = () => { settled = true; };
+    second = reserve(rival);
+    second.then(done, done);
+    const deadline = Date.now() + 30_000;
+    while (!settled && !await db.queryOne("SELECT 1 FROM pg_stat_activity WHERE $1::int = ANY(pg_blocking_pids(pid))", [pid])) {
+      assert.ok(Date.now() < deadline, "the second attempt neither finished nor waited");
+      await new Promise((resolve) => setTimeout(resolve, 20));
+    }
+  } finally {
+    commit();
+    await Promise.allSettled([winner, second]);
+  }
+  await winner;
+  assert.equal(await second, false, "an attempt that overlaps the first is refused");
+  const held = first;
+  assert.equal(await reserve(held), true, "a replay of the same attempt");
+  const heldFor = (phone: string) => db.transaction((tx) => permission.heldMinor(tx, phone, held.deliveryId, held.attemptId));
+  assert.equal(await heldFor(listed), 7);
+  assert.equal(await heldFor(unlisted), null);
+  assert.equal(await reserve({ ...held, attemptId: randomUUID() }), false, "no second attempt");
+  await releaseUnsentCostReservation(db, held.deliveryId, held.attemptId);
+  assert.equal(await reserve(held), false, "a released hold is not restored");
+  assert.equal(await reserve({ ...held, attemptId: randomUUID() }), false, "a released hold still used the approval");
+  assert.equal(await allows(), false);
+}));
+
+test("a one-time approval refuses to choose between two reminders", () => withApproval(async (db, base) => {
+  const budget: ReminderBudget = { ...base, once: { recipient: listed } };
+  assert.equal(await recordReminderBudget(db, budget), true);
+  const permission = reminderBudgetPermission(budget);
+  for (const value of [await reminderFor(db, listed), await reminderFor(db, listed)]) {
+    assert.equal(await db.transaction((tx) => permission.reserve(tx, listed, value)), false);
+  }
+  assert.equal((await db.query("SELECT id FROM neo_cost_reservations")).length, 0);
+}));
+
+test("a one-time approval names one number and is never combined with a zero-charge proof", () => {
+  const approval = { reference: "a", approvedByUserId: "u", payerWorkspaceId: "w", environment: "staging", routeId: "commerce-primary",
+    routeBinding: "b", categories: ["service"], period: "day", capMinor: 1,
+    effectiveAt: "2026-12-31T00:00:00Z", expiresAt: "2027-01-01T00:00:00Z" };
+  for (const once of [null, {}, { recipient: "" }, { recipient: "08012345678" }]) {
+    assert.equal(stagingReminderBudgetPermission(open, JSON.stringify({ ...approval, once })), undefined, JSON.stringify(once));
+  }
+  const budget = stagingReminderBudgetPermission(open, JSON.stringify({ ...approval, once: { recipient: listed } }))!;
+  assert.deepEqual(stagingReminderDelivery({ routeId: "commerce-primary", zeroCharge: true }, budget), { routeId: "commerce-primary", budget });
+});
