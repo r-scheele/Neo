@@ -75,7 +75,7 @@ test("a new test that reaches Meta without the guard is found", () => {
       write("support.test.ts", `import {} from ${JSON.stringify(resolve("scripts/support/job-report-harness"))};\n`),
       write("comment.test.ts", `import ${provider};\n// import ${JSON.stringify(guard)};\n`),
       write("block-comment.test.ts", `/*\nimport ${JSON.stringify(guard)};\n*/\nimport ${provider};\n`),
-      write("no-semicolon.test.ts", `import type { Test } from "node:test"\nimport { createMetaWhatsAppProvider } from ${provider}\n`),
+      write("no-semicolon.test.ts", `import type { Test } from "node:test"\nimport { createMetaWhatsAppProvider } from ${provider}\nconst ready = true;\n`),
       write("string.test.ts", `import ${provider};\nconst example = \`\nimport ${JSON.stringify(guard)};\n\`;\n`),
     ];
     const allowed = [
