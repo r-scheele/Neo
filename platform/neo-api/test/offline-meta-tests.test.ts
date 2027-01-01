@@ -11,6 +11,14 @@ import { testGlobs } from "../scripts/test-postgres-sharded";
 const guard = resolve("test/support/block-network");
 const parsed = new Map<string, { imports: string[]; guarded: boolean; callsMeta: boolean }>();
 
+/** What a file imports only for its effect, before any other code. Text in a comment or a string is never one. */
+function leadingImports(source: string) {
+  const names: string[] = [];
+  const next = /\s+|\/\/.*|\/\*[^]*?\*\/|import\b([^"'`;()]*)["']([^"']+)["'];?/y;
+  for (let found = next.exec(source); found; found = next.exec(source)) if (found[2] && !found[1]!.trim()) names.push(found[2]);
+  return names;
+}
+
 function parse(file: string) {
   let result = parsed.get(file);
   if (!result) {
@@ -18,12 +26,12 @@ function parse(file: string) {
     const paths = (pattern: RegExp, text: string) => [...text.matchAll(pattern)]
       .filter(([, name]) => /^[./]/.test(name)).map(([, name]) => resolve(dirname(file), name));
     // Types are gone at run time. Everything else counts, even an import named in a comment.
-    const code = source.replace(/^(?:import|export)\s+type\s[^;]*;/gm, "");
+    const code = source.replace(/^(?:import|export)\s+type\s[^;"']*["'][^"']*["']/gm, "");
     parsed.set(file, result = {
       imports: paths(/\b(?:from|import)\s*\(?\s*["'`]([^"'`]+)["'`]/g, code).flatMap((path) =>
         [path, `${path}.ts`, `${path}.mjs`, join(path, "index.ts"), path.replace(/\.js$/, ".ts")]
           .find((candidate) => /\.(ts|mjs)$/.test(candidate) && existsSync(candidate)) ?? []),
-      guarded: paths(/^import\s+["']([^"']+)["'];?$/gm, source.replace(/\/\*[^]*?\*\//g, "")).some((path) => path.replace(/\.ts$/, "") === guard),
+      guarded: leadingImports(source).some((name) => resolve(dirname(file), name).replace(/\.ts$/, "") === guard),
       callsMeta: source.includes("graph.facebook.com"),
     });
   }
@@ -46,7 +54,7 @@ function unprotected(files: string[]) {
 test("every test that can reach Meta refuses outside connections", () => {
   const files = globSync(testGlobs);
   assert.ok(files.length > 300, `only ${files.length} test files found`);
-  assert.deepEqual(unprotected(files), [], "add an import of test/support/block-network to these files");
+  assert.deepEqual(unprotected(files), [], "add an import of test/support/block-network at the top of these files");
 });
 
 test("a new test that reaches Meta without the guard is found", () => {
@@ -67,9 +75,12 @@ test("a new test that reaches Meta without the guard is found", () => {
       write("support.test.ts", `import {} from ${JSON.stringify(resolve("scripts/support/job-report-harness"))};\n`),
       write("comment.test.ts", `import ${provider};\n// import ${JSON.stringify(guard)};\n`),
       write("block-comment.test.ts", `/*\nimport ${JSON.stringify(guard)};\n*/\nimport ${provider};\n`),
+      write("no-semicolon.test.ts", `import type { Test } from "node:test"\nimport { createMetaWhatsAppProvider } from ${provider}\n`),
+      write("string.test.ts", `import ${provider};\nconst example = \`\nimport ${JSON.stringify(guard)};\n\`;\n`),
     ];
     const allowed = [
       write("guarded.test.ts", `/* A note. */\nimport ${JSON.stringify(guard)};\nimport "./helper";\n`),
+      write("later-import.test.ts", `// A note.\nimport {\n  a, // one\n} from "node:test";\nimport "./helper";\nimport ${JSON.stringify(guard)};\nconst files = "test/*.ts"; /* more */\n`),
       write("types.test.ts", `import type { WhatsAppProvider } from ${provider};\n`),
       write("unrelated.test.ts", `import "node:test";\n`),
     ];
