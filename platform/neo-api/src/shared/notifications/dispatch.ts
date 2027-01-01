@@ -5,7 +5,7 @@ import type { AppDatabase } from "../db";
 import {
   AmbiguousProviderError, completeOutboxCommand, deferOutboxCommand, failOutboxCommand,
   getOutboxCommand, isRetryableDurablePreDispatchDatabaseError, lockMessageClaim, NEO_NOTIFICATION, previewDurableOutboxClose,
-  requireOperationsAdmin, TransientProviderError, type OutboxCommand,
+  requireOperationsAdmin, resolveOutboxReconciliation, TransientProviderError, type OutboxCommand,
 } from "../durable-queue";
 import type { ChannelRoute } from "../platform/channel-routing";
 import { defineDomainQueueRegistration } from "../platform/domain-queue";
@@ -17,7 +17,7 @@ import { decideNotificationDelivery, notificationSuppression, type DeliveryEligi
 import { getNotificationPermission, getNotificationPreferences, notificationParticipant, notificationRouteBinding, recordProviderMarketingOptOut, syncNotificationInbox } from "./preferences";
 import {
   getNotificationTask, NOTIFICATION_COMMAND_VERSION, NOTIFICATION_DOMAIN,
-  notificationWorkspaceAllowed, type NotificationDeliveryRow, type StoredNotificationIntent,
+  notificationWorkspaceAllowed, takeBackUnsent, type NotificationDeliveryRow, type StoredNotificationIntent,
 } from "./store";
 import { loadNotificationTemplates } from "./templates";
 import { notificationDay } from "./time";
@@ -166,21 +166,6 @@ const STOPPED = `(EXISTS (SELECT 1 FROM neo_notification_ingress WHERE phone = $
 /** How long a notice waits after a send that could not be checked or was never handed over. */
 const waitToRetry = (now: string) => new Date(Date.parse(now) + 30_000).toISOString();
 
-/**
- * Retires an attempt that was saved but never handed to the provider, and returns its hold. False when it was, or may
- * have been, handed over: that send stays unknown. The handover changes this same row and needs it to be `pending`, so
- * only one of the two can happen. An empty `handoff` comes from a version that did not record the handover. It is never
- * taken back, because that worker may still be sending.
- */
-async function takeBackUnsent(tx: AppDatabase, deliveryId: string, attemptId: string, now: string) {
-  const taken = await tx.execute(
-    "UPDATE neo_notification_attempts SET state = 'rejected', updated_at = $2 WHERE id = $1 AND state = 'started' AND handoff = 'pending'",
-    [attemptId, now]);
-  if (!taken.changes) return false;
-  await releaseUnsentCostReservation(tx, deliveryId, attemptId);
-  return true;
-}
-
 async function loadDelivery(db: AppDatabase, commandId: string) {
   return await db.queryOne<NotificationDeliveryRow>(
     "SELECT id, participant_id, route_id, outbox_id, state, reason_code FROM neo_notification_deliveries WHERE outbox_id = $1",
@@ -199,6 +184,7 @@ export async function dispatchNotification(db: AppDatabase, command: OutboxComma
     await db.transaction(async (tx) => {
       const now = clock();
       if (await canUseClaim(tx, command, now) && await loadDelivery(tx, command.id)) {
+        if (await settlePrevious(tx, command, delivery.id, runtime, now) === "settled") return;
         await finishWithoutSend(tx, command, delivery.id, "suppressed", "destination_unavailable", now);
       }
     }).catch(retryBeforeSend);
@@ -210,32 +196,18 @@ export async function dispatchNotification(db: AppDatabase, command: OutboxComma
     if (!await canUseClaim(tx, command, clock())) return;
     const current = await loadDelivery(tx, command.id);
     if (!current) return;
-    const previous = await tx.queryOne<Attempt>(
-      `SELECT id, state, provider_reference FROM neo_notification_attempts
-       WHERE delivery_id = $1 AND state <> 'rejected' ORDER BY started_at DESC, id DESC LIMIT 1`, [current.id],
-    );
-    const recoveredAt = clock();
-    const recovered = previous?.state === "started" && await takeBackUnsent(tx, current.id, previous.id, recoveredAt);
+    const now = clock();
+    const previous = await settlePrevious(tx, command, current.id, runtime, now);
+    if (previous === "settled") return;
     // With tries left it is decided again from the start: STOP, consent, expiry, limits and budget. Otherwise it fails below.
-    if (recovered && command.attempts <= command.maxAttempts) {
-      await updateDelivery(tx, current.id, "deferred", "check_unavailable", recoveredAt, true);
-      await deferOutboxCommand(tx, command as OutboxCommand, waitToRetry(recoveredAt), recoveredAt, { reasonCode: "check_unavailable" });
-      return;
-    }
-    if (previous && !recovered) {
-      const now = clock();
-      if (previous.state === "started" || previous.state === "unknown") {
-        await settleUnknown(tx, command, current.id, previous, runtime, now);
-      } else {
-        await completeOutboxCommand(tx, command.id, { providerReference: previous.provider_reference ?? undefined, now });
-        await recordNotificationCost(tx, previous.id, runtime.whatsappAccountTimeZone);
-      }
+    if (previous === "recovered" && command.attempts <= command.maxAttempts) {
+      await updateDelivery(tx, current.id, "deferred", "check_unavailable", now, true);
+      await deferOutboxCommand(tx, command as OutboxCommand, waitToRetry(now), now, { reasonCode: "check_unavailable" });
       return;
     }
     if (command.attempts > command.maxAttempts) {
-      const now = clock();
       await failOutboxCommand(tx, command as OutboxCommand, new Error("Dispatch attempts exhausted."), now);
-      await updateDelivery(tx, current.id, "failed", "dispatch_error", now, recovered);
+      await updateDelivery(tx, current.id, "failed", "dispatch_error", now, previous === "recovered");
       return;
     }
     const caughtUp = await syncNotificationInbox(tx, current.participant_id, participant.phone)
@@ -342,7 +314,7 @@ export async function dispatchNotification(db: AppDatabase, command: OutboxComma
     }
   }
 
-  const settled = await db.withAdvisoryLock(participantLock, () => db.transaction(async (tx) => {
+  const settle = () => db.withAdvisoryLock(participantLock, () => db.transaction(async (tx) => {
     const now = clock();
     if (!await canUseClaim(tx, command, now)) return false;
     const recorded = await tx.queryOne<Attempt>(
@@ -377,15 +349,11 @@ export async function dispatchNotification(db: AppDatabase, command: OutboxComma
     }
     await recordNotificationCost(tx, prepared.attemptId, runtime.whatsappAccountTimeZone);
     return true;
-  })).catch(async () => {
-    await db.withAdvisoryLock(participantLock, () => db.transaction(async (tx) => {
-      const now = clock();
-      if (!await canUseClaim(tx, command, now)) return;
-      await markAttemptUnknown(tx, delivery.id, prepared.attemptId, null, now);
-      await failOutboxCommand(tx, command as OutboxCommand, new AmbiguousProviderError("Notification outcome requires a receipt."), now);
-      await recordNotificationCost(tx, prepared.attemptId, runtime.whatsappAccountTimeZone);
-    })).catch(() => { throw new AmbiguousProviderError("Notification outcome requires a receipt."); });
+  }));
+  // The second try reads the attempt again, so a receipt that arrived in between still decides.
+  const settled = await settle().catch(async () => {
     result = { outcome: "unknown" };
+    await settle().catch(() => { throw new AmbiguousProviderError("Notification outcome requires a receipt."); });
     return true;
   });
   if (!settled) return;
@@ -634,35 +602,64 @@ async function settleUnknown(tx: AppDatabase, command: OutboxCommand<unknown, st
     new AmbiguousProviderError("Notification outcome requires a receipt.", attempt.provider_reference ?? undefined), now);
 }
 
+/** Deals with the attempt an earlier worker left. "recovered" was never handed over; "settled" ends the command. */
+async function settlePrevious(tx: AppDatabase, command: OutboxCommand<unknown, string>, deliveryId: string, runtime: NotificationRuntime, now: string) {
+  const previous = await tx.queryOne<Attempt>(
+    `SELECT id, state, provider_reference FROM neo_notification_attempts
+     WHERE delivery_id = $1 AND state <> 'rejected' ORDER BY started_at DESC, id DESC LIMIT 1 FOR UPDATE`, [deliveryId],
+  );
+  if (!previous) return;
+  if (await takeBackUnsent(tx, deliveryId, previous.id, now)) return "recovered";
+  if (previous.state === "started" || previous.state === "unknown") {
+    await settleUnknown(tx, command, deliveryId, previous, runtime, now);
+  } else {
+    await completeOutboxCommand(tx, command.id, { providerReference: previous.provider_reference ?? undefined, now });
+    await recordNotificationCost(tx, previous.id, runtime.whatsappAccountTimeZone);
+  }
+  return "settled";
+}
+
+/** Ends a command that waits for its outcome, with what a signed receipt said about its attempt. */
+export function resolveFromReceipt(tx: AppDatabase, command: OutboxCommand, outcome: "succeeded" | "failed", providerReference: string, now: string) {
+  return resolveOutboxReconciliation(tx, command.id, {
+    outcome, providerReference, evidence: { verified: true, contractVersion: command.commandContractVersion, providerReference },
+    actor: { actorType: "system", actorId: "neo-notifications" }, note: "Verified WhatsApp notification receipt", now,
+  });
+}
+
 /** Runs in the transaction that records the failed command, whose row stays locked, so no other worker can claim it in between. */
 export async function recordNotificationQueueFailure(db: AppDatabase, command: OutboxCommand, now: string) {
   if (command.commandType !== NEO_NOTIFICATION) return;
   await db.transaction(async (tx) => {
+    const current = await getOutboxCommand(tx, command.id);
+    if (current.status !== "retry" && current.status !== "dead_letter" && current.status !== "reconciling") return;
+    // A receipt does not wait for the command. This lock waits for one that is being saved and then reads what it said.
+    const attempt = await tx.queryOne<Attempt>(
+      `SELECT id, state, provider_reference FROM neo_notification_attempts
+       WHERE delivery_id = (SELECT id FROM neo_notification_deliveries WHERE outbox_id = $1) AND state <> 'rejected'
+       ORDER BY started_at DESC, id DESC LIMIT 1 FOR UPDATE`, [command.id],
+    );
     const delivery = await loadDelivery(tx, command.id);
     if (!delivery) return;
-    const current = await getOutboxCommand(tx, command.id);
-    if (current.status === "retry" || current.status === "dead_letter" || current.status === "reconciling") {
-      const active = await tx.queryOne<Attempt>(
-        "SELECT id, state, provider_reference FROM neo_notification_attempts WHERE delivery_id = $1 AND state = 'started' LIMIT 1",
-        [delivery.id],
-      );
-      if (active && current.status !== "reconciling" && await takeBackUnsent(tx, delivery.id, active.id, now)) {
-        const again = current.status === "retry";
-        await updateDelivery(tx, delivery.id, again ? "deferred" : "failed", again ? "check_unavailable" : "dispatch_error", now, true);
-        if (again) await tx.execute("UPDATE outbox_commands SET next_attempt_at = GREATEST(next_attempt_at, $2) WHERE id = $1 AND status = 'retry'",
-          [command.id, waitToRetry(now)]);
-      } else if (active) {
-        // A local error after committing the marker is ambiguous regardless of queue retry classification.
-        await markAttemptUnknown(tx, delivery.id, active.id, active.provider_reference, now);
-        await recordNotificationCost(tx, active.id);
-        await tx.execute(
-          `UPDATE outbox_commands SET status = 'reconciling', reconciliation_status = 'pending', lease_owner = NULL,
-             lease_expires_at = NULL, error_type = 'AmbiguousProviderError', error_message = 'Notification outcome requires a receipt.'
-           WHERE id = $1 AND status IN ('retry', 'dead_letter', 'reconciling')`, [command.id],
-        );
-      } else if (delivery.state === "queued" || delivery.state === "deferred") {
-        await updateDelivery(tx, delivery.id, current.status === "retry" ? "deferred" : "failed", "dispatch_error", now);
-      }
+    const again = current.status === "retry";
+    const waitForOutcome = () => tx.execute(
+      `UPDATE outbox_commands SET status = 'reconciling', reconciliation_status = 'pending', lease_owner = NULL,
+         lease_expires_at = NULL, error_type = 'AmbiguousProviderError', error_message = 'Notification outcome requires a receipt.'
+       WHERE id = $1 AND status IN ('retry', 'dead_letter', 'reconciling')`, [command.id]);
+    if (attempt && current.status !== "reconciling" && await takeBackUnsent(tx, delivery.id, attempt.id, now)) {
+      await updateDelivery(tx, delivery.id, again ? "deferred" : "failed", again ? "check_unavailable" : "dispatch_error", now, true);
+      if (again) await tx.execute("UPDATE outbox_commands SET next_attempt_at = GREATEST(next_attempt_at, $2) WHERE id = $1 AND status = 'retry'",
+        [command.id, waitToRetry(now)]);
+    } else if (attempt?.state === "started") {
+      // A local error after committing the marker is ambiguous regardless of queue retry classification.
+      await markAttemptUnknown(tx, delivery.id, attempt.id, attempt.provider_reference, now);
+      await recordNotificationCost(tx, attempt.id);
+      await waitForOutcome();
+    } else if (attempt?.provider_reference && attempt.state !== "unknown") {
+      await waitForOutcome();
+      await resolveFromReceipt(tx, current, attempt.state === "failed" ? "failed" : "succeeded", attempt.provider_reference, now);
+    } else if (delivery.state === "queued" || delivery.state === "deferred") {
+      await updateDelivery(tx, delivery.id, again ? "deferred" : "failed", "dispatch_error", now);
     }
   });
 }

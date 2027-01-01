@@ -16,7 +16,7 @@ import {
   setNotificationPause, setNotificationPreferences, syncNotificationInbox,
 } from "../src/shared/notifications/preferences";
 import { cancelReminderNotifications, grantReminderPermission, reminderDeliveryStatus } from "../src/shared/notifications/reminders";
-import { publishNotificationIntent } from "../src/shared/notifications/store";
+import { eraseParticipantNotifications, publishNotificationIntent } from "../src/shared/notifications/store";
 import { proposeNotificationTemplate, saveNotificationTemplateSnapshot } from "../src/shared/notifications/templates";
 import { defineChannelRoute } from "../src/shared/platform/channel-routing";
 import type { WhatsAppOutboundMessage, WhatsAppProvider } from "../src/shared/whatsapp-contracts";
@@ -698,31 +698,38 @@ test("a paid reminder retries a definitive 429 once under a one-send cap", () =>
   assert.deepEqual(await attempts(), [rejected, { state: "accepted", amount: 7, open: true, settled: null }]);
 }));
 
-for (const [kind, type, billable, settled] of [["free", "free_customer_service", false, 0], ["charged", "regular", true, 7]] as const) {
-  test(`a ${kind} signed receipt settles the paid reminder's hold`, () => withDb(async f => {
-    const { createHmac } = await import("node:crypto");
-    const { createChannelRouteDirectory } = await import("../src/shared/platform/channel-routing");
-    const { receiveWhatsAppCallback } = await import("../src/shared/provider-runtime");
-    const { createMetaWhatsAppProvider } = await import("../src/shared/whatsapp-provider");
-    const staged = await paidReminder(f);
-    const { occurrenceId } = await f.publish();
-    await staged.tick();
-    const attempt = (await f.db.queryOne<{ id: string; reference: string }>(
+/** Meta's signed "delivered" receipt for the only attempt, as the webhook receives it. Runs outside any transaction of its caller. */
+async function signedReceipt(f: Fixture, staged: Awaited<ReturnType<typeof pricedStaging>>, type = "regular", billable = true) {
+  const { createHmac } = await import("node:crypto");
+  const { createChannelRouteDirectory } = await import("../src/shared/platform/channel-routing");
+  const { receiveWhatsAppCallback } = await import("../src/shared/provider-runtime");
+  const { createMetaWhatsAppProvider } = await import("../src/shared/whatsapp-provider");
+  const secret = "reminder-receipt-test-secret";
+  return AsyncResource.bind(async () => {
+    const attempt = (await f.db.queryOne<{ id: string; reference: string | null }>(
       "SELECT id, provider_reference AS reference FROM neo_notification_attempts"))!;
-    const money = () => f.db.query(`SELECT r.settled_at IS NULL AS open, e.ngn_minor::int AS settled
-      FROM neo_cost_reservations r LEFT JOIN neo_cost_events e ON e.id=r.settled_event_id`);
-    assert.deepEqual(await money(), [{ open: true, settled: null }]);
     const rawBody = JSON.stringify({ object: "whatsapp_business_account", entry: [{ id: route.accountId, changes: [{ field: "messages", value: {
       messaging_product: "whatsapp", metadata: { display_phone_number: "2348000000000", phone_number_id: route.addressId },
-      statuses: [{ id: attempt.reference, status: "delivered", timestamp: String(Math.floor(Date.now() / 1000)),
+      statuses: [{ id: attempt.reference ?? "wamid.receipt", status: "delivered", timestamp: String(Math.floor(Date.now() / 1000)),
         recipient_id: phone.slice(1), biz_opaque_callback_data: `neo-notification:${attempt.id}`,
         pricing: { pricing_model: "PMP", type, category: "service", billable } }] } }] }] });
-    const secret = "reminder-receipt-test-secret";
     await receiveWhatsAppCallback(f.db, {
       provider: createMetaWhatsAppProvider({ appSecret: secret, accessToken: "token", phoneNumberId: route.addressId }),
       rawBody, channelRoutes: createChannelRouteDirectory(staged.staging), environment: "staging",
       signature: "sha256=" + createHmac("sha256", secret).update(rawBody).digest("hex"), whatsappAccountTimeZone: "Africa/Lagos",
     });
+  });
+}
+
+for (const [kind, type, billable, settled] of [["free", "free_customer_service", false, 0], ["charged", "regular", true, 7]] as const) {
+  test(`a ${kind} signed receipt settles the paid reminder's hold`, () => withDb(async f => {
+    const staged = await paidReminder(f);
+    const { occurrenceId } = await f.publish();
+    await staged.tick();
+    const money = () => f.db.query(`SELECT r.settled_at IS NULL AS open, e.ngn_minor::int AS settled
+      FROM neo_cost_reservations r LEFT JOIN neo_cost_events e ON e.id=r.settled_event_id`);
+    assert.deepEqual(await money(), [{ open: true, settled: null }]);
+    await (await signedReceipt(f, staged, type, billable))();
     assert.deepEqual(await money(), [{ open: false, settled }]);
     assert.equal((await f.status(occurrenceId))?.state, "delivered");
     assert.equal(staged.sends.length, 1);
@@ -1054,6 +1061,86 @@ test("another worker that looks for work while a failure is recorded does not lo
   await staged.live();
   assert.equal(looked, true);
   await goesOnceLater(f, staged, occurrenceId);
+}));
+
+for (const when of ["before the failure is recorded", "while the failure reads the attempt", "between two tries to record the send"] as const) {
+  test(`a receipt that arrives ${when} is not overwritten`, () => withDb(async (f) => {
+    const staged = await paidReminder(f);
+    const { occurrenceId } = await f.publish();
+    const receipt = await signedReceipt(f, staged);
+    const lock = f.db.withAdvisoryLock.bind(f.db);
+    let receiving: Promise<unknown> | undefined;
+    let failures = 0;
+    // Recording the outcome takes the participant lock. It fails after the send, twice unless the receipt comes in between.
+    f.db.withAdvisoryLock = (async (...args: Parameters<typeof lock>) => {
+      if (!staged.sends.length || receiving || failures === (when.startsWith("between") ? 1 : 2)) return await lock(...args);
+      failures += 1;
+      if (when.startsWith("between")) {
+        receiving = receipt();
+        await receiving;
+      }
+      throw droppedConnection();
+    }) as typeof f.db.withAdvisoryLock;
+    await staged.live(undefined, async (command) => {
+      if (when.startsWith("before")) await (receiving = receipt());
+      const read = f.db.queryOne.bind(f.db);
+      f.db.queryOne = (async (sql: string, params?: unknown[]) => {
+        const found = await read(sql, params);
+        if (!receiving && sql.startsWith("SELECT id, state, provider_reference FROM neo_notification_attempts")) {
+          receiving = receipt();
+          // It may have to wait for the failure to be recorded, so it gets a moment and not more.
+          await Promise.race([receiving, new Promise((resolve) => setTimeout(resolve, 500))]);
+        }
+        return found;
+      }) as typeof f.db.queryOne;
+      await recordNotificationQueueFailure(f.db, command, command.updatedAt);
+    });
+    assert.ok(receiving, "the receipt arrived");
+    await receiving;
+    for (const ms of [120_000, 240_000]) await staged.tick(ahead(ms));
+    assert.equal(staged.sends.length, 1);
+    assert.equal((await f.status(occurrenceId))?.state, "delivered");
+    assert.deepEqual(await f.db.query("SELECT status FROM outbox_commands WHERE command_type = 'neo_notification'"), [{ status: "completed" }]);
+    assert.deepEqual((await staged.holds()).map((hold) => hold.open), [false]);
+  }));
+}
+
+for (const [moment, handed] of [["before the handover", false], ["after the handover", true]] as const) {
+  test(`erasing a person ${moment} ${handed ? "keeps" : "releases"} the money held, and nothing is sent after it`, () => withDb(async (f) => {
+    const staged = await paidReminder(f);
+    await f.publish();
+    const erase = AsyncResource.bind(() => eraseParticipantNotifications(f.db, f.participantId, new Date().toISOString()));
+    const reached = atHandover(f, async (save) => {
+      if (handed) await save();
+      await erase();
+      if (handed) throw droppedConnection();
+      return await save();
+    });
+    await staged.live();
+    assert.equal(reached(), true);
+    for (const ms of [120_000, 240_000]) await staged.tick(ahead(ms));
+    assert.equal(staged.sends.length, 0);
+    assert.deepEqual(await staged.holds(), [{ amount: 7, released: handed ? null : "not_sent", open: handed }]);
+  }));
+}
+
+test("erasing a person whose worker died before the handover releases the money held", () => withDb(async (f) => {
+  const staged = await paidReminder(f);
+  await f.publish();
+  await diesBeforeHandover(staged);
+  await eraseParticipantNotifications(f.db, f.participantId, new Date().toISOString());
+  assert.deepEqual(await staged.holds(), [{ amount: 7, released: "not_sent", open: false }]);
+}));
+
+test("a notice that was never handed over holds no money once its person can no longer be reached", () => withDb(async (f) => {
+  const staged = await paidReminder(f);
+  const { occurrenceId } = await f.publish();
+  await diesBeforeHandover(staged);
+  await f.db.execute("UPDATE users SET identity_state = 'erased' WHERE id = $1", [f.participantId]);
+  await staged.tick(ahead(120_000));
+  assert.equal(staged.sends.length, 0);
+  assert.deepEqual(await f.status(occurrenceId), { state: "suppressed", reasonCode: "destination_unavailable" });
+  assert.deepEqual(await staged.holds(), [{ amount: 7, released: "not_sent", open: false }]);
 }));
 
 test("a STOP check that cannot be read sends nothing and waits before trying again", () => withDb(async (f) => {

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { releaseUnsentCostReservation } from "../costs/budgets";
 import type { AppDatabase } from "../db";
 import { enqueueOutboxCommand, NEO_NOTIFICATION, type ItemAlertScope } from "../durable-queue";
 import { instant, isInteger, validateNotificationIntent, type NotificationIntent } from "./contract";
@@ -245,6 +246,21 @@ export async function getNotificationOffer(db: AppDatabase, participantId: strin
   ))?.offer;
 }
 
+/**
+ * Retires an attempt that was saved but never handed to the provider, and returns its hold. False when it was, or may
+ * have been, handed over: that send stays unknown. The handover changes this same row and needs it to be `pending`, so
+ * only one of the two can happen. An empty `handoff` comes from a version that did not record the handover. It is never
+ * taken back, because that worker may still be sending.
+ */
+export async function takeBackUnsent(tx: AppDatabase, deliveryId: string, attemptId: string, now: string) {
+  const taken = await tx.execute(
+    "UPDATE neo_notification_attempts SET state = 'rejected', updated_at = $2 WHERE id = $1 AND state = 'started' AND handoff = 'pending'",
+    [attemptId, now]);
+  if (!taken.changes) return false;
+  await releaseUnsentCostReservation(tx, deliveryId, attemptId);
+  return true;
+}
+
 export async function eraseParticipantNotifications(db: AppDatabase, participantId: string, now: string) {
   await db.transaction(async (tx) => {
     await tx.execute(
@@ -260,6 +276,12 @@ export async function eraseParticipantNotifications(db: AppDatabase, participant
        FROM neo_notification_deliveries delivery WHERE delivery.outbox_id = command.id AND delivery.participant_id = $1`,
       [participantId, now],
     );
+    // No worker can find these attempts once they are deleted. The money held for a send that may have gone out stays held.
+    const unsent = await tx.query<{ id: string; deliveryId: string }>(
+      `SELECT attempt.id, attempt.delivery_id AS "deliveryId" FROM neo_notification_attempts attempt
+       JOIN neo_notification_deliveries delivery ON delivery.id = attempt.delivery_id
+       WHERE delivery.participant_id = $1 AND attempt.state = 'started' AND attempt.handoff = 'pending'`, [participantId]);
+    for (const attempt of unsent) await takeBackUnsent(tx, attempt.deliveryId, attempt.id, now);
     await tx.execute("DELETE FROM neo_notification_intents WHERE participant_id = $1", [participantId]);
     await tx.execute("DELETE FROM neo_notification_deliveries WHERE participant_id = $1", [participantId]);
     await tx.execute("DELETE FROM neo_notification_windows WHERE participant_id = $1", [participantId]);

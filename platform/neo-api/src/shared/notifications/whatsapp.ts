@@ -1,5 +1,5 @@
 import type { AppDatabase } from "../db";
-import { getOutboxCommand, ProviderResponseError, resolveOutboxReconciliation } from "../durable-queue";
+import { getOutboxCommand, ProviderResponseError } from "../durable-queue";
 import { withCanonicalParticipantLock } from "../identity";
 import type { ChannelRouteDirectory } from "../platform/channel-routing";
 import type { WhatsAppOutboundMessage, WhatsAppProvider } from "../whatsapp-contracts";
@@ -7,7 +7,7 @@ import type { MetaWhatsAppStatusReceipt } from "../whatsapp-provider";
 import { recordNotificationCost } from "./cost";
 import { reminderId } from "./contract";
 import { notificationBody, REMINDER_DUE } from "./disclosure";
-import { NotificationRejectedError, updateDelivery, type NotificationAdapter } from "./dispatch";
+import { NotificationRejectedError, resolveFromReceipt, updateDelivery, type NotificationAdapter } from "./dispatch";
 import { notificationParticipant, recordProviderMarketingOptOut } from "./preferences";
 
 const callbackPrefix = "neo-notification:";
@@ -138,11 +138,7 @@ export async function receiveVerifiedNotificationStatuses(
         || (command.status === "dead_letter" && (state === "delivered" || state === "read")
           && receiptOrder[state] > receiptOrder[attempt.state])) {
         const actual = receiptOrder[state] > receiptOrder[attempt.state] ? state : attempt.state;
-        await resolveOutboxReconciliation(tx, attempt.commandId, {
-          outcome: actual === "failed" ? "failed" : "succeeded", providerReference: receipt.providerReference,
-          evidence: { verified: true, contractVersion: command.commandContractVersion, providerReference: receipt.providerReference },
-          actor: { actorType: "system", actorId: "neo-notifications" }, note: "Verified WhatsApp notification receipt", now,
-        });
+        await resolveFromReceipt(tx, command, actual === "failed" ? "failed" : "succeeded", receipt.providerReference, now);
       }
       await recordNotificationCost(tx, id, accountTimeZone);
       return true;
