@@ -8,7 +8,7 @@ import { type ConversationReadPlanResult } from "./conversation-plan";
 import { type SemanticTurnDelta } from "./conversation-policy";
 import { type SellerOrderActionIntent } from "../commerce/seller-orders";
 import { type CommerceSessionState, type ConversationEntities, type ConversationIntentDecision, type ConversationStateChange, type ConversationToolName } from "./conversation-state";
-import type { MessageType, WhatsAppOutboundMessagePayload, MaybePromise } from "./whatsapp-contracts";
+import type { MessageType, WhatsAppOutboundMessage, WhatsAppOutboundMessagePayload, MaybePromise } from "./whatsapp-contracts";
 import type { PresentationOffer } from "./presentation";
 import type { GreetingWriter } from "./conversation-greeting";
 import type { ConversationalAct, ConversationalReplyChecker, ConversationalReplyWriter } from "./conversation-about-neo";
@@ -332,7 +332,7 @@ export type MessageEventRecord = {
   createdAt: string;
 };
 
-export type WhatsAppOutboundMessageContent = string | WhatsAppOutboundMessagePayload;
+export type WhatsAppOutboundMessageContent = string | (WhatsAppOutboundMessagePayload & Pick<WhatsAppOutboundMessage, "alongsideEventId">);
 
 export type ConversationReplyMode = "text" | "button" | "list" | "cta_url";
 

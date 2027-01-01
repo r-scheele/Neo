@@ -733,12 +733,19 @@ export async function ingestWhatsAppWebhook(
     && event.body?.startsWith("saved-request:") ? event.body : undefined;
   const savedRequestPrompt = event.messageType === "text" && !event.forwarded && existingSession
     ? activeConversationMetadata(readChatMetadata(existingSession), existingSession.lastMessageAt, now).savedRequestPrompt : undefined;
+  const storedSale = existingSession && readChatMetadata(existingSession).saleCancel;
+  const saleButton = storedSale?.draft && storedSale.expiresAt > Date.parse(now) && !event.forwarded && (saleAction(event, storedSale, now)
+    || (event.messageType === "interactive" ? storedSale.id === event.body : event.messageType === "text" && CANCEL_LISTING.test(event.body?.trim() ?? "")));
+  // “Which product do you mean?” comes before any checkout, so an open sale’s own buttons and labels still work there.
+  // An unfinished shop, listing or return step still holds them.
+  const choosingProduct = Boolean(saleButton) && existingSession?.state === "buyer_selection_required"
+    && !awaitsTypedStepAnswer({ ...existingSession, state: "identified" }, readChatMetadata(existingSession), now);
   const navigationAllowed = commerceEnabled && !event.referredProduct && !event.flowResponse && !event.catalogOrder && !event.location
     && !input.lateEvent && !conversationSupportHold && !lexicalSupportRequested && !explicitSupportInteraction
     && !notificationControl && !savedIntentChoice && !hasSensitiveIdentityEvent(event)
     && (!existingUserIdentity || existingUserIdentity.identity_state === "active")
     && existingSession?.state !== "buyer_order_payment_pending"
-    && (!existingSession || savedRequestPrompt || !awaitsTypedStepAnswer(existingSession, readChatMetadata(existingSession), now));
+    && (!existingSession || savedRequestPrompt || choosingProduct || !awaitsTypedStepAnswer(existingSession, readChatMetadata(existingSession), now));
   const command = commerceEnabled && !conversationSupportHold && event.messageType === "text"
     && !event.forwarded && event.channelRoute?.enabled && event.channelRoute.domain === "commerce"
     && (!existingUserIdentity || existingUserIdentity.identity_state === "active") ? parseNotificationCommand(event.body) : undefined;
@@ -811,10 +818,7 @@ export async function ingestWhatsAppWebhook(
     && categoryResolution.kind === "none" && boundChoice.kind === "none";
   // While another step waits for an answer, a form or a payment, a current sale button does not act. Text belongs to a step
   // that takes typed answers, but the offers form takes none, so there a button’s exact label waits as well.
-  const storedSale = existingSession && readChatMetadata(existingSession).saleCancel;
-  const saleButton = storedSale?.draft && storedSale.expiresAt > Date.parse(now) && !event.forwarded && (saleAction(event, storedSale, now)
-    || (event.messageType === "interactive" ? storedSale.id === event.body : event.messageType === "text" && CANCEL_LISTING.test(event.body?.trim() ?? "")));
-  const heldSale = existingSession && saleButton && (existingSession.state === "buyer_checkout_discovery_flow_pending"
+  const heldSale = existingSession && saleButton && !choosingProduct && (existingSession.state === "buyer_checkout_discovery_flow_pending"
     || (event.messageType === "interactive" && (existingSession.state === "buyer_order_payment_pending" || awaitsTypedStepAnswer(existingSession, readChatMetadata(existingSession), now))));
   const listingControl = event.body?.trim().startsWith("listing:");
   const ownListing = canRoutePrivateTurn && privateEnabled && ownListingIntent(event);
@@ -13576,24 +13580,15 @@ async function readSentReply(db: AppDatabase, messageId: string): Promise<{ pend
   return { pending: false, content: { messageType, body, mediaUrl, fileName, location, interactive } };
 }
 
-/** True while a reply from the latest turn has not been sent yet. Advancing the event would drop it. */
-async function replyQueued(db: AppDatabase, session: ChatSessionRecord): Promise<boolean> {
-  return Boolean(session.latestProcessedEventId && await db.queryOne(
-    `SELECT 1 FROM message_events m
-     JOIN outbox_commands c ON m.provider_message_id = 'outbox:' || c.id
-     WHERE m.chat_session_id = $1 AND m.direction = 'outbound'
-       AND c.status IN ('pending', 'processing', 'retry')
-       AND c.canonical_payload_json::jsonb->>'sourceEventId' = $2 LIMIT 1`,
-    [session.id, session.latestProcessedEventId],
-  ));
-}
-
-/** Says why a current sale button does not act while another step waits. That step, its question and the sale stay as they were. */
+/**
+ * Says why a current sale button does not act while another step waits. That step, its question and the sale stay as they were.
+ * The notice belongs to the turn that asked, so a question still being sent arrives first and neither replaces the other.
+ */
 async function sendSaleHeldReply(db: AppDatabase, session: ChatSessionRecord, provider: WhatsAppProvider, now: string): Promise<TapReply> {
-  // A question that is still being sent arrives instead. This notice would replace it.
-  if (await replyQueued(db, session)) return { supersedes: false };
-  return sendOutOfDateReply(db, session, provider,
-    "Something else here is waiting for you first. Finish or cancel it, then tap this again. Nothing changed, and your sale is still open.", now);
+  return { supersedes: false, outboundMessage: await insertOutboundWhatsAppMessage(db, session, provider, {
+    messageType: "text",
+    body: "Something else here is waiting for you first. Finish or cancel it, then tap this again. Nothing changed, and your sale is still open.",
+    alongsideEventId: session.latestProcessedEventId }, now) };
 }
 
 /** What the order's card shows now: status, payment, shipment, quote and next action. */
@@ -13642,8 +13637,15 @@ async function repeatLastChoiceReplies(
 
 /** A later tap on a confirmed publication card. A first reply still queued is left to arrive; otherwise the product is shown as it is now. */
 async function sendPublishedProductReply(db: AppDatabase, session: ChatSessionRecord, provider: WhatsAppProvider, now: string, stale: boolean): Promise<TapReply> {
-  // A newer turn may still be waiting to show its draft.
-  if (await replyQueued(db, session)) return { supersedes: false };
+  // A newer turn may still be waiting to show its draft. Advancing the event would drop that reply.
+  if (session.latestProcessedEventId && await db.queryOne(
+    `SELECT 1 FROM message_events m
+     JOIN outbox_commands c ON m.provider_message_id = 'outbox:' || c.id
+     WHERE m.chat_session_id = $1 AND m.direction = 'outbound'
+       AND c.status IN ('pending', 'processing', 'retry')
+       AND c.canonical_payload_json::jsonb->>'sourceEventId' = $2 LIMIT 1`,
+    [session.id, session.latestProcessedEventId],
+  )) return { supersedes: false };
 
   if (stale) return sendOutOfDateReply(db, session, provider, STALE_CHOICE_REPLY, now);
   const last = readChatMetadata(session).presentation!.lastPublication!;

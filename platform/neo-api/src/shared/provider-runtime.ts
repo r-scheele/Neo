@@ -159,7 +159,7 @@ export function createOutboxWhatsAppProvider(
     downloadMedia: provider.downloadMedia ? provider.downloadMedia.bind(provider) : undefined,
     async sendMessage(message) {
       const orderingSequence = sequence++;
-      const { deliveryFailureFallback, ...deliveryMessage } = message;
+      const { deliveryFailureFallback, alongsideEventId, ...deliveryMessage } = message;
       const { command } = await enqueueOutboxCommand<WhatsAppSendCommandPayload>(db, {
         tenantId: context.tenantId,
         domain: context.domain,
@@ -169,7 +169,7 @@ export function createOutboxWhatsAppProvider(
         aggregateId: context.aggregateId,
         payload: {
           message: deliveryMessage,
-          sourceEventId: context.sourceEventId,
+          sourceEventId: alongsideEventId ?? context.sourceEventId,
           ...(message.channelAddress?.routeId ? { routeId: message.channelAddress.routeId } : {}),
           ...(deliveryFailureFallback ? {
             failureFallback: {

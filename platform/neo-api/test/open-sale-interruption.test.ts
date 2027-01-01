@@ -285,15 +285,22 @@ test("a sale button does not act while a checkout step waits, and the order can 
 async function arrives(reply: Awaited<ReturnType<typeof send>>) {
   const command = await getOutboxCommand<WhatsAppSendCommandPayload>(db, reply.sent!.providerMessageId!.replace(/^outbox:/, ""));
   assert.doesNotMatch((await deliverWhatsAppOutboxCommand(db, command, mockWhatsAppProvider)).providerReference, /^superseded:/);
+  return command;
+}
+async function arrivesInOrder(first: Awaited<ReturnType<typeof send>>, second: Awaited<ReturnType<typeof send>>) {
+  const [a, b] = [await arrives(first), await arrives(second)];
+  assert.equal(a.aggregateId, b.aggregateId);
+  assert.ok(a.orderingSequence < b.orderingSequence, `${a.orderingSequence} then ${b.orderingSequence}`);
 }
 
 test("a sale button tapped before the checkout question went out does not replace it", async () => {
   const phone = person();
   const preview = await send(phone, SALE);
   const cart = await startCheckout(phone, true);
-  assert.equal((await send(phone, preview.id("Save private draft"), { tap: true, queued: true })).sent, undefined);
-  await arrives(cart);
-  // Once it has arrived, the same tap says why it does not act.
+  const early = await send(phone, preview.id("Save private draft"), { tap: true, queued: true });
+  assert.match(early.text, HELD);
+  // The question goes out first, then the reason. Neither replaces the other.
+  await arrivesInOrder(cart, early);
   assert.match((await send(phone, preview.id("Save private draft"), { tap: true, queued: true })).text, HELD);
   assert.deepEqual(await drafts(phone), []);
 });
@@ -306,8 +313,9 @@ test("a sale button waits for the offers form, whether it is still queued or has
   const offers = await send(phone, "Compare offers", { form: true, queued: true });
   assert.equal(offers.session.state, "buyer_checkout_discovery_flow_pending");
   const before = await checkoutState(offers.session.id);
-  assert.equal((await send(phone, preview.id("Save private draft"), { tap: true, form: true, queued: true })).sent, undefined);
-  await arrives(offers);
+  const early = await send(phone, preview.id("Save private draft"), { tap: true, form: true, queued: true });
+  assert.match(early.text, HELD);
+  await arrivesInOrder(offers, early);
   const labels = ["Save private draft", "Cancel listing"];
   for (const [body, tap] of [...labels.map(title => [preview.id(title), true] as const), ...labels.map(title => [title, false] as const)]) {
     const held = await send(phone, body, { tap, form: true, queued: true });
@@ -320,6 +328,39 @@ test("a sale button waits for the offers form, whether it is still queued or has
   await send(phone, "Cancel", { form: true });
   await send(phone, preview.id("Save private draft"), { tap: true, form: true });
   assert.deepEqual(await drafts(phone), [{ price: 35000000, state: "draft" }]);
+});
+
+test("an open sale's buttons and labels work while Neo asks which product is meant", async () => {
+  await (shoes ??= createShoes());
+  for (const [title, tap, saved] of [["Save private draft", true, 1], ["Save private draft", false, 1], ["Cancel listing", true, 0], ["Cancel listing", false, 0]] as const) {
+    const phone = person();
+    const preview = await send(phone, SALE);
+    const loafer = { plan: { ...SEARCH, extractedEntities: { productQuery: "black loafer" } } };
+    await send(phone, "Black loafer size 42", loafer);
+    assert.equal((await send(phone, "How much is it?", { plan: { ...SEARCH, extractedEntities: {} } })).session.state, "buyer_selection_required");
+    // The search came up since, so a loose change is not read as the sale's.
+    assert.doesNotMatch((await send(phone, "Actually make it ₦330k.", { plan: { ...SEARCH, extractedEntities: {} } })).text, /iPhone/);
+    assert.equal((await send(phone, "How much is it?", { plan: { ...SEARCH, extractedEntities: {} } })).session.state, "buyer_selection_required");
+    const acted = await send(phone, tap ? preview.id(title) : title, { tap });
+    assert.doesNotMatch(acted.text, HELD);
+    const { buyerDiscovery } = acted.session.metadata as { buyerDiscovery?: { recommendations?: unknown[] } };
+    assert.deepEqual([acted.session.state, buyerDiscovery?.recommendations?.length], ["buyer_selection_required", 1]);
+    assert.equal((await drafts(phone)).length, saved);
+    if (!saved) assert.match((await send(phone, preview.id("Save private draft"), { tap: true })).text, OUT_OF_DATE);
+  }
+});
+
+test("an unfinished return still holds the sale buttons while Neo asks which product is meant", async () => {
+  await (shoes ??= createShoes());
+  const phone = person();
+  const preview = await send(phone, SALE);
+  await send(phone, "Black loafer size 42", { plan: { ...SEARCH, extractedEntities: { productQuery: "black loafer" } } });
+  const asked = await send(phone, "How much is it?", { plan: { ...SEARCH, extractedEntities: {} } });
+  assert.equal(asked.session.state, "buyer_selection_required");
+  const metadata = { ...asked.session.metadata as object, buyerReturn: { step: "claim", orderId: "order", orderNumber: "NEO-1", type: "return_request" } };
+  await db.execute("UPDATE chat_sessions SET metadata_json = $1 WHERE id = $2", [JSON.stringify(metadata), asked.session.id]);
+  assert.match((await send(phone, preview.id("Save private draft"), { tap: true })).text, HELD);
+  assert.deepEqual(await drafts(phone), []);
 });
 
 test("a bare cancel at a checkout step leaves the sale and the reminder alone", async () => {
