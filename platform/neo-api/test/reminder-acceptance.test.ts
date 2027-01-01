@@ -148,7 +148,8 @@ test("cancelling a changed review makes both confirmation buttons obsolete", asy
   assert.deepEqual(await db.query("SELECT id FROM neo_task_wake_rules"), []);
 });
 
-for (const scenario of ["restart", "change time", "reschedule", "cancel saved", "STOP", "window closed", "route disabled", "timeout"] as const) {
+for (const scenario of ["restart", "change time", "reschedule", "cancel saved", "STOP", "window closed", "route disabled", "timeout",
+  "typed Done", "typed Snooze 15 mins", "typed Reschedule"] as const) {
   test(`signed drink-water reminder: ${scenario}`, async t => {
     const chat = await conversation(t);
     let start = Date.now();
@@ -257,19 +258,35 @@ for (const scenario of ["restart", "change time", "reschedule", "cancel saved", 
 
     const after = due.getTime() + 1000;
     await chat.reopen(db, after);
-    if (scenario === "restart") {
-      await chat.send(message.buttons[0]);
+    const typed = scenario.startsWith("typed ");
+    if (typed) {
+      await chat.send("Show my reminders");
+      await chat.send("Reminder 1");
+    }
+    const done = scenario === "restart" || scenario === "typed Done";
+    const snooze = scenario === "change time" || scenario === "typed Snooze 15 mins";
+    const button = message.buttons[done ? 0 : snooze ? 1 : 2];
+    await chat.send(typed ? button.title : button);
+    if (!done && !snooze) {
+      const [save] = controls(await chat.send("in 10 minutes"));
+      await chat.send(typed ? save.title : save);
+    }
+
+    // Each delivery's buttons belong to the reminder version that was sent.
+    if (!typed) {
+      const snapshot = () => db.query("SELECT * FROM neo_reminders");
+      const changed = await snapshot();
+      for (const old of message.buttons) {
+        const reply = await chat.send(old);
+        assert.match(reply.body ?? "", /no longer available/i);
+        assert.deepEqual(await snapshot(), changed);
+      }
+    }
+    if (done) {
       assert.deepEqual(await db.query("SELECT done_at IS NOT NULL AS done FROM neo_reminders"), [{ done: true }]);
       return;
     }
-    if (scenario === "change time") {
-      await chat.send(message.buttons[1]);
-    } else {
-      await chat.send(message.buttons[2]);
-      const [save] = controls(await chat.send("in 10 minutes"));
-      await chat.send(save);
-    }
-    const minutes = scenario === "change time" ? 15 : 10;
+    const minutes = snooze ? 15 : 10;
     assert.deepEqual(await db.query("SELECT next_due_at FROM neo_task_wake_rules WHERE status='active'"),
       [{ next_due_at: new Date(after + minutes * 60_000) }]);
   });
