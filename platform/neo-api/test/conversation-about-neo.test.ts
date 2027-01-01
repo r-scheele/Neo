@@ -975,7 +975,7 @@ test("a refused claim about records keeps its plain answer when the second draft
     return draft;
   }, { kind: "chat", body, capabilities }, async () => ({ grounded: !violations.length, violations }));
   const records = /^I can’t confirm or approve anything about payments.*Nothing was changed\.$/;
-  for (const second of [" ", new Error("down"), "Your order is confirmed."]) {
+  for (const second of [" ", new Error("down"), "Your order is confirmed.", "I will remind you tomorrow."]) {
     const reply = await compose(purchase, ["Your payment is verified.", second]);
     assert.match(reply.body, records, String(second));
     assert.equal(reply.unanswered, undefined);

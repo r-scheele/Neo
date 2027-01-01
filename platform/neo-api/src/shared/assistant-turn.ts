@@ -186,20 +186,40 @@ export function createOpenAiAssistant(config: {
   };
 }
 
-const CODE_BLOCK = /(```[\s\S]*?```)/;
+/** Text and code blocks in turn, starting with text. Backticks inside a quoted string in code, as in `print("``` **")`, do not end the block. */
+function splitCode(value: string): string[] {
+  const parts: string[] = [];
+  let from = 0;
+  for (let open = value.indexOf("```"); open >= 0; open = value.indexOf("```", from)) {
+    let close = value.indexOf("```", open + 3);
+    for (let at = open + 3; at < value.length; at += 1) {
+      if (value.startsWith("```", at)) { close = at; break; }
+      if (value[at] !== '"' && (value[at] !== "'" || /\w/.test(value[at - 1]!))) continue;
+      const end = value.indexOf(value[at]!, at + 1), line = value.indexOf("\n", at);
+      if (end > 0 && (line < 0 || end < line)) at = end;
+    }
+    if (close < 0) break;
+    parts.push(value.slice(from, open), value.slice(open, close + 3));
+    from = close + 3;
+  }
+  return [...parts, value.slice(from)];
+}
 /** A known language name of two letters or more, alone beside the opening backticks. Anything else there is kept as code. */
 const LANGUAGE_LINE = /^```(?:python3?|py|javascript|js|jsx|typescript|ts|tsx|node|java|kotlin|swift|cpp|c\+\+|csharp|cs|c#|objective-c|go|golang|rust|ruby|rb|php|perl|scala|dart|lua|bash|sh|shell|zsh|powershell|sql|html|css|scss|xml|json|ya?ml|toml|ini|te?xt|plaintext|console|diff|dockerfile|makefile|nginx|graphql|markdown|md)[ \t]*(?=\r?\n)/i;
 /** Addresses on the reader's own machine, or reserved for examples. They are usual in code and lead nowhere else. */
 const LOCAL_HOST = /^(?:(?:.+\.)?localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|(?:.+\.)?example\.(?:com|org|net)|.+\.(?:example|test|invalid))$/i;
 const isLocal = (address: string) => {
   const url = address.replace(/[.,!?:]+$/, "");
-  return URL.canParse(url) && LOCAL_HOST.test(new URL(url).hostname) && !LONG_NUMBER_PATTERN.test(url);
+  if (!URL.canParse(url) || LONG_NUMBER_PATTERN.test(url)) return false;
+  const { hostname, username, password } = new URL(url);
+  return LOCAL_HOST.test(hostname) && !username && !password;
 };
 /** Judged on everything joined to the name, so “example.com.evil.uk” is not taken for “example.com”. `self.app` and `self.app.run(` are names in code. */
 function allowedInCode(code: string, { 0: name, index }: RegExpMatchArray): boolean {
   const before = code.slice(0, index).match(/[^\s<>()[\]{}"'`,;=]*$/)![0];
   const after = code.slice(index! + name.length).match(/^[^\s<>()[\]{}"'`,;]*/)![0];
-  const whole = before + name + after;
+  // “user@example.com” is an email address. A name or password in front of a web address is not allowed.
+  const whole = (before + name + after).replace(/^[\w.+-]+@(?=[^@:/]+$)/, "");
   return isLocal(whole.includes("://") ? whole : `http://${whole}`)
     || /^(?:self|this|cls)\.\w+(?:\(?|\.\w+\()$/.test(whole + (code[index! + name.length + after.length] === "(" ? "(" : ""));
 }
@@ -207,8 +227,8 @@ function allowedInCode(code: string, { 0: name, index }: RegExpMatchArray): bool
 /** The last guard on model text: only links a search returned, and no claim to have acted or to be made by someone else. */
 export function reviewAssistantReply(value: string, sourceUrls: ReadonlySet<string>): { text: string } | { refusal: AssistantReplyRefusal } {
   // Every second part is a code block, which keeps its indentation and its own characters, such as “**” in Python.
-  // Invisible characters are removed there too: they can hide what code does.
-  const parts = value.replace(/(?!\u200D)\p{Cf}|[\u2028\u2029]|(?![\r\n\t])\p{Cc}/gu, "").split(CODE_BLOCK)
+  // Invisible characters are removed there too, except the joiner emoji need: they can hide what code does.
+  const parts = splitCode(value.replace(/(?!\u200D)\p{Cf}|[\u2028\u2029]|(?![\r\n\t])\p{Cc}/gu, ""))
     .map((part, index) => index % 2 ? part.replace(LANGUAGE_LINE, "```")
       : part.replace(/[\r\t]/g, "").replace(/\[([^\]\n]*)\]\((https?:\/\/[^\s)]+)\)/g, "$1 $2").replace(/\*\*/g, ""));
   const text = parts.join("").trim();

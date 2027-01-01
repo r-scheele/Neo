@@ -237,7 +237,8 @@ export async function composeConversationalReply(
       const draft = await withinDeadline(writer(redrafted ? { ...input, redo: redraftInstruction(redrafted) } : input), writerMs);
       if (typeof draft === "string" && claimsFollowUp(draft)) {
         const { unanswered: _answered, ...refused } = fallback({ failure: "rejected_text", rejection: "ability_claim" });
-        return { ...refused, body: UNSAVED_FOLLOW_UP };
+        // After a refused claim about a purchase, that plain answer still comes first. It also says nothing was changed.
+        return refused.body === RECORDS_ONLY ? refused : { ...refused, body: UNSAVED_FOLLOW_UP };
       }
       review = reviewConversationalReply(input, draft);
     } catch {

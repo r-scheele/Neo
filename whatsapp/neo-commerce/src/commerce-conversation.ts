@@ -9939,11 +9939,13 @@ async function readConversationHistory(db: AppDatabase, chatSessionId: string, p
     ),
   ]);
   if (!latest.length) return undefined;
-  // A failure is known by the message its decision names, never by what a message says.
+  // A failure is known by the message its decision names, never by what a message says. A reply carries its message's timestamp,
+  // which finds the decision even when that message is just past the ones read here.
   const failures = new Map((await db.query<{ trace: string }>(
     `SELECT tool_results_json AS trace FROM conversation_decisions
-     WHERE chat_session_id = $1 AND message_event_id = ANY($2::text[]) AND tool_results_json LIKE '%"unansweredMessageId"%'`,
-    [chatSessionId, latest.filter(({ direction }) => direction === "inbound").map(({ id }) => id)],
+     WHERE chat_session_id = $1 AND tool_results_json LIKE '%"unansweredMessageId"%' AND message_event_id IN (
+       SELECT id FROM message_events WHERE chat_session_id = $1 AND direction = 'inbound' AND created_at = ANY($2::text[]))`,
+    [chatSessionId, latest.filter(({ direction }) => direction === "outbound").map(({ created_at }) => created_at)],
   )).flatMap(({ trace }) => {
     // One record that cannot be read must not cost the whole history.
     try { const failed = JSON.parse(trace) as UnansweredTrace; return [[failed.unansweredMessageId, unansweredReason(failed) ?? "unknown"] as const]; } catch { return []; }
