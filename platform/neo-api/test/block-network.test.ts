@@ -47,7 +47,7 @@ test("beside a clean file, a passing test that hides an outside fetch fails its 
     const guard = JSON.stringify(new URL("./support/block-network.ts", import.meta.url).href);
     const file = (name: string, body: string) => {
       const path = join(folder, name);
-      writeFileSync(path, `import test from "node:test";\nimport ${guard};\ntest("passes", async () => { ${body} });\n`);
+      writeFileSync(path, `import test from "node:test";\nimport ${guard};\ntest("${name.split(".")[0]} passes", async () => { ${body} });\n`);
       return path;
     };
     // The runner waits for a file's exit and output, not its error output, so the guard's last line can be lost there.
@@ -60,7 +60,7 @@ test("beside a clean file, a passing test that hides an outside fetch fails its 
       { encoding: "utf8", timeout: 60_000, env });
     assert.equal(result.status, 1, result.stdout + result.stderr);
     assert.match(readFileSync(said, "utf8"), /^Test network guard refused 1 connection\(s\): 203\.0\.113\.1$/m);
-    assert.match(result.stdout, /^ok .*passes/m);
+    for (const name of ["clean", "hides"]) assert.match(result.stdout, new RegExp(`^ok .*${name} passes`, "m"));
     assert.match(result.stdout, /^not ok .*hides\.test\.mjs/m);
     assert.doesNotMatch(result.stdout, /^not ok .*clean\.test\.mjs/m);
   } finally {
