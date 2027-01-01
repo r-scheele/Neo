@@ -74,7 +74,8 @@ on the team" and "a gift for a person who likes football" are ordinary messages.
    Pidgin. It needs the way of asking and who is asked for. It leaves out refusals, reminders, quoted words and somebody else's
    request.
 2. Every other wording goes to the planner. When the planner names the request, the backend fills in the fixed fields itself, so a
-   slip in one of them does not lose it.
+   slip in one of them does not lose it. This also covers text typed as a new shop name, which is otherwise taken
+   as the name.
 3. When the planner fails, the fixed reply tells the sender to send "talk to support". Those words need no model. The assistant
    turn and the facts Neo knows about itself give the same words.
 

@@ -235,6 +235,13 @@ const ASKS_FOR_A_PERSON = [
   "why won't you let me talk to a person",
   "Let me chat with someone from your team",
   "call support for me? no wait I want to speak to someone who can help",
+  "I need a person please",
+  "speak to someone in your office",
+  "talk to someone at Neo",
+  "I want to talk to somebody about the house I paid for",
+  "connect me with support for this order",
+  "I want to talk to someone on this chat",
+  "get me a person!",
 ];
 const ONLY_MENTIONS_ONE = [
   "What is the customer care number for GTBank?",
@@ -301,11 +308,29 @@ const ONLY_MENTIONS_ONE = [
   "Translate 'can I talk to a human' into French",
   "Make this sound polite: I want to speak to your supervisor",
   "A customer asked me to let her speak to a real person",
+  "I need to talk to someone at the bank",
+  "I already talked to an agent",
+  "I need to speak to someone at the estate agency",
+  "I was talking to an agent yesterday",
+  "I already talk to your customer care",
+  "I need a person, someone to carry load",
+  "I want to speak with the person in charge of the shop on Allen",
+  "I want to talk to someone from MTN",
+  "I need to talk to support at my bank",
+  "Who be the customer care for Jumia?",
+  "I need a person to fix my sink today",
+  "find person for my shop",
 ];
 
 test("support request recognition and SLA deadlines are deterministic", () => {
   for (const body of ASKS_FOR_A_PERSON) assert.equal(isHumanSupportRequest(body), true, body);
   for (const body of ONLY_MENTIONS_ONE) assert.equal(isHumanSupportRequest(body), false, body);
+  // Repeated words must not make the check slow: it runs on every message.
+  for (const words of ["this ", "my this ", "the your neo ", "real human support ", "someone from your "]) {
+    const started = performance.now();
+    isHumanSupportRequest("talk " + words.repeat(4096 / words.length) + "x");
+    assert.ok(performance.now() - started < 500, words);
+  }
   const now = new Date("2026-07-15T08:00:00.000Z");
   assert.equal(supportSlaDueAt("urgent", now), "2026-07-15T08:30:00.000Z");
   assert.equal(supportSlaDueAt("high", now), "2026-07-15T10:00:00.000Z");

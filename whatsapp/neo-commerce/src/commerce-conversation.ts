@@ -953,7 +953,7 @@ export async function ingestWhatsAppWebhook(
     planned = groundCategoryBrowsePlan(planningSession);
   } else if (sellerEntryRequested || sellerHandoffRequested) {
     planned = groundSellerEntryPlan();
-  } else if (activeShopNameChange || event.catalogOrder) {
+  } else if ((activeShopNameChange && event.messageType !== "text") || event.catalogOrder) {
     planned = activeShopNameChange ? groundSellerEntryPlan() : groundGreetingPlan(planningSession);
   } else if (selectedCategory) {
     planned = groundSelectedCategoryPlan(selectedCategory, event.body ?? "");
@@ -987,8 +987,13 @@ export async function ingestWhatsAppWebhook(
         planned = { ...groundHumanSupportEscalationPlan(planned, Boolean(existingSupportCase)), language: planned.language };
       }
     } catch (error) {
-      plannerRecovery = { planner: conversationPlanner.name };
+      if (!activeShopNameChange) plannerRecovery = { planner: conversationPlanner.name };
       planned = plannerFailureRecoveryPlan(planningSession);
+    }
+    // Text typed in the shop name step is the name, unless it asks for a person.
+    if (activeShopNameChange && !semanticSupportRequested) {
+      planned = groundSellerEntryPlan();
+      proposedIntent = undefined;
     }
   }
   const plannerLatencyMs = elapsedMilliseconds(plannerStartedAt);

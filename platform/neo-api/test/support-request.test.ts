@@ -8,6 +8,7 @@ import { createUser } from "../src/commerce/commerce";
 import { openTestDatabase, runMigrations } from "../src/shared/db";
 import { assignSupportCase, openSupportCase } from "../src/shared/support";
 import type { ConversationPlanner } from "../src/shared/commerce-conversation-contracts";
+import { seedExistingSeller } from "./support/existing-seller";
 import { alertRoute } from "./neo-demand-receipt-fixture";
 
 const db = openTestDatabase();
@@ -114,6 +115,19 @@ test("when the planner is down Neo says how to reach a person, and those words w
       assert.equal((await cases(phone)).length, 1, typed);
     }
   }
+});
+
+test("a shop name is still a name, unless the owner asks for a person", async () => {
+  const phone = newPhone();
+  await seedExistingSeller(db, phone);
+  const sellerPlan = (): Plan => ({ ...chat, intent: "seller_registration", roleContext: "seller" });
+  assert.match((await send(phone, "Name shop", sellerPlan)).reply, /Send the new name/);
+  // The owner asks in words only the planner understands, then in words that need no model.
+  for (const [body, plan] of [["Abeg who fit settle this matter for me?", () => asksForSupport], ["I need a person please", down]] as const) {
+    assert.match((await send(phone, body, plan)).reply, /NEO-SUP/, body);
+  }
+  // Whatever else the planner makes of a name, and when it is down, the name is taken as typed.
+  for (const plan of [() => chat, down]) assert.match((await send(phone, "Human Hair by Ada", plan)).reply, /to Human Hair by Ada/);
 });
 
 test("a chat held for staff stays held", async () => {
