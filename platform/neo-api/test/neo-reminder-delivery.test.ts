@@ -456,7 +456,13 @@ async function pricedStaging(f: Fixture, budget?: ReminderDeliveryPermission["bu
     inbox: () => ({}), notificationsEnabled: delivery.scope,
     outbox: (command) => dispatchNotification(f.db, command, delivery.runtime),
   }, { now });
-  return { delivery, sends, rate, tick, staging };
+  /** As the live worker: a failed command is recorded before the error is reported. */
+  const live = (now?: string) => runDurableWorkerOnce(f.db, {
+    inbox: () => ({}), notificationsEnabled: delivery.scope,
+    outbox: (command) => dispatchNotification(f.db, command, delivery.runtime),
+    afterOutboxFailure: (command) => recordNotificationQueueFailure(f.db, command, command.updatedAt),
+  }, { now });
+  return { delivery, sends, rate, tick, live, staging };
 }
 
 /** Runs `change` as the attempt is reserved: after the send was prepared and priced, before transport. */
@@ -794,51 +800,216 @@ for (const [when, drops, committed] of [["several times", 5, false], ["after the
   }));
 }
 
-// Both end with nothing handed to the provider. Today the next worker finds the unused marker and cannot tell.
-for (const cause of ["the database stays away past every try to put it back", "another worker takes the lease first"] as const) {
-  test(`a paid reminder that never left is not recorded as unknown when ${cause}`, () => withDb(async (f) => {
+const HANDOVER = "UPDATE neo_notification_attempts SET handoff = 'sending'";
+type Paid = Awaited<ReturnType<typeof paidReminder>>;
+const ahead = (ms: number) => new Date(Date.now() + ms).toISOString();
+const droppedConnection = () => Object.assign(new Error("Connection terminated unexpectedly"), { code: "57P01" });
+
+/** Runs `step` once in place of the statement that records the handover. `save` runs that statement. */
+function atHandover(f: Fixture, step: (save: () => Promise<unknown>) => Promise<unknown>) {
+  const read = f.db.queryOne.bind(f.db);
+  let reached = false;
+  f.db.queryOne = (async (sql: string, params?: unknown[]) => {
+    if (reached || !sql.startsWith(HANDOVER)) return await read(sql, params);
+    reached = true;
+    return await step(() => read(sql, params));
+  }) as typeof f.db.queryOne;
+  return () => reached;
+}
+
+/** A worker that dies at the last cost check: the attempt and its hold are saved, and nothing was handed over. */
+async function diesBeforeHandover(staged: Paid) {
+  const check = staged.delivery.runtime.sendStillFree;
+  await new Promise<void>((died) => {
+    staged.delivery.runtime.sendStillFree = () => { died(); return new Promise(() => undefined); };
+    void staged.tick();
+  });
+  staged.delivery.runtime.sendStillFree = check;
+}
+
+/** The notice goes once, on a second attempt, and only that attempt counts towards limits and the budget of one send. */
+async function goesOnceLater(f: Fixture, staged: Paid, occurrenceId: string) {
+  assert.equal(staged.sends.length, 0, "nothing was handed to the provider");
+  assert.deepEqual(await f.status(occurrenceId), { state: "deferred", reasonCode: "check_unavailable" });
+  assert.deepEqual(await staged.holds(), [{ amount: 7, released: "not_sent", open: false }]);
+  await staged.tick();
+  assert.equal(staged.sends.length, 0, "not retried at once");
+  for (const ms of [240_000, 360_000]) await staged.tick(ahead(ms));
+  assert.equal(staged.sends.length, 1);
+  assert.equal((await f.status(occurrenceId))?.state, "accepted");
+  const attempts = await f.db.query<{ state: string; claim: string }>("SELECT state, claim FROM neo_notification_attempts ORDER BY started_at");
+  assert.deepEqual(attempts.map((attempt) => attempt.state), ["rejected", "accepted"]);
+  assert.notEqual(attempts[0]!.claim, attempts[1]!.claim);
+  assert.deepEqual((await staged.holds()).filter((hold) => hold.open), [{ amount: 7, released: null, open: true }]);
+}
+
+/** The notice may have gone out: it stays unknown with its money held, and no later worker sends it. */
+async function staysUnknown(f: Fixture, staged: Paid, occurrenceId: string, sends: number) {
+  for (const ms of [120_000, 240_000, 360_000]) await staged.tick(ahead(ms));
+  assert.equal(staged.sends.length, sends);
+  assert.deepEqual(await f.status(occurrenceId), { state: "unknown", reasonCode: "provider_outcome_unknown" });
+  assert.deepEqual(await staged.holds(), [{ amount: 7, released: null, open: true }]);
+  assert.deepEqual(await f.db.query("SELECT status FROM outbox_commands WHERE command_type = 'neo_notification'"), [{ status: "reconciling" }]);
+}
+
+test("a paid reminder goes once after the database stayed away past every try to put it back", () => withDb(async (f) => {
+  const staged = await paidReminder(f);
+  const { occurrenceId } = await f.publish();
+  const seen = dropConnection(staged, 3);
+  const lock = f.db.withAdvisoryLock.bind(f.db);
+  let dropped = 0;
+  f.db.withAdvisoryLock = (async (...args: Parameters<typeof lock>) => {
+    if (seen.reads < 3) return await lock(...args);
+    dropped += 1;
+    throw droppedConnection();
+  }) as typeof f.db.withAdvisoryLock;
+  await staged.live();
+  f.db.withAdvisoryLock = lock;
+  assert.equal(dropped, 20, "every try to put it back was used");
+  await goesOnceLater(f, staged, occurrenceId);
+}));
+
+test("a paid reminder goes once after its worker died before the handover", () => withDb(async (f) => {
+  const staged = await paidReminder(f);
+  const { occurrenceId } = await f.publish();
+  await diesBeforeHandover(staged);
+  await staged.tick(ahead(120_000));
+  await goesOnceLater(f, staged, occurrenceId);
+}));
+
+test("a worker whose notice was taken back cannot hand it over, and it goes once later", () => withDb(async (f) => {
+  const staged = await paidReminder(f);
+  const { occurrenceId } = await f.publish();
+  let handed: unknown;
+  const reached = atHandover(f, async (save) => {
+    await staged.tick(ahead(120_000));
+    return handed = await save();
+  });
+  await staged.tick();
+  assert.equal(reached(), true);
+  assert.equal(handed, undefined);
+  await goesOnceLater(f, staged, occurrenceId);
+}));
+
+test("a notice handed over first is not taken back by the next worker", () => withDb(async (f) => {
+  const staged = await paidReminder(f);
+  const { occurrenceId } = await f.publish();
+  atHandover(f, async (save) => {
+    const handed = await save();
+    await staged.tick(ahead(120_000));
+    return handed;
+  });
+  await staged.tick();
+  await staysUnknown(f, staged, occurrenceId, 1);
+}));
+
+for (const lease of ["taken by another worker", "over"] as const) {
+  test(`a handover is refused once the lease is ${lease}`, () => withDb(async (f) => {
     const staged = await paidReminder(f);
-    const later = () => new Date(Date.now() + 120_000).toISOString();
-    const lock = f.db.withAdvisoryLock.bind(f.db);
     const { occurrenceId } = await f.publish();
-    if (cause.startsWith("another")) {
-      const check = staged.delivery.runtime.sendStillFree!;
-      let taken = false;
-      staged.delivery.runtime.sendStillFree = async (...args) => {
-        if (!taken) {
-          taken = true;
-          await staged.tick(later());
-        }
-        await check(...args);
-        return false;
-      };
-      await staged.tick();
-      assert.equal(taken, true);
+    const { runtime } = staged.delivery;
+    const check = runtime.sendStillFree!;
+    let late = 0;
+    runtime.clock = () => ahead(late);
+    if (lease === "over") runtime.sendStillFree = async (...args) => {
+      const free = await check(...args);
+      late = 31_000;
+      return free;
+    };
+    let handed: unknown = "not reached";
+    atHandover(f, async (save) => {
+      if (lease !== "over") await f.db.execute("UPDATE outbox_commands SET lease_owner = 'another' WHERE command_type = 'neo_notification'");
+      return handed = await save();
+    });
+    await staged.tick();
+    assert.equal(handed, undefined);
+    assert.equal(staged.sends.length, 0);
+    const [attempt] = await f.db.query("SELECT state, handoff FROM neo_notification_attempts");
+    assert.deepEqual(attempt, { state: lease === "over" ? "rejected" : "started", handoff: "pending" });
+    runtime.sendStillFree = check;
+    late = 0;
+    for (const ms of [120_000, 240_000, 360_000]) await staged.tick(ahead(ms));
+    assert.equal(staged.sends.length, 1);
+    assert.equal((await f.status(occurrenceId))?.state, "accepted");
+  }));
+}
+
+test("a handover whose reply was lost sends nothing and is never tried again", () => withDb(async (f) => {
+  const staged = await paidReminder(f);
+  const { occurrenceId } = await f.publish();
+  const reached = atHandover(f, async (save) => {
+    await save();
+    throw droppedConnection();
+  });
+  await staged.live();
+  assert.equal(reached(), true);
+  await staysUnknown(f, staged, occurrenceId, 0);
+}));
+
+test("a worker that died after the handover leaves the notice unknown, and it is never sent again", () => withDb(async (f) => {
+  const staged = await paidReminder(f);
+  const { occurrenceId } = await f.publish();
+  await new Promise<void>((died) => {
+    atHandover(f, async (save) => {
+      await save();
+      died();
+      return await new Promise(() => undefined);
+    });
+    void staged.tick();
+  });
+  await staysUnknown(f, staged, occurrenceId, 0);
+}));
+
+test("an attempt from a version that did not record the handover stays unknown", () => withDb(async (f) => {
+  const staged = await paidReminder(f);
+  const { occurrenceId } = await f.publish();
+  await diesBeforeHandover(staged);
+  await f.db.execute("UPDATE neo_notification_attempts SET handoff = NULL");
+  await staysUnknown(f, staged, occurrenceId, 0);
+}));
+
+for (const [change, apply, state] of [
+  ["STOP", (f: Fixture) => f.receive("STOP"), "suppressed"],
+  ["withdrawn consent", (f: Fixture) => setNotificationPurposeConsent(f.db, f.participantId, "task_updates", false), "suppressed"],
+  ["expiry", async (_f: Fixture, staged: Paid) => { staged.delivery.runtime.clock = () => ahead(13 * hour); }, "expired"],
+] as const) {
+  test(`a notice taken back is not sent after ${change}`, () => withDb(async (f) => {
+    const staged = await paidReminder(f);
+    const { occurrenceId } = await f.publish();
+    await diesBeforeHandover(staged);
+    await staged.tick(ahead(120_000));
+    assert.equal((await f.status(occurrenceId))?.state, "deferred");
+    await apply(f, staged);
+    for (const ms of [0, 1000, 2000]) await staged.tick(ahead(14 * hour + ms));
+    assert.equal(staged.sends.length, 0);
+    assert.equal((await f.status(occurrenceId))?.state, state);
+    assert.deepEqual(await staged.holds(), [{ amount: 7, released: "not_sent", open: false }]);
+  }));
+}
+
+for (const found of ["by the next worker", "as its own worker fails"] as const) {
+  test(`a notice with no tries left, found ${found}, fails with no money held`, () => withDb(async (f) => {
+    const staged = await paidReminder(f);
+    const { occurrenceId } = await f.publish();
+    if (found === "by the next worker") {
+      await diesBeforeHandover(staged);
+      await f.db.execute("UPDATE outbox_commands SET attempts = max_attempts WHERE command_type = 'neo_notification'");
+      await staged.live(ahead(120_000));
     } else {
       const seen = dropConnection(staged, 3);
-      let away = true;
-      let dropped = 0;
+      const lock = f.db.withAdvisoryLock.bind(f.db);
       f.db.withAdvisoryLock = (async (...args: Parameters<typeof lock>) => {
-        if (!away || seen.reads < 3) return await lock(...args);
-        dropped += 1;
-        throw Object.assign(new Error("Connection terminated unexpectedly"), { code: "57P01" });
+        if (seen.reads < 3) return await lock(...args);
+        throw new Error("Fixture failure that is not retried");
       }) as typeof f.db.withAdvisoryLock;
-      // The live worker records a failed command through this step too.
-      await runDurableWorkerOnce(f.db, {
-        inbox: () => ({}), notificationsEnabled: staged.delivery.scope,
-        outbox: (command) => dispatchNotification(f.db, command, staged.delivery.runtime),
-        afterOutboxFailure: (command) => recordNotificationQueueFailure(f.db, command, command.updatedAt),
-      }).catch(() => undefined);
-      away = false;
-      assert.equal(dropped, 20, "every try to put it back was used");
-      await staged.tick(later());
+      await staged.live();
+      f.db.withAdvisoryLock = lock;
     }
-    assert.equal(staged.sends.length, 0, "nothing was handed to the provider");
-    console.log("OUTCOME " + JSON.stringify({ cause, sends: staged.sends.length, status: await f.status(occurrenceId), holds: await staged.holds(),
-      attempts: await f.db.query("SELECT state FROM neo_notification_attempts"),
-      queue: await f.db.query("SELECT status, attempts, error_type, reconciliation_status FROM outbox_commands WHERE command_type='neo_notification'") }));
-    assert.notEqual((await f.status(occurrenceId))?.state, "unknown");
-    assert.deepEqual((await staged.holds()).filter((hold) => hold.open), [], "no money stays held");
+    for (const ms of [240_000, 360_000]) await staged.tick(ahead(ms));
+    assert.equal(staged.sends.length, 0);
+    assert.deepEqual(await f.status(occurrenceId), { state: "failed", reasonCode: "dispatch_error" });
+    assert.deepEqual(await staged.holds(), [{ amount: 7, released: "not_sent", open: false }]);
+    assert.deepEqual(await f.db.query("SELECT status FROM outbox_commands WHERE command_type = 'neo_notification'"), [{ status: "dead_letter" }]);
   }));
 }
 
@@ -848,7 +1019,7 @@ test("a STOP check that cannot be read sends nothing and waits before trying aga
   const read = f.db.queryOne.bind(f.db);
   let dropped = false;
   f.db.queryOne = async <T extends Record<string, unknown>>(sql: string, params?: unknown[]) => {
-    if (!dropped && sql.startsWith("SELECT 1 WHERE EXISTS (SELECT 1 FROM neo_notification_ingress")) {
+    if (!dropped && sql.startsWith(HANDOVER)) {
       dropped = true;
       throw Object.assign(new Error("Connection terminated unexpectedly"), { code: "57P01" });
     }

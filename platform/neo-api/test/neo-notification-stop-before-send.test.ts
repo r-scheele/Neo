@@ -252,6 +252,22 @@ test("a waiting message that is not a stop holds a reminder but not a task updat
   }
 }));
 
+test("a notice taken back by another worker counts once towards the daily limit", (t) => withDb(t, async (f) => {
+  await setNotificationPreferences(f.db, f.participantId, { dailyCap: 1 });
+  const status = await f.publish("task update");
+  f.now.guard = AsyncResource.bind(() => f.tick(new Date(Date.now() + 40_000).toISOString()));
+  await f.tick();
+  assert.equal(f.seen.calls.length, 0);
+  assert.deepEqual(await status(), ["deferred", "check_unavailable"]);
+  await f.settle();
+  assert.equal(f.seen.calls.length, 1);
+  assert.deepEqual(await status(), ["accepted", null]);
+  const next = await f.publish("task update");
+  await f.tick();
+  assert.equal(f.seen.calls.length, 1);
+  assert.deepEqual(await next(), ["deferred", "daily_cap"]);
+}));
+
 test("a task cancelled while the send guard reads is not reported on", (t) => withDb(t, async (f) => {
   const task = await createNeoTask(f.db, f.actor, {
     requestId: randomUUID(), purpose: "Find a phone", definition: { version: 1, completion: { kind: "verified_fact" } },

@@ -151,6 +151,36 @@ type Attempt = {
   provider_reference: string | null;
 };
 
+/** True when something saved after the attempt was reserved means the send may no longer go as prepared. */
+const STOPPED = `(EXISTS (SELECT 1 FROM neo_notification_ingress WHERE phone = $2 AND ($7 OR command IS NOT NULL))
+  OR EXISTS (SELECT 1 FROM neo_notification_preferences WHERE participant_id = $1
+    AND (opted_out OR paused_until > $3 OR $8 AND marketing_opted_out))
+  OR NOT EXISTS (SELECT 1 FROM neo_notification_permissions
+    WHERE participant_id = $1 AND scope = 'purpose' AND scope_key = $6 AND granted)
+  OR EXISTS (SELECT 1 FROM neo_notification_permissions WHERE participant_id = $1 AND paused_until > $3
+    AND (scope = 'purpose' AND scope_key = $6 OR scope = 'task' AND scope_key = $4))
+  OR $4::text IS NOT NULL AND NOT EXISTS (SELECT 1 FROM neo_tasks WHERE id = $4 AND participant_id = $1
+    AND state NOT IN ('cancelled', 'expired') AND ($9 OR state <> 'paused'))
+  OR NOT EXISTS (SELECT 1 FROM neo_notification_intents WHERE delivery_id = $5 AND suppressed_reason IS NULL))`;
+
+/** How long a notice waits after a send that could not be checked or was never handed over. */
+const waitToRetry = (now: string) => new Date(Date.parse(now) + 30_000).toISOString();
+
+/**
+ * Retires an attempt that was saved but never handed to the provider, and returns its hold. False when it was, or may
+ * have been, handed over: that send stays unknown. The handover changes this same row and needs it to be `pending`, so
+ * only one of the two can happen. An empty `handoff` comes from a version that did not record the handover. It is never
+ * taken back, because that worker may still be sending.
+ */
+async function takeBackUnsent(tx: AppDatabase, deliveryId: string, attemptId: string, now: string) {
+  const taken = await tx.execute(
+    "UPDATE neo_notification_attempts SET state = 'rejected', updated_at = $2 WHERE id = $1 AND state = 'started' AND handoff = 'pending'",
+    [attemptId, now]);
+  if (!taken.changes) return false;
+  await releaseUnsentCostReservation(tx, deliveryId, attemptId);
+  return true;
+}
+
 async function loadDelivery(db: AppDatabase, commandId: string) {
   return await db.queryOne<NotificationDeliveryRow>(
     "SELECT id, participant_id, route_id, outbox_id, state, reason_code FROM neo_notification_deliveries WHERE outbox_id = $1",
@@ -184,12 +214,18 @@ export async function dispatchNotification(db: AppDatabase, command: OutboxComma
       `SELECT id, state, provider_reference FROM neo_notification_attempts
        WHERE delivery_id = $1 AND state <> 'rejected' ORDER BY started_at DESC, id DESC LIMIT 1`, [current.id],
     );
-    if (previous) {
+    const recoveredAt = clock();
+    const recovered = previous?.state === "started" && await takeBackUnsent(tx, current.id, previous.id, recoveredAt);
+    // With tries left it is decided again from the start: STOP, consent, expiry, limits and budget. Otherwise it fails below.
+    if (recovered && command.attempts <= command.maxAttempts) {
+      await updateDelivery(tx, current.id, "deferred", "check_unavailable", recoveredAt, true);
+      await deferOutboxCommand(tx, command as OutboxCommand, waitToRetry(recoveredAt), recoveredAt, { reasonCode: "check_unavailable" });
+      return;
+    }
+    if (previous && !recovered) {
       const now = clock();
       if (previous.state === "started" || previous.state === "unknown") {
-        await markAttemptUnknown(tx, current.id, previous.id, previous.provider_reference, now);
-        await recordNotificationCost(tx, previous.id, runtime.whatsappAccountTimeZone);
-        await failOutboxCommand(tx, command as OutboxCommand, new AmbiguousProviderError("Notification outcome requires a receipt.", previous.provider_reference ?? undefined), now);
+        await settleUnknown(tx, command, current.id, previous, runtime, now);
       } else {
         await completeOutboxCommand(tx, command.id, { providerReference: previous.provider_reference ?? undefined, now });
         await recordNotificationCost(tx, previous.id, runtime.whatsappAccountTimeZone);
@@ -199,7 +235,7 @@ export async function dispatchNotification(db: AppDatabase, command: OutboxComma
     if (command.attempts > command.maxAttempts) {
       const now = clock();
       await failOutboxCommand(tx, command as OutboxCommand, new Error("Dispatch attempts exhausted."), now);
-      await updateDelivery(tx, current.id, "failed", "dispatch_error", now);
+      await updateDelivery(tx, current.id, "failed", "dispatch_error", now, recovered);
       return;
     }
     const caughtUp = await syncNotificationInbox(tx, current.participant_id, participant.phone)
@@ -238,21 +274,19 @@ export async function dispatchNotification(db: AppDatabase, command: OutboxComma
   const covered = !prepared.fenced || await stillCovered(() => runtime.sendStillFree?.(db, prepared.fenced!, clock(), prepared.reservation));
   // Those reads took time with no lock held. One last statement sees what arrived since the attempt was reserved: a
   // waiting stop, an applied one, a pause, a cancelled task, withdrawn consent, or a marketing opt out from the provider. A send in a
-  // person's own words also waits for any message not yet read. It is then decided again. No database read,
-  // network call or timer follows this statement before the provider call. What commits after it is too late.
-  const stopped = await db.queryOne(
-    `SELECT 1 WHERE EXISTS (SELECT 1 FROM neo_notification_ingress WHERE phone = $2 AND ($7 OR command IS NOT NULL))
-       OR EXISTS (SELECT 1 FROM neo_notification_preferences WHERE participant_id = $1
-         AND (opted_out OR paused_until > $3 OR $8 AND marketing_opted_out))
-       OR NOT EXISTS (SELECT 1 FROM neo_notification_permissions
-         WHERE participant_id = $1 AND scope = 'purpose' AND scope_key = $6 AND granted)
-       OR EXISTS (SELECT 1 FROM neo_notification_permissions WHERE participant_id = $1 AND paused_until > $3
-         AND (scope = 'purpose' AND scope_key = $6 OR scope = 'task' AND scope_key = $4))
-       OR $4::text IS NOT NULL AND NOT EXISTS (SELECT 1 FROM neo_tasks WHERE id = $4 AND participant_id = $1
-         AND state NOT IN ('cancelled', 'expired') AND ($9 OR state <> 'paused'))
-       OR NOT EXISTS (SELECT 1 FROM neo_notification_intents WHERE delivery_id = $5 AND suppressed_reason IS NULL)`,
-    [delivery.participant_id, participant.phone, clock(), prepared.taskId ?? null, delivery.id, prepared.purpose,
-      prepared.fenced !== undefined, prepared.category === "marketing", prepared.aboutPause]).then(Boolean, () => "unread" as const);
+  // person's own words also waits for any message not yet read. It is then decided again. When the send may go, the same
+  // statement records the handover, and only while this worker still holds the claim. Without that record nothing is sent.
+  // No database read, network call or timer follows this statement before the provider call. What commits after it is too late.
+  const late = [delivery.participant_id, participant.phone, clock(), prepared.taskId ?? null, delivery.id, prepared.purpose,
+    prepared.fenced !== undefined, prepared.category === "marketing", prepared.aboutPause];
+  const stopped = await (covered === true && !unready
+    ? db.queryOne(
+      `UPDATE neo_notification_attempts SET handoff = 'sending', updated_at = $3
+       WHERE id = $10 AND state = 'started' AND handoff = 'pending' AND NOT ${STOPPED}
+         AND EXISTS (SELECT 1 FROM outbox_commands WHERE id = $11 AND status = 'processing' AND lease_owner = $12
+           AND lease_expires_at = $13 AND lease_expires_at > $14) RETURNING id`,
+      [...late, prepared.attemptId, command.id, command.leaseOwner, command.leaseExpiresAt, clock()]).then((handed) => !handed)
+    : db.queryOne(`SELECT 1 WHERE ${STOPPED}`, late).then(Boolean)).catch(() => "unread" as const);
   const dispatchAt = clock();
   const leaseExpired = dispatchAt >= (command.leaseExpiresAt ?? "");
   const changed = leaseExpired || stopped === true || !prepared.stillEligible(dispatchAt);
@@ -262,15 +296,23 @@ export async function dispatchNotification(db: AppDatabase, command: OutboxComma
     await rideOutDrops(() => db.withAdvisoryLock(participantLock, () => db.transaction(async (tx) => {
       // This worker never invoked transport. A matching fence may abandon its own unused marker.
       if (!await lockMessageClaim(tx, command)) return;
-      await tx.execute("UPDATE neo_notification_attempts SET state = 'rejected', updated_at = $2 WHERE id = $1",
-        [prepared.attemptId, dispatchAt]);
-      await releaseUnsentCostReservation(tx, delivery.id, prepared.attemptId);
+      if (stopped === "unread") {
+        // The reply was lost, so the handover may have been saved. One that was is uncertain and is never retried.
+        if (!await takeBackUnsent(tx, delivery.id, prepared.attemptId, dispatchAt)) {
+          await settleUnknown(tx, command, delivery.id, { id: prepared.attemptId, provider_reference: null }, runtime, dispatchAt);
+          return;
+        }
+      } else {
+        await tx.execute("UPDATE neo_notification_attempts SET state = 'rejected', updated_at = $2 WHERE id = $1",
+          [prepared.attemptId, dispatchAt]);
+        await releaseUnsentCostReservation(tx, delivery.id, prepared.attemptId);
+      }
       const reason = leaseExpired ? "lease_expired_before_send" : changed ? "policy_changed" : "check_unavailable";
       // An unreadable check waits a little; a change is decided again at once.
-      const until = changed ? dispatchAt : new Date(Date.parse(dispatchAt) + 30_000).toISOString();
+      const until = changed ? dispatchAt : waitToRetry(dispatchAt);
       await updateDelivery(tx, delivery.id, "deferred", reason, dispatchAt, true);
       await deferOutboxCommand(tx, command as OutboxCommand, until, dispatchAt, { reasonCode: reason });
-    })), PUT_BACK_TRIES);
+    })), PUT_BACK_TRIES).catch(retryBeforeSend);
     return;
   }
   if (!covered || unready) {
@@ -281,7 +323,7 @@ export async function dispatchNotification(db: AppDatabase, command: OutboxComma
       await releaseUnsentCostReservation(tx, delivery.id, prepared.attemptId);
       // Held rather than retried: the next preparation may read the same stale publisher estimate.
       await finishWithoutSend(tx, command, delivery.id, "held", unready ? "send_refused" : "budget_unavailable", dispatchAt);
-    })), PUT_BACK_TRIES);
+    })), PUT_BACK_TRIES).catch(retryBeforeSend);
     return;
   }
   // The durable reservation is the send boundary. The transport runs with no participant
@@ -524,8 +566,8 @@ async function prepareAttempt(
   // Verified receipts commit independently of the buyer lock. Fence the marker in the same statement.
   const marker = await tx.execute(
     `INSERT INTO neo_notification_attempts (id, delivery_id, claim, provider, account_id, address_id, environment,
-       mode, state, estimated_minor, currency, started_at, updated_at)
-     SELECT $1, $2, $3, $4, $5, $6, $7, $8, 'started', $9, $10, $11, $11
+       mode, state, handoff, estimated_minor, currency, started_at, updated_at)
+     SELECT $1, $2, $3, $4, $5, $6, $7, $8, 'started', 'pending', $9, $10, $11, $11
      WHERE $12::text IS NULL OR NOT EXISTS (SELECT 1 FROM neo_notification_ingress WHERE phone=$12)`,
     [attemptId, delivery.id, command.leaseOwner, route.provider, route.accountId, route.addressId, route.environment,
       eligibility.mode, cost.estimatedMinor, cost.currency, decisionTime,
@@ -583,6 +625,15 @@ async function markAttemptUnknown(db: AppDatabase, deliveryId: string, attemptId
   await updateDelivery(db, deliveryId, "unknown", "provider_outcome_unknown", now);
 }
 
+/** Ends a command whose notice may have gone out. Its hold stays open until a receipt or an operator settles it. */
+async function settleUnknown(tx: AppDatabase, command: OutboxCommand<unknown, string>, deliveryId: string,
+  attempt: Pick<Attempt, "id" | "provider_reference">, runtime: NotificationRuntime, now: string) {
+  await markAttemptUnknown(tx, deliveryId, attempt.id, attempt.provider_reference, now);
+  await recordNotificationCost(tx, attempt.id, runtime.whatsappAccountTimeZone);
+  await failOutboxCommand(tx, command as OutboxCommand,
+    new AmbiguousProviderError("Notification outcome requires a receipt.", attempt.provider_reference ?? undefined), now);
+}
+
 export async function recordNotificationQueueFailure(db: AppDatabase, command: OutboxCommand, now: string) {
   if (command.commandType !== NEO_NOTIFICATION) return;
   await db.transaction(async (tx) => {
@@ -594,7 +645,12 @@ export async function recordNotificationQueueFailure(db: AppDatabase, command: O
         "SELECT id, state, provider_reference FROM neo_notification_attempts WHERE delivery_id = $1 AND state = 'started' LIMIT 1",
         [delivery.id],
       );
-      if (active) {
+      if (active && current.status !== "reconciling" && await takeBackUnsent(tx, delivery.id, active.id, now)) {
+        const again = current.status === "retry";
+        await updateDelivery(tx, delivery.id, again ? "deferred" : "failed", again ? "check_unavailable" : "dispatch_error", now, true);
+        if (again) await tx.execute("UPDATE outbox_commands SET next_attempt_at = GREATEST(next_attempt_at, $2) WHERE id = $1 AND status = 'retry'",
+          [command.id, waitToRetry(now)]);
+      } else if (active) {
         // A local error after committing the marker is ambiguous regardless of queue retry classification.
         await markAttemptUnknown(tx, delivery.id, active.id, active.provider_reference, now);
         await recordNotificationCost(tx, active.id);

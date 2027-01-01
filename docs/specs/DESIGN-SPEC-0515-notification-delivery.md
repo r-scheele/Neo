@@ -92,8 +92,26 @@ requests. The maximum verification age defaults to 24 hours and can be set with
   is decided when the attempt is prepared and is not read again here. A new adapter must
   do its slow work in `ready()`, never in `send()`.
   `test/neo-notification-stop-before-send.test.ts` runs the whole path with only the HTTP call replaced.
+- **The handover.** `neo_notification_attempts.handoff` (migration 220) records whether an attempt may
+  have reached the provider. It is saved as `pending`. The last check above is one `UPDATE` that turns
+  it into `sending`, and only while this worker still holds an unexpired claim on the command. `send()` is called
+  only after that update reports its row.
+
+  | `handoff` of a `started` attempt | Meaning | What the next worker does |
+  | --- | --- | --- |
+  | `pending` | Saved, never handed over | Takes it back: releases the hold, waits 30 seconds, then runs every check again |
+  | `sending` | May have gone out | Marks it unknown. Never resent, hold kept |
+  | empty | Written by a version without this column | Marks it unknown. Never resent, hold kept |
+
+  Taking back changes the same row and needs it to be `pending`, so either the handover or the
+  take-back happens, never both. This also covers a slow first worker that wakes up later. If the
+  reply to the handover is lost, nothing is sent, but one that was saved counts as `sending`. A
+  notice with no tries left fails as `dispatch_error` and holds no money. The column has no default
+  and must never be backfilled. Older workers ignore it and mark such attempts unknown, as before.
+  Run migration 220 before starting workers with this code. Check it with the handover tests in
+  `test/neo-reminder-delivery.test.ts`.
   Explicit retryable rejection and transient database errors before the send use backoff. Possible acceptance
-  or a lost claim after the marker enters reconciliation with `provider_outcome_unknown`. A worker
+  or a lost claim after the handover enters reconciliation with `provider_outcome_unknown`. A worker
   that knows it never started transport can retire its own unused reservation. `queue:ops inspect`
   lists unknown notification outcomes. An active operations administrator can close one with
   `queue:ops close-unknown`, which records `provider_outcome_unresolved`. Signed, route- and recipient-bound
