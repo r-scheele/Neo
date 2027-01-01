@@ -35,16 +35,14 @@ function parsePreferenceCommand(body: string | undefined): PreferenceCommand | u
 
 const COMMAND = String.raw`(?:remember my reply (?:language|length)\s*:\s*(?:english|pidgin|brief|standard)|show my reply preferences|forget my reply (?:preferences|language|length))`;
 const LEADING = new RegExp(`^\\s*(${COMMAND})(?:\\s*[,.;!?]+\\s*(?:(?:and|then)\\s+)?|\\s+(?:and|then)\\s+|\\s*\\n\\s*)(\\S[\\s\\S]*)$`, "i");
-// After another request, a command counts only as its own sentence. "Remind me to call and remember my reply length:
-// brief" may all be the reminder, and a guess is not consent.
-const TRAILING = new RegExp(`^\\s*([\\s\\S]*\\S)(?<=[.!?])\\s+(${COMMAND})[.!?\\s]*$`, "i");
 
-/** A preference command, alone or joined to another request. `rest` is the other request in the person's own words. */
+/**
+ * A preference command, alone or followed by another request. `rest` is that request in the person's own words.
+ * A command later in a message may belong to what comes before it, such as a reminder's text, so it is never read as consent.
+ */
 export function splitPreferenceRequest(body: string | undefined): { command: string; rest?: string } | undefined {
-  const leading = LEADING.exec(body ?? "");
-  if (leading) return { command: leading[1]!, rest: leading[2]! };
-  const trailing = TRAILING.exec(body ?? "");
-  if (trailing) return { command: trailing[2]!, rest: trailing[1]! };
+  const [, command, rest] = LEADING.exec(body ?? "") ?? [];
+  if (command) return { command, rest };
   return parsePreferenceCommand(body) ? { command: body! } : undefined;
 }
 

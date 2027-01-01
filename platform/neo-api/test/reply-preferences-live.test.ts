@@ -130,16 +130,14 @@ test("an expired reply preference is neither shown nor used", async (t) => {
 
 test("a preference and a reminder in one message both happen", async (t) => {
   const { db, say, saved } = await neo(t);
-  for (const [from, body] of [[ADA, "Remember my reply length: brief and remind me tomorrow at 9am to call the plumber"],
-    ["+2348100101203", "Remind me tomorrow at 9am to call the plumber. Remember my reply length: brief"]] as const) {
-    const reply = await say(body, { from });
-    assert.match(reply.text, /remember your reply length for 90 days/, body);
-    assert.match(reply.text, /call the plumber/i, body);
-    assert.doesNotMatch(reply.text, /remember my reply/i, body);
-    assert.ok(reply.interactive?.type === "button", "the reminder still asks for confirmation");
-    assert.match(reply.interactive.body, /remember your reply length/);
-  }
-  assert.equal((await saved()).length, 2);
+  const body = "Remember my reply length: brief and remind me tomorrow at 9am to call the plumber";
+  const reply = await say(body);
+  assert.match(reply.text, /remember your reply length for 90 days/, body);
+  assert.match(reply.text, /call the plumber/i, body);
+  assert.doesNotMatch(reply.text, /remember my reply/i, body);
+  assert.ok(reply.interactive?.type === "button", "the reminder still asks for confirmation");
+  assert.match(reply.interactive.body, /remember your reply length/);
+  assert.equal((await saved()).length, 1);
   const shown = await say("Show my reply preferences? Then remind me tomorrow at 9am to water the plants");
   assert.match(shown.text, /Reply length: brief[\s\S]*water the plants/);
   // What Neo cannot do with the rest is said, not dropped.
@@ -150,18 +148,22 @@ test("a preference and a reminder in one message both happen", async (t) => {
 
 test("words that may belong to the reminder are kept in it and save nothing", async (t) => {
   const { say, saved } = await neo(t);
-  const reply = await say("Remind me tomorrow at 9am to call the plumber and remember my reply length: brief");
-  assert.deepEqual(await saved(), []);
-  assert.match(reply.text, /call the plumber and remember my reply length: brief/i, "the review shows the whole reminder");
-  assert.equal(reply.interactive?.type, "button");
+  for (const text of ["call the plumber and remember my reply length: brief", "tell Dr. Remember my reply length: brief", "call the plumber. Remember my reply length: brief"]) {
+    const reply = await say(`Remind me tomorrow at 9am to ${text}`);
+    assert.deepEqual(await saved(), [], text);
+    assert.ok(reply.text.toLowerCase().includes(text.toLowerCase()), `the review shows the whole reminder: ${reply.text}`);
+    assert.equal(reply.interactive?.type, "button");
+  }
 });
 
-test("STOP beside a preference turns notifications off", async (t) => {
+test("STOP beside a preference is never claimed: Neo says how to turn notifications off, and STOP alone does", async (t) => {
   const { db, say, saved } = await neo(t);
   const reply = await say("Remember my reply language: English and STOP");
-  assert.match(reply.text, /remember your reply language[\s\S]*Proactive notifications are off/);
+  assert.match(reply.text, /remember your reply language[\s\S]*I haven’t changed your notifications[\s\S]*on its own: STOP$/);
   assert.equal((await saved()).length, 1);
   const user = await db.queryOne<{ id: string }>("SELECT id FROM users WHERE phone_number=$1", [ADA]);
+  assert.equal((await getNotificationPreferences(db, user!.id)).optedOut, false);
+  await say("STOP");
   assert.equal((await getNotificationPreferences(db, user!.id)).optedOut, true);
 });
 
@@ -178,10 +180,10 @@ test("a signed Homes message cannot save, read or clear a reply preference", asy
   assert.equal(Number((await db.queryOne<{ n: string }>("SELECT count(*) AS n FROM inbox_events WHERE domain='homes' AND status='completed'"))!.n), 3);
 });
 
-test("only an exact command joined by a separator is split from the rest of a message", () => {
+test("only an exact command at the start is split from the rest of a message", () => {
   assert.equal(splitPreferenceRequest("Remind me to remember my reply length: brief"), undefined);
   assert.equal(splitPreferenceRequest("Remember my reply to Tunde about the generator"), undefined);
-  for (const joined of [" and ", ", ", ", then ", "; ", "\n"]) assert.equal(splitPreferenceRequest(`Remind me at 5pm to eat${joined}forget my reply length`), undefined, joined);
+  for (const joined of [" and ", ", ", ", then ", "; ", ". ", "? ", "\n"]) assert.equal(splitPreferenceRequest(`Remind me at 5pm to eat${joined}forget my reply length`), undefined, joined);
   assert.deepEqual(splitPreferenceRequest("Forget my reply length. Remind me at 5pm to eat"), { command: "Forget my reply length", rest: "Remind me at 5pm to eat" });
   assert.deepEqual(splitPreferenceRequest("show my reply preferences?"), { command: "show my reply preferences?" });
 });

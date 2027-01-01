@@ -1,7 +1,7 @@
 import { assistantPreferenceReply, readAssistantPreferences, splitPreferenceRequest, type AssistantReplyPreferences } from "../../../platform/neo-api/src/neo-core/assistant-preferences";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
 import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant } from "../../../platform/neo-api/src/shared/identity";
-import { applyNotificationCommand, parseNotificationCommand } from "../../../platform/neo-api/src/shared/notifications/preferences";
+import { parseNotificationCommand } from "../../../platform/neo-api/src/shared/notifications/preferences";
 import type { WhatsAppInboundWebhookEvent } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
 import type { preparePrivateTurn } from "./private-turn";
 
@@ -17,10 +17,9 @@ export async function preparePreferenceTurn(event: WhatsAppInboundWebhookEvent, 
   const route = event.channelRoute;
   const request = event.messageType === "text" ? splitPreferenceRequest(event.body) : undefined;
   if (!route || !request) return;
-  const stop = request.rest ? parseNotificationCommand(request.rest) : undefined;
-  const rest: PrivateTurn | undefined = stop && ["stop_all", "stop_marketing", "stop_purpose"].includes(stop.kind)
-    ? async (tx, userId) => ({ messageType: "text", body: await applyNotificationCommand(tx, userId, stop, now) })
-    : request.rest ? await prepareRest({ ...event, body: request.rest }) : undefined;
+  // STOP is ordered against START when a message is received, and only as a whole message. Applying it here could undo a newer START.
+  const stop = parseNotificationCommand(request.rest)?.kind.startsWith("stop_");
+  const rest = request.rest && !stop ? await prepareRest({ ...event, body: request.rest }) : undefined;
   return async (tx, userId, focus) => {
     const context = canonicalEntryFromVerifiedRoute(route, event.fromPhoneNumber, inboxEventId);
     const saved = context && (await resolveCanonicalParticipant(tx, context))?.userId === userId
@@ -28,6 +27,7 @@ export async function preparePreferenceTurn(event: WhatsAppInboundWebhookEvent, 
       : undefined;
     const body = saved ?? "I couldn’t verify this request. Your reply preferences are unchanged.";
     if (!request.rest) return { messageType: "text", body };
+    if (stop) return { messageType: "text", body: `${body}\n\nI haven’t changed your notifications. To turn them off, send this on its own: ${request.rest}` };
     if (!rest) return { messageType: "text", body: `${body}\n\nI haven’t done the rest of your message. Please send it on its own.` };
     const other = await rest(tx, userId, focus);
     const both = `${body}\n\n${other.body ?? other.interactive?.body ?? ""}`.trim();
