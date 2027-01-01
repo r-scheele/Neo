@@ -2,15 +2,16 @@ import { readChatDraft } from "../../../platform/neo-api/src/commerce/chat-item-
 import { publishedCatalogueVariant } from "../../../platform/neo-api/src/commerce/catalog";
 import { eligibleOwner } from "../../../platform/neo-api/src/commerce/personal-items";
 import { listDemandRequests } from "../../../platform/neo-api/src/neo-core/demand-requests";
-import { listReminders } from "../../../platform/neo-api/src/neo-core/reminders";
+import { listReminders, type ReminderState } from "../../../platform/neo-api/src/neo-core/reminders";
 import { redactedConversationHistory } from "../../../platform/neo-api/src/shared/conversation-about-neo";
 import {
   boundContinuity, recordBoundOutcome, resolveBoundTarget,
-  type TurnCandidate, type TurnContinuityState, type TurnGoal, type TurnOutcome, type TurnTarget,
+  type TurnCandidate, type TurnContinuityState, type TurnGoal, type TurnOutcome, type TurnResolution, type TurnTarget,
 } from "../../../platform/neo-api/src/shared/conversation-continuity";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
 import { resolveCanonicalParticipant, type CanonicalParticipantContext } from "../../../platform/neo-api/src/shared/identity";
 import { readHomeSearchActivity, reminderActivityStatus } from "./activity-turn";
+import { otherHomeSearch } from "./property-watch";
 
 export type { TurnContinuityState, TurnGoal, TurnTarget };
 export type TurnContinuityScope = {
@@ -24,7 +25,9 @@ export type TurnContinuityScope = {
   state?: TurnContinuityState;
 };
 
-type CandidateList = { state: TurnContinuityState; candidates: TurnCandidate[]; overflow: Set<TurnCandidate["kind"]> };
+type CandidateList = {
+  state: TurnContinuityState; candidates: TurnCandidate[]; overflow: Set<TurnCandidate["kind"]>; alsoHasAppSearch: boolean;
+};
 const RESOLUTION_LIMIT = 100;
 const PROMPT_LIMIT_PER_KIND = 4;
 
@@ -34,6 +37,13 @@ function binding(scope: TurnContinuityScope, sessionId: string, actorUserId: str
 
 function shortLabel(value: string | null | undefined, fallback: string) {
   return (value?.replace(/[\p{Cc}\s]+/gu, " ").trim() || fallback).slice(0, 80);
+}
+
+export function referenceableReminder(state: ReminderState, operation?: TurnGoal["operation"]) {
+  if (operation === "pause" || operation === "cancel") {
+    return state === "scheduled" || state === "paused" || (operation === "cancel" && state === "sending");
+  }
+  return state !== "cancelled" && state !== "done";
 }
 
 async function readCandidates(db: AppDatabase, scope: TurnContinuityScope, goal?: TurnGoal): Promise<CandidateList | undefined> {
@@ -65,7 +75,10 @@ async function readCandidates(db: AppDatabase, scope: TurnContinuityScope, goal?
   const focusedFrame = scope.quotedMessageId
     ? state.recent.find(frame => frame.messageId === scope.quotedMessageId)
     : state.focus;
-  const productPointers = !reference || reference.type === "named" || reference.type === "recent" ? pointers
+  const recentPointers = reference?.type === "recent" ? frames
+    .filter(frame => frame && Date.parse(reference.from) <= Date.parse(frame.at) && Date.parse(frame.at) < Date.parse(reference.to))
+    .flatMap(frame => frame ? [...frame.targets, ...(frame.target ? [frame.target] : [])] : []) : [];
+  const productPointers = reference?.type === "recent" ? recentPointers : !reference || reference.type === "named" ? pointers
     : reference?.type === "selected" ? [reference.target]
     : focusedFrame ? [...focusedFrame.targets, ...(focusedFrame.target ? [focusedFrame.target] : [])] : [];
   const productIds = new Set(include("product_variant")
@@ -75,7 +88,8 @@ async function readCandidates(db: AppDatabase, scope: TurnContinuityScope, goal?
   const listingRows = include("listing") ? await db.query<{
     reference: string; name: string | null; revision: number; created_at: string | null; state: string;
   }>(
-    `SELECT i.reference, COALESCE(i.web_facts,i.facts)->>'name' AS name, COALESCE(s.revision,i.version) AS revision,
+    `SELECT i.reference, COALESCE(i.web_facts,i.facts)->>'name' AS name,
+       CASE WHEN i.state='draft' THEN s.revision ELSE i.version END AS revision,
        s.created_at::text, i.state
      FROM neo_personal_items i LEFT JOIN personal_web_submissions s ON s.reference=i.reference AND s.user_id=$2
      WHERE i.participant_id=$2 AND ($3::text IS NULL OR i.reference=$3)
@@ -101,14 +115,11 @@ async function readCandidates(db: AppDatabase, scope: TurnContinuityScope, goal?
   // Existing readers cap at 100. At that boundary a singleton match is not proof of uniqueness.
   if (listingRows.length > RESOLUTION_LIMIT) overflow.add("listing");
   if (reminders.length >= RESOLUTION_LIMIT && goal?.operation !== "pause") overflow.add("reminder");
-  const canChangeReminder = goal?.operation === "pause" || goal?.operation === "cancel";
   const candidates: TurnCandidate[] = [
     ...homes.slice(0, RESOLUTION_LIMIT).map(row => ({ kind: "home_search" as const, id: row.id, revision: row.version,
       state: row.activityStatus,
       label: shortLabel([row.apartment_type, row.area_label].filter(Boolean).join(" in "), "Home search"), updatedAt: row.updated_at })),
-    ...reminders.filter(row => canChangeReminder ? row.state === "scheduled" || row.state === "paused"
-      || (goal?.operation === "cancel" && row.state === "sending")
-      : row.state !== "cancelled" && row.state !== "done").map(row => ({
+    ...reminders.filter(row => referenceableReminder(row.state, goal?.operation)).map(row => ({
       kind: "reminder" as const, id: row.id, revision: row.version, state: reminderActivityStatus(row), label: shortLabel(row.text, "Reminder"),
     })),
     ...requests.filter(row => ["draft", "active", "paused"].includes(row.state)).map(row => ({
@@ -119,7 +130,9 @@ async function readCandidates(db: AppDatabase, scope: TurnContinuityScope, goal?
     ...listings,
     ...products,
   ];
-  return { state, candidates, overflow };
+  const alsoHasAppSearch = homes.length > 0 && reference?.type === "none" && kind === "home_search"
+    && Boolean(await otherHomeSearch(db, userId, now));
+  return { state, candidates, overflow, alsoHasAppSearch };
 }
 
 /** A bounded summary from live records. Chat bodies, raw reminders and internal ids stay out of the prompt. */
@@ -138,17 +151,20 @@ export async function loadTurnContext(db: AppDatabase, scope: TurnContinuityScop
 }
 
 /** Call from the inbound transaction and dispatch through the existing domain ownership and confirmation checks. */
-export async function resolveTurnTarget(db: AppDatabase, scope: TurnContinuityScope, goal: TurnGoal) {
-  if (["none", "start", "list"].includes(goal.operation)) return { status: "none" } as const;
+export async function resolveTurnTarget(db: AppDatabase, scope: TurnContinuityScope, goal: TurnGoal): Promise<TurnResolution> {
+  if (["none", "start", "list"].includes(goal.operation)) return { status: "none" };
   const reference = goal.reference;
   const kind = "kind" in reference ? reference.kind : reference.type === "selected" ? reference.target.kind : undefined;
   const snapshot = await db.transaction(tx => readCandidates(tx, scope, goal));
-  if (!snapshot) return { status: "stale" } as const;
-  const { state, candidates, overflow } = snapshot;
+  if (!snapshot) return { status: "stale" };
+  const { state, candidates, overflow, alsoHasAppSearch } = snapshot;
   const result = resolveBoundTarget({ goal, state, candidates, quotedMessageId: scope.quotedMessageId });
+  if (!scope.quotedMessageId && alsoHasAppSearch && result.status === "resolved") {
+    return { status: "ambiguous", options: ["Your WhatsApp search", "Your Homes app search"] };
+  }
   const exact = scope.quotedMessageId || ["quoted", "selected", "ordinal", "focus"].includes(reference.type);
   if (!exact && result.status === "resolved" && (kind ? overflow.has(kind) : overflow.size > 0)) {
-    return { status: "ambiguous", options: [] } as const;
+    return { status: "ambiguous", options: [] };
   }
   return result;
 }

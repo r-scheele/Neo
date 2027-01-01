@@ -71,10 +71,10 @@ export async function readHomeSearchActivity(tx: AppDatabase, input: {
     [userId, now, homesTenantId ?? null, routeId, propertyWatchIdentity(input, userId), phone ?? null,
       input.commerceOnly ?? false, input.limit ?? null],
   );
-  const alertsPaused = rows.some(row => row.status === "active" && row.notification_consent)
+  const alertsPaused = rows.some(row => row.step && row.status === "active" && row.notification_consent)
     && await propertyAlertsPaused(tx, userId, now);
   return rows.map(row => ({ ...row, activityStatus: homeSearchActivityStatus(row.status,
-    row.notification_consent && !alertsPaused && !row.app_alerts_off, Boolean(row.step)) }));
+    row.notification_consent && (!row.step || !alertsPaused) && !row.app_alerts_off, Boolean(row.step)) }));
 }
 
 export function reminderActivityStatus(reminder: Pick<Reminder, "state" | "lastSend">) {

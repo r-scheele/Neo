@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { propertyWatch, reviewHomeFocus } from "../../../whatsapp/neo-commerce/src/property-watch";
-import { loadTurnContext, recordTurnOutcome, resolveTurnTarget } from "../../../whatsapp/neo-commerce/src/turn-continuity";
+import { loadTurnContext, recordTurnOutcome, referenceableReminder, resolveTurnTarget } from "../../../whatsapp/neo-commerce/src/turn-continuity";
 import {
   boundContinuity, recordBoundOutcome, resolveBoundTarget, type TurnCandidate, type TurnGoal,
 } from "../src/shared/conversation-continuity";
@@ -26,6 +26,11 @@ const saved = recordBoundOutcome(binding, undefined, { capability: "housing", ou
 const results = recordBoundOutcome(binding, saved, { capability: "shopping", outcome: "shown", targets: shoes, messageId: "photo-results" });
 const switched = recordBoundOutcome(binding, results, { capability: "selling", outcome: "switched", target: listing });
 const target = ({ kind, id, revision }: TurnCandidate) => ({ status: "resolved", target: { kind, id, revision } });
+
+test("a sending reminder can be selected for cancellation but not pause", () => {
+  assert.equal(referenceableReminder("sending", "cancel"), true);
+  assert.equal(referenceableReminder("sending", "pause"), false);
+});
 
 test("a saved focus survives an unrelated conversation and the serialization boundary", () => {
   const later = { ...binding, now: "2027-01-01T10:52:00Z" };
@@ -150,12 +155,16 @@ test("saved searches and reminders are resolved and rechecked against PostgreSQL
   const savedReminder = await createReminder(db, reminderActor, { requestId: randomUUID(), text: "Call Mum on +2348000000491",
     when: { kind: "once", at: new Date(Date.parse(now) + 120_000).toISOString() } });
   const draft = await saveChatDraft(db, context, "person", { creationKey: randomUUID(), fields: { name: "iPhone 13" } });
-  await saveChatDraft(db, context, "person", { creationKey: randomUUID(), fields: { name: "Desk fan" } });
+  const published = await saveChatDraft(db, context, "person", { creationKey: randomUUID(), fields: { name: "Desk fan" } });
+  await db.execute(`UPDATE neo_personal_items SET state='published', version=version+1, web_facts=facts, expires_at=$2 WHERE reference=$1`,
+    [published.reference, new Date(Date.parse(now) + 3 * 86_400_000).toISOString()]);
   const listingControl: TurnGoal = { operation: "show", reference: { type: "selected",
     target: { kind: "listing", id: draft.reference, revision: draft.version } } };
   assert.deepEqual(await resolveTurnTarget(db, scope, listingControl),
     { status: "resolved", target: { kind: "listing", id: draft.reference, revision: draft.version } });
   assert.equal((await resolveTurnTarget(db, scope, { operation: "cancel", reference: { type: "none", kind: "listing" } })).status, "ambiguous");
+  assert.deepEqual(await resolveTurnTarget(db, scope, { operation: "pause", reference: { type: "selected",
+    target: { kind: "listing", id: published.reference, revision: published.version } } }), { status: "stale" });
   const prompt = await loadTurnContext(db, scope);
   assert.match(JSON.stringify(prompt), /Karsana.*Reminder/);
   assert.doesNotMatch(JSON.stringify(prompt), /Call Mum|2348000000491/);
@@ -169,6 +178,18 @@ test("saved searches and reminders are resolved and rechecked against PostgreSQL
   await db.execute("UPDATE chat_sessions SET metadata_json=$1 WHERE id='chat'", [JSON.stringify(state)]);
   const row = await db.queryOne<{ metadata_json: string }>("SELECT metadata_json FROM chat_sessions WHERE id='chat'");
   const stored = { ...scope, state: JSON.parse(row!.metadata_json), quotedMessageId: "search-card" };
+  assert.deepEqual(await resolveTurnTarget(db, stored, { operation: "continue", reference: { type: "quoted" } }), search);
+  await db.execute(`UPDATE homes_participants SET user_id='person' WHERE id=(
+    SELECT participant_id FROM homes_search_subscriptions WHERE id=$1)`, [search.target.id]);
+  await db.execute(`INSERT INTO homes_search_subscriptions
+    (id,tenant_id,participant_id,conversation_identity,source_route_id,source_event_id,status,
+      apartment_type,area_label,created_at,updated_at)
+    SELECT 'app-search',tenant_id,participant_id,'app-search','homes-primary','app-request','draft',
+      apartment_type,'Gwarinpa',$2,$2 FROM homes_search_subscriptions WHERE id=$1`, [search.target.id, now]);
+  assert.deepEqual(await resolveTurnTarget(db, scope,
+    { operation: "continue", reference: { type: "named", kind: "home_search", hint: "Gwarinpa" } }), { status: "none" });
+  assert.equal((await resolveTurnTarget(db, scope,
+    { operation: "continue", reference: { type: "none", kind: "home_search" } })).status, "ambiguous");
   assert.deepEqual(await resolveTurnTarget(db, stored, { operation: "continue", reference: { type: "quoted" } }), search);
 
   const tomorrow = new Date(Date.parse(now) + 26 * 3_600_000).toISOString();

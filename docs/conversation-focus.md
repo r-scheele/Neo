@@ -46,7 +46,8 @@ in the owning handler. The planner can get a short summary of up to four current
 per kind. Neo rereads the target through its owning domain before using it. The record
 version or confirmation the owning domain requires still applies.
 
-A quoted message and an explicit control must match the original record. An expired,
+A typed quote must match the original record. A verified control names its own
+record and revision, even if WhatsApp includes a message reference with the tap. An expired,
 missing or incompatible reference does not fall through to another task. If an item
 disappears from a list, “the second one” still means the second position in the
 original list. Returning to a search can use its saved record independently of

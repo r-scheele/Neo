@@ -237,7 +237,7 @@ async function nearbyAnswer(db: AppDatabase, input: Intent, saved?: Awaited<Retu
   }
 }
 
-function otherHomeSearch(db: AppDatabase, userId: string, now: string) {
+export function otherHomeSearch(db: AppDatabase, userId: string, now: string) {
   return db.queryOne(`SELECT 1 FROM homes_search_subscriptions s JOIN homes_participants p
       ON p.id=s.participant_id AND p.tenant_id=s.tenant_id
       WHERE p.user_id=$1 AND s.commerce_watch_step IS NULL AND s.status NOT IN ('expired','deleted')

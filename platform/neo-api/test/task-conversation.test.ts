@@ -289,7 +289,7 @@ test("after activity, changing one saved reminder needs a fresh owner confirmati
     eventId: randomUUID(), providerMessageId: randomUUID(), messageType: "text", rawPayload: {},
     fromPhoneNumber: phone, channelRoute: route, body,
   }, "ada", now, true));
-  assert.match(await overview("What are you currently doing for me?"), /drink water · saved/);
+  assert.match(await overview("What are you currently doing for me?"), /drink water · scheduled/);
   const review = await send(change);
   assert.match(review!.body, /drink water.*10:05.*WhatsApp delivery is unavailable/s);
   const tap = review!.choices!.find(c => c.title === "Confirm reminder")!.id;
