@@ -16,7 +16,7 @@ import { NEO_REGISTRATION_DOMAIN, NEO_REGISTRATION_EVENTS, NEO_REGISTRATION_TURN
 const PHONE = "+2348100101401";
 
 /** A signed message to the registration number, through the composed server and worker. Returns every Meta send. */
-async function registrationTurn(t: TestContext, open: boolean) {
+async function registrationTurn(t: TestContext, open: boolean, reminderTo?: string) {
   const db = openTestDatabase();
   try {
     await runMigrations(db);
@@ -26,7 +26,7 @@ async function registrationTurn(t: TestContext, open: boolean) {
       credentialVersion: "meta-staging-fixture", featureProfileId: "test", templateProfileId: "test", flowProfileId: "test", evidenceProfileId: "test" };
     const env = {
       APP_ENV: "staging", APP_URL: "https://staging.example.test", DATABASE_URL: process.env.NEO_TEST_POSTGRES_URL,
-      STAGING_OPEN_ACCESS_ENABLED: open, STAGING_ALLOWED_RECIPIENT_PHONES: [PHONE], CLOSED_BETA_PHONE_NUMBERS: [PHONE],
+      STAGING_OPEN_ACCESS_ENABLED: open, STAGING_REMINDER_SENDS: reminderTo && `1:${reminderTo}`, STAGING_ALLOWED_RECIPIENT_PHONES: [PHONE], CLOSED_BETA_PHONE_NUMBERS: [PHONE],
       CLOSED_BETA_PROVIDER_WRITES_ENABLED: true, AUTOMATED_COMMERCE_WRITES_ENABLED: true,
       AUTH_SESSION_SECRET: "synthetic-auth-secret-for-http-testing", META_APP_SECRET: "synthetic-webhook-secret",
       META_WHATSAPP_ACCESS_TOKEN: "synthetic-meta-token", META_CREDENTIAL_VERSION: "meta-staging-fixture",
@@ -64,13 +64,15 @@ async function registrationTurn(t: TestContext, open: boolean) {
       const response = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/webhooks/whatsapp`, { method: "POST", body: raw,
         headers: { "x-hub-signature-256": `sha256=${createHmac("sha256", env.META_APP_SECRET!).update(raw).digest("hex")}` } });
       assert.equal(response.status, 200, await response.text());
+      let held: unknown[] = [];
       let command: { status: string; error_message: string | null; key: string } | undefined;
       for (let i = 0; i < 200; i++) {
         command = await db.queryOne(`SELECT status, error_message, idempotency_key AS key FROM outbox_commands WHERE domain=$1`, [NEO_REGISTRATION_DOMAIN]);
-        if (command && !["pending", "processing"].includes(command.status)) break;
+        held = await db.query("SELECT 1 FROM audit_logs WHERE action = 'notification.reminder_test_held'");
+        if (held.length || command && !["pending", "processing"].includes(command.status)) break;
         await delay(100);
       }
-      return { sends, command };
+      return { sends, command, held: held.length };
     } finally {
       server.closeAllConnections();
       await new Promise<void>(resolve => server.close(() => resolve()));
@@ -89,4 +91,12 @@ test("closed staging keeps the registration number behind certification, even fo
   const { sends, command } = await registrationTurn(t, false);
   assert.match(command?.error_message ?? "", /waiting for provider certification/);
   assert.deepEqual(sends, []);
+});
+
+// No price is on record here, so anything the test must pay for is refused.
+test("the reminder test holds its person's registration replies too, and nobody else's", async t => {
+  const person = await registrationTurn(t, true, PHONE);
+  assert.deepEqual([person.sends, person.held], [[], 1]);
+  const somebodyElse = await registrationTurn(t, true, "+2348100101499");
+  assert.deepEqual([somebodyElse.sends.length, somebodyElse.held, somebodyElse.command?.status], [1, 0, "completed"]);
 });

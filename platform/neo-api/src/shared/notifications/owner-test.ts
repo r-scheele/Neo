@@ -14,6 +14,11 @@ import { notificationBody, reminderActions } from "./disclosure";
 
 /** US cents for every message to the person in the test: replies, retries, the reminder and its answers, however late. */
 const CAP_CENTS = 5;
+/**
+ * Room kept for tax on top of Meta's list price, for each message. Meta's pricing page does not say whether tax is added
+ * or at what rate, so this is a reserve and not a tax rate: more than the highest standard VAT anywhere (27%, Hungary).
+ */
+const TAX_RESERVE = 0.3;
 /** The test ends by itself this long after its first message. Ordinary replies then follow the usual rules again. */
 const TEST_MS = 60 * 60_000;
 /** What the reminder needs room for: itself, and Neo's reply when a button on it is tapped. */
@@ -23,13 +28,26 @@ const LATEST_MS = 10 * 60_000;
 const RESERVED = "notification.reminder_reserved";
 /** One line for each message allowed to leave, with what it cost then. Lines are only added and name nobody. */
 const SPENT = "notification.reminder_test_sent";
+/** One line for each message of the test that was refused. It costs nothing, but it starts the clock and marks what it answered. */
+const HELD = "notification.reminder_test_held";
+/** A request is stored shortly before Neo's first reply to it, which starts the clock. */
+const BEFORE_MS = 10 * 60_000;
+/** How long a reminder question stays open (task-conversation.ts). */
+const QUESTION_MS = 15 * 60_000;
+/** The one request that is ordinary once the test is over, even when the test's reminder is on the list. */
+const SHOW_REMINDERS = /^(?:(?:show|list|view)(?: me)? )?(?:my )?reminders[.?!]*$/i;
 
 export type OwnerTest = { recipient: string; routeId: string; accountId: string; addressId: string };
 
-/** When the test ends. Undefined until its first message. */
+/** When the test began, with its first message, sent or refused, so a missing price cannot keep it from ending. */
+async function testStart(tx: AppDatabase) {
+  const first = await tx.queryOne<{ at: string | null }>("SELECT min(created_at) AS at FROM audit_logs WHERE action IN ($1, $2)", [SPENT, HELD]);
+  return first?.at ? Date.parse(first.at) : undefined;
+}
+
 async function testEnd(tx: AppDatabase) {
-  const first = await tx.queryOne<{ at: string | null }>("SELECT min(created_at) AS at FROM audit_logs WHERE action = $1", [SPENT]);
-  return first?.at ? new Date(Date.parse(first.at) + TEST_MS) : undefined;
+  const start = await testStart(tx);
+  return start === undefined ? undefined : new Date(start + TEST_MS);
 }
 
 /** Whether the one attempt is still there at this time: not taken, and the test not over. */
@@ -61,14 +79,14 @@ export async function takeOwnerTest(tx: AppDatabase, attemptId: string, after: {
 }
 
 /**
- * The recorded price of one service message, in kobo and in US cents, as if charged. Null without a price or exchange
- * rate, or when this many more would take the test past its cap.
+ * The recorded price of one service message as if charged: in kobo, and in US cents with the tax reserve added. Null
+ * without a price or exchange rate, or when this many more would take the test past its cap.
  */
 export async function ownerTestPrice(tx: AppDatabase, phone: string, at: Date, messages: number) {
   const minor = await estimateNotificationCost(tx, { provider: "meta", phone, category: "service", occurredAt: at });
   const usd = await findCostFx(tx, "USD", at);
   if (minor === null || !usd) return null;
-  const cents = minor / Number(usd.ngn_minor_per_minor);
+  const cents = minor / Number(usd.ngn_minor_per_minor) * (1 + TAX_RESERVE);
   const spent = await tx.queryOne<{ cents: string }>(
     "SELECT coalesce(sum((after_snapshot::jsonb ->> 'cents')::numeric), 0) AS cents FROM audit_logs WHERE action = $1", [SPENT]);
   return Number(spent!.cents) + messages * cents <= CAP_CENTS ? { minor, cents } : null;
@@ -83,8 +101,9 @@ export async function ownerTestOpen(tx: AppDatabase, test: OwnerTest, due: Date)
 /**
  * The price of sending this reminder now in kobo, or null when anything is missing. The cost must fit. The reminder
  * must be a one-time one, due now, unchanged since its owner asked for it in one signed message and confirmed those
- * exact words and that time in a later one, both to this number inside 24 hours. Neo's reply to the request must have
- * been paid for in this test, so a reminder set up before the test is never the one sent.
+ * exact words and that time in a later one, both to this number inside 24 hours. The request must be from this test, and
+ * the confirmation must follow Neo's paid reply to it, so a reminder set up before the test is never the one sent, not
+ * even when an old reply is sent again during it.
  */
 export async function ownerReminderPrice(tx: AppDatabase, test: OwnerTest, intents: readonly NotificationIntent[], at: Date) {
   const end = await testEnd(tx);
@@ -95,7 +114,8 @@ export async function ownerReminderPrice(tx: AppDatabase, test: OwnerTest, inten
 /** Given the attempt about to leave, its state, waiting messages and pauses are read in the same statement. */
 async function proved(tx: AppDatabase, test: OwnerTest, intents: readonly NotificationIntent[], now: Date, leaving?: string) {
   const [intent] = intents;
-  if (intents.length !== 1 || intent?.eventType !== "reminder" || !intent.taskId || intent.routeId !== test.routeId) return false;
+  const start = await testStart(tx);
+  if (start === undefined || intents.length !== 1 || intent?.eventType !== "reminder" || !intent.taskId || intent.routeId !== test.routeId) return false;
   // The time is the provider's own: a message stored without one is not proof of the 24 hours.
   const signed = (event: string) => `${event}.provider = 'meta' AND ${event}.event_type = 'whatsapp_message' AND ${event}.domain = 'commerce'
     AND ${event}.tenant_id = t.origin_tenant_id AND ${event}.conversation_key = r.route_id || ':' || u.phone_number
@@ -119,7 +139,8 @@ async function proved(tx: AppDatabase, test: OwnerTest, intents: readonly Notifi
      JOIN inbox_events confirmed ON confirmed.provider_event_id = r.route_id || ':' || c.confirmation_event_id AND ${signed("confirmed")}
        AND confirmed.receipt_order > asked.receipt_order
      JOIN outbox_commands review ON split_part(review.idempotency_key, ':', 1) = asked.id
-     JOIN audit_logs counted ON counted.action = '${SPENT}' AND counted.entity_id = review.id
+     JOIN audit_logs counted ON counted.action = '${SPENT}' AND counted.entity_id = review.id AND counted.created_at <= confirmed.created_at
+       AND asked.created_at >= $13
      JOIN neo_notification_permissions p ON p.participant_id = u.id AND p.scope = 'purpose' AND p.scope_key = 'task_updates' AND p.granted
      WHERE r.task_id = $1 AND r.participant_id = $2 AND r.route_id = $4 AND r.snoozed_from IS NULL AND r.done_at IS NULL
        AND r.request #>> '{when,kind}' = 'once' AND t.purpose = $10
@@ -134,7 +155,8 @@ async function proved(tx: AppDatabase, test: OwnerTest, intents: readonly Notifi
          AND NOT EXISTS (SELECT 1 FROM neo_notification_permissions WHERE participant_id = u.id AND paused_until > $7::timestamptz
            AND (scope = 'purpose' AND scope_key = 'task_updates' OR scope = 'task' AND scope_key = t.id))))`,
     [intent.taskId, intent.participantId, test.recipient, test.routeId, test.accountId, test.addressId, now.toISOString(),
-      intent.deduplicationKey, new Date(now.getTime() - LATEST_MS).toISOString(), intent.data.text, intent.data.version, leaving ?? null]);
+      intent.deduplicationKey, new Date(now.getTime() - LATEST_MS).toISOString(), intent.data.text, intent.data.version, leaving ?? null,
+      new Date(start - BEFORE_MS).toISOString()]);
 }
 
 /** The one reserved attempt, in progress, still proved, never let out before, and exactly the message built for it. */
@@ -162,66 +184,123 @@ async function payForReminder(tx: AppDatabase, message: WhatsAppOutboundMessage,
     [item.intent], new Date(), context.commandId);
 }
 
+type Mark = { action: string; at: string; reference: string | null; event: string | null; conversation: string | null };
+/** The incoming message a queued one answers. A registration reply keeps it in its payload, every other in its key. */
+const ANSWERS = `CASE WHEN o.domain = 'neo-registration' THEN o.canonical_payload_json::jsonb ->> 'sourceId' ELSE split_part(o.idempotency_key, ':', 1) END`;
+/** Every message of the test, sent or refused, with the incoming message it answered. */
+const testMarks = (tx: AppDatabase) => tx.query<Mark>(
+  `SELECT l.action, l.created_at AS at, coalesce(o.provider_reference, a.provider_reference) AS reference,
+     i.provider_event_id AS event, i.conversation_key AS conversation
+   FROM audit_logs l LEFT JOIN outbox_commands o ON o.id = l.entity_id LEFT JOIN neo_notification_attempts a ON a.id = l.entity_id
+   LEFT JOIN inbox_events i ON i.id = ${ANSWERS}
+   WHERE l.entity_type IN ('outbox_command', 'neo_notification_attempt') AND l.action IN ($1, $2)`, [SPENT, HELD]);
+
+type Option = { title?: string; target?: { reminderId?: string } };
+type Question = { id: string; event: string; answered: string | null; draft: string; open: boolean; expires_at: string; created_at: string; updated_at: string };
+
 /**
- * Whether a message leaving after the test ended still belongs to it: it was queued during the test, or it answers a
- * message that came in during the test, that taps or quotes a message from the test, or that is about changing a
- * reminder made in the test. A quote that fits no known message counts while any message of the test has no known id.
+ * Whether a message leaving after the test ended still belongs to it. It does when it was queued during the test, or
+ * answers a message that came in during the test or that touches the test: by quoting it, by a button or typed option
+ * of one of its questions, by anything else said while such a question is open, or by speaking of "the reminder" while
+ * the test's is their newest. A question belongs to the test when it was asked during it, concerns its reminder, or came
+ * out of a message that belonged. What cannot be told apart counts. Asking afresh for the list of reminders does not.
  */
-async function belongsToTest(tx: AppDatabase, id: string, end: Date) {
-  return !!await tx.queryOne(
-    `WITH lines AS (SELECT l.entity_id, l.created_at, coalesce(o.provider_reference, a.provider_reference) AS reference FROM audit_logs l
-         LEFT JOIN outbox_commands o ON o.id = l.entity_id LEFT JOIN neo_notification_attempts a ON a.id = l.entity_id WHERE l.action = $3),
-       asked AS (SELECT i.created_at, i.privacy_erased_at, i.payload_json, i.payload_json::jsonb ->> 'quotedMessageId' AS quoted,
-           i.payload_json::jsonb ->> 'eventId' AS event
-         FROM outbox_commands c JOIN inbox_events i ON i.id = split_part(c.idempotency_key, ':', 1) WHERE c.id = $1),
-       made AS (SELECT task_id AS id FROM neo_reminders
-         WHERE created_at < $2::text::timestamptz AND created_at >= (SELECT min(created_at)::timestamptz - interval '10 minutes' FROM lines))
-     SELECT 1 FROM outbox_commands WHERE id = $1 AND created_at < $2
-     UNION ALL SELECT 1 FROM asked WHERE created_at < $2 OR privacy_erased_at IS NOT NULL
-       OR quoted IN (SELECT reference FROM lines)
-       OR quoted IS NOT NULL AND EXISTS (SELECT 1 FROM lines WHERE reference IS NULL)
-         AND NOT EXISTS (SELECT 1 FROM outbox_commands WHERE provider_reference = quoted)
-         AND NOT EXISTS (SELECT 1 FROM neo_notification_attempts WHERE provider_reference = quoted)
-       OR EXISTS (SELECT 1 FROM made WHERE position(made.id IN asked.payload_json) > 0)
-       OR EXISTS (SELECT 1 FROM made JOIN platform_pending_confirmations p ON p.domain = 'reminder-chat'
-           AND p.canonical_payload_json::jsonb -> 'page' IS NULL AND position(made.id IN p.canonical_payload_json) > 0
-         WHERE p.confirmation_event_id = asked.event OR p.idempotency_key = p.session_id || ':' || asked.event)
-     LIMIT 1`, [id, end.toISOString(), SPENT]);
+async function belongsToTest(tx: AppDatabase, id: string, phone: string, end: Date) {
+  const command = await tx.queryOne<{ answers: string | null; created_at: string }>(`SELECT ${ANSWERS} AS answers, o.created_at FROM outbox_commands o WHERE o.id = $1`, [id]);
+  if (!command) return false;
+  const during = (at: string) => Date.parse(at) < end.getTime();
+  if (during(command.created_at)) return true;
+  const asked = await tx.queryOne<{ created_at: string; erased: string | null; payload: string; event: string }>(
+    "SELECT created_at, privacy_erased_at AS erased, payload_json AS payload, provider_event_id AS event FROM inbox_events WHERE id = $1", [command.answers]);
+  if (!asked) return false;
+  if (during(asked.created_at) || asked.erased) return true;
+  // Read here and not in SQL: the database refuses some text that people can send.
+  const said = JSON.parse(asked.payload) as { body?: string; quotedMessageId?: string };
+  const body = (said.body ?? "").trim();
+  const quoted = said.quotedMessageId;
+  if (!quoted && SHOW_REMINDERS.test(body)) return false;
+
+  const marks = await testMarks(tx);
+  const sent = marks.filter((mark) => mark.action === SPENT);
+  // A quote that fits no known message may be of the one whose id never came back.
+  if (quoted && (sent.some((mark) => mark.reference === quoted) || sent.some((mark) => !mark.reference) && !await tx.queryOne(
+    `SELECT 1 FROM outbox_commands WHERE provider_reference = $1 UNION ALL
+     SELECT 1 FROM neo_notification_attempts WHERE provider_reference = $1 LIMIT 1`, [quoted]))) return true;
+
+  const begun = new Date(end.getTime() - TEST_MS - BEFORE_MS).toISOString();
+  const reminders = await tx.query<{ id: string; made: boolean }>(
+    `SELECT r.task_id AS id, r.created_at >= $2::text::timestamptz AND r.created_at < $3::text::timestamptz AS made
+     FROM neo_reminders r JOIN users u ON u.id = r.participant_id WHERE u.phone_number = $1 ORDER BY r.created_at DESC`, [phone, begun, end.toISOString()]);
+  const made = reminders.filter((reminder) => reminder.made).map((reminder) => reminder.id);
+  const concerns = (text: string) => made.some((task) => text.includes(task));
+  if (concerns(asked.payload)) return true;
+
+  const typed = !body.startsWith("rt:");
+  const words = body.replace(/[.?!]+$/, "").toLowerCase();
+  const received = Date.parse(asked.created_at);
+  if (typed && reminders[0]?.made && /\breminders?\b/.test(words)) return true;
+  // This deletes the question it answers, so only the message that asked it is left to go by.
+  if (words === "forget this" && marks.some((mark) => Date.parse(mark.at) > received - QUESTION_MS)) return true;
+
+  const questions = await tx.query<Question>(
+    `SELECT p.id, p.subject_id || ':' || substr(p.idempotency_key, length(p.session_id) + 2) AS event,
+       p.subject_id || ':' || p.confirmation_event_id AS answered, p.canonical_payload_json AS draft,
+       p.status = 'awaiting_confirmation' AS open, p.expires_at, p.created_at, p.updated_at
+     FROM platform_pending_confirmations p JOIN users u ON u.id = p.actor_id WHERE p.domain = 'reminder-chat' AND u.phone_number = $1`, [phone]);
+  return questions.some((question) => {
+    const { options = [], page } = JSON.parse(question.draft) as { options?: Option[]; page?: number };
+    const ours = Date.parse(question.created_at) >= Date.parse(begun) && during(question.created_at)
+      || marks.some((mark) => mark.event === question.event);
+    const about = ours || concerns(question.draft);
+    if (question.event === asked.event || question.answered === asked.event) return about;
+    // On an ordinary list only the test's own row belongs to the test.
+    const chosen = (option?: Option) => ours || (page === undefined ? about : !!option?.target?.reminderId && made.includes(option.target.reminderId));
+    if (body.startsWith(`rt:${question.id}:`)) return chosen(options[Number(body.split(":")[2])]);
+    const live = Date.parse(question.expires_at) > received && (question.open || Date.parse(question.updated_at) >= received);
+    return typed && live && chosen(options.find((option) => option.title?.toLowerCase() === words));
+  });
 }
 
 /**
  * Pays for any other message to this person: one line for each try, written and committed before the message can leave
  * and never taken back. A template has another price, and during the test a message no command names cannot be traced,
- * so neither leaves. Once the test is over, only what still belongs to it is paid for here.
+ * so neither leaves. Once the test is over, only what still belongs to it is paid for here. A refusal is recorded too.
  */
 async function payForMessage(tx: AppDatabase, message: WhatsAppOutboundMessage, recipient: string) {
   const id = message.commandContext?.commandId;
   const end = await testEnd(tx);
-  if (end && new Date() >= end && !(id && await belongsToTest(tx, id, end))) return true;
+  if (end && new Date() >= end && !(id && await belongsToTest(tx, id, recipient, end))) return true;
   const price = id && message.messageType !== "template" && !message.template
     ? await ownerTestPrice(tx, recipient, new Date(), 1) : null;
-  if (!id || !price) return false;
-  await record(tx, SPENT, "outbox_command", id, { cents: price.cents });
-  return true;
+  await record(tx, price ? SPENT : HELD, "outbox_command", id ?? "untraced", price ? { cents: price.cents } : null);
+  return !!price;
+}
+
+/** Once begun, the test holds the person it was for even when the setting is emptied or names somebody else. */
+async function heldPerson(db: AppDatabase, phone: string) {
+  return (await testMarks(db)).some((mark) => mark.conversation?.endsWith(":" + phone));
 }
 
 /**
  * The send guard's question, asked once for each try at sending. "reminder": the one reminder, allowed in place of
- * certification. "refused": it must not leave, whatever else would allow it. "other": not to this person, paid
- * for within the cap, or sent after the test and no part of it, and the usual rules decide.
+ * certification. "refused": it must not leave, whatever else would allow it. "other": not to the person in the test, paid
+ * for within the cap, or sent after the test and no part of it, and the usual rules decide. `named` is the number the
+ * setting names, or null when it is empty. Every staging number asks, so they share one total. `apart` runs the payment
+ * outside any transaction the sender holds, because it must be on record before the message leaves.
  */
-export async function ownerTestDecision(db: AppDatabase, message: WhatsAppOutboundMessage, recipient: string): Promise<"reminder" | "refused" | "other"> {
-  const mine = canonicalParticipantPhoneKeyOf(message.toPhoneNumber) === recipient;
-  return await db.transaction(async (tx) => {
-    const id = message.commandContext?.commandId;
-    const reminder = id && await tx.queryOne(
-      `SELECT 1 FROM audit_logs WHERE action = $2 AND entity_id = $1 UNION ALL
-       SELECT 1 FROM neo_notification_attempts a JOIN neo_notification_intents i ON i.delivery_id = a.delivery_id
-       WHERE a.id = $1 AND i.intent ->> 'eventType' = 'reminder' LIMIT 1`, [id, RESERVED]);
-    if (!mine && !reminder) return "other";
+export async function ownerTestDecision(db: AppDatabase, message: WhatsAppOutboundMessage, named: string | null,
+  apart = <T>(work: () => Promise<T>) => work()): Promise<"reminder" | "refused" | "other"> {
+  const phone = canonicalParticipantPhoneKeyOf(message.toPhoneNumber);
+  const mine = !!phone && (phone === named || await heldPerson(db, phone));
+  const id = message.commandContext?.commandId;
+  const reminder = id && await db.queryOne(
+    `SELECT 1 FROM audit_logs WHERE action = $2 AND entity_id = $1 UNION ALL
+     SELECT 1 FROM neo_notification_attempts a JOIN neo_notification_intents i ON i.delivery_id = a.delivery_id
+     WHERE a.id = $1 AND i.intent ->> 'eventType' = 'reminder' LIMIT 1`, [id, RESERVED]);
+  if (!mine && !reminder) return "other";
+  return await apart(() => db.transaction(async (tx) => {
     await lockTest(tx);
-    if (reminder) return await payForReminder(tx, message, recipient) ? "reminder" : "refused";
-    return await payForMessage(tx, message, recipient) ? "other" : "refused";
-  // The line must be on record before the message leaves.
-  }, { requireTopLevel: mine });
+    if (reminder) return named && await payForReminder(tx, message, named) ? "reminder" : "refused";
+    return await payForMessage(tx, message, phone!) ? "other" : "refused";
+  }, { requireTopLevel: true }));
 }

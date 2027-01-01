@@ -15,8 +15,11 @@ export type ClosedBetaPolicy = {
   sandboxPayoutsEnabled: boolean;
   allowDurableEnrollments?: boolean;
   allowAnyPhone?: boolean;
-  /** `reminderTo` is the one number the owner approved one reminder for. */
-  openStaging?: { signIn?: { origin: string; phoneNumberId: string }; reminderTo?: string };
+  /**
+   * `reminderTo` is the one number the owner approved one reminder for, or null for none now. Every staging number
+   * carries it, because the reminder test has one cost limit for them all, and the limit outlasts the setting.
+   */
+  openStaging?: { signIn?: { origin: string; phoneNumberId: string }; reminderTo: string | null };
 };
 
 export type ClosedBetaInbound = {
@@ -49,7 +52,7 @@ export function commerceWhatsAppAccessPolicy(env: RuntimeEnv): ClosedBetaPolicy 
     openStaging: providerBeta.allowAnyPhone ? {
       signIn: env.META_WHATSAPP_PHONE_NUMBER_ID
         ? { origin: new URL(applicationUrl(env)).origin, phoneNumberId: env.META_WHATSAPP_PHONE_NUMBER_ID } : undefined,
-      reminderTo: stagingReminderRecipient(env),
+      reminderTo: stagingReminderRecipient(env) ?? null,
     } : undefined,
     allowDurableEnrollments: openBeta ? false : providerBeta.allowDurableEnrollments,
   };
@@ -58,13 +61,18 @@ export function commerceWhatsAppAccessPolicy(env: RuntimeEnv): ClosedBetaPolicy 
 export function homesClosedBetaPolicy(env: RuntimeEnv): ClosedBetaPolicy {
   return {
     enabled: Boolean(env.HOMES_CLOSED_BETA_ENABLED) || (env.APP_ENV === "staging" && env.STAGING_OPEN_ACCESS_ENABLED === true),
-    openStaging: env.APP_ENV === "staging" && env.STAGING_OPEN_ACCESS_ENABLED ? {} : undefined,
+    openStaging: env.APP_ENV === "staging" && env.STAGING_OPEN_ACCESS_ENABLED ? { reminderTo: stagingReminderRecipient(env) ?? null } : undefined,
     phoneNumbers: new Set(env.HOMES_CLOSED_BETA_PHONE_NUMBERS ?? []),
     sandboxLogisticsEnabled: false,
     sandboxPayoutsEnabled: false,
     allowDurableEnrollments: false,
     allowAnyPhone: Boolean(env.HOMES_OPEN_BETA_ENABLED) || (env.APP_ENV === "staging" && Boolean(env.STAGING_OPEN_ACCESS_ENABLED)),
   };
+}
+
+/** A registration number has no tester lane of its own. Open staging lets it answer whoever messaged it, and only that. */
+export function registrationStagingPolicy(commerce: ClosedBetaPolicy): ClosedBetaPolicy | undefined {
+  return commerce.openStaging && { ...commerce, openStaging: { reminderTo: commerce.openStaging.reminderTo } };
 }
 
 export function closedBetaPolicyForDomain(

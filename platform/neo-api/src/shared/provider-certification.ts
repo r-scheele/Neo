@@ -1,7 +1,8 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash, randomUUID } from "node:crypto";
 
 import { insertAuditLogAsync, type AuditActor } from "./audit";
-import type { AppDatabase } from "./db";
+import { bindReservedConnection, type AppDatabase } from "./db";
 import { pendingAdminSignInChallengeId } from "../commerce/admin-auth";
 import { pendingBuyerOrderSignInChallengeId } from "../commerce/buyer-auth";
 import { pendingSellerSignInChallengeId } from "../commerce/seller-auth";
@@ -460,10 +461,13 @@ export async function canQueueSignInLink(db: AppDatabase, gate: ProviderCertific
 
 export function createCertifiedWhatsAppProvider(db: AppDatabase, provider: WhatsAppProvider, gate: ProviderCertificationGate, closedBeta?: ClosedBetaPolicy,
   isSignInReply?: (message: WhatsAppOutboundMessage) => Promise<boolean>): WhatsAppProvider {
+  // Homes sends some notices from inside a transaction. What the reminder test pays is committed outside it.
+  const outside = AsyncLocalStorage.snapshot();
+  const apart = <T>(work: () => Promise<T>) => outside(() => bindReservedConnection(work)());
   const prepareMessageSend = async (message: WhatsAppOutboundMessage) => {
     const authorized = await isClosedBetaPhoneAuthorized(db, closedBeta, message.toPhoneNumber);
     const open = closedBeta?.openStaging;
-    const test = open?.reminderTo && await ownerTestDecision(db, message, open.reminderTo);
+    const test = open && await ownerTestDecision(db, message, open.reminderTo, apart);
     // Not even a certification sends it: the one reminder's own check failed, or the test would pass its cost.
     if (test === "refused") throw new ProviderCertificationRequiredError("This message is outside the one staging reminder test.");
     if (!authorized || (open && test !== "reminder" && !await isPublicStagingReply(db, message)

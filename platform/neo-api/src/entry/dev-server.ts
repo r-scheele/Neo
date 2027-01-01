@@ -13,7 +13,7 @@ import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage } from "node:http";
 
 import { openDatabase, runMigrations, type AppDatabase } from "../shared/db";
-import { closedBetaPolicy, closedBetaPolicyForDomain, closedBetaTesterCount, commerceWhatsAppAccessPolicy, homesClosedBetaPolicy, isClosedBetaPhoneAuthorized } from "../shared/closed-beta";
+import { closedBetaPolicy, closedBetaPolicyForDomain, closedBetaTesterCount, commerceWhatsAppAccessPolicy, homesClosedBetaPolicy, isClosedBetaPhoneAuthorized, registrationStagingPolicy } from "../shared/closed-beta";
 import { capabilityHealthSnapshot, type CapabilityScenarioEvidence } from "../shared/capabilities";
 import { runtimeCapabilityTruth } from "../shared/capability-runtime";
 import { documentationResponseForPath } from "../shared/documentation";
@@ -305,9 +305,8 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
         observeWhatsAppProvider(provider),
         providerCertificationGate(env, whatsappCertificationTargetsByRouteId.get(routeId)!),
         closedBetaPolicyForDomain(route?.domain, { commerce: commerceAccessPolicy, homes: homesBetaPolicy })
-          // A registration number has no tester lane of its own. Open staging lets it answer whoever messaged it, and only that.
-          ?? (route?.domain === NEO_REGISTRATION_DOMAIN && route.enabled && route.environment === "staging" && commerceAccessPolicy.openStaging
-            ? { ...commerceAccessPolicy, openStaging: {} } : undefined),
+          ?? (route?.domain === NEO_REGISTRATION_DOMAIN && route.enabled && route.environment === "staging"
+            ? registrationStagingPolicy(commerceAccessPolicy) : undefined),
         env.APP_ENV === "staging" && env.STAGING_OPEN_ACCESS_ENABLED && env.STAGING_PERSONAL_ITEMS_ENABLED
           && route?.enabled && route.domain === "commerce" && route.environment === "staging"
           ? async message => message.channelAddress?.routeId === routeId && message.channelAddress.phoneNumberId === route.addressId
