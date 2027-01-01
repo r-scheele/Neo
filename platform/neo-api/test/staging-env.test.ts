@@ -30,6 +30,11 @@ const source = {
 
 // Commands started here hold a made-up Meta token, so each one gets the network guard too.
 const networkGuard = new URL("./support/block-network.ts", import.meta.url).href;
+/** A refusal also exits with 1, so a command that is expected to fail must not have failed because of one. */
+const offline = <T extends { stderr: string }>(result: T) => {
+  assert.doesNotMatch(result.stderr, /network guard refused/);
+  return result;
+};
 
 test("staging configuration is explicit and staging markers cannot fall through to local", () => {
   for (const APP_ENV of [undefined, "", "local", "test", "production"]) {
@@ -137,13 +142,13 @@ test("staging mutation commands and production-only canaries refuse before provi
   const cwd = mkdtempSync(join(tmpdir(), "neo-stage-commands-"));
   const noNetwork = 'data:text/javascript,globalThis.fetch=()=>{process.stderr.write("UNEXPECTED_PROVIDER_CALL");process.exit(93)}';
   function run(script: string, args: string[], APP_ENV?: string) {
-    return spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), "--import", networkGuard, "--import", noNetwork,
+    return offline(spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), "--import", networkGuard, "--import", noNetwork,
       fileURLToPath(new URL(`../scripts/${script}.ts`, import.meta.url)), ...args], {
       cwd, encoding: "utf8", timeout: 8_000,
       env: { ...source, ...(APP_ENV !== undefined ? { APP_ENV } : {}), META_WHATSAPP_BUSINESS_ACCOUNT_ID: "10001",
         META_WHATSAPP_PHONE_NUMBER_ID: "20002", META_WHATSAPP_ACCESS_TOKEN: "synthetic-unused-token",
         STAGING_ACKNOWLEDGED_SHARED_WABA_ID: "10001" },
-    });
+    }));
   }
   try {
     for (const APP_ENV of ["staging", "", undefined]) {
@@ -272,8 +277,8 @@ test("staging startup refuses a missing enabled route token before PostgreSQL op
     'import {Worker} from "node:worker_threads"; const post = Worker.prototype.postMessage; Worker.prototype.postMessage = function(message, ...args) { if (message?.operation === "init" && message.databaseUrl) { process.stderr.write("UNEXPECTED_POSTGRES"); process.exit(93); } return post.call(this, message, ...args); };',
   );
   try {
-    const start = (env: typeof staging) => spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), "--import", networkGuard, "--import", postgresTrap,
-      fileURLToPath(new URL("../src/entry/dev-server.ts", import.meta.url))], { cwd, env, encoding: "utf8", timeout: 8_000 });
+    const start = (env: typeof staging) => offline(spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), "--import", networkGuard, "--import", postgresTrap,
+      fileURLToPath(new URL("../src/entry/dev-server.ts", import.meta.url))], { cwd, env, encoding: "utf8", timeout: 8_000 }));
     const invalid = start(staging);
     assert.equal(invalid.status, 1, invalid.stderr);
     assert.match(invalid.stderr, /WHATSAPP_ROUTE_ACCESS_TOKENS/);

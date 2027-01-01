@@ -23,7 +23,7 @@ function parse(file: string) {
       imports: paths(/\b(?:from|import)\s*\(?\s*["'`]([^"'`]+)["'`]/g, code).flatMap((path) =>
         [path, `${path}.ts`, `${path}.mjs`, join(path, "index.ts"), path.replace(/\.js$/, ".ts")]
           .find((candidate) => /\.(ts|mjs)$/.test(candidate) && existsSync(candidate)) ?? []),
-      guarded: paths(/^import\s+["']([^"']+)["'];?$/gm, source).some((path) => path.replace(/\.ts$/, "") === guard),
+      guarded: paths(/^import\s+["']([^"']+)["'];?$/gm, source.replace(/\/\*[^]*?\*\//g, "")).some((path) => path.replace(/\.ts$/, "") === guard),
       callsMeta: source.includes("graph.facebook.com"),
     });
   }
@@ -66,9 +66,10 @@ test("a new test that reaches Meta without the guard is found", () => {
       write("address.test.ts", `await fetch("https://graph.facebook.com/v1/me");\n`),
       write("support.test.ts", `import {} from ${JSON.stringify(resolve("scripts/support/job-report-harness"))};\n`),
       write("comment.test.ts", `import ${provider};\n// import ${JSON.stringify(guard)};\n`),
+      write("block-comment.test.ts", `/*\nimport ${JSON.stringify(guard)};\n*/\nimport ${provider};\n`),
     ];
     const allowed = [
-      write("guarded.test.ts", `import ${JSON.stringify(guard)};\nimport "./helper";\n`),
+      write("guarded.test.ts", `/* A note. */\nimport ${JSON.stringify(guard)};\nimport "./helper";\n`),
       write("types.test.ts", `import type { WhatsAppProvider } from ${provider};\n`),
       write("unrelated.test.ts", `import "node:test";\n`),
     ];
