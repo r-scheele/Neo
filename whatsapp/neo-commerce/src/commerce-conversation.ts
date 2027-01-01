@@ -69,6 +69,7 @@ import type { WhatsAppInboundWebhookEvent, WhatsAppProvider, WhatsAppOutboundMes
 import { DEFAULT_PRESENTATION_ROUTE_CAPABILITIES, offerIdFromControlId, renderPresentation, resolveOfferReply, type Interaction, type InteractionChoice, type InteractionScope, type PresentationOffer } from "../../../platform/neo-api/src/shared/presentation";
 import { withoutBoundChoiceState } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
 import { isWatchRequest, outsideShopIntent, outsideShopTurn } from "./outside-shop-turn";
+import { reminderReviewCancel } from "./task-conversation";
 import { presentPrivateReply } from "./private-presentation";
 import { expired as expiredPrivateReply, preparePrivateTurn, privateRouteAllowed, verifiedPrivateHomesRoute, type PrivateTurnOptions } from "./private-turn";
 import { activityIntent, activityView } from "./activity-turn";
@@ -539,7 +540,8 @@ export async function ingestWhatsAppWebhook(
     },
   });
   const routeConversationIdentity = input.inboxEvent?.conversationKey ? `whatsapp:${input.inboxEvent.conversationKey}` : undefined;
-  const existingSession = await latestWhatsAppSession(db, event.fromPhoneNumber, routeConversationIdentity);
+  const previousSession = await latestWhatsAppSession(db, event.fromPhoneNumber, routeConversationIdentity);
+  const existingSession = previousSession && recoverDeniedSellerRead(previousSession);
   // Resolve an engine-rendered category-browse offer before any planner/model work, so a matched tap or
   // typed reply (number, ordinal, exact label) performs no model call. Any later turn retires the offer.
   const openCategoryOfferId = existingSession ? readChatMetadata(existingSession).presentation?.categoryBrowseOffer?.offerId : undefined;
@@ -730,10 +732,17 @@ export async function ingestWhatsAppWebhook(
     && privateRouteAllowed(channel, event.fromPhoneNumber, input.stagingCommerceEnv));
   const privateEnabled = privateRouteEnabled && !event.forwarded;
   const activityTurn = personalRoute && (input.savedRequestsEnabled || privateEnabled) && activityIntent(event, privateEnabled);
-  // Retired activity controls must never answer the next question in another workflow.
-  if (commerceEnabled && !activityTurn && event.messageType === "interactive" && event.body?.startsWith("activity:")) {
+  const sale = canNavigate && existingSession
+    ? activeConversationMetadata(readChatMetadata(existingSession), existingSession.lastMessageAt, now) : undefined;
+  const saleControl = event.body?.startsWith("sale:cancel:");
+  const saleTap = saleControl && event.messageType === "interactive" && sale?.personalSalePrompt === "private"
+    && sale.saleCancel && sale.saleCancel.id === event.body && sale.saleCancel.expiresAt > Date.parse(now);
+  const cancelSale = saleTap || (sale?.personalSalePrompt === "private" && event.messageType === "text"
+    && /^cancel(?: listing)?[.?!]*$/i.test(event.body?.trim() ?? ""));
+  // Retired controls must never answer the next question in another workflow.
+  if (commerceEnabled && ((saleControl && !saleTap) || (!activityTurn && event.messageType === "interactive" && event.body?.startsWith("activity:")))) {
     return answerTapWithoutTurn(db, {
-      event: { ...event, body: "An earlier activity option" }, provider, now, routeConversationIdentity,
+      event: { ...event, body: saleControl ? "An earlier listing option" : "An earlier activity option" }, provider, now, routeConversationIdentity,
       inboxEvent: input.lateEvent ? undefined : input.inboxEvent,
       respond: async (tx, session) => conversationSupportHold || input.lateEvent
         ? { supersedes: false }
@@ -752,7 +761,7 @@ export async function ingestWhatsAppWebhook(
     });
   }
   const canStartPrivateTurn = canRoutePrivateTurn && privateEnabled;
-  let privateTurn = canStartPrivateTurn ? await preparePrivateTurn(db, event, now, input) : undefined;
+  let privateTurn = canStartPrivateTurn && !cancelSale ? await preparePrivateTurn(db, event, now, input) : undefined;
   const savedRequestsOpen = Boolean(input.savedRequestsEnabled) && commerceEnabled && !input.lateEvent && !conversationSupportHold
     && !lexicalSupportRequested && !explicitSupportInteraction && !notificationControl && !hasSensitiveIdentityEvent(event)
     && (!existingUserIdentity || existingUserIdentity.identity_state === "active");
@@ -808,7 +817,7 @@ export async function ingestWhatsAppWebhook(
   const savedRequest = savedRequestsOpen && savedRequestOwned;
   const photoChoice = privateEnabled && boundChoice.kind === "matched" && boundChoice.reply.startsWith("photo:")
     ? boundChoice.reply.slice("photo:".length) : undefined;
-  let privateReply = !navigation && commerceEnabled && !input.lateEvent && !conversationSupportHold && !savedRequest
+  let privateReply = cancelSale ? { body: "I’ve closed this prompt. Nothing was listed." } : !navigation && commerceEnabled && !input.lateEvent && !conversationSupportHold && !savedRequest
     && !lexicalSupportRequested && !explicitSupportInteraction && !notificationControl && !savedIntentChoice
     && (!existingUserIdentity || existingUserIdentity.identity_state === "active")
     ? await personalSaleGuidance(db, photoChoice ? { ...event, messageType: "text", body: photoChoice } : event,
@@ -903,8 +912,12 @@ export async function ingestWhatsAppWebhook(
           : event.flowResponse?.flow_type === "payment_method" && existingSession?.state === "buyer_payment_method_pending"
             ? groundBuyerPaymentMethodPlan(planned)
           : groundConcreteBuyerDiscoveryPlan(planned, event.body);
+  // A money question can mean several things. Only use the payout suggestion for a shop owner.
+  const ambiguousPayout = commerceEnabled && !event.forwarded && event.messageType === "text"
+    && plan.intent === "seller_payouts" && plan.action === "none"
+    && /\b(?:am i owed|are we owed|where(?:'s| is) (?:my|our) money|payots?)\b/i.test(event.body ?? "");
   const explicitOrderTracking = canStartPrivateTurn && event.messageType === "text" && /^track (?:my )?order[.!?]?$/i.test(event.body?.trim() ?? "");
-  if (!navigation && !priceSearch && (buyerItemTrackingRequested || explicitOrderTracking) && isPlainOrderTrackingRead(event.body)) {
+  if (!navigation && !priceSearch && !ambiguousPayout && (buyerItemTrackingRequested || explicitOrderTracking) && isPlainOrderTrackingRead(event.body)) {
     plan = groundConcreteBuyerDiscoveryPlan({
       ...plan,
       intent: "order_tracking",
@@ -934,6 +947,15 @@ export async function ingestWhatsAppWebhook(
   }
   if (existingSession?.state === "buyer_order_confirmation_pending" && !pendingOrderConfirmation && isGenericOrWrongActionConfirmation(event.body)) {
     plan = groundBuyerPreActionReadPlan(plan, { includeSavedCart: false });
+  }
+  // A planner prediction alone cannot start a merchant read.
+  const payoutAccount = ambiguousPayout && plan.intent === "seller_payouts"
+    ? existingUserIdentity ?? await findUserByPhoneNumber(db, event.fromPhoneNumber) : undefined;
+  const clarifySellerRead = event.messageType === "text" && !hasSellerReadContext(plan.intent, event.body, existingSession, now)
+    && !(payoutAccount && await merchantForOwner(db, payoutAccount.id));
+  if (clarifySellerRead) {
+    plan = { ...groundGreetingPlan(undefined), reason: "No relevant seller request or active selection",
+      responsePlan: "Clarify which activity the person meant." };
   }
   let decisionTrace = createConversationDecisionTrace(plan, event.body);
   let route = routeFromConversationPlan(
@@ -997,7 +1019,7 @@ export async function ingestWhatsAppWebhook(
   const sellerContact = openTurn && !event.forwarded
     && /^(?:(?:please|can you|could you|abeg|help me) )*(?:contact|message|ask|call) (?:the |this |that )?(?:seller|vendor)\b/i.test(event.body?.trim().replace(/\s+/g, " ") ?? "");
   const noShopReply = "I haven’t opened a shop. Personal listings aren’t available here yet.";
-  const directReply = Boolean(navigation || itemSearch) || jobTurn || sellerContact || savedRequestOwned || Boolean(privateReply);
+  const directReply = clarifySellerRead || Boolean(navigation || itemSearch) || jobTurn || sellerContact || savedRequestOwned || Boolean(privateReply);
   const assistantTurn = !directReply && input.assistantToolsEnabled && conversationPlanner.assist && openTurn && !event.forwarded
     && (!existingUserIdentity || existingUserIdentity.identity_state === "active")
     && plan.action === "none" && plan.selectionIndex === 0 && !asksAboutWebAccess(event.body ?? "")
@@ -1122,6 +1144,7 @@ export async function ingestWhatsAppWebhook(
   const preparedConversationalReply: PreparedConversationalReply | undefined = directReply
     ? { kind: "chat", knownHelpPhrase: false, source: "fallback",
         body: privateTurn ? "That option is no longer available. Please ask again."
+          : clarifySellerRead ? "Which activity do you mean? You can also ask to see your activities."
           : stop ? notificationCommandReply(stop)
           : clarifyCancel ? "Which would you like to cancel? For a saved request, type My requests. For a listing, type My listings. Nothing has changed."
           : clarifyItem ? "Which item do you mean? Send the item name and neighbourhood together so I can check."
@@ -1171,12 +1194,12 @@ export async function ingestWhatsAppWebhook(
       return { session, message, duplicate: true };
     }
 
-    const session = await getOrCreateWhatsAppSession(transaction, event.fromPhoneNumber, now, routeConversationIdentity);
+    const session = recoverDeniedSellerRead(await getOrCreateWhatsAppSession(transaction, event.fromPhoneNumber, now, routeConversationIdentity));
     // The reply was resolved before this transaction; retry if the conversation moved on since then.
     if (categoryResolution.kind === "matched" && !(await isCategoryBrowsePromptCurrent(transaction, session))) {
       throw new Error("Conversation state conflict; retry this inbox event.");
     }
-    if ((boundChoice.kind === "matched" || priceSearch) && (session.id !== existingSession?.id || session.stateVersion !== existingSession.stateVersion)) {
+    if ((boundChoice.kind === "matched" || priceSearch || cancelSale) && (session.id !== existingSession?.id || session.stateVersion !== existingSession.stateVersion)) {
       throw new Error("Conversation state conflict; retry this inbox event.");
     }
     turnChoices.sessionId = session.id;
@@ -1194,10 +1217,12 @@ export async function ingestWhatsAppWebhook(
       && isBuyerReorderRequest(event.body)
       && !supportRequested
       && !conversationSupportHold;
-    const buyerPurchaseHistoryRequested = commerceEnabled
-      && isBuyerOrderHistoryRequest(event.body)
-      && route.roleContext !== "seller"
-      && route.intent !== "seller_orders";
+    const purchaseHistory = commerceEnabled && isBuyerOrderHistoryRequest(event.body);
+    const ambiguousOrders = purchaseHistory && route.intent === "seller_orders" && event.messageType === "text";
+    const account = ambiguousOrders ? existingUserIdentity ?? await findUserByPhoneNumber(transaction, event.fromPhoneNumber) : undefined;
+    const buyerPurchaseHistoryRequested = purchaseHistory && (ambiguousOrders
+      ? !account || !await merchantForOwner(transaction, account.id)
+      : route.roleContext !== "seller" && route.intent !== "seller_orders");
     const buyerOrderHistoryRequested = commerceEnabled
       && !buyerReorderRequested
       && (buyerPurchaseHistoryRequested || returnIssueMenuRequested || Boolean(returnIssueChoice) || (Boolean(input.retentionPostPurchaseEnabled) && Boolean(requestedPostPurchaseOperation)))
@@ -1842,6 +1867,7 @@ export async function ingestWhatsAppWebhook(
     if (!privateTurn && !activityTurn && !clarifyCancel && (metadata.personalSalePrompt || metadata.savedRequestPrompt)) {
       metadata = { ...metadata };
       delete metadata.personalSalePrompt;
+      delete metadata.saleCancel;
       delete metadata.pendingItemPhoto;
       delete metadata.savedRequestPrompt;
     }
@@ -2669,6 +2695,20 @@ export async function ingestWhatsAppWebhook(
           : "I couldn’t verify access to your job information here.";
       }
       let content = activity ? presentPrivateReply("activity", activity) : textInputPrompt(reply);
+      // A bare Cancel must not close either prompt when both are open.
+      const review = cancelSale && privateEnabled && channel && /^cancel[.?!]*$/i.test(event.body?.trim() ?? "")
+        ? await reminderReviewCancel(transaction, { tenantId: channel.tenantId, routeId: channel.routeId, userId: user.id, now })
+        : undefined;
+      if (privateReply?.prompt === "private" || review) {
+        const previous = review && activeMetadata.saleCancel;
+        const control = previous && previous.expiresAt > Date.parse(now) ? previous
+          : { id: "sale:cancel:" + randomUUID(), expiresAt: Date.parse(now) + ACTIVE_CONVERSATION_TTL_MS };
+        nextMetadata = { ...nextMetadata, personalSalePrompt: "private", saleCancel: control };
+        const buttons = [{ id: control.id, title: "Cancel listing" }];
+        if (review) buttons.push({ id: review, title: "Cancel review" });
+        const body = review ? "Which do you want to cancel, the listing prompt or the reminder review? Nothing has changed." : reply;
+        content = interactiveButtons(body, buttons);
+      }
       if (privateEnabled && channel && privateReply?.prompt === "intent" && event.messageType === "image") {
         if (event.media?.kind === "image" && event.media.id && input.assistantToolsEnabled && conversationPlanner.assist && provider.downloadMedia) {
           nextMetadata = { ...nextMetadata, pendingItemPhoto: {
@@ -3252,13 +3292,30 @@ export async function ingestWhatsAppWebhook(
       conversationalReplySent = true;
     }
 
-    if (!outboundMessage && activeMetadata.personalSalePrompt === "private" && openTurn && personalRoute
+    const recoveringRefusal = previousSession && isDeniedSellerRead(previousSession.state);
+    if (!outboundMessage && !turnChoices.messageIds.length && openTurn && session.automationStatus !== "paused"
       && !directReply && !command && !preparedConversationalReply && event.body?.trim()
       && plan.intent === "unknown" && plan.action === "none" && !plan.selectionIndex && !plan.requiredTools?.length) {
-      outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider,
-        textInputPrompt("What would you like help with now?"), now);
+      let reply: string | undefined;
+      if (recoveringRefusal) {
+        reply = /^(?:(?:ok|okay)[, ]+)?(?:thanks|thank you)[.!]*$/i.test(event.body.trim())
+          ? "You’re welcome!"
+          : "Sorry, I misunderstood. Which activity did you want me to check?";
+      } else if (activeMetadata.personalSalePrompt === "private" && personalRoute) {
+        reply = "What would you like help with now?";
+      } else if (canRoutePrivateTurn && !savedRequestPrompt && leavesWorkflowsAlone(session, event.body, now)) {
+        reply = "What would you like me to check? Please tell me a little more.";
+      }
+      if (reply) outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, textInputPrompt(reply), now);
     }
 
+    if (handledSellerWorkflow && isDeniedSellerRead(state)) {
+      handledSellerWorkflow = undefined;
+      currentIntent = "unknown";
+      roleContext = roleContextForUser(user);
+      nextMetadata = metadata;
+      commerceState = previousCommerceState;
+    }
     // A look at the catalogue that kept unfinished work in place does not interrupt that work's goal either.
     const catalogueOverviewKeptWork = Boolean(catalogueOverviewShown && !catalogueOverviewShown.selectable);
     const toolExecutionResults = mergeConversationToolExecutions(readPlan, completedToolExecutions);
@@ -4108,7 +4165,7 @@ async function sellerPayoutReadReply(
     const stale = blocker === "seller_payout_reference_stale" || blocker === "seller_payout_reference_missing";
     const body = stale
       ? "That seller payout reference is no longer current. Start a fresh payout summary from the seller menu. I did not start verification, change a payout account, queue a transfer, reconcile a provider, or move money."
-      : "I could not verify a merchant workspace for this payout summary, so I have not disclosed any ledger or eligibility facts. I did not create a shop, start verification, change a payout account, queue a transfer, reconcile a provider, or move money.";
+      : "I can’t access payout details for this account. No money was moved.";
     const responseComposition = input.groundedResponseEnabled
       ? composeGroundedSellerPayoutResponse({ purpose: stale ? "seller_payout_stale" : "seller_payout_access_denied", blocker, body })
       : undefined;
@@ -4630,7 +4687,7 @@ async function sellerOrderReadReply(
     ? "I could not load current order or sales facts from the connected merchant system. I did not create or change an order, payment, reminder, or customer record. Try again when the provider is available."
     : selectionRequired
     ? "Choose an order from the current seller work list, or send “orders” to refresh it."
-    : "I could not open that seller order. Start again with “orders” from the verified shop-owner WhatsApp number.";
+    : "I couldn’t open that order for this account.";
   const responseComposition = input.groundedResponseEnabled
     ? composeGroundedSellerOrderResponse({
         purpose: selectionRequired ? "seller_order_selection_required" : "seller_order_access_denied",
@@ -10496,6 +10553,34 @@ function isActiveSellerOrders(metadata: ChatMetadata): boolean {
   return metadata.sellerOrders?.step === "list" || metadata.sellerOrders?.step === "selected";
 }
 
+// Older sessions retained a seller role after an unsuccessful lookup. A refusal is not a pending step.
+function recoverDeniedSellerRead(session: ChatSessionRecord): ChatSessionRecord {
+  return isDeniedSellerRead(session.state) || (session.currentIntent === "seller_customers" && !isActiveSellerCustomers(readChatMetadata(session)))
+    ? { ...session, state: "identified", roleContext: "unknown", currentIntent: "unknown" }
+    : session;
+}
+
+function isDeniedSellerRead(state: string): boolean {
+  return ["seller_customers_access_denied", "seller_orders_access_denied", "seller_payouts_access_denied"].includes(state);
+}
+
+function hasSellerReadContext(intent: ChatIntent, body: string | undefined, session: ChatSessionRecord | undefined, now: string): boolean {
+  const text = body?.trim() ?? "";
+  if (intent !== "seller_customers" && intent !== "seller_orders" && intent !== "seller_payouts") return true;
+  if (parseSellerWorkflowReference(text)?.workflow === intent) return true;
+  if (intent === "seller_payouts") return /\b(?:pay\s*outs?|(?:you|una|neo) (?:dey )?(?:owe|owes|owing) (?:me|us)|settlements?|withdraw\w*|bank|earnings?|balance|proceeds|how much (?:i|we) (?:don |have )?(?:make|made|earn|earned))\b/i.test(text);
+  if (intent === "seller_orders") return /\b(?:orders?|sales|dispatch|pickup|fulfil\w*|NEO-\d+)\b/i.test(text)
+    || Boolean(session && isActiveSellerOrders(activeConversationMetadata(readChatMetadata(session), session.lastMessageAt, now)));
+  if (/\bcustomer\s+(?:care|support|service)\b/i.test(text)) return false;
+  if (/\b(?:customers? list|top customers?|buy from me)\b/i.test(text)
+    || /^(?:customers?|buyers?)[.!]?$/i.test(text)
+    || /\b(?:my|our|repeat|inactive|recent|all)\s+(?:customers?|buyers?)\b|\bwho\s+(?:(?:has|have|is|was)\s+)?(?:been\s+)?(?:bought|buying|ordered|purchased)\b/i.test(text)
+    || /\b(?:list|show|view|message|msg|follow\s*up|remind|contact)\b.*\b(?:customers?|custmers?|buyers?)\b/i.test(text)) return true;
+  if (!session) return false;
+  const active = activeConversationMetadata(readChatMetadata(session), session.lastMessageAt, now);
+  return isActiveSellerCustomers(active);
+}
+
 function isActiveSellerCustomers(metadata: ChatMetadata): boolean {
   return metadata.sellerCustomers?.step === "list" || metadata.sellerCustomers?.step === "selected" || metadata.sellerCustomers?.step === "preview";
 }
@@ -12390,8 +12475,8 @@ async function personalSaleGuidance(db: AppDatabase, event: WhatsAppInboundWebho
   }
   if (intent === "sell" || (prompt && /^sell$/i.test(text))) {
     const entry = event.channelRoute && await ownerEntry?.(event.channelRoute);
-    if (entry) return { prompt: "private", body: `I haven’t opened a shop. Sign in to enter your item and photos separately for review. Have the condition, known faults, area and price ready. Nothing from this chat is copied.\n${entry}\nType Cancel to close this prompt.` };
-    return { prompt: "private", body: "I haven’t opened a shop. Personal listings aren’t available here yet. To prepare privately, check the item’s condition, faults and asking price. Keep your details and photos with you. Type Cancel to close this prompt." };
+    if (entry) return { prompt: "private", body: `Sign in to enter your item and photos for review. Nothing from this chat is copied or published.\n${entry}` };
+    return { prompt: "private", body: "Personal listings aren’t available here yet. To prepare privately, check the item’s condition, faults and asking price." };
   }
   // Keep item descriptions out of the planner. A bare year isn't a price, and "used" can be a verb.
   const saleDetails = prompt === "private" && event.messageType === "text"
@@ -12403,7 +12488,7 @@ async function personalSaleGuidance(db: AppDatabase, event: WhatsAppInboundWebho
     && !buyerWant(text) && !leavesSavedRequestPrompt(text);
   if (prompt === "private" && (saleDetails || event.messageType === "image" || /^(?:yes|publish|confirm|edit)$|^(?:actually|correction)\b/i.test(text))) {
     const entry = event.channelRoute && await ownerEntry?.(event.channelRoute);
-    if (entry && saleDetails) return { prompt, body: `Nothing was listed. Sign in to enter the details for review or continue your draft. Chat details aren’t copied.\n${entry}\nType Cancel to close this prompt.` };
+    if (entry && saleDetails) return { prompt, body: `Nothing was listed. Sign in to enter the details for review or continue your draft. Chat details aren’t copied.\n${entry}` };
     if (entry) return { prompt, body: `Nothing was listed. Enter the details and photos separately on the site.\n${entry}` };
     return { prompt, body: "Nothing was listed. You’ll need to enter details and upload photos separately when the listing site is available." };
   }
@@ -14667,7 +14752,7 @@ async function sellerCustomerReadReply(
   const selectionRequired = blocker === "seller_customer_reference_missing" || blocker === "seller_customer_reference_ambiguous";
   const body = selectionRequired
     ? "Choose a customer from the current merchant-scoped list, or send “customers” to refresh it."
-    : "I could not open that customer. Start again with “customers” from the verified shop-owner WhatsApp number. I did not create a buyer chat session or send a follow-up message.";
+    : "I can’t access a customer list for this account. No message was sent.";
   const responseComposition = input.groundedResponseEnabled
     ? composeGroundedSellerCustomerResponse({ purpose: selectionRequired ? "seller_customer_selection_required" : "seller_customer_access_denied", blocker, body })
     : undefined;

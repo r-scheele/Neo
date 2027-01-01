@@ -10,7 +10,7 @@ import { randomUUID } from "node:crypto";
 import { openTestDatabase, runMigrations } from "../src/shared/db";
 import { canonicalEntryFromVerifiedRoute } from "../src/shared/identity";
 import { insertFixtureUser } from "./canonical-participant-fixture";
-import { taskConversation, taskConversationIntent } from "../../../whatsapp/neo-commerce/src/task-conversation";
+import { reminderReviewCancel, taskConversation, taskConversationIntent } from "../../../whatsapp/neo-commerce/src/task-conversation";
 import { reminderRequest } from "../../../whatsapp/neo-commerce/src/reminder-request";
 
 const now = "2026-12-31T09:00:21.000Z";
@@ -324,4 +324,43 @@ test("fired history does not compete for an edit but paused and recurring remind
   await send("Pause reminder");
   assert.ok((await reminders()).some(r => r.state === "paused" && r.repeat === "daily"));
   assert.match((await send(change))!.body, /Choose a reminder/);
+});
+
+test("an interrupted reminder accepts only its current review cancellation", async t => {
+  const db = openTestDatabase();
+  t.after(() => db.close());
+  await runMigrations(db);
+  const route = { tenantId: "neo", routeId: "chat", domain: "commerce" as const };
+  const phone = "+2348019600001";
+  await insertFixtureUser(db, "owner", phone);
+  const actor = { ...route, userId: "owner", context: canonicalEntryFromVerifiedRoute(route, phone)!, now };
+  const send = (text?: string, choiceId?: string) =>
+    db.transaction(tx => taskConversation(tx, { ...actor, eventId: randomUUID(), text, choiceId }));
+  await send(water);
+  await send("Confirm reminder");
+  const saved = await listReminders(db, actor);
+  assert.equal(saved.length, 1);
+  const review = await send("Remind me in ten minutes to call Mum.");
+  assert.equal(await send("I want to sell my iPhone 13, 128GB, fairly used, for ₦350,000 around Tanke, Ilorin."), undefined);
+  assert.deepEqual(await send("Show pending reminders"), review);
+  assert.equal(await send("Cancel listing"), undefined);
+  assert.equal(await reminderReviewCancel(db, actor), review!.choices!.find(c => c.title === "Cancel")!.id);
+  for (const change of [{ userId: "other" }, { tenantId: "other" }, { routeId: "other" }, { now: "2026-12-31T09:15:21.000Z" }]) {
+    assert.equal(await reminderReviewCancel(db, { ...actor, ...change }), undefined);
+  }
+  assert.equal((await send("Cancel review"))?.outcome, "cancelled");
+  assert.equal(await send("Cancel review"), undefined);
+  assert.equal(await reminderReviewCancel(db, actor), undefined);
+  const next = await send("Remind me in five minutes to call Dad.");
+  for (const old of review!.choices!) {
+    assert.equal((await send("Cancel review", old.id))?.outcome, "expired");
+    assert.deepEqual(await send("Show pending reminders"), next);
+  }
+  const cancel = await reminderReviewCancel(db, actor);
+  assert.ok(cancel);
+  assert.equal((await send(undefined, cancel))?.outcome, "cancelled");
+  assert.equal((await send(undefined, cancel))?.outcome, "expired");
+  await send("Show my reminders");
+  assert.equal(await reminderReviewCancel(db, actor), undefined);
+  assert.deepEqual(await listReminders(db, actor), saved);
 });

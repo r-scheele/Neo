@@ -2533,7 +2533,7 @@ test("signup retries and product requests cannot provision a workspace or elevat
         ["product", "Add product: Ankara dress ₦25,000, 3 pieces", "product_creation"],
       ] as const) {
         const reply = await ingestMockWhatsApp(db, id + index, body, phone, { intent, roleContext: "seller" });
-        if (!reply.duplicate) assert.match(reply.outboundMessage?.body ?? "", /haven’t opened a shop/);
+        if (!reply.duplicate) assert.match(reply.outboundMessage?.body ?? "", /Personal listings aren’t available here yet/);
       }
       const user = await findUserByPhoneNumber(db, phone);
       assert.ok(user);
@@ -7109,6 +7109,11 @@ test("seller can check payout ledger through WhatsApp", async () => {
     const emptyOwner = await createUser(db, { phoneNumber: "+2348091111191", roles: ["merchant_owner"] });
     const emptyMerchant = await createMerchant(db, { ownerUserId: emptyOwner.id, businessName: "Empty Payout Shop", category: "general", whatsappNumber: emptyOwner.phoneNumber, status: "active" });
     await createStore(db, { merchantId: emptyMerchant.id, name: "Empty Payout Shop", slug: "empty-payout-shop", status: "active" });
+    for (const [index, question] of ["What am I owed?", "Where is my money?"].entries()) {
+      const result = await ingestMockWhatsApp(db, "payout-question-" + index, question, emptyOwner.phoneNumber,
+        { intent: "seller_payouts", roleContext: "seller", assistantDialoguePolicyEnabled: true });
+      assert.equal(result.session.state, "seller_payouts_empty");
+    }
     const empty = await ingestMockWhatsApp(db, "wa-event-seller-payout-empty", "View payouts", emptyOwner.phoneNumber, {
       intent: "seller_payouts",
       roleContext: "seller",
@@ -10607,5 +10612,37 @@ test("a question the planner wrote is asked only after the word checks and the g
     const sellerCheck = (JSON.parse(sellerDecision?.tool_results_json ?? "{}") as { clarificationCheck?: { asked: boolean; approved: boolean } }).clarificationCheck;
     assert.equal(sellerTurn.outboundMessage?.body, "What's the price of each pair and how many are available?");
     assert.deepEqual([sellerCheck?.asked, sellerCheck?.approved], [true, true]);
+  });
+});
+
+test("a mistaken customer-list prediction cannot change the speaker into a seller", async () => {
+  await withWhatsAppDb(async (db) => {
+    const phone = "+2348091111289";
+    const prediction = { intent: "seller_customers", roleContext: "seller", assistantDialoguePolicyEnabled: true } as const;
+    const denied = await ingestMockWhatsApp(db, "denied-shop", "Show my customers", phone, prediction);
+    assert.equal(denied.session.state, "seller_customers_access_denied");
+    assert.notEqual(denied.session.roleContext, "seller");
+    assert.notEqual(denied.session.currentIntent, "seller_customers");
+    for (const [i, [body, intent]] of ([
+      ["Could you check again?", "seller_customers"],
+      ["Which customer pleaden", "seller_customers"],
+      ["Please create an alert for this", "seller_customers"],
+      ["Any update?", "seller_orders"],
+      ["Did it go through?", "seller_payouts"],
+      ["Where is my money?", "seller_payouts"],
+      ["What am I owed?", "seller_payouts"],
+      ["I owe Tunde 5k, how much do I owe?", "seller_payouts"],
+      ["Show me the customer care number", "seller_customers"],
+    ] as const).entries()) {
+      const reply = await ingestMockWhatsApp(db, "wrong-shop-" + i, body, phone, { ...prediction, intent });
+      assert.ok(reply.outboundMessage?.body);
+      assert.notEqual(reply.session.roleContext, "seller");
+      assert.notEqual(reply.session.state, "seller_customers_access_denied");
+      assert.doesNotMatch(reply.outboundMessage?.body ?? "", /shop|merchant|customer/i);
+      const decision = await db.queryOne<{ required_tools_json: string }>(
+        "SELECT required_tools_json FROM conversation_decisions WHERE message_event_id = $1", [reply.message.id]);
+      assert.deepEqual(JSON.parse(decision!.required_tools_json),
+        body === "Show me the customer care number" ? ["request_human_support"] : []);
+    }
   });
 });

@@ -31,6 +31,15 @@ export const propertyWatchIdentity = (input: Pick<Turn, "tenantId" | "routeId">,
 const watch = /\b(?:watch out|notify me|let me know|keep looking|alert me)\b/i;
 function interestIntent(text: string) {
   const words = text.toLowerCase().replace(/[\s,.!?]+/g, " ").trim().replace(/^(?:ok|okay) /, "");
+  // Only references to the current topic qualify. A named subject must go through normal routing.
+  const follow = words.replace(/^(?:please|pls|abeg) /, "").replace(/^(?:can|could|would|will) you /, "")
+    .replace(/ (?:please|pls|abeg)$/, "").replace(/ for me$/, "");
+  if (/^check(?: (?:it|am|this|this one))?(?: (?:again|now))?$/.test(follow)
+      || /^(?:any |what are the |what is the )?updates?(?: on (?:it|this|this one))?$/.test(follow)
+      || /^(?:did you find|have you found|found) (?:anything|one|something)(?: yet)?$/.test(follow)) return "check";
+  if (/^(?:notify|message|alert) me (?:about|on|for) (?:it|this|this one|this search)$/.test(follow)) return "request";
+  if (/^(?:which|what) customer(?: plea\p{L}*| are you talking about)?$/u.test(words)) return "confusion";
+  if (/^(?:please )?(?:create|set up|set|enable|turn on) (?:an? |the )?alerts? for (?:this|it|this search)(?: please)?$/.test(words)) return "request";
   const status = /^(?:is my interest registered|do you have my interest registered|did you save my (?:apartment|rental|property) search|are you watching for me)(?: |$)/.exec(words);
   if (status?.[0] === words) return "status";
   const request = status ? words.slice(status[0].length).replace(/^and /, "") : words;
@@ -97,7 +106,7 @@ async function previousTurns(db: AppDatabase, input: Intent, limit: number, incl
   if (!id || !input.userId || !input.now) return [];
   return db.query<{ id: string; body: string | null; event_id: string; message_type: string; created_at: string }>(
     `SELECT p.id, p.created_at, p.payload_json::jsonb->>'messageType' AS message_type, p.payload_json::jsonb->>'eventId' AS event_id, CASE WHEN p.status='completed' AND p.completed_at>=u.created_at AND p.created_at>=$6
-        AND p.privacy_erased_at IS NULL
+        AND p.privacy_erased_at IS NULL AND (p.payload_json::jsonb->>'forwarded') IS DISTINCT FROM 'true'
         AND p.payload_json::jsonb->'channelRoute'=e.payload_json::jsonb->'channelRoute'
         THEN p.payload_json::jsonb->>'body' END AS body
      FROM inbox_events e JOIN users u ON u.id=$2 AND u.phone_number=$3 AND u.identity_state='active'
@@ -123,7 +132,7 @@ async function current(db: AppDatabase, input: Intent) {
     `SELECT s.id,s.version,s.updated_at,s.participant_id,s.commerce_watch_step AS step,u.id AS user_id
      FROM users u JOIN homes_participants p ON p.canonical_phone=u.phone_number
      JOIN homes_search_subscriptions s ON s.participant_id=p.id AND s.tenant_id=p.tenant_id
-     WHERE u.identity_state='active' AND u.phone_number=$1 AND s.tenant_id=$2 AND s.source_route_id=$3
+     WHERE u.identity_state='active' AND u.phone_number=$1 AND s.tenant_id=$2 AND (p.user_id IS NULL OR p.user_id=u.id) AND s.source_route_id=$3
        AND s.conversation_identity=$4 AND s.status IN ('draft','active','paused') AND s.commerce_watch_step IS NOT NULL
        AND (s.expires_at IS NULL OR s.expires_at>$5) ORDER BY s.updated_at DESC LIMIT 2`,
     [input.phone, input.homesBrowseTenantId, input.routeId, propertyWatchIdentity(input, input.userId!), input.now ?? new Date().toISOString()]);
@@ -189,9 +198,26 @@ async function rentalContext(db: AppDatabase, input: Intent, row: Awaited<Return
   if (!row || !input.homesBrowseTenantId || !input.userId || row.step === "details" || row.step === "kind") return false;
   // Consecutive questions can share context, but never skip a change of topic or an erased turn.
   const history = await previousTurns(db, input, 16, true);
-  const prior = history.find(turn => turn.message_type !== "text" || !turn.body || !interestIntent(turn.body));
+  if (interestIntent(input.text ?? "") === "confusion"
+      && (history[0]?.message_type !== "text" || interestIntent(history[0].body ?? "") !== "check")) return false;
+  const prior = history.find((turn, index) => {
+    if (turn.message_type !== "text" || !turn.body) return true;
+    const intent = interestIntent(turn.body);
+    if (intent !== "confusion") return !intent;
+    const previous = history[index + 1];
+    return previous?.message_type !== "text" || interestIntent(previous.body ?? "") !== "check";
+  });
   if (!prior?.body) return false;
   const body = prior.body.trim();
+  // Activity shows a section, not a record token. Never guess between displayed searches.
+  if ((prior.message_type === "interactive" && body === "activity:homes")
+      || (prior.message_type === "text" && /^home search details$/i.test(body))) {
+    if (!(Date.parse(row.updated_at) <= Date.parse(prior.created_at))) return false;
+    return !await db.queryOne(`SELECT 1 FROM homes_search_subscriptions s JOIN homes_participants p
+      ON p.id=s.participant_id AND p.tenant_id=s.tenant_id
+      WHERE p.user_id=$1 AND s.commerce_watch_step IS NULL AND s.status NOT IN ('expired','deleted')
+        AND (s.expires_at IS NULL OR s.expires_at>$2) LIMIT 1`, [input.userId, prior.created_at]);
+  }
   if (prior.message_type === "interactive")
     return buttons(row, "results").some(b => b.title === "Nearby areas" && b.id === body)
       || (row.step === "move" && buttons(row, "results").some(b => b.title === "Notify me" && b.id === body))
@@ -403,7 +429,7 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
       + (saved.status === "draft" ? " No alerts are active." : "") };
   }
   const expiresAt = new Date(Date.parse(input.now) + 15 * 60000).toISOString();
-  const permission = interest !== "status" && input.deliveryAvailable && input.registerWatch
+  const permission = (!interest || interest === "request") && input.deliveryAvailable && input.registerWatch
     ? await propertyPermission(db, input.userId, person.phone) : false;
   const delivery = permission === true || (permission === undefined && (!row || row.step !== "watching"))
     ? input.registerWatch : undefined;
@@ -489,6 +515,10 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
   if (interest) {
     if (!search.areaLabel || !search.apartmentType || !search.maxRentMinorUnits)
       return { body: "Your search is incomplete. Please send the area, apartment type and yearly rent limit." };
+    if (interest === "check" || interest === "confusion") {
+      const correction = interest === "confusion" ? "Sorry, I misunderstood. I checked your apartment search. " : "";
+      return { body: correction + await browse(db, search, input.now) };
+    }
     if (search.status === "paused") return { body: "Your apartment watch is paused. " + summary(search) };
     if (search.status === "active") {
       const preferences = await getNotificationPreferences(db, input.userId);
@@ -505,7 +535,10 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
     }
     const draft = "I saved a draft for a " + summary(search) + " Alerts are off.";
     if (interest === "status") return { body: draft };
-    if (!delivery) return { body: draft + " WhatsApp alerts are unavailable right now." };
+    if (!delivery) return {
+      body: draft + " WhatsApp alerts are unavailable right now. Ask “Any updates on the apartment?” to check manually.",
+      choices: row?.step === "results" ? buttons(search, "results").filter(b => b.title !== "Notify me") : undefined,
+    };
     return step("move", draft + " When would you like to move in? Choose Flexible or send YYYY-MM-DD. I’ll ask you to confirm before alerts start.");
   }
   if (cancel.test(text) || /^cancel watch$/i.test(text)) {
