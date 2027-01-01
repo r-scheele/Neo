@@ -315,6 +315,10 @@ test("a genuine tap keeps its card-shaped id while a secret or button id in its 
   };
   const ordinary = await stored({ id, title: "Confirm" });
   assert.deepEqual([ordinary.body, ordinary.buttonText], [id, "Confirm"]);
+  // This id ends in a version and an expiry time, which would otherwise be removed as long numbers.
+  const alerts = "homes:search:alerts:6c2b2013-3717-4008-8fda-07ea5f4547be:12:1798824000";
+  assert.equal((await stored({ id: alerts, title: "Turn on alerts" })).body, alerts);
+  assert.deepEqual(await stored({ title: alerts }).then(({ body, buttonText }) => [body, buttonText]), [undefined, "[BUTTON CODE REMOVED]"]);
   const secret = await stored({ id, title: `my password ${CANARY}` });
   assert.deepEqual([secret.body, secret.buttonText], [id, WITHHELD_MESSAGE]);
   // An id in the label neither becomes the choice nor is stored.
