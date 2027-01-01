@@ -211,7 +211,11 @@ export async function composeConversationalReply(
     const writerMs = Math.min(CONVERSATIONAL_REPLY_TIMEOUT_MS, CONVERSATIONAL_REPLY_BUDGET_MS - CONVERSATIONAL_REPLY_CHECK_TIMEOUT_MS - elapsed());
     let review: ReturnType<typeof reviewConversationalReply>;
     try {
-      review = reviewConversationalReply(input, await withinDeadline(writer(redrafted ? { ...input, redo: redraftInstruction(redrafted) } : input), writerMs));
+      const draft = await withinDeadline(writer(redrafted ? { ...input, redo: redraftInstruction(redrafted) } : input), writerMs);
+      if (typeof draft === "string" && claimsFollowUp(draft)) {
+        return { ...fallback({ failure: "rejected_text", rejection: "ability_claim" }), body: UNSAVED_FOLLOW_UP };
+      }
+      review = reviewConversationalReply(input, draft);
     } catch {
       return fallback({ failure: "provider_error" });
     }
@@ -599,6 +603,49 @@ function clauses(text: string): string[] {
  */
 const NON_NEGATING_PHRASES = /\b(?:can['’]?t\s+wait|cannot\s+wait|(?:don['’]?t|do\s+not|never|won['’]?t|no\s+need\s+to)\s+(?:(?:need|have)\s+to\s+)?(?:worry|fret|panic|stress|forget|be\s+(?:scared|afraid|alarmed))|(?:(?:you|u)\s+)?no\s+(?:dey\s+)?(?:worry|fear|fret|panic|stress)|not\s+to\s+worry|never\s+mind|isn['’]?t\s+it|aren['’]?t\s+they|won['’]?t\s+you|why\s+not|not\s+only)\b/gi;
 
+// Only a saved workflow can confirm a follow-up. Both generated reply paths have read tools only.
+export const UNSAVED_FOLLOW_UP = "Nothing was scheduled or saved by this reply.";
+
+const FOLLOW_UP_RECEIPT = /^(?:your |the |an? )?(?:alerts?|reminders?|notifications?|search|request) (?:(?:is|are|has been|have been|will be) )?(?:now )?(?:being )?(?:set|on|scheduled|created|enabled|active|monitored|tracked|saved)\b(?! (?:up instructions|from|under|in|on|via|through|by|your|the|a|my)\b)(?! [a-z]+ under\b)/;
+const FOLLOW_UP_DELIVERY = /^(?:expect a message from me|una go hear from me|consider it scheduled|you(?:'ll| will) (?:hear from me|be (?:notified|reminded|alerted)|(?:get|receive) (?:an? )?(?:notification|alert|reminder)s?))\b(?! by (?!me\b|us\b|neo\b))/;
+const FOLLOW_UP_ACTOR = /\b(?:i|we|neo)(?:'ll|'ve|'m|'re| (?:will|shall|can|have|am|are|go|don|dey)|(?= (?:saved|set|created|scheduled|enabled|turned)\b))\b/g;
+
+export function claimsFollowUp(value: string): boolean {
+  // Keep quoted examples separate from any promise that follows them.
+  const prose = value.replace(/“[^”\n]*”|"[^"\n]*"|‘[^’\n]*’|(?:^|\s)'[^'\n]*(?:'ll|'ve|'m)?[^'\n]*'(?=\s|[.,!?]|$)/g, ". ")
+    .replace(/[*_\u200d]/g, "").replace(/’/g, "'").replace(/\s+/g, " ").toLowerCase()
+    .replace(/, of course, /g, " ");
+  for (const sentence of prose.match(/[^.!?]+[.!?]?/g) ?? []) {
+    if (/^\s*(?:for example,? |you can say )/.test(sentence)) continue;
+    if (/\bdone\s*[-–—,]\s*you're on the list\b/.test(sentence)) return true;
+    const conditional = /^\s*(?:if|when) you\b/.test(sentence);
+    for (const part of clauses(sentence)) {
+      const clause = part.trim();
+      // A trailing question only qualifies its own clause ("I’ll notify you, okay?").
+      if (!clause || sentence.endsWith(clause + "?")) continue;
+      if (!conditional && (claims(clause, FOLLOW_UP_RECEIPT) || claims(clause, FOLLOW_UP_DELIVERY))) return true;
+      for (const actor of clause.matchAll(FOLLOW_UP_ACTOR)) {
+        if (/\b(?:if|whether|said|says|write|example) *$/.test(clause.slice(0, actor.index))) continue;
+        const tail = clause.slice(actor.index + actor[0].length).trim();
+        if (/^(?:\w+ ){0,2}(?:nothing|no)\b/.test(tail) || /\bif you ask\b/.test(tail)) continue;
+        const action = tail.replace(/^(?:also |be sure to |be |going to |already |just |now |[a-z]+ly ){0,3}/, "");
+        if (/^(?:check|search|look|scan) (?:again |back )?(?:daily|hourly|weekly|regularly|every (?:\d+ )?(?:minutes?|hours?|days?|weeks?|morning|evening))\b/.test(action)
+            || /^look out for\b/.test(action) && /\b(?:get in touch|let you know|notify you|message you|alert you|tell you|ping you)\b/.test(sentence)) return true;
+        if (/^(?:sav(?:e|ed|ing) (?:your|the|this|that) (?:search|request)|monitor(?:ing)?|track(?:ing)?|watch(?:ing)? (?:it|am|this|that|the listings|for (?:new )?(?:listings|matches|updates))|keep (?:checking|looking|monitoring|searching|watching|an eye|watch|you (?:posted|updated|in the loop))|check back|follow up|get back to you|in touch|make sure you hear from me)\b/.test(action)
+            || /^(?:(?:notify|notifying|remind|alert|ping|message|text) (?:you|u)(?! that\b)|(?:tell you|send you a message) (?:when|once|if|later|tomorrow|as soon as)|let you know(?! (?:now|how|why|that|what i|where|which)\b))\b/.test(action)
+            || /^(?:set (?:that|it) up|schedule (?:that|it)|added you to the alert list|turned your alerts on)\b/.test(action)
+            || /^(?:set(?: up)?|scheduled?|created?|enabled?|turn(?:ed)? on|send|sent) (?:you )?(?:(?:an?|the|your) )?(?:(?!no |not )[a-z-]+ ){0,2}(?:reminders?|alerts?|notifications?|follow-up)\b(?! (?:settings|guide|instructions|link|options)\b)/.test(action)) return true;
+      }
+    }
+  }
+  return false;
+}
+
+/** True when text claims Neo itself did something for the person, or names another company as Neo's maker. */
+export function claimsNeoDidOrMadeSomething(text: string): boolean {
+  return MAKER_FIRST.test(text) || PIDGIN_MAKER.test(text) || claims(text, COMPLETED_ACTION) || claims(text, PIDGIN_COMPLETED_ACTION);
+}
+
 /**
  * True when some clause states the wording without negating it. A denial counts only when it comes before the wording
  * in the same reason-free stretch ("I can't set alerts yet"), or the wording is what an "isn't", "is not" or "is
@@ -607,11 +654,6 @@ const NON_NEGATING_PHRASES = /\b(?:can['’]?t\s+wait|cannot\s+wait|(?:don['’]
  * it because I'll remind you" are claims. "Not only can I find products, I can also let you check out" is a claim too,
  * because the denial sits in another clause. With a subject, only clauses that also match it count.
  */
-/** True when text claims Neo itself did something for the person, or names another company as Neo's maker. */
-export function claimsNeoDidOrMadeSomething(text: string): boolean {
-  return MAKER_FIRST.test(text) || PIDGIN_MAKER.test(text) || claims(text, COMPLETED_ACTION) || claims(text, PIDGIN_COMPLETED_ACTION);
-}
-
 function claims(text: string, wording: RegExp, subject?: RegExp): boolean {
   const every = new RegExp(wording.source, `${wording.flags.replace("g", "")}g`);
   return clauses(text).some((clause) => {

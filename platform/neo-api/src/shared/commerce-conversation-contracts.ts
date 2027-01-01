@@ -335,7 +335,12 @@ export type ConversationReplyMode = "text" | "button" | "list" | "cta_url";
 
 export type ConversationAction = "none" | "payment_mark_paid" | "share_group_deal";
 
+export const TURN_PURPOSES = ["answer", "resume_home", "request_home_alert", "request_reminder", "unclear_action"] as const;
+
 export type ConversationPlan = {
+  purpose?: typeof TURN_PURPOSES[number];
+  /** Set locally when the unknown-intent rule alone supplied the question. */
+  defaultedClarification?: true;
   intent: ChatIntent;
   roleContext: ChatRoleContext;
   confidence: number;

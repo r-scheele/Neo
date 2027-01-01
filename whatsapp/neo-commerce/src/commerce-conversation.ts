@@ -58,16 +58,16 @@ import { supportChannelAdapter, type SupportChannelAdapter, type SupportChannelO
 import { productVariantIdForRetailerId, syncedMetaCatalogItems } from "../../../platform/neo-api/src/commerce/meta-commerce";
 import type { MerchantNinVerificationOutcome } from "../../../platform/neo-api/src/shared/nin-verification";
 import { createPrivateUpload, findPrivateUpload, privateUploadPath, productImageIdFromPath, productImagePath, removePrivateUpload, type UploadStorage } from "../../../platform/neo-api/src/shared/uploads";
-import { CONVERSATION_INTENT_TYPES, CONVERSATION_STATE_PATHS, CONVERSATION_TOOL_NAMES, applyConversationDecision, buyerSearchQuery, detectConversationFailures, emptyCommerceSessionState, insertConversationDecision, recordConversationProcessingFailure, syncCommerceSessionState, validateRequiredTools, type CommerceSessionState, type ConversationDecisionTrace, type ConversationEntities, type ConversationIntentDecision, type ConversationIntentType, type ConversationStateChange, type ConversationToolName } from "../../../platform/neo-api/src/shared/conversation-state";
+import { COMMERCE_PLANNER_SCHEMA_VERSION, CONVERSATION_INTENT_TYPES, CONVERSATION_STATE_PATHS, CONVERSATION_TOOL_NAMES, applyConversationDecision, buyerSearchQuery, detectConversationFailures, emptyCommerceSessionState, insertConversationDecision, recordConversationProcessingFailure, syncCommerceSessionState, validateRequiredTools, type CommerceSessionState, type ConversationDecisionTrace, type ConversationEntities, type ConversationIntentDecision, type ConversationIntentType, type ConversationStateChange, type ConversationToolName } from "../../../platform/neo-api/src/shared/conversation-state";
 import type { ChatIntent, ChatRoleContext, ConversationReplyMode, ConversationAction, ConversationPlanner, ConversationPlannerInput, ConversationPlan, OpenAiConversationPlannerConfig, CatalogueAiProvider, ChatSessionRecord, MessageEventRecord, BuyerRecommendation, WebhookEventRow, BuyerReturnMetadata, ExternalBuyerRecommendation, BuyerDiscoveryMetadata, ChatMetadata, SellerRegistrationMetadata, ProductCreationMetadata, SellerOrdersMetadata, SellerCustomersMetadata, WhatsAppOutboundMessageContent, ChatSessionRow, MessageEventRow, ConversationToolExecutionSnapshot, CatalogueDraft } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
 import { optional, required, DEFAULT_OPENAI_API_BASE_URL, DEFAULT_OPENAI_CONVERSATION_MODEL, createOpenAiConversationPlannerProvider, mockWhatsAppProvider, verifyAndParseWhatsAppWebhook, redactSensitiveIdentityEvent, isSensitiveIdentityMessage, shortText, assertMessageType, requireMessageContent, outboundMessageBody, isSensitiveStructuredKey, stringValue, numberValue, arrayValue, recordValue, positiveInteger } from "../../../platform/neo-api/src/shared/whatsapp-provider";
 import { composeGreetingReply, createOpenAiGreetingWriter, fallbackGreeting, normalizeGreetingText, type GreetingReply } from "../../../platform/neo-api/src/shared/conversation-greeting";
-import { asksAboutWebAccess, CONVERSATIONAL_ACTS, CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, CONVERSATIONAL_REPLY_PROMPT_VERSION, composeConversationalReply, createOpenAiConversationalReplyChecker, createOpenAiConversationalReplyWriter, fallbackConversationalReply, type ConversationalAct, type ConversationalReply, type ConversationalReplyContext, type ConversationHistory, type NeoCapability, checkClarificationQuestion, type ClarificationQuestionCheck } from "../../../platform/neo-api/src/shared/conversation-about-neo";
+import { claimsFollowUp, UNSAVED_FOLLOW_UP, asksAboutWebAccess, CONVERSATIONAL_ACTS, CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, CONVERSATIONAL_REPLY_PROMPT_VERSION, composeConversationalReply, createOpenAiConversationalReplyChecker, createOpenAiConversationalReplyWriter, fallbackConversationalReply, type ConversationalAct, type ConversationalReply, type ConversationalReplyContext, type ConversationHistory, type NeoCapability, checkClarificationQuestion, type ClarificationQuestionCheck } from "../../../platform/neo-api/src/shared/conversation-about-neo";
 import { composeWebLookupReply, detectWebLookupRequest, formatWebLookupUnavailableReply, type WebLookupProvider, type WebLookupReplyResult } from "../../../platform/neo-api/src/shared/conversation-web-lookup";
 import { commerceChatCapabilities } from "./commerce-capabilities";
 import type { WhatsAppInboundWebhookEvent, WhatsAppProvider, WhatsAppOutboundMessage, WhatsAppOutboundDelivery, WhatsAppOutboundMessagePayload } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
 import { DEFAULT_PRESENTATION_ROUTE_CAPABILITIES, offerIdFromControlId, renderPresentation, resolveOfferReply, type Interaction, type InteractionChoice, type InteractionScope, type PresentationOffer } from "../../../platform/neo-api/src/shared/presentation";
-import { withoutBoundChoiceState } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
+import { TURN_PURPOSES, withoutBoundChoiceState } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
 import { isWatchRequest, outsideShopIntent, outsideShopTurn } from "./outside-shop-turn";
 import { listingIntent as ownListingIntent, listingView } from "./listing-view";
 import { privateSale, saleAction, saleFollowUp, saleFields, saleDescription, type SalePhoto } from "./private-sale";
@@ -86,11 +86,11 @@ import { bindChoices, choiceSubjectVersion, isBoundControlId, resolveBoundChoice
 import { AsyncLocalStorage } from "node:async_hooks";
 
 const CONVERSATION_HISTORY_MAX_AGE_MS = 90 * 86_400_000;
-export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v5" as const;
+export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v6" as const;
 
 const SHOP_PRODUCTS_CHOICE: FeatureChoice = { feature: "shopping", id: "Shop products", title: "Shop products" };
 
-export const CONVERSATION_PLANNER_SCHEMA_VERSION = "neo-whatsapp-conversation-plan-v4" as const;
+export const CONVERSATION_PLANNER_SCHEMA_VERSION = COMMERCE_PLANNER_SCHEMA_VERSION;
 
 
 const ACTIVE_CONVERSATION_TTL_MS = 30 * 60 * 1_000;
@@ -812,7 +812,7 @@ export async function ingestWhatsAppWebhook(
   if (canRoutePrivateTurn && !privateTurn && event.messageType === "interactive" && event.body?.startsWith("shop:")) {
     privateTurn = async () => expiredPrivateReply("shopping");
   }
-  const navigation = Boolean(privateTurn) || activityTurn || stop || clarifyCancel || clarifyItem || homesSearch || interestTurn || deliveryTurn;
+  let navigation = Boolean(privateTurn) || activityTurn || stop || clarifyCancel || clarifyItem || homesSearch || interestTurn || deliveryTurn;
   const want = siteMatches && !navigation && event.messageType === "text" && input.savedRequestsEnabled
     && input.publicItemLink && event.body ? buyerWant(event.body) : undefined;
   // Leave ordinary catalogue searches with the shop when it has the requested product.
@@ -977,6 +977,54 @@ export async function ingestWhatsAppWebhook(
   if (existingSession?.state === "buyer_order_confirmation_pending" && !pendingOrderConfirmation && isGenericOrWrongActionConfirmation(event.body)) {
     plan = groundBuyerPreActionReadPlan(plan, { includeSavedCart: false });
   }
+  const awaitingTypedStep = Boolean(pendingOrderConfirmation || pendingGroupDealConfirmation || pendingOrderRemedyConfirmation || pendingPrivacyDeletionConfirmation || pendingPrivacyDeletionCancellation)
+    || activeShopNameChange
+    || Boolean(commerceEnabled && existingSession && awaitsTypedStepAnswer(existingSession, activeConversationMetadata(readChatMetadata(existingSession), existingSession.lastMessageAt, now), now));
+  // Turns that may be answered or searched outside a workflow. A pending step, choice or protected request never is.
+  const openTurn = !pureGreetingRequested
+    && !input.lateEvent
+    && !supportRequested
+    && !conversationSupportHold
+    && plan.intent !== "privacy_request"
+    && !pendingPrivacyDeletionConfirmation
+    && !pendingPrivacyDeletionCancellation
+    && !privacyDeletionStatusRequested
+    && !isGeneralHelpRequest(event.body)
+    && !awaitingTypedStep
+    && !Boolean(parsedEvent.flowResponse || event.catalogOrder || event.referredProduct || event.media || event.location)
+    && !Boolean(commerceEnabled && existingSession && buyerPendingConversationAction(event.body ?? "", existingSession))
+    && !hasSensitiveIdentityEvent(event)
+    && !returnLaterContinueRequested
+    && !(commerceEnabled && isReturnLaterCancelRequest(event.body))
+    && event.messageType === "text";
+  // With assistant tools on, the model reads the chat and answers ordinary turns, messages the planner failed on, and
+  // shopping requests Neo's catalogue cannot serve: no product named, nothing listed, or another shop asked for.
+  const jobTurn = openTurn && !event.forwarded && event.channelRoute?.domain === "commerce"
+    && jobRequest(event.body ?? "");
+  // The buyer may append any question or description after naming the seller.
+  const sellerContact = openTurn && !event.forwarded
+    && /^(?:(?:please|can you|could you|abeg|help me) )*(?:contact|message|ask|call) (?:the |this |that )?(?:seller|vendor)\b/i.test(event.body?.trim().replace(/\s+/g, " ") ?? "");
+  // Only an unclaimed text turn can use this hint. Never pass a predicted action to a writer.
+  const purpose = TURN_PURPOSES.find(value => value === plan.purpose);
+  if (purpose && purpose !== "answer" && openTurn && canStartPrivateTurn && !navigation && !itemSearch
+      && plan.intent === "unknown" && !plan.semanticDelta && !plan.requiredTools?.length
+      && !plan.intents?.some(intent => intent.type !== "unknown" && intent.type !== "general_conversation")
+      && (!plan.conversationalAct || plan.conversationalAct === "none" || plan.conversationalAct === "chat")
+      && (plan.defaultedClarification || (!plan.needsClarification && !plan.clarificationQuestion?.trim()))
+      && !plan.missingInformation?.length
+      && !plan.requiresConfirmation && !plan.confirmationProvided && !plan.proposedStateChanges?.length
+      && !savedRequestOwned && !privateReply && !jobTurn && !sellerContact && !priceSearch && !savedRequestPrompt
+      && !requestedOrderRemedy && !nativeReturnContinuation && !nativePaymentReceipt && !explicitOrderTracking
+      && plan.action === "none" && plan.selectionIndex === 0 && !plannerRecovery) {
+    if (purpose === "resume_home" || purpose === "request_home_alert") {
+      privateTurn = await preparePrivateTurn(db, event, now, input, purpose);
+    }
+    privateTurn ??= async () => ({ messageType: "text", body: purpose === "request_reminder"
+      ? "What should I remind you about, and when? Nothing was saved."
+      : "Which activity do you mean, and what should I change? Nothing was saved." });
+    navigation = true;
+    plan = { ...groundGreetingPlan(undefined), reason: "Review a requested activity without taking action" };
+  }
   // A planner prediction alone cannot start a merchant read.
   const payoutAccount = ambiguousPayout && plan.intent === "seller_payouts"
     ? existingUserIdentity ?? await findUserByPhoneNumber(db, event.fromPhoneNumber) : undefined;
@@ -1020,33 +1068,6 @@ export async function ingestWhatsAppWebhook(
     },
   });
 
-  const awaitingTypedStep = Boolean(pendingOrderConfirmation || pendingGroupDealConfirmation || pendingOrderRemedyConfirmation || pendingPrivacyDeletionConfirmation || pendingPrivacyDeletionCancellation)
-    || activeShopNameChange
-    || Boolean(commerceEnabled && existingSession && awaitsTypedStepAnswer(existingSession, activeConversationMetadata(readChatMetadata(existingSession), existingSession.lastMessageAt, now), now));
-  // Turns that may be answered or searched outside a workflow. A pending step, choice or protected request never is.
-  const openTurn = !pureGreetingRequested
-    && !input.lateEvent
-    && !supportRequested
-    && !conversationSupportHold
-    && plan.intent !== "privacy_request"
-    && !pendingPrivacyDeletionConfirmation
-    && !pendingPrivacyDeletionCancellation
-    && !privacyDeletionStatusRequested
-    && !isGeneralHelpRequest(event.body)
-    && !awaitingTypedStep
-    && !Boolean(parsedEvent.flowResponse || event.catalogOrder || event.referredProduct || event.media || event.location)
-    && !Boolean(commerceEnabled && existingSession && buyerPendingConversationAction(event.body ?? "", existingSession))
-    && !hasSensitiveIdentityEvent(event)
-    && !returnLaterContinueRequested
-    && !(commerceEnabled && isReturnLaterCancelRequest(event.body))
-    && event.messageType === "text";
-  // With assistant tools on, the model reads the chat and answers ordinary turns, messages the planner failed on, and
-  // shopping requests Neo's catalogue cannot serve: no product named, nothing listed, or another shop asked for.
-  const jobTurn = openTurn && !event.forwarded && event.channelRoute?.domain === "commerce"
-    && jobRequest(event.body ?? "");
-  // The buyer may append any question or description after naming the seller.
-  const sellerContact = openTurn && !event.forwarded
-    && /^(?:(?:please|can you|could you|abeg|help me) )*(?:contact|message|ask|call) (?:the |this |that )?(?:seller|vendor)\b/i.test(event.body?.trim().replace(/\s+/g, " ") ?? "");
   const noShopReply = "I haven’t opened a shop. Personal listings aren’t available here yet.";
   const directReply = clarifySellerRead || Boolean(navigation || itemSearch) || jobTurn || sellerContact || savedRequestOwned || Boolean(privateReply);
   // “Shoes like this on Jumia” means the photo this person sent on this number a little earlier.
@@ -9695,7 +9716,8 @@ async function answerWithAssistant(db: AppDatabase, assist: AssistantTurnRunner,
       },
     }] : []),
   ];
-  return assist({ message, history, tools, now: turn.now, ...(turn.image ? { image: turn.image } : {}) });
+  const answer = await assist({ message, history, tools, now: turn.now, ...(turn.image ? { image: turn.image } : {}) });
+  return answer && claimsFollowUp(answer.reply) ? { ...answer, reply: UNSAVED_FOLLOW_UP, sourceUrls: [] } : answer;
 }
 
 /** The person asked about a shop that is not Neo, so Neo's own catalogue is not what they want. */
@@ -11298,6 +11320,7 @@ export function normalizeConversationPlan(value: Record<string, unknown>): Conve
   }
 
   // Conversation is never consequential, so an unknown value falls back to none instead of failing the whole plan.
+  const purpose = TURN_PURPOSES.find(item => item === value.purpose);
   const proposedConversationalAct = stringValue(value.conversationalAct);
   const conversationalAct: ConversationalAct = CONVERSATIONAL_ACTS.includes(proposedConversationalAct as ConversationalAct) ? proposedConversationalAct as ConversationalAct : "none";
   // Only discovery can ask for the catalogue overview, and a named product or any filter (budget, colour, size) wins over it.
@@ -11325,6 +11348,7 @@ export function normalizeConversationPlan(value: Record<string, unknown>): Conve
     confirmationProvided: booleanValue(value.confirmationProvided) ?? false,
     responsePlan: stringValue(value.responsePlan) ?? "",
     semanticDelta,
+    ...(purpose ? { purpose } : {}),
     conversationalAct,
     catalogueOverview: overviewRequested,
   };
@@ -11744,6 +11768,9 @@ function constrainConversationPlanRules(plan: ConversationPlan, input: Conversat
   if (englishPlan.intent === "unknown") {
     return {
       ...englishPlan,
+      ...(englishPlan.purpose && englishPlan.purpose !== "answer" && !englishPlan.needsClarification
+        && !englishPlan.clarificationQuestion.trim() && englishPlan.action === "none" && !englishPlan.selectionIndex
+        ? { defaultedClarification: true as const } : {}),
       action: "none",
       selectionIndex: 0,
       needsClarification: true,
@@ -12751,6 +12778,7 @@ function openAiConversationPlannerPayload(model: string, input: ConversationPlan
             requiresConfirmation: { type: "boolean" },
             confirmationProvided: { type: "boolean" },
             responsePlan: { type: "string" },
+            purpose: { type: "string", enum: TURN_PURPOSES },
             conversationalAct: { type: "string", enum: CONVERSATIONAL_ACTS },
             catalogueOverview: { type: "boolean" },
             semanticDelta: {
@@ -12801,7 +12829,7 @@ function openAiConversationPlannerPayload(model: string, input: ConversationPlan
             "intent", "roleContext", "confidence", "replyMode", "action", "selectionIndex",
             "needsClarification", "clarificationQuestion", "language", "reason", "intents",
             "extractedEntities", "proposedStateChanges", "requiredTools", "missingInformation",
-            "requiresConfirmation", "confirmationProvided", "responsePlan", "semanticDelta", "conversationalAct",
+            "requiresConfirmation", "confirmationProvided", "responsePlan", "semanticDelta", "conversationalAct", "purpose",
             "catalogueOverview",
           ],
         },
@@ -12864,6 +12892,7 @@ function conversationPlannerMessages(input: ConversationPlannerInput): Array<{ r
           requiresConfirmation: "boolean for consequential actions",
           confirmationProvided: "boolean; true only when the latest user message explicitly confirms the consequential action",
           responsePlan: "short factual reply plan after tool results",
+          purpose: "Use resume_home only to explicitly return to a rental search, request_home_alert to ask for future rental matches, request_reminder for a timed reminder, unclear_action for an unresolved request to change a saved activity or arrange future contact. Use answer for advice, status, quoted text and all other turns. Never infer confirmation from a purpose.",
           conversationalAct: "about_neo for questions about Neo itself, chat for any other conversation that is not a task (including questions about the user themself), closing when the user is wrapping up, otherwise none; with buyer_discovery, about_neo or chat when the buying message also asks a question the search will not answer",
           catalogueOverview: "true when a buyer wants to see what is on Neo in general without naming a product or category",
         },
