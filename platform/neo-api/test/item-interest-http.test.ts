@@ -245,6 +245,22 @@ test("only the fixed signed Find another handoff changes the inbox return", asyn
   }
 });
 
+function assertPrivateReply(response: string, base: string) {
+  const checked = response.replace(/\S+/g, word => word.startsWith(base + "/") ? word.slice(base.length) : word);
+  assert.doesNotMatch(checked, /330|340|234800|token|conversation=/);
+}
+
+test("private replies ignore only the test origin, including port 33067", () => {
+  const base = "http://127.0.0.1:33067";
+  const reply = "Sign in: " + base + "/interest";
+  assertPrivateReply(reply, base);
+  for (const leak of ["330k " + reply, reply + " 340k", reply + "/234800", reply + "?token=x",
+    reply + "?conversation=x", reply + "?next=" + base + "/interest", base + ".invalid/interest",
+    "http://127.0.0.1:34000/interest"]) {
+    assert.throws(() => assertPrivateReply(leak, base), assert.AssertionError);
+  }
+});
+
 test("WhatsApp opens only the bound private review, with no offer or permission in chat", async t => {
   const { db, base } = await setup(t);
   const route = { ...alertRoute, routeId: "shop" };
@@ -259,7 +275,7 @@ test("WhatsApp opens only the bound private review, with no offer or permission 
     "withdraw permission", "block buyer", "block owner", "share contact details", "report this listing", event.body]) {
     assert.ok(itemInterestIntent({ ...event, body }), String(body));
     const response = await reply({ body });
-    assert.doesNotMatch(response, /330|340|234800|token|conversation=/);
+    assertPrivateReply(response, base);
     assert.match(response, /private|listing/i);
   }
   for (const body of ["yes", "stop", "decline", "block", "accept job offer", "find a flat", "offer delivery"]) {
