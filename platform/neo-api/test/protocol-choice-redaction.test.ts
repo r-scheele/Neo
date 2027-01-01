@@ -7,7 +7,7 @@ const event = (messageType: "text" | "interactive", body: string) => redactSensi
   eventId: "e", providerMessageId: "e", fromPhoneNumber: "+2348000000000", messageType, body, rawPayload: { interactive: { button_reply: { id: body } } },
 } as Parameters<typeof redactSensitiveIdentityEvent>[0]);
 
-for (const kind of ["", "rent:", "replace:", "activity:", "allow:"]) test(`a tapped pw:${kind} id is kept`, () => {
+for (const kind of ["", "rent:", "edit:", "replace:", "activity:", "allow:"]) test(`a tapped pw:${kind} id is kept`, () => {
   const result = event("interactive", `pw:${kind}${hex}`);
   assert.equal(result.body, `pw:${kind}${hex}`);
   assert.ok(JSON.stringify(result.rawPayload).includes(`pw:${kind}${hex}`));

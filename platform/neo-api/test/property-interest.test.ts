@@ -333,6 +333,75 @@ test("typed rentals respect refusals, rent periods and explicit draft replacemen
   assert.deepEqual(await db.query("SELECT id FROM homes_search_subscriptions WHERE notification_consent OR status='active'"), []);
 });
 
+test("a saved area changes only after an explicit answer, and alerts stay as they were", async t => {
+  const { db, send, question, buttons } = await setup(t);
+  const saved = (phone: string) => db.queryOne(`SELECT s.area_label AS area, s.apartment_type AS home, (s.max_rent_minor_units / 100)::int AS rent, s.preferences AS wish, s.status, s.notification_consent AS consent
+    FROM homes_search_subscriptions s JOIN homes_participants p ON p.id=s.participant_id WHERE p.canonical_phone=$1`, [phone]);
+  const tap = (phone: string, title: string) => { const choice = buttons.find(b => b.title === title); assert.ok(choice, title); return send(phone, choice.id, "interactive"); };
+  const karsana = { area: "Karsana", home: "one-bedroom apartment", rent: 3_000_000, wish: "an estate", status: "draft", consent: false };
+  const draft = "+2348019700601";
+  await send(draft, question);
+  assert.deepEqual(await saved(draft), karsana);
+  for (const correction of ["Change the area to Lekki", "Please change my apartment area to Lekki", "Actually in Lekki", "I meant Lekki"]) {
+    assert.match(await send(draft, correction), /apartment in Lekki, up to ₦3,000,000 a year, preferably an estate.*from Karsana to this one.*Nothing has changed yet/is, correction);
+    assert.deepEqual(buttons.map(b => b.title), ["Confirm change", "Keep old search"]);
+    assert.deepEqual(await saved(draft), karsana);
+  }
+  const first = buttons.find(b => b.title === "Confirm change")!;
+  assert.match(await tap(draft, "Keep old search"), /kept your search.*Karsana/is);
+  assert.match(await send(draft, first.id, "interactive"), /no longer current/i);
+  // Nothing is guessed, dropped in silence or saved when the request cannot be read.
+  for (const [message, reply] of [["Change the area", /which area.*nothing changed/is], ["Change the area to 12 Allen Avenue Ikeja", /which area.*nothing changed/is],
+    ["Change the area to Lekki, must have a borehole", /must-haves.*nothing changed/is], ["Change the area to Lekki and stop alerts", /did not use the rest of your message/i],
+    ["Change the area to Lekki, preferably with a balcony. Stop alerts", /preferably with a balcony.*did not use “Stop alerts”/is], ["Change the area to Karsana", /already set to that/i]] as const) {
+    assert.match(await send(draft, message), reply, message);
+    assert.deepEqual(await saved(draft), karsana);
+  }
+  await send(draft, "Change the area to Lekki");
+  t.mock.timers.tick(16 * 60_000);
+  assert.match(await send(draft, "Confirm change"), /no longer current/i);
+  // Follow-ups stay with the changed search.
+  await send(draft, "Change the area to Lekki");
+  assert.match(await tap(draft, "Confirm change"), /updated your search.*Lekki.*no alerts are active/is);
+  assert.deepEqual(await saved(draft), { ...karsana, area: "Lekki" });
+  assert.match(await send(draft, "Is my interest registered?"), /draft.*Lekki.*alerts are off/is);
+  assert.match(await send(draft, "Change my budget to ₦4m per year"), /Lekki, up to ₦4,000,000.*Confirm rent/is);
+  await send(draft, "Confirm rent");
+  assert.match(await send(draft, "Any update?"), /Lekki, up to ₦4,000,000/i);
+  // Another subject ends the context. A request that names the home still works.
+  await send(draft, "Tecno 12");
+  for (const other of ["Change the area to Wuse", "Change my search to a phone in Wuse", "I meant Nike"]) assert.doesNotMatch(await send(draft, other), /Lekki|Confirm change/i, other);
+  assert.match(await send(draft, "Change my apartment area to Wuse 2"), /apartment in Wuse 2.*from Lekki/is);
+  // A question asked about the old search cannot start alerts for the new one.
+  await send(draft, "Keep old search"); await send(draft, "Notify me"); await send(draft, "Flexible");
+  const allow = buttons.find(b => b.title === "Allow alerts")!;
+  await send(draft, "Change the area to Karsana");
+  const mine = buttons.find(b => b.title === "Confirm change")!;
+  assert.doesNotMatch(await send("+2348019700602", mine.id, "interactive"), /Karsana|Lekki/i);
+  await send(draft, mine.id, "interactive");
+  assert.match(await send(draft, allow.id, "interactive"), /no longer current/i);
+  assert.deepEqual(await saved(draft), { ...karsana, rent: 4_000_000 });
+  assert.deepEqual(await db.query("SELECT participant_id FROM neo_notification_permissions WHERE scope_key='apartment_match_alerts' AND granted"), []);
+  // An active search keeps its consent and alerts. A paused one stays paused.
+  const active = "+2348019700603";
+  for (const message of [question, "Notify me", "Flexible", "Allow alerts"]) await send(active, message);
+  const watching = { ...karsana, status: "active", consent: true };
+  assert.deepEqual(await saved(active), watching);
+  await send(active, "Change the area to Lekki");
+  assert.deepEqual(await saved(active), watching);
+  assert.match(await tap(active, "Confirm change"), /alerts now follow this search/i);
+  assert.deepEqual(await saved(active), { ...watching, area: "Lekki" });
+  assert.match(await send(active, "Are you watching for me?"), /watch is active.*Lekki/is);
+  await send(active, "Pause my property alerts"); await send(active, "Change the area to Wuse 2");
+  assert.match(await tap(active, "Confirm change"), /alerts remain paused/i);
+  assert.deepEqual(await saved(active), { ...watching, area: "Wuse 2", status: "paused" });
+  // Without alert delivery the change still works, and alerts are not offered.
+  const disabled = "+2348019700033";
+  await send(disabled, question); await send(disabled, "Change the area to Lekki");
+  await tap(disabled, "Confirm change");
+  assert.deepEqual([await saved(disabled), buttons.map(b => b.title)], [{ ...karsana, area: "Lekki" }, ["Edit search", "Nearby areas"]]);
+});
+
 test("an independent reminder can interrupt a rental preview without confirming either one", async t => {
   const { db, send, question, buttons } = await setup(t);
   const phone = "+2348019700512";
