@@ -40,3 +40,8 @@ Previewing another rental ends the earlier move-in or alert question. Neither it
 nor a typed approval can activate the old search. To start alerts after keeping the original,
 say “Notify me” and complete a fresh review. “Don't replace my search” cancels the offer.
 After replacing, “Are you watching for me?” describes the new draft with alerts off.
+
+After a typed or tapped replacement, “Let me know when you find one” refers to the newly
+confirmed search. The confirmation must match the person, conversation, event and current
+search version. “Notify me” starts the move-in question and still requires separate consent.
+Repeating identical criteria, including an omitted preference, needs no replacement.

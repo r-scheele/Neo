@@ -138,9 +138,29 @@ async function previousTurns(db: AppDatabase, input: Intent, limit: number, incl
     [id, input.userId, input.phone, input.tenantId, input.routeId, new Date(Date.parse(input.now) - (includeOlder ? 24 * 60 : 15) * 60000).toISOString(), limit]);
 }
 
+type PriorTurn = Awaited<ReturnType<typeof previousTurns>>[number];
+function replacementReply(turn: PriorTurn) {
+  return turn.message_type === "interactive" ? turn.body?.startsWith("pw:replace:")
+    : turn.message_type === "text" && /^replace search[.!]?$/i.test(turn.body?.trim() ?? "");
+}
+
+async function completedReplacement(db: AppDatabase, input: Intent, prior: PriorTurn, row: Awaited<ReturnType<typeof current>>) {
+  if (!row || row.ambiguous || row.step !== "results" || !input.userId || !input.homesBrowseTenantId) return false;
+  return !!await db.queryOne(`SELECT 1 FROM platform_pending_confirmations
+    WHERE tenant_id=$1 AND domain='homes' AND actor_id=$2 AND subject_id=$3 AND session_id=$4
+      AND action_type='replace_search' AND status='completed' AND confirmation_event_id=$5
+      AND result_json::jsonb->>'version'=$6`, [input.homesBrowseTenantId, input.userId, row.id,
+    propertyWatchIdentity(input, input.userId), prior.event_id, String(row.version)]);
+}
+
 // “One” belongs to the immediately preceding rental request, never an older search after a topic switch.
 async function afterRental(db: AppDatabase, input: Intent) {
   const [previous] = await previousTurns(db, input, 1);
+  if (previous && replacementReply(previous)) {
+    // Without a Homes mapping the router can only report that rentals are unavailable.
+    if (!input.homesBrowseTenantId || await completedReplacement(db, input, previous, await current(db, input))) return previous.event_id;
+    return;
+  }
   if (previous?.message_type !== "text") return;
   const text = previous.body?.trim();
   if (text && !supply(text) && (begins(text) || (detailsAnswer(text) && /\d/.test(text)))) return previous?.event_id;
@@ -246,14 +266,7 @@ async function rentalContext(db: AppDatabase, input: Intent, row: Awaited<Return
   // A skipped check cannot reselect a search that changed after the original question.
   if (history[0] !== prior && Date.parse(row.updated_at) > Date.parse(prior.completed_at)) return false;
   const body = prior.body.trim();
-  if (intent === "status" && row.step === "results" && !row.ambiguous
-      && (prior.message_type === "interactive" ? body.startsWith("pw:replace:") : /^replace search[.!]?$/i.test(body))) {
-    return !!await db.queryOne(`SELECT 1 FROM platform_pending_confirmations
-      WHERE tenant_id=$1 AND domain='homes' AND actor_id=$2 AND subject_id=$3 AND session_id=$4
-        AND action_type='replace_search' AND status='completed' AND confirmation_event_id=$5
-        AND result_json::jsonb->>'version'=$6`, [input.homesBrowseTenantId, input.userId, row.id,
-      propertyWatchIdentity(input, input.userId), prior.event_id, String(row.version)]);
-  }
+  if (replacementReply(prior)) return completedReplacement(db, input, prior, row);
   // Activity shows a section, not a record token. Never guess between displayed searches.
   if ((prior.message_type === "interactive" && body === "activity:homes")
       || (prior.message_type === "text" && /^home search details$/i.test(body))) {
