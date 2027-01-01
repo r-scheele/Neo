@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test, { type TestContext } from "node:test";
 
-import { evaluateHomesListingMatches } from "../src/homes/homes-matching";
+import { declineHomesMatch, evaluateHomesListingMatches, stageHomesInterest, withdrawHomesInterest } from "../src/homes/homes-matching";
 import { propertyWatch } from "../../../whatsapp/neo-commerce/src/property-watch";
 import { sweepPropertyWatches } from "../../../whatsapp/neo-commerce/src/property-watch-sweep";
 import { simulatedWatchRegistration } from "../../../whatsapp/neo-commerce/src/property-watch-worker";
@@ -468,6 +468,44 @@ test("edits again and again before a send lead to one alert, and none when the h
   assert.deepEqual(sent.map((message) => message.toPhoneNumber), [kept!.phone]);
 }));
 
+for (const answer of ["declined", "asked about", "asked about and withdrew from"] as const)
+  test(`an edit never brings back a home the person ${answer}`, () => withWatchers(1, async (db, [person]) => {
+    const { sent, property, drain } = await delivering(db);
+    await property.sweep(now);
+    const match = (await db.queryOne<{ id: string; seeker: string }>("SELECT id, seeker_participant_id AS seeker FROM homes_matches"))!;
+    const from = { tenantId: "neo-homes", matchId: match.id, seekerParticipantId: match.seeker, traceId: "answer", now };
+    if (answer === "declined") await declineHomesMatch(db, { ...from, sourceEventId: "decline" });
+    else {
+      const { interestId } = await stageHomesInterest(db, { ...from, actorId: person!.phone, conversationIdentity: "answer", sourceEventId: "interest",
+        expiresAt: "2026-08-04T10:00:00.000Z" });
+      if (answer !== "asked about") await withdrawHomesInterest(db, { ...from, interestId, sourceEventId: "withdraw" });
+    }
+    await setRent(saying(db, person!), "₦3.5m");
+    // A later change to the search may replace the saved status of the old match.
+    await db.execute("UPDATE homes_matches SET status='stale' WHERE id=$1", [match.id]);
+    for (let pass = 0; pass < 2; pass += 1) {
+      await drain();
+      assert.equal((await property.sweep(now)).captures, 0);
+    }
+    assert.equal((await db.query("SELECT id FROM homes_matches WHERE status='eligible'")).length, 1, "the home still matches");
+    assert.deepEqual(sent, []);
+  }));
+
+test("a listing changed while its alert is queued still gets one alert when it matches", () => withWatchers(1, async (db) => {
+  const { sent, property, drain } = await delivering(db);
+  await property.sweep(now);
+  const home = (await db.queryOne<{ id: string }>("UPDATE homes_listings SET rent_minor_units=290000000, version=version+1 RETURNING id"))!.id;
+  await drain();
+  assert.deepEqual(sent, []);
+  await evaluateHomesListingMatches(db, { tenantId: "neo-homes", listingId: home, now, routeId: "homes-primary",
+    channelAddress: { businessAccountId: "homes", phoneNumberId: "homes" }, sourceEventId: "changed", traceId: "changed" });
+  for (const captures of [1, 0]) {
+    assert.equal((await property.sweep(now)).captures, captures);
+    await drain();
+  }
+  assert.equal(sent.length, 1);
+}));
+
 for (const [label, state, reason] of [["sent", "accepted", null], ["sent with an unknown result", "unknown", "provider_outcome_unknown"],
   ["held", "held", "budget_unavailable"], ["refused by the provider", "failed", "provider_rejected"], ["stopped", "suppressed", "opted_out"],
   ["withdrawn", "suppressed", "consent_required"]] as const)
@@ -532,14 +570,36 @@ test("estate preference survives restart and later publications respect edits an
   await nothingSendable(db);
 }, { empty: true, registeredAt: "2026-08-03T09:45:00.000Z", question: "I’m looking for a one-bedroom apartment in Karsana, preferably in an estate. My budget is ₦3 million per year." }));
 
-test("overlapping watches keep both matches but prepare only one notice per person and home", () => withWatchers(1, async (db, [person], reopen) => {
-  // A second active search from the same owner with a higher ceiling, on the same verified route.
+/** A second active search from the same owner with a higher ceiling, on the same verified route. */
+async function secondSearch(db: AppDatabase) {
   await db.execute(`INSERT INTO homes_search_subscriptions SELECT (jsonb_populate_record(s,
     '{"id":"second","source_event_id":"second","max_rent_minor_units":350000000}'::jsonb)).*
     FROM homes_search_subscriptions s`);
   await db.execute(`INSERT INTO homes_search_events SELECT (jsonb_populate_record(e,
     '{"id":"second-registration","subscription_id":"second"}'::jsonb)).*
     FROM homes_search_events e WHERE event_type='commerce_watch_registered'`);
+}
+
+for (const declined of [false, true]) test(`with two searches, editing the one whose alert is queued ${declined ? "after declining the home sends nothing" : "still leads to one alert"}`, () => withWatchers(1, async (db, [person]) => {
+  await secondSearch(db);
+  const { sent, property, drain } = await delivering(db);
+  assert.equal((await property.sweep(now)).captures, 2);
+  const queued = (await db.queryOne<{ id: string; search: string; seeker: string }>(`SELECT m.id, m.subscription_id AS search, m.seeker_participant_id AS seeker
+    FROM homes_matches m JOIN neo_notification_intents i ON i.intent->'data'->>'reference'=m.id`))!;
+  if (declined) await declineHomesMatch(db, { tenantId: "neo-homes", matchId: queued.id, seekerParticipantId: queued.seeker, sourceEventId: "decline", traceId: "decline", now });
+  // The edited search no longer fits. The other one still does.
+  await db.execute("UPDATE homes_search_subscriptions SET max_rent_minor_units=200000000, version=version+1 WHERE id=$1", [queued.search]);
+  await drain();
+  assert.equal(sent.length, 0);
+  for (let pass = 0; pass < 3; pass += 1) {
+    await property.sweep(now);
+    await drain();
+  }
+  assert.deepEqual(sent.map((message) => message.toPhoneNumber), declined ? [] : [person!.phone]);
+}));
+
+test("overlapping watches keep both matches but prepare only one notice per person and home", () => withWatchers(1, async (db, [person], reopen) => {
+  await secondSearch(db);
   const capture = async (expectedMatches: number) => {
     const pass = await sweepPropertyWatches(reopen(), { ...target, deliver: true, covered: async () => true }, now);
     assert.deepEqual(pass, { people: 1, failed: 0, captures: expectedMatches, after: "" });

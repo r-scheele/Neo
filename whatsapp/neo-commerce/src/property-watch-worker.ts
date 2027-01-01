@@ -60,14 +60,19 @@ export async function watchedRental(tx: AppDatabase, audience: Audience, phone: 
 }
 
 /**
- * True when this person never got a notice about the home, because each one went out of date before it was sent, and
- * this match has not had a notice yet. Any other state counts as told: queued, sent, unknown, held, or stopped.
+ * For match `m` and the person in $1. True when they never got a notice about this home because each one went out of
+ * date before it was sent, they have not answered about the home, and this match has had no notice yet. Any other
+ * state counts as told: queued, sent, unknown, held, or stopped. An answer is read from its own record, because a
+ * later change to the search can overwrite the status of the match.
  */
-const missed = (person: string, listing: string, match: string) => `EXISTS (SELECT 1 FROM neo_notification_intents i
-  LEFT JOIN neo_notification_deliveries d ON d.id=i.delivery_id
-  WHERE i.participant_id=${person} AND (i.deduplication_key='property:'||${listing} OR starts_with(i.deduplication_key,'property:'||${listing}||':'))
-  HAVING count(*)>0 AND bool_and(COALESCE(d.state='suppressed' AND d.reason_code='match_stale',FALSE)
-    AND i.intent->'data'->>'reference'<>${match}))`;
+const MISSED = `(EXISTS (SELECT 1 FROM neo_notification_intents i LEFT JOIN neo_notification_deliveries d ON d.id=i.delivery_id
+    WHERE i.participant_id=$1 AND (i.deduplication_key='property:'||m.listing_id OR starts_with(i.deduplication_key,'property:'||m.listing_id||':'))
+    HAVING count(*)>0 AND bool_and(COALESCE(d.state='suppressed' AND d.reason_code='match_stale',FALSE) AND i.intent->'data'->>'reference'<>m.id))
+  AND NOT EXISTS (SELECT 1 FROM homes_interests a WHERE a.tenant_id=m.tenant_id AND a.listing_id=m.listing_id
+    AND a.seeker_participant_id=m.seeker_participant_id)
+  AND NOT EXISTS (SELECT 1 FROM homes_matches o JOIN homes_connection_events a ON a.tenant_id=o.tenant_id AND a.subject_type='match'
+      AND a.subject_id=o.id AND a.event_type='match_declined'
+    WHERE o.tenant_id=m.tenant_id AND o.listing_id=m.listing_id AND o.seeker_participant_id=m.seeker_participant_id))`;
 
 // Consume durable Homes matches. Capture a reference only, never a phone, address or provider command.
 export async function simulatePropertyAlert(db: AppDatabase, audience: Audience, matchId: string, now: string) {
@@ -92,9 +97,8 @@ export async function simulatePropertyAlert(db: AppDatabase, audience: Audience,
         WHERE d.participant_id=$1 AND a.started_at >= $2::timestamptz AND a.started_at < $3::timestamptz
         AND a.state <> 'rejected') AS n`, [userId, day.start, day.end, audience.deliver === true]);
     // The unique event key already includes the subscription. Pausing or editing creates a new match for the same home.
-    // That match gets its own key only when the earlier notice never left.
-    const again = audience.deliver && await tx.queryOne(`SELECT 1 AS yes WHERE ${missed("$1", "$2::text", "$3")}`,
-      [userId, match.listingId, match.id]);
+    // That match gets its own key only when the earlier notice never left and the person has not answered about the home.
+    const again = audience.deliver && await tx.queryOne(`SELECT m.id FROM homes_matches m WHERE m.id=$2 AND ${MISSED}`, [userId, match.id]);
     const key = "property:" + match.listingId + (again ? ":" + match.id : "");
     const decision = decideNotificationDelivery({
       intents: [{ version: 1, eventType: "task_progress", data: { phase: "completed", count: 1 }, participantId: userId,
@@ -159,7 +163,7 @@ export async function simulatePropertyWatchPass(db: AppDatabase, audience: Audie
     WHERE e.actor_id=$1 AND m.tenant_id=$2 AND s.source_route_id=$3 AND s.status='active' AND m.status='eligible'
       AND (NOT EXISTS (SELECT 1 FROM homes_search_events c WHERE c.tenant_id=m.tenant_id AND c.subscription_id=m.subscription_id
         AND c.event_type='commerce_watch_simulated' AND c.source_event_id='property:'||m.listing_id)
-        OR $4::boolean AND ${missed("$1", "m.listing_id", "m.id")})
+        OR $4::boolean AND ${MISSED})
     ORDER BY m.created_at,m.id`, [audience.userId, audience.homesTenantId, audience.route.routeId, audience.deliver === true]);
   let captures = 0;
   for (const { id } of matches) if (await simulatePropertyAlert(db, audience, id, now)) captures++;
