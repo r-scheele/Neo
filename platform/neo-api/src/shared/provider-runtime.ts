@@ -36,7 +36,7 @@ import { type HomesDomainNotificationCommandPayload } from "../homes/homes-match
 import { completeMerchantNinVerification, type NinVerificationProvider } from "./nin-verification";
 import type { UploadStorage } from "./uploads";
 import { HOMES_ACCESS_STANDARD_ALERT_DELAY_MINUTES } from "../homes/mobile-access-passes/access-pass-entitlements";
-import { AmbiguousProviderError, DeferredCommandError, ProviderResponseError, TransientProviderError, enqueueOutboxCommand, getOutboxCommand, inboxEventPrivacyErased, isAmbiguousProviderFailure, isRetryableDurablePreDispatchDatabaseError, isRetryablePostgresError, receiveInboxEvent, resolveOutboxReconciliation, type DeliveryMode, type InboxEvent, type OutboxCommand } from "./durable-queue";
+import { AmbiguousProviderError, DeferredCommandError, ProviderResponseError, TransientProviderError, enqueueOutboxCommand, getOutboxCommand, inboxEventPrivacyErased, isAmbiguousProviderFailure, isReplacementReply, isRetryableDurablePreDispatchDatabaseError, isRetryablePostgresError, receiveInboxEvent, resolveOutboxReconciliation, type DeliveryMode, type InboxEvent, type OutboxCommand } from "./durable-queue";
 import { deliverPaymentInitializationCommand, recoverPaymentInitializationCommand, type PaymentInitializeCommandPayload, type PaymentProvider, type PaymentProviderInitiation, type PaymentWebhookEvent } from "./payments";
 import { deliverPaymentRefundCommand, processPaymentAdjustmentInboxEvent, type PaymentRefundCommandPayload } from "../commerce/payment-adjustments";
 import type { PaymentAdjustmentWebhookEvent, PaymentProviderEvent } from "./payments";
@@ -54,6 +54,7 @@ import {
 import { createPlatformCompositionRoot, defineDomainModule, executePlatformTurn } from "./platform/domain-module";
 import type { ChannelRoute, ChannelRouteDirectory } from "./platform/channel-routing";
 import { type PersonalShoppingOptions, ingestWhatsAppWebhook, ensureWhatsAppShipmentMilestone, processWhatsAppPaymentEvent } from "../../../../whatsapp/neo-commerce/src/commerce-conversation";
+import { ProviderCertificationRequiredError } from "./provider-certification";
 import { isBoundControlId, typedLabel } from "../../../../whatsapp/neo-commerce/src/commerce-bound-choices";
 import type { ChatMetadata } from "./commerce-conversation-contracts";
 import { normalizeLabel } from "./presentation";
@@ -234,6 +235,13 @@ export async function deliverWhatsAppOutboxCommand(
     }
   }
 
+  // A Flow fallback or text copy still carrying this mark was being sent by a worker that never settled it.
+  const replacement = isReplacementReply(command);
+  if (replacement && command.response && typeof command.response === "object" && "dispatchState" in command.response) {
+    // The mark is kept, so the worker that made it can still settle this with the provider's answer.
+    throw new AmbiguousProviderError("An earlier send of this fallback has no proved outcome.", undefined, command.response);
+  }
+
   // A replayed reply that already has a Flow fallback or a text copy stays unsent, so the customer is not told twice.
   const replaced = command.payload.message.interactive && await db.queryOne(
     "SELECT id FROM outbox_commands WHERE idempotency_key IN ($1, $2)",
@@ -292,6 +300,16 @@ export async function deliverWhatsAppOutboxCommand(
     if (unproven) throw new AmbiguousProviderError("An earlier saved search alert attempt has no proved outcome.");
   }
 
+  if (replacement) {
+    // Saved before the send, so a crash after the provider takes the message cannot lead to a second one.
+    const marked = await db.execute(
+      "UPDATE outbox_commands SET response_json = $1 WHERE id = $2 AND status = 'processing' AND lease_owner = $3",
+      [JSON.stringify({ dispatchState: "started", claim: command.leaseOwner }), command.id, command.leaseOwner],
+    );
+    // Each claim has its own owner, so a worker that has been replaced sends nothing and settles nothing.
+    if (Number(marked.changes) !== 1) throw new TransientProviderError("This fallback was claimed again before it was sent.");
+  }
+
   let delivery;
   try {
     delivery = await provider.sendMessage({
@@ -309,6 +327,13 @@ export async function deliverWhatsAppOutboxCommand(
         throw new AmbiguousProviderError(error instanceof Error ? error.message : "WhatsApp delivery outcome is unknown.");
       }
       await releaseRetentionSend(db, command.id, retentionToken);
+    }
+    // For a fallback, only a refusal proves nothing was taken. A reply that cannot be read, such as a 200 without a
+    // message id, may follow an accepted message.
+    const refused = error instanceof TransientProviderError || error instanceof ProviderCertificationRequiredError
+      || (error instanceof ProviderResponseError && error.status !== undefined && error.status >= 400 && error.status !== 408);
+    if (replacement && !refused) {
+      throw new AmbiguousProviderError(error instanceof Error ? error.message : "WhatsApp delivery outcome is unknown.");
     }
     if (error instanceof ProviderResponseError) throw error;
     if (isAmbiguousProviderFailure(error)) {

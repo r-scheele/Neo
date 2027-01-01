@@ -5,7 +5,7 @@ import test from "node:test";
 import { mockConversationPlanner } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
 import { commerceWhatsAppAccessPolicy } from "../src/shared/closed-beta";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
-import { enqueueOutboxCommand, receiveInboxEvent, replayOutboxCommand, resolveOutboxReconciliation, runDurableWorkerOnce } from "../src/shared/durable-queue";
+import { enqueueOutboxCommand, receiveInboxEvent, replayOutboxCommand, TransientProviderError, resolveOutboxReconciliation, runDurableWorkerOnce } from "../src/shared/durable-queue";
 import type { RuntimeEnv } from "../src/shared/env";
 import { mockPaymentProvider } from "../src/shared/payments";
 import { createCertifiedWhatsAppProvider, providerCertificationGate } from "../src/shared/provider-certification";
@@ -186,3 +186,262 @@ test("ownership and the 24-hour limit still apply to a text copy", () => withDb(
     await assert.rejects(attempt(command), /certification/, why);
   }
 }));
+
+/**
+ * The same Meta adapter, but `answer` decides what happens to each accepted-shape request: "hang" is a worker that
+ * died, or stalled, after Meta took the message. Interactive types outside `accepts` are rejected.
+ */
+function transport(db: AppDatabase, accepts: string[], answer: (request: string, nth: number) => "ok" | "hang" | number) {
+  const original = globalThis.fetch;
+  const requests: string[] = [];
+  let release = () => {};
+  let reached = () => {};
+  const hung = new Promise<void>((resolve) => { reached = resolve; });
+  globalThis.fetch = (async (_url, init) => {
+    const { type, interactive } = JSON.parse(await new Response(init?.body).text());
+    const request: string = interactive?.type ?? type;
+    requests.push(request);
+    if (type === "interactive" && !accepts.includes(request)) return Response.json({ error: { message: "Rejected", code: 131009 } }, { status: 400 });
+    const result = answer(request, requests.filter((item) => item === request).length);
+    if (result === "hang") {
+      reached();
+      await new Promise<void>((resolve) => { release = resolve; });
+    } else if (result !== "ok") return Response.json({ error: { message: "Unavailable", code: 2 } }, { status: result });
+    return Response.json({ messages: [{ id: `wamid.${requests.length}` }] });
+  }) as typeof fetch;
+  const provider = createCertifiedWhatsAppProvider(db,
+    createMetaWhatsAppProvider({ appSecret: "secret", accessToken: "token", phoneNumberId: "number" }), gate, commerceWhatsAppAccessPolicy(env));
+  const handlers = createRuntimeWorkerHandlers(db, { whatsappProvider: provider, paymentProvider: mockPaymentProvider,
+    logisticsProvider: mockLogisticsProvider, conversationPlanner: mockConversationPlanner, whatsappDeliveryMode: "outbox",
+    paymentDeliveryMode: "outbox", logisticsDeliveryMode: "outbox", automatedCommerceWritesEnabled: true });
+  /** `later` is how many minutes ahead the worker's clock is, past any lease. */
+  const pass = async (later = 0, afterHandler?: () => void) => await runDurableWorkerOnce(db, handlers,
+    { workerId: `worker-${later}`, now: new Date(Date.now() + later * 60_000).toISOString(), afterHandler });
+  return { requests, hung, pass, release: () => release(), restore: () => { globalThis.fetch = original; } };
+}
+
+const replacements = [["the text copy", {}, [], "text", ["button", "text"]], ["a Flow's list", withListFallback, ["list"], "list", ["flow", "list"]]] as const;
+
+for (const [name, options, accepts, type, sent] of replacements) {
+  test(`${name} accepted before a crash is not sent again when its lease is reclaimed`, () => withDb(async (db) => {
+    await asked(db, options);
+    const meta = transport(db, [...accepts], (request, nth) => request === type && nth === 1 ? "hang" : "ok");
+    try {
+      await meta.pass();
+      void meta.pass().catch(() => {});
+      await meta.hung;
+      for (let minutes = 1; minutes <= 3; minutes += 1) await meta.pass(minutes);
+      assert.deepEqual(meta.requests, sent);
+      assert.equal((await commands(db)).at(-1)!.status, "reconciling");
+      await asked(db, { hoursAgo: 1, orderingSequence: 5 });
+      await meta.pass(4);
+      assert.equal(meta.requests.length, sent.length + 1, "a later reply is still delivered");
+    } finally {
+      meta.restore();
+    }
+  }));
+
+  test(`${name} from a stalled worker settles as sent when that worker finishes`, () => withDb(async (db) => {
+    await asked(db, options);
+    const meta = transport(db, [...accepts], (request, nth) => request === type && nth === 1 ? "hang" : "ok");
+    try {
+      await meta.pass();
+      const stalled = meta.pass();
+      await meta.hung;
+      await meta.pass(1);
+      meta.release();
+      await stalled;
+      assert.deepEqual(meta.requests, sent);
+      assert.equal((await commands(db)).at(-1)!.status, "completed");
+    } finally {
+      meta.restore();
+    }
+  }));
+
+  test(`${name} that Meta answered with a retryable error is still retried`, () => withDb(async (db) => {
+    await asked(db, options);
+    const meta = transport(db, [...accepts], (request, nth) => request === type && nth === 1 ? 503 : "ok");
+    try {
+      for (let minutes = 0; minutes <= 60; minutes += 15) await meta.pass(minutes);
+      assert.deepEqual(meta.requests, [...sent, type]);
+      assert.equal((await commands(db)).at(-1)!.status, "completed");
+    } finally {
+      meta.restore();
+    }
+  }));
+}
+
+test("a text copy that failed before leaving Neo is still retried", () => withDb(async (db) => {
+  await asked(db, { suffix: ":text_fallback", message: { messageType: "text", interactive: undefined } });
+  let attempts = 0;
+  const handlers = createRuntimeWorkerHandlers(db, { whatsappProvider: { ...createMetaWhatsAppProvider({ appSecret: "secret", accessToken: "token", phoneNumberId: "number" }),
+    prepareMessageSend: undefined, sendMessage: () => {
+      attempts += 1;
+      if (attempts === 1) throw new TransientProviderError("temporary outage");
+      return { providerMessageId: "wamid.sent" };
+    } }, paymentProvider: mockPaymentProvider, logisticsProvider: mockLogisticsProvider, conversationPlanner: mockConversationPlanner,
+    whatsappDeliveryMode: "outbox", paymentDeliveryMode: "outbox", logisticsDeliveryMode: "outbox", automatedCommerceWritesEnabled: true });
+  for (let minutes = 0; minutes <= 60; minutes += 15) {
+    await runDurableWorkerOnce(db, handlers, { now: new Date(Date.now() + minutes * 60_000).toISOString() });
+  }
+  assert.equal(attempts, 2);
+  assert.deepEqual(await statuses(db), ["completed"]);
+}));
+
+/** One worker, by the same name every time, whose first claim of the fallback can be held before it sends. */
+function stallBeforeSend(db: AppDatabase, accepts: string[], answers: Array<"ok" | "hang" | number> = []) {
+  const meta = transport(db, accepts, (_request, nth) => answers[nth - 1] ?? "ok");
+  const provider = createCertifiedWhatsAppProvider(db,
+    createMetaWhatsAppProvider({ appSecret: "secret", accessToken: "token", phoneNumberId: "number" }), gate, commerceWhatsAppAccessPolicy(env));
+  const handlers = createRuntimeWorkerHandlers(db, { whatsappProvider: provider, paymentProvider: mockPaymentProvider,
+    logisticsProvider: mockLogisticsProvider, conversationPlanner: mockConversationPlanner, whatsappDeliveryMode: "outbox",
+    paymentDeliveryMode: "outbox", logisticsDeliveryMode: "outbox", automatedCommerceWritesEnabled: true });
+  let release = () => {};
+  let reached = () => {};
+  const claimed = new Promise<void>((resolve) => { reached = resolve; });
+  let held = false;
+  const send = handlers.outbox;
+  handlers.outbox = async (command) => {
+    if (!held && command.idempotencyKey.endsWith(":text_fallback")) {
+      held = true;
+      reached();
+      await new Promise<void>((resolve) => { release = resolve; });
+    }
+    return await send(command);
+  };
+  const pass = async (later = 0) => await runDurableWorkerOnce(db, handlers, { workerId: "worker", now: new Date(Date.now() + later * 60_000).toISOString() });
+  return { ...meta, claimed, pass, release: () => release() };
+}
+
+test("a worker replaced before it sends neither sends nor settles", () => withDb(async (db) => {
+  await asked(db);
+  const meta = stallBeforeSend(db, [], ["ok"]);
+  try {
+    await meta.pass();
+    const stale = meta.pass();
+    await meta.claimed;
+    const original = globalThis.fetch;
+    let during: string | undefined;
+    // While the new claim is sending, the replaced one wakes up and finishes.
+    const release = meta.release;
+    globalThis.fetch = (async (url, init) => {
+      release();
+      await stale;
+      during = (await commands(db)).at(-1)!.status;
+      return await original(url, init);
+    }) as typeof fetch;
+    await meta.pass(1);
+    assert.equal(during, "processing");
+    assert.deepEqual(meta.requests, ["button", "text"]);
+    assert.equal((await commands(db)).at(-1)!.status, "completed");
+  } finally {
+    meta.restore();
+  }
+}));
+
+for (const [name, options, accepts, type, sent] of replacements) {
+  test(`${name} refused late, after its command was taken over, is retried`, () => withDb(async (db) => {
+    await asked(db, options);
+    const meta = transport(db, [...accepts], (request, nth) => request === type && nth === 1 ? "hang" : "ok");
+    const stalledFetch = globalThis.fetch;
+    let first = true;
+    globalThis.fetch = (async (url, init) => {
+      const sentBody = await new Response(init?.body).text();
+      const response = await stalledFetch(url, { ...init, body: sentBody });
+      const { type: kind, interactive } = JSON.parse(sentBody);
+      if (first && (interactive?.type ?? kind) === type) {
+        first = false;
+        return Response.json({ error: { message: "Unavailable", code: 2 } }, { status: 503 });
+      }
+      return response;
+    }) as typeof fetch;
+    try {
+      await meta.pass();
+      const stalled = meta.pass();
+      await meta.hung;
+      await meta.pass(1);
+      assert.equal((await commands(db)).at(-1)!.status, "reconciling");
+      meta.release();
+      await stalled;
+      for (let minutes = 15; minutes <= 60; minutes += 15) await meta.pass(minutes);
+      assert.deepEqual(meta.requests, [...sent, type]);
+      assert.equal((await commands(db)).at(-1)!.status, "completed");
+    } finally {
+      meta.restore();
+    }
+  }));
+}
+
+for (const [name, options, accepts, , sent] of replacements) {
+  for (const [failure, message] of [["a local failure", "local failure"], ["a lost connection", "Connection terminated: ECONNRESET"]] as const) {
+    test(`${name} accepted before ${failure} in completion cannot be replayed`, () => withDb(async (db) => {
+      await asked(db, options);
+      const meta = transport(db, [...accepts], () => "ok");
+      try {
+        await meta.pass();
+        await meta.pass(0, () => { throw new Error(message); });
+        for (let minutes = 15; minutes <= 45; minutes += 15) await meta.pass(minutes);
+        assert.deepEqual(meta.requests, sent);
+        const unknown = (await commands(db)).at(-1)!;
+        assert.equal(unknown.status, "reconciling");
+        await assert.rejects(replayOutboxCommand(db, unknown.id, actor), /may have arrived/);
+        const saved = await db.queryOne<{ provider_reference: string }>(
+          "SELECT provider_reference FROM outbox_commands WHERE id = $1", [unknown.id]);
+        assert.equal(saved?.provider_reference, `wamid.${sent.length}`);
+      } finally {
+        meta.restore();
+      }
+    }));
+  }
+}
+
+test("a list refused late for its shape still becomes a text copy", () => withDb(async (db) => {
+  await asked(db, withListFallback);
+  let accepts = ["list"];
+  const meta = transport(db, accepts, (request) => request === "list" ? "hang" : "ok");
+  const stalledFetch = globalThis.fetch;
+  globalThis.fetch = (async (url, init) => {
+    const sentBody = await new Response(init?.body).text();
+    const response = await stalledFetch(url, { ...init, body: sentBody });
+    const { interactive } = JSON.parse(sentBody);
+    return interactive?.type === "list" ? Response.json({ error: { message: "Rejected", code: 131009 } }, { status: 400 }) : response;
+  }) as typeof fetch;
+  try {
+    await meta.pass();
+    const stalled = meta.pass();
+    await meta.hung;
+    await meta.pass(1);
+    meta.release();
+    await stalled;
+    await meta.pass(2);
+    assert.deepEqual(meta.requests, ["flow", "list", "text"]);
+    assert.deepEqual(await statuses(db), ["dead_letter", "dead_letter", "completed"]);
+  } finally {
+    meta.restore();
+  }
+}));
+
+for (const [name, options, accepts, type, sent] of replacements) {
+  for (const [shape, body] of [["no message id", "{}"], ["an unreadable body", "<html>"]] as const) {
+    test(`${name} answered 200 with ${shape} is not sent again`, () => withDb(async (db) => {
+      await asked(db, options);
+      const meta = transport(db, [...accepts], () => "ok");
+      const answered = globalThis.fetch;
+      globalThis.fetch = (async (url, init) => {
+        const sentBody = await new Response(init?.body).text();
+        const response = await answered(url, { ...init, body: sentBody });
+        const { type: kind, interactive } = JSON.parse(sentBody);
+        return (interactive?.type ?? kind) === type ? new Response(body, { status: 200 }) : response;
+      }) as typeof fetch;
+      try {
+        for (let minutes = 0; minutes <= 45; minutes += 15) await meta.pass(minutes);
+        assert.deepEqual(meta.requests, sent);
+        const unknown = (await commands(db)).at(-1)!;
+        assert.equal(unknown.status, "reconciling");
+        await assert.rejects(replayOutboxCommand(db, unknown.id, actor), /may have arrived/);
+      } finally {
+        meta.restore();
+      }
+    }));
+  }
+}
