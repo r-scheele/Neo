@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 
 import { envSourceFromDotEnv } from "../src/shared/env";
 import { createOpenAiConversationPlanner } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
+import { capabilitiesForTurn } from "../src/shared/turn-capabilities";
 import { type ChatIntent, type ChatRoleContext, type ConversationAction, type ConversationPlannerInput } from "../src/shared/commerce-conversation-contracts";
 
 type Scenario = {
@@ -20,6 +21,10 @@ const apiKey = env.OPENAI_API_KEY?.trim();
 if (!apiKey) {
   throw new Error("OPENAI_API_KEY is required in .env for the OpenAI planner smoke test.");
 }
+
+/** A case that starts as a seller stands for someone who owns a shop. */
+const offeredFor = (input: ConversationPlannerInput) =>
+  capabilitiesForTurn({ commerceEnabled: input.commerceEnabled !== false, ownsShop: input.session?.roleContext === "seller" });
 
 const planner = createOpenAiConversationPlanner({
   apiKey,
@@ -212,7 +217,7 @@ const failures: string[] = [];
 
 for (const scenario of scenarios) {
   try {
-    const plan = await planner.plan(scenario.input);
+    const plan = await planner.plan({ ...scenario.input, offered: offeredFor(scenario.input) });
 
     if (scenario.intent !== undefined) {
       assert.equal(plan.intent, scenario.intent, `${scenario.name}: intent`);

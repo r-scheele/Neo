@@ -1,0 +1,104 @@
+# What Neo can do on one turn
+
+Neo is one assistant. Shopping, running a shop, renting a home and reminders are capabilities it offers, not identities it
+takes on. Before the planner is called, the backend decides which capabilities this person may use on this turn. The planner
+can only answer with those.
+
+Source: `platform/neo-api/src/shared/turn-capabilities.ts`. Test: `platform/neo-api/test/turn-capabilities.test.ts`, which
+also fails when this table and the code differ.
+
+## Rules
+
+- Eligibility comes from records and switches: who owns a shop, who has a creator profile, whether Commerce is on. It never
+  comes from how a message is worded.
+- The planner's instructions, its allowed answers and its list of tools are all built from the same offered list. Someone
+  without a shop is never shown shop orders, customers or payouts.
+- If the planner still names something that was not offered, the turn becomes ordinary conversation. Nothing is read, no role
+  is given and the message is answered.
+- Code does not overrule the planner because a sentence contains "customer", "order", "business" or "payout". Exact button
+  labels and safety rules (payment claims, data deletion) remain.
+- Talking to Neo or searching gives nobody a stored role. Someone becomes a buyer once they have a cart, an order, a saved
+  item or a place in a group deal. Only owning a shop makes someone a seller. A search that finds nothing leaves no label.
+- Owning a shop is not asking about it. Shop orders, customers and payouts open for an exact command, an open shop task, a
+  typed order number, or a plan that names the read as its goal (or as both its decision and its tool). An intent alone is
+  not enough, and the wording is never the reason. Otherwise the owner gets an ordinary answer.
+- Shop status, verification and the product list follow the same idea: an exact command, or the planner naming that decision.
+- A typed order number such as NEO-20260710-ABCD is looked up even when the planner read the message as talk. The shop that
+  sold it sees the order. Anyone else gets the buyer lookup, which refuses an order that is not theirs.
+- Checkout, a payment claim and the shop attention list are offered only when they can be used: checkout is available, an
+  order is waiting for payment, or the attention list is switched on.
+- Exact shop commands such as "View orders" go straight to their handler without a model call. The handler refuses anyone who
+  does not own the shop.
+- A message withheld because it may hold a password, PIN or code reaches no model: not the planner, the reply writer, the
+  checker, the assistant or offline replay. A photo sent with it is not downloaded. Test: `platform/neo-api/test/withheld-turn.test.ts`.
+- A chat that an older release left in a seller state keeps its history. The seller state is dropped on the person's next
+  message of any kind. Two things still reach the old step once: a bare answer such as "yes", which is then explained, and a
+  submitted WhatsApp form, which its own handler checks.
+
+## Capabilities
+
+| Name | What it does | Offered when | Who may use it | Confirmation | Returns | If it fails |
+| --- | --- | --- | --- | --- | --- | --- |
+| `conversation` | Talk, answer a question, give advice, or explain Neo itself. | Always | Anyone. | None. It changes nothing. | A reply. | Say plainly that it could not answer. |
+| `human_support` | Hand over to a person on the Neo team. | Always | The verified sender, for their own conversation. | None. | An open support case. | Say the request was not sent. |
+| `privacy` | Take a request to delete the person's Neo data. | Always | The verified sender, for their own data. | A separate explicit confirmation. | A recorded request, never a claim that deletion is complete. | Say nothing was deleted. |
+| `homes` | Look for a home to rent, return to a rental search they already have, or be told when one turns up. | This number can search rentals | The verified sender, for their own searches. | Saving a search and turning alerts on are each confirmed. | Published listings that match, or that there are none. | Keep the search and say what is missing. |
+| `reminders` | Remind the person of something at a time. | Private turns are on for this number | The verified sender, for their own reminders. | The reminder is shown and confirmed before it is saved. | A saved reminder and whether it can be delivered. | Say nothing was saved and ask for the missing part. |
+| `activities` | Show or change something Neo is already keeping or doing for them. | Private turns are on for this number | The verified sender, for their own activities. | Each change is confirmed by the activity it belongs to. | The activities that exist, or one short question when two fit. | Say nothing changed. |
+| `shopping` | Find and compare products to buy, and keep a cart. | Commerce is on | Anyone may search. A cart belongs to the verified sender. | None to search or change a cart. Ordering is its own step. | Products that are listed now, with their real price and stock. | Say nothing matched and keep the request. |
+| `checkout` | Place and pay for an order from their cart. | Commerce is on and this sender can complete checkout here | The owner of that cart. | The exact order and total are confirmed before anything is placed. | The order and how to pay. | Say no order was placed and keep the cart. |
+| `pending_payment` | Check a payment they say they made for the order waiting for it. | An order of theirs is waiting for payment in this chat | The buyer of that order. | None. Saying it was paid never marks it paid. | What the payment provider has recorded. | Say the payment is not confirmed yet. |
+| `saved_items` | Keep an item or search to come back to, and choose whether to be told about it. | Saved items are on | The verified sender, for their own saved items. | Turning messages on is confirmed. | The saved items. | Say nothing was saved. |
+| `orders` | Track, cancel, return, rate or get a refund for something they bought on Neo. | Commerce is on | The buyer of that order. | Cancelling, a refund and an address change are confirmed. | The recorded order status. | Say the order could not be found for this account. |
+| `reorder` | Buy something again from an earlier order. | Reordering is on | The buyer of that order. | The new cart is reviewed before checkout. | A cart checked against current prices and stock. | Say which items are no longer available. |
+| `sell_item` | Help someone sell something of their own. | Commerce is on | The verified sender, for their own item. It never makes them a shop owner. | Saving and listing are confirmed. | How to list the item here, or that listing is not open yet. | Say nothing was listed. |
+| `shop` | Run the shop they own on Neo: its stock, orders, customers, payouts and verification. | Commerce is on and they own a shop | The owner of that shop, checked again when the record is read. | Publishing, dispatching and messaging a customer are confirmed. | The shop's own records. | Say access could not be verified. The person's role does not change. |
+| `shop_attention` | List what needs attention in the shop they own. | They own a shop and the attention list is on | The owner of that shop, checked again when the record is read. | None. It changes nothing. | The shop work that is waiting, or that nothing is. | Say access could not be verified. |
+| `creator_payouts` | Show what they have earned as a creator. | Commerce is on and they have a creator profile | The creator, for their own earnings. | Payout setup happens on a protected page. | Recorded earnings. | Say no payout was requested. |
+| `shopping_closed` | Recognise a request for shopping or selling while it is switched off, so Neo can say so. | Commerce is off | Anyone. | None. It changes nothing. | That shopping and selling are not available here. | The same answer. |
+
+Offering a capability is not permission to act. Each handler checks ownership, version and confirmation again when it runs.
+
+## From a message to the reply
+
+1. `provider-runtime.ts` takes a verified inbox event and calls `ingestWhatsAppWebhook` in `commerce-conversation.ts`.
+2. It loads the chat session, resolves a tapped button against what was offered, and looks up whether the sender owns a shop.
+3. `capabilitiesForTurn` builds the offered list. Exact controls and saved activities are handled before any model call.
+4. Otherwise the planner is called once. `plannerInstructions` writes the prompt and `offeredVocabulary` limits the answer.
+5. `withinCapabilities` and the remaining rules check the answer.
+6. An ordinary question is answered by the assistant turn, which has read-only tools.
+7. One transaction reads the session again, saves the inbound message, runs the handler, saves the reply and the decision, and
+   updates the session. A `seller` label is not saved for someone without a shop.
+
+## What assumed commerce before
+
+This is the state at `9146ba973`, in `whatsapp/neo-commerce/src/commerce-conversation.ts` unless another file is named.
+
+| Where | What it did | Now |
+| --- | --- | --- |
+| 12862 | With Commerce on, the prompt opened with "conversation planner for buying and selling in Nigeria" | Neo first, then the offered capabilities |
+| 12707, 12872 | Every seller intent was allowed for everyone | Only offered intents |
+| `commerce-capabilities.ts` 29 | Everyone was told Neo could show "your shop's orders" and "your customers" | Shop owners only |
+| 11596 | "I own a business" started shop registration | Removed |
+| 11668, 11692 | A chat labelled seller sent "customers" and order numbers to the shop | Removed |
+| 11680 | "Add" or "list" with a price and a count started a product | Removed |
+| 11704 | "Message" or "remind" with "customer" opened the shop's customer list | Removed |
+| 11716, 11740 | "Show my payout" and "show orders deliver" opened shop records | Removed |
+| 11644, 11728 | Two exact phrases had their own routes | Removed |
+| 945, 1029, 1031 | Three later checks corrected some wrong seller guesses | One check on the plan itself, not the wording |
+| 1469, 1479 | "Business status" or "verify a business" opened shop work even in ordinary talk | Exact commands, or the planner naming it |
+| 9207 | A new contact whose role was unknown, and anyone who searched, became a buyer | No role until there is a cart, order, saved item or group deal |
+| 654 | The planner was given a saved seller label as if a shop task were open | Role is sent only with an open task |
+
+## Known limit
+
+A planner answer that is wrong but complete, naming the same shop read in every part, still shows an owner their own shop's
+records. It gives no role, changes nothing and never shows another shop's records. How often a model does this has not been
+measured: the tests use scripted plans.
+
+## Check it
+
+```bash
+cd platform/neo-api
+npm run test:postgres:sharded -- test/turn-capabilities.test.ts
+```

@@ -12,6 +12,7 @@ import { createProduct, createProductVariant, getProduct, getProductVariant, inv
 import { createAddress, createMerchant, createStore, createUser, findUserByPhoneNumber, merchantForOwner, setMerchantPickupAddress, storeForMerchant } from "../src/commerce/commerce";
 import { createCreatorProfile } from "../src/commerce/creators";
 import { boundReplies } from "./bound-replies";
+import { capabilitiesForTurn } from "../src/shared/turn-capabilities";
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import { getInboxEvent, ProviderResponseError, receiveInboxEvent, runDurableWorkerOnce, type DeliveryMode } from "../src/shared/durable-queue";
 import type { RuntimeEnv } from "../src/shared/env";
@@ -649,6 +650,7 @@ test("OpenAI conversation planner requests structured intent output", async () =
       messageType: "text",
       session: { roleContext: "seller", currentIntent: "unknown", state: "identified" },
       capabilities: ["Find products from sellers on Neo", "Show your payout summary"],
+      offered: capabilitiesForTurn({ commerceEnabled: true, ownsShop: true }),
     });
     const headers = Object.fromEntries(new Headers(requestInit?.headers)) as Record<string, string>;
     const body = JSON.parse(await new Response(requestInit?.body).text()) as {
@@ -990,7 +992,8 @@ test("OpenAI conversation planner constrains unsafe and ambiguous requests", asy
       assert.equal(plan.language, "en-NG");
     }
     assert.equal(unsafe.roleContext, "buyer");
-    assert.equal(ambiguous.roleContext, "seller");
+    // A planner that reads a vague message as shop work cannot make the person a seller.
+    assert.equal(ambiguous.roleContext, "unknown");
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -1192,23 +1195,8 @@ test("OpenAI conversation planner corrects contextual shorthand routes", async (
   try {
     const planner = createOpenAiConversationPlanner({ apiKey: "openai-test-key", model: "gpt-test" });
     const cases = [
-      {
-        input: { body: "Show me order NEO-20260710-ABCD", messageType: "text" as const, session: { roleContext: "seller" as const, currentIntent: "unknown", state: "identified" } },
-        intent: "seller_orders",
-      },
-      { input: { body: "add dis bag 48k six dey", messageType: "text" as const }, intent: "product_creation" },
       { input: { body: "delet my neo data", messageType: "text" as const }, intent: "privacy_request" },
       { input: { body: "I want to make a deletion request", messageType: "text" as const }, intent: "privacy_request" },
-      { input: { body: "shw my payot", messageType: "text" as const }, intent: "seller_payouts" },
-      { input: { body: "abeg no ask plenty qstn", messageType: "text" as const }, intent: "unknown", needsClarification: true },
-      {
-        input: {
-          body: "I own a fashion business",
-          messageType: "text" as const,
-          session: { roleContext: "buyer" as const, currentIntent: "buyer_discovery", state: "buyer_discovery_clarification" },
-        },
-        intent: "seller_registration",
-      },
       {
         input: {
           body: "Share this group deal with my friends",
@@ -1232,7 +1220,7 @@ test("OpenAI conversation planner corrects contextual shorthand routes", async (
     for (const testCase of cases) {
       const plan = await planner.plan(testCase.input);
       assert.equal(plan.intent, testCase.intent);
-      assert.equal(plan.needsClarification, testCase.needsClarification ?? false);
+      assert.equal(plan.needsClarification, false);
       assert.equal(plan.action, testCase.action ?? "none");
     }
   } finally {
@@ -1308,7 +1296,9 @@ test("inbound WhatsApp webhook is persisted", async () => {
     assert.equal(result.session.channel, "whatsapp");
     assert.equal(result.session.phoneNumber, "+2348011111111");
     assert.equal(result.session.userId, (await findUserByPhoneNumber(db, "+2348011111111"))?.id);
-    assert.equal(result.session.roleContext, "buyer");
+    // Saying hello makes nobody a buyer.
+    assert.equal(result.session.roleContext, "unknown");
+    assert.deepEqual((await findUserByPhoneNumber(db, "+2348011111111"))?.roles, []);
     assert.equal(result.session.currentIntent, "unknown");
     assert.equal(result.session.state, "new");
     assert.equal(result.message.direction, "inbound");
@@ -2388,7 +2378,7 @@ test("starting to sell after a wig search preserves the buyer without opening a 
     assert.equal(seller.session.roleContext, "buyer");
     assert.equal(seller.session.currentIntent, buyer.session.currentIntent);
     assert.equal(seller.session.state, buyer.session.state);
-    assert.deepEqual(user?.roles, ["buyer"]);
+    assert.deepEqual(user?.roles, [], "a search alone gives no stored role");
     assert.equal(merchant, undefined);
     assert.equal(store, undefined);
     assert.deepEqual(await db.query("SELECT id FROM stores"), stores);
@@ -2412,10 +2402,26 @@ test("the same WhatsApp user can become a buyer without borrowing the shop hando
 
     const buyerTurn = await ingestMockWhatsApp(db, "seller-also-buyer-1", "I want to buy black shoes", "+2348011111111", { intent: "buyer_discovery", roleContext: "buyer" });
     const after = await findUserByPhoneNumber(db, "+2348011111111");
-    assert.equal(buyerTurn.session.roleContext, "buyer");
+    assert.equal(buyerTurn.session.currentIntent, "buyer_discovery");
+    assert.match(buyerTurn.outboundMessage?.body ?? "", /^I couldn’t find .*black shoes.* in stock right now/, "the first turn gets a real shopping answer");
+    assert.equal(buyerTurn.session.roleContext, "unknown", "nothing was found, so no label is left");
     assert.ok(after?.roles.includes("merchant_owner"));
-    assert.ok(after?.roles.includes("buyer"));
+    assert.ok(!after?.roles.includes("buyer"), "the role comes with a cart or an order, not with a search");
     assert.equal((await merchantForOwner(db, after!.id))?.pickupAddressId, undefined);
+
+    // With a cart at another shop, the same person is a buyer as well. They keep their shop, and neither shop changes hands.
+    await seedListedProducts(db, [["Black shoes", "fashion", 20_000_00]]);
+    const other = (await db.queryOne<{ merchant_id: string; variant_id: string }>(`SELECT s.merchant_id, v.id AS variant_id FROM product_variants v
+      JOIN products p ON p.id = v.product_id JOIN stores s ON s.id = p.store_id WHERE p.title = 'Black shoes'`))!;
+    assert.notEqual(other.merchant_id, merchant.id);
+    await replaceActiveBuyerCart(db, { buyerId: after!.id, merchantId: other.merchant_id, items: [{ productVariantId: other.variant_id, quantity: 1 }] });
+    const found = await ingestMockWhatsApp(db, "seller-also-buyer-2", "Show me black shoes", "+2348011111111", { intent: "buyer_discovery", roleContext: "buyer" });
+    assert.match(JSON.stringify(found.outboundMessage), /Black shoes/, "the other shop's item is shown");
+    const both = await findUserByPhoneNumber(db, "+2348011111111");
+    assert.deepEqual([...both!.roles].sort(), ["buyer", "merchant_owner"]);
+    assert.equal((await merchantForOwner(db, both!.id))?.id, merchant.id);
+    assert.equal((await merchantForOwner(db, both!.id))?.pickupAddressId, undefined);
+    assert.equal((await db.query("SELECT id FROM merchants WHERE owner_user_id = $1", [both!.id])).length, 1);
   });
 });
 
@@ -2558,12 +2564,12 @@ test("retired signup and unfinished catalogue prompts cannot create a shop on re
       await db.execute("UPDATE chat_sessions SET role_context = 'seller', current_intent = $1, state = $2, metadata_json = $3 WHERE id = $4",
         [intent, intent + "_" + step, JSON.stringify({ [key]: { step } }), buyer.session.id]);
       const resumed = await ingestMockWhatsApp(db, "legacy-" + step, "Yes", phone, { intent: "unknown", roleContext: "seller" });
-      assert.equal(resumed.session.roleContext, "buyer");
+      assert.equal(resumed.session.roleContext, "unknown");
       assert.equal(resumed.session.currentIntent, "unknown");
       assert.equal((resumed.session.metadata as Record<string, unknown>)[key], undefined);
       assert.match(resumed.outboundMessage?.body ?? "", /haven’t opened a shop/);
     }
-    assert.deepEqual((await findUserByPhoneNumber(db, phone))?.roles, ["buyer"]);
+    assert.deepEqual((await findUserByPhoneNumber(db, phone))?.roles, []);
     assert.deepEqual(await db.query("SELECT id FROM merchants"), []);
     assert.deepEqual(await db.query("SELECT id FROM stores"), []);
   });
@@ -3805,6 +3811,7 @@ test("native catalog cart stages address and quote until its one-time action is 
 
     const completed = await ingest({ eventId: "native-confirm", providerMessageId: "native-confirm", fromPhoneNumber: "+2348022222299", messageType: "interactive", body: confirmationId });
     assert.equal(completed.session.state, "buyer_order_payment_pending");
+    assert.ok((await findUserByPhoneNumber(db, "+2348022222299"))?.roles.includes("buyer"), "an order makes someone a buyer");
     assert.match(completed.outboundMessage?.body ?? "", /Black Leather Loafer is awaiting payment/i);
     assert.doesNotMatch(completed.outboundMessage?.body ?? "", /NEO-/i);
     assert.match(completed.outboundMessage?.body ?? "", /preparing a temporary bank-transfer account/i);
@@ -5674,7 +5681,7 @@ test("an explicit buyer request interrupts incomplete seller registration", asyn
     });
 
     assert.equal(result.session.currentIntent, "buyer_discovery");
-    assert.equal(result.session.roleContext, "buyer");
+    assert.equal(result.session.roleContext, "unknown", "nothing was found, so no label is left");
     assert.equal(result.session.state, "buyer_discovery_no_results");
     assert.equal(result.outboundMessage?.body, "I couldn’t find ‘Actually find me black shoes under ₦40,000’ in stock right now.");
   });
@@ -6982,7 +6989,21 @@ test("AQ6 seller order reads are merchant-scoped, grounded, resumable, and actio
     assert.equal((JSON.parse(staleDecision.response_composition_json) as GroundedBuyerDiscoveryResponse).purpose, "seller_order_stale");
 
     const merchantCountBeforeDenied = (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM merchants"))?.count ?? 0;
-    const denied = await ingestMockWhatsApp(db, "aq6-seller-orders-denied", `Show order ${confirmed.order.orderNumber}`, "+2348099999999", {
+    // A wrong shop guess about someone else's order number reads nothing and says nothing about it.
+    const guessed = await ingestMockWhatsApp(db, "aq6-seller-orders-guessed", `Show order ${confirmed.order.orderNumber}`, "+2348099999999", {
+      intent: "seller_orders",
+      roleContext: "seller",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    const guessedDecision = await db.queryOne<{ required_tools_json: string; tool_results_json: string }>(
+      "SELECT required_tools_json, tool_results_json FROM conversation_decisions WHERE message_event_id = $1", [guessed.message.id]);
+    assert.ok(!JSON.parse(guessedDecision!.required_tools_json).some((tool: string) => tool.includes("seller")));
+    assert.doesNotMatch(guessedDecision!.tool_results_json, new RegExp(confirmed.order.id));
+    assert.doesNotMatch(JSON.stringify(guessed.outboundMessage), new RegExp(confirmed.order.id));
+    assert.notEqual(guessed.session.roleContext, "seller");
+    // The shop command itself still reaches the handler, which refuses.
+    const denied = await ingestMockWhatsApp(db, "aq6-seller-orders-denied", "View orders", "+2348099999999", {
       intent: "seller_orders",
       roleContext: "seller",
       assistantDialoguePolicyEnabled: true,
@@ -7053,18 +7074,7 @@ test("seller can check payout ledger through WhatsApp", async () => {
       name: "test-llm",
       plan(input) {
         assert.equal(input.body, "Abeg how much una dey owe me for today?");
-        return {
-          intent: "seller_payouts",
-          roleContext: "seller",
-          confidence: 0.94,
-          replyMode: "text",
-          action: "none",
-          selectionIndex: 0,
-          needsClarification: false,
-          clarificationQuestion: "",
-          language: "en-NG",
-          reason: "seller asks for current payout status",
-        };
+        return { ...testPlan({ intent: "seller_payouts", roleContext: "seller" }), confidence: 0.94, reason: "seller asks for current payout status" };
       },
     };
     const summary = await ingestMockWhatsApp(db, "wa-event-seller-payout-1", "Abeg how much una dey owe me for today?", "+2348011111111", {
@@ -8980,19 +8990,20 @@ test("a question about Neo is answered from the live capabilities as plain text,
       checkReply: approveReply,
       async converse(input) {
         writes.push({ kind: input.kind, body: input.body, capabilities: input.capabilities.map((capability) => capability.id) });
-        return "I’m Neo. I can find products, track orders and check your existing shop’s status. What do you need?";
+        return "I’m Neo. I can find products and track orders. What do you need?";
       },
     };
     const result = await ingestMockWhatsApp(db, "wa-event-about-neo-model", "Tell me the things you can do", "+2348011111131", { conversationPlanner: planner });
 
-    assert.equal(result.outboundMessage?.body, "I’m Neo. I can find products, track orders and check your existing shop’s status. What do you need?");
+    assert.equal(result.outboundMessage?.body, "I’m Neo. I can find products and track orders. What do you need?");
     assert.equal(result.outboundMessage?.messageType, "text");
     assert.equal((result.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
     assert.equal(writes.length, 1);
     assert.equal(writes[0]?.kind, "about_neo");
     // The test runtime has no payment provider, so checkout is not offered; verification has its Flow configured.
     assert.ok(writes[0]?.capabilities.includes("catalogue_discovery"));
-    assert.ok(writes[0]?.capabilities.includes("seller_registration"));
+    // This person has no shop, so nothing about running one is described.
+    assert.ok(!writes[0]?.capabilities.some((id) => id.startsWith("seller_") || id === "product_creation"));
     assert.ok(!writes[0]?.capabilities.includes("buyer_checkout"));
     assert.ok(!writes[0]?.capabilities.includes("seller_catalog_import"));
     assert.ok(plannerCapabilities[0]?.some((summary) => /Find products/.test(summary)));
@@ -9594,7 +9605,9 @@ test("an answer beside a search never joins a selection, an action or a waiting 
 
     await send("+2348022299911", "I want to buy a phone, will it rain?", planner({ conversationalAct: "chat", selectionIndex: 1 }));
     await send("+2348022299912", "I want to buy a phone, will it rain?", planner({ conversationalAct: "chat", action: "payment_mark_paid" }));
-    assert.deepEqual(written, [], "a numbered choice or an action is not answered on the side");
+    // No order is waiting for payment, so that action is not offered: the message is an ordinary request with a question beside it.
+    assert.deepEqual(written, ["I want to buy a phone, will it rain?"], "a numbered choice is not answered on the side");
+    written.length = 0;
 
     const waiting = await send("+2348022299913", "I want to buy a phone", planner({}));
     await db.execute("UPDATE chat_sessions SET state = 'buyer_checkout_address_pending' WHERE id = $1", [waiting.session.id]);
@@ -9938,6 +9951,8 @@ function testPlan(options: {
   needsClarification?: boolean;
   clarificationQuestion?: string;
 }) {
+  // The planner is told to name a shop read as its goal as well as its intent.
+  const goal = ({ seller_orders: "seller_order_reads", seller_payouts: "seller_payout_reads", seller_customers: "seller_customer_reads" } as const)[options.intent as "seller_orders"];
   return {
     intent: options.intent ?? "unknown",
     roleContext: options.roleContext ?? "unknown",
@@ -9949,6 +9964,8 @@ function testPlan(options: {
     clarificationQuestion: options.clarificationQuestion ?? "",
     language: "en-NG",
     reason: "test plan",
+    ...(goal ? { semanticDelta: { schemaVersion: SEMANTIC_TURN_DELTA_VERSION, dialogueActs: ["ask" as const], goal: { operation: "continue" as const, type: goal },
+      constraints: [], reference: { type: "active_goal" as const }, clarification: "proceed" as const } } : {}),
   };
 }
 
