@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { composeReminderDelivery, type ReminderDeliveryPermission } from "../src/entry/reminder-delivery";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
-import { ProviderResponseError, receiveInboxEvent, runDurableWorkerOnce, TransientProviderError, type OutboxCommand } from "../src/shared/durable-queue";
+import { getOutboxCommand, ProviderResponseError, receiveInboxEvent, runDurableWorkerOnce, TransientProviderError, type OutboxCommand } from "../src/shared/durable-queue";
 import type { RuntimeEnv } from "../src/shared/env";
 import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant } from "../src/shared/identity";
 import type { NotificationIntent } from "../src/shared/notifications/contract";
@@ -1171,6 +1171,23 @@ test("erasing a person whose worker died before the handover releases the money 
   await eraseParticipantNotifications(f.db, f.participantId, new Date().toISOString());
   assert.deepEqual(await staged.holds(), [{ amount: 7, released: "not_sent", open: false }]);
 }));
+
+for (const step of ["the next worker", "a failing worker"]) {
+  test(`${step} does not retry an attempt an older worker marked unknown, even one that was never handed over`, () => withDb(async (f) => {
+    const staged = await paidReminder(f);
+    const { occurrenceId } = await f.publish();
+    await diesBeforeHandover(staged);
+    // No known path offers such a command again. If one ever did, the notice still has to stay unknown.
+    await f.db.execute("UPDATE neo_notification_attempts SET state = 'unknown'");
+    await f.db.execute("UPDATE neo_notification_deliveries SET state = 'unknown', reason_code = 'provider_outcome_unknown'");
+    await f.db.execute("UPDATE outbox_commands SET status = 'retry', next_attempt_at = created_at WHERE command_type = 'neo_notification'");
+    if (step === "a failing worker") {
+      const { id } = (await f.db.queryOne<{ id: string }>("SELECT id FROM outbox_commands WHERE command_type = 'neo_notification'"))!;
+      await recordNotificationQueueFailure(f.db, await getOutboxCommand(f.db, id), new Date().toISOString());
+    }
+    await staysUnknown(f, staged, occurrenceId, 0);
+  }));
+}
 
 for (const handoff of ["pending", "sending", null]) {
   for (const end of ["erased", "closed by an operator"]) {

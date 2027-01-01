@@ -251,12 +251,12 @@ export async function getNotificationOffer(db: AppDatabase, participantId: strin
  * have been, handed over: that send stays unknown. The handover changes this same row and needs it to be `pending`, so
  * only one of the two can happen. An empty `handoff` comes from a version that did not record the handover. It is never
  * taken back, because that worker may still be sending. Such a version can also mark a `pending` attempt unknown. It was
- * still never handed over, and can no longer be.
+ * never handed over either, but an unknown notice is never retried, so only a caller that ends the notice may pass `ending`.
  */
-export async function takeBackUnsent(tx: AppDatabase, deliveryId: string, attemptId: string, now: string) {
+export async function takeBackUnsent(tx: AppDatabase, deliveryId: string, attemptId: string, now: string, ending = false) {
   const taken = await tx.execute(
-    "UPDATE neo_notification_attempts SET state = 'rejected', updated_at = $2 WHERE id = $1 AND state IN ('started', 'unknown') AND handoff = 'pending'",
-    [attemptId, now]);
+    "UPDATE neo_notification_attempts SET state = 'rejected', updated_at = $2 WHERE id = $1 AND (state = 'started' OR $3 AND state = 'unknown') AND handoff = 'pending'",
+    [attemptId, now, ending]);
   if (!taken.changes) return false;
   await releaseUnsentCostReservation(tx, deliveryId, attemptId);
   return true;
@@ -282,7 +282,7 @@ export async function eraseParticipantNotifications(db: AppDatabase, participant
       `SELECT attempt.id, attempt.delivery_id AS "deliveryId" FROM neo_notification_attempts attempt
        JOIN neo_notification_deliveries delivery ON delivery.id = attempt.delivery_id
        WHERE delivery.participant_id = $1 AND attempt.handoff = 'pending'`, [participantId]);
-    for (const attempt of unsent) await takeBackUnsent(tx, attempt.deliveryId, attempt.id, now);
+    for (const attempt of unsent) await takeBackUnsent(tx, attempt.deliveryId, attempt.id, now, true);
     await tx.execute("DELETE FROM neo_notification_intents WHERE participant_id = $1", [participantId]);
     await tx.execute("DELETE FROM neo_notification_deliveries WHERE participant_id = $1", [participantId]);
     await tx.execute("DELETE FROM neo_notification_windows WHERE participant_id = $1", [participantId]);
