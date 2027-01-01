@@ -122,6 +122,10 @@ export type RuntimeEnv = {
   STAGING_PERSONAL_ITEMS_ENABLED?: boolean;
   /** Staging only: the one account that may review personal items without being a super admin. */
   STAGING_PERSONAL_REVIEWER_USER_ID?: string;
+  /** Staging only: the one account that may approve the one-time paid reminder test from its own session. */
+  STAGING_REMINDER_TEST_OWNER_USER_ID?: string;
+  /** Staging only: the exact kobo the operator expects that approval to hold. Any other price is refused. */
+  STAGING_REMINDER_TEST_CAP_KOBO?: string;
   /** An approved WhatsApp authentication template, as name:language. */
   STAGING_OWNER_AUTH_TEMPLATE?: string;
   STAGING_ACKNOWLEDGED_SHARED_WABA_ID?: string;
@@ -215,6 +219,8 @@ const OPTIONAL_STRING_FIELDS = [
   "STAGING_PROPERTY_ALERT_ZERO_CHARGE",
   "STAGING_OWNER_AUTH_TEMPLATE",
   "STAGING_PERSONAL_REVIEWER_USER_ID",
+  "STAGING_REMINDER_TEST_OWNER_USER_ID",
+  "STAGING_REMINDER_TEST_CAP_KOBO",
   "NEO_DOCUMENT_SCANNER_PATH",
   "NEO_PUBLIC_REGISTRATION_COPY",
   "UPLOAD_PROVIDER",
@@ -768,7 +774,9 @@ export function hasStagingEnvironmentMarkers(source: EnvSource): boolean {
     || source.STAGING_REMINDER_ZERO_CHARGE?.trim()
     || source.STAGING_PROPERTY_ALERT_ZERO_CHARGE?.trim()
     || source.STAGING_OWNER_AUTH_TEMPLATE?.trim()
-    || source.STAGING_PERSONAL_REVIEWER_USER_ID?.trim()) return true;
+    || source.STAGING_PERSONAL_REVIEWER_USER_ID?.trim()
+    || source.STAGING_REMINDER_TEST_OWNER_USER_ID?.trim()
+    || source.STAGING_REMINDER_TEST_CAP_KOBO?.trim()) return true;
   try {
     const routes: unknown = JSON.parse(source.WHATSAPP_NUMBER_ROUTES ?? "null");
     return Array.isArray(routes) && routes.some((route) => route?.environment === "staging");
@@ -884,6 +892,8 @@ export function validateEnvironmentIsolation(env: RuntimeEnv): string[] {
     if (env.STAGING_PERSONAL_ITEMS_ENABLED) issues.add("STAGING_PERSONAL_ITEMS_ENABLED");
     if (env.STAGING_OWNER_AUTH_TEMPLATE) issues.add("STAGING_OWNER_AUTH_TEMPLATE");
     if (env.STAGING_PERSONAL_REVIEWER_USER_ID) issues.add("STAGING_PERSONAL_REVIEWER_USER_ID");
+    if (env.STAGING_REMINDER_TEST_OWNER_USER_ID) issues.add("STAGING_REMINDER_TEST_OWNER_USER_ID");
+    if (env.STAGING_REMINDER_TEST_CAP_KOBO) issues.add("STAGING_REMINDER_TEST_CAP_KOBO");
     if (isProductionEnv(env)) {
       for (const field of BOOLEAN_FIELDS) if (env[field]) issues.add(field);
       if (env.HOMES_ACCESS_SANDBOX_SECRET) issues.add("HOMES_ACCESS_SANDBOX_SECRET");

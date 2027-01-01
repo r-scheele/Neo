@@ -482,6 +482,29 @@ refuse it, and `replay-outbox` returns it to `reconciling` without sending. Afte
 back to `reconciling` with `replay-outbox`; it has no receipt token and stays there.
 Rules: [turning alerts on](neo-core/PRIVATE-DEMAND-REQUESTS.md#turning-alerts-on).
 
+### One-time staging reminder test approval (#517)
+
+Staging only, and off unless `STAGING_REMINDER_TEST_OWNER_USER_ID` names one account. Production, local and
+test refuse the setting. It needs the personal item pages (`STAGING_PERSONAL_ITEMS_ENABLED`), the imported
+WhatsApp price and a current USD quote.
+
+1. Read the account's user id from the staging database. Set `STAGING_REMINDER_TEST_OWNER_USER_ID` to it and
+   `STAGING_REMINDER_TEST_CAP_KOBO` to the expected price of one message in kobo (926 at USD 0.0067 and
+   NGN 1,381.51), then restart. Any other computed price is refused. Do not put the id in a ticket, a commit or a chat.
+2. That person opens `/sell` with their existing sign-in. A new sign-in makes Neo send a message, which counts
+   against the test budget, so do not start one without deciding that.
+3. They open `/sell/reminder-test` and press **Approve one reminder**. This creates one empty staging
+   workspace that they own and records one [one-time reminder approval](#paid-reminder-spending-approval-517)
+   in their name: one send, capped at one message's estimate (never above US$0.05), for at most two hours
+   inside one UTC day and the quote's life. The approval records the amount and expiry the page showed; a page
+   left open never extends them, and a changed price or setting refuses the press (reload to see current terms). No other account's page exists, nobody's role changes, and only
+   one approval can ever be recorded here.
+4. The page shows the approval. The operator sets it as `STAGING_REMINDER_BUDGET_APPROVAL` with
+   `NEO_WHATSAPP_ACCOUNT_TIMEZONE` and restarts. Confirm exactly one reminder afterwards. The page is headed "Staging test" and shows the same UTC minute that the operator and signed approval use. The cutoff rounds down before signing.
+
+**Withdraw approval** on the same page records a zero limit. Afterwards unset these settings. Check with
+`node --import tsx --test test/staging-reminder-test-approval.test.ts` from `platform/neo-api`.
+
 ### Paid reminder spending approval (#517)
 
 A reminder with a price can only be sent inside a recorded approval (`ReminderBudget` in

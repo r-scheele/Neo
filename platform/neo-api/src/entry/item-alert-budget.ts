@@ -327,7 +327,7 @@ export function reminderBudgetPermission(budget: ReminderBudget): ReminderBudget
 }
 
 /** While staging is closed, a number must be on both tester lists before money is offered or held. */
-const listedOnStaging = (env: RuntimeEnv, phone: string) => env.STAGING_OPEN_ACCESS_ENABLED === true
+export const listedOnStaging = (env: RuntimeEnv, phone: string) => env.STAGING_OPEN_ACCESS_ENABLED === true
   || (env.STAGING_ALLOWED_RECIPIENT_PHONES?.includes(phone) === true && env.CLOSED_BETA_PHONE_NUMBERS?.includes(phone) === true);
 
 // The one approval the operator names. Naming it approves nothing: every check still reads the record a billing
