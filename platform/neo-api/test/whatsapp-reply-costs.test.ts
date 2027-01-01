@@ -1,3 +1,4 @@
+import "./support/block-network";
 import assert from "node:assert/strict";
 import { createHash, createHmac, randomUUID } from "node:crypto";
 import test from "node:test";

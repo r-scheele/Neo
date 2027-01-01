@@ -1,4 +1,5 @@
 // Synthetic values only. Nothing here is a real credential.
+import "./support/block-network";
 import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
 import test from "node:test";

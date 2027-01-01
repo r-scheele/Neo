@@ -1,3 +1,4 @@
+import "./support/block-network";
 import { certifyPropertyRoute } from "./property-certification-fixture";
 import { configuredStagingWhatsAppRoute } from "../src/shared/whatsapp-routing";
 import assert from "node:assert/strict";

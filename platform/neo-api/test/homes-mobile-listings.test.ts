@@ -1,3 +1,4 @@
+import "./support/block-network";
 import { homesErasureAuthority } from "./homes-erasure-fixture";
 import { deleteHomesParticipantData } from "../src/homes/homes-privacy";
 import { evaluateHomesListingMatches } from "../src/homes/homes-matching";

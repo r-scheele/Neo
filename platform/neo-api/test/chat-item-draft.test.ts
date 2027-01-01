@@ -1,3 +1,4 @@
+import "./support/block-network";
 import { chatPhoto } from "../src/commerce/chat-photo";
 import { sweepPersonalUploads } from "../src/commerce/owner-publication";
 import assert from "node:assert/strict";

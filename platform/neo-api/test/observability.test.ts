@@ -1,3 +1,4 @@
+import "./support/block-network";
 import { observeLogisticsProvider, observePaymentProvider, observePayoutProvider, observeWhatsAppProvider } from "../src/shared/provider-operations";
 import { createPaystackPaymentProvider } from "../src/shared/payments";
 import { createSendboxLogisticsProviderFromEnv } from "../src/shared/shipments";

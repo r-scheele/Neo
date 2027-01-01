@@ -1,3 +1,4 @@
+import "../../../platform/neo-api/test/support/block-network";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, before, beforeEach, test } from "node:test";

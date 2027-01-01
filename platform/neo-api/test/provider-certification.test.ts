@@ -1,3 +1,4 @@
+import "./support/block-network";
 import type { WhatsAppOutboundMessage } from "../src/shared/whatsapp-contracts";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";

@@ -1,3 +1,4 @@
+import "./support/block-network";
 import { propertyWatch } from "../../../whatsapp/neo-commerce/src/property-watch";
 import assert from "node:assert/strict";
 import test from "node:test";

@@ -1,3 +1,4 @@
+import "./support/block-network";
 import { seedExistingSeller } from "./support/existing-seller";
 import { mkdtempSync, rmSync } from "node:fs";
 import type { AssistantTurnInput } from "../src/shared/assistant-turn";

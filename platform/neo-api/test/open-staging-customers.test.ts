@@ -1,3 +1,4 @@
+import "./support/block-network";
 import { preparePrivateTurn } from "../../../whatsapp/neo-commerce/src/private-turn";
 import { getInboxEvent } from "../src/shared/durable-queue";
 import assert from "node:assert/strict";

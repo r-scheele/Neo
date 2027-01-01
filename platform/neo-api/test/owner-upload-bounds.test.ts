@@ -1,3 +1,4 @@
+import "./support/block-network";
 import assert from "node:assert/strict";
 import { connect } from "node:net";
 import type { Server } from "node:http";
