@@ -449,6 +449,25 @@ async function textReplyFallback(db: AppDatabase, command: OutboxCommand<WhatsAp
     || !UNSUPPORTED_MESSAGE_CODES.has(code as number)
     || (interactive?.type !== "button" && interactive?.type !== "list" && interactive?.type !== "cta_url")) return;
 
+  // Reminder buttons use the pending review ID, not a presentation offer. Never direct a
+  // customer to confirm a newer review when delivery of the previous one was delayed.
+  const buttons = interactive.type === "button" ? interactive.buttons : [];
+  const reviewId = /^rt:([a-f0-9-]+):0$/.exec(buttons[0]?.id ?? "")?.[1];
+  let reminderReview = false;
+  if (reviewId && buttons.length === 3 && buttons.every((b, i) =>
+    b.id === `rt:${reviewId}:${i}` && b.title === ["Confirm reminder", "Change time", "Cancel"][i])) {
+    const current = await db.queryOne<{ options: { title: string; action: string }[] }>(
+      `SELECT c.canonical_payload_json::jsonb->'options' AS options
+       FROM platform_pending_confirmations c JOIN users u ON u.id=c.actor_id
+       WHERE c.id=$1 AND c.domain='reminder-chat' AND c.action_type='review'
+         AND c.tenant_id=$2 AND c.subject_id=$3 AND u.phone_number=$4 AND u.identity_state='active'
+         AND c.status='awaiting_confirmation' AND c.expires_at>$5 AND c.displayed_summary=$6`,
+      [reviewId, command.tenantId, message.channelAddress?.routeId, message.toPhoneNumber, new Date().toISOString(), interactive.body]);
+    reminderReview = current?.options?.length === 3 && current.options.every((o, i) =>
+      o.action === ["save", "change", "discard"][i] && o.title === buttons[i].title);
+    if (!reminderReview) return { toPhoneNumber: message.toPhoneNumber, channelAddress: message.channelAddress,
+      messageType: "text", body: "That reminder option is no longer available. Type Show pending reminders to check." };
+  }
   const shown = await db.queryOne<{ id: string; metadata_json: string | null }>(
     `SELECT message.id, session.metadata_json FROM message_events message
      JOIN chat_sessions session ON session.id = message.chat_session_id
@@ -460,7 +479,7 @@ async function textReplyFallback(db: AppDatabase, command: OutboxCommand<WhatsAp
   let total = 0;
   const line = ({ id, title, description }: { id: string; title: string; description?: string }) => {
     total += 1;
-    const typed = isBoundControlId(id) ? offer && typedLabel(offer, id) : normalizeLabel(id) === normalizeLabel(title) ? title : undefined;
+    const typed = isBoundControlId(id) ? offer && typedLabel(offer, id) : reminderReview || normalizeLabel(id) === normalizeLabel(title) ? title : undefined;
     if (!typed) return [];
     listed += 1;
     // A numbered row is chosen by its number, which is not its title.

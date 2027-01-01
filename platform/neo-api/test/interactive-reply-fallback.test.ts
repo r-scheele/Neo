@@ -2,11 +2,12 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { alertRoute } from "./neo-demand-receipt-fixture";
 import { openTestDatabase, runMigrations } from "../src/shared/db";
 import { enqueueOutboxCommand, runDurableWorkerOnce } from "../src/shared/durable-queue";
 import { mockLogisticsProvider } from "../src/shared/shipments";
 import { mockPaymentProvider } from "../src/shared/payments";
-import { mockConversationPlanner } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
+import { ingestWhatsAppWebhook, mockConversationPlanner } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
 import { createRuntimeWorkerHandlers, type WhatsAppSendCommandPayload } from "../src/shared/provider-runtime";
 import type { WhatsAppInteractiveMessage } from "../src/shared/whatsapp-contracts";
 import { createMetaWhatsAppProvider } from "../src/shared/whatsapp-provider";
@@ -16,7 +17,7 @@ const buttons: WhatsAppInteractiveMessage = { type: "button", body: "Tap to conf
   buttons: [{ id: "Confirm reminder", title: "Confirm reminder" }, { id: "Cancel", title: "Cancel" }] };
 
 /** Sends one queued reply through the real Meta adapter. `answers` are the provider's responses in order. */
-async function send(interactive: WhatsAppInteractiveMessage, answers: Array<{ status: number; code?: number } | "timeout">,
+async function send(input: WhatsAppInteractiveMessage | "review" | "expired", answers: Array<{ status: number; code?: number } | "timeout">,
   { aggregateType = "conversation", sourceEventId = "source-event" } = {}) {
   const db = openTestDatabase();
   const original = globalThis.fetch;
@@ -31,10 +32,22 @@ async function send(interactive: WhatsAppInteractiveMessage, answers: Array<{ st
   try {
     await runMigrations(db);
     const provider = createMetaWhatsAppProvider({ appSecret: "secret", accessToken: "token", phoneNumberId: "phone" });
+    let interactive: WhatsAppInteractiveMessage;
+    if (typeof input === "string") {
+      const review = await ingestWhatsAppWebhook(db, {
+        verifiedEvent: { eventId: "request", providerMessageId: "request", fromPhoneNumber: phone, channelRoute: alertRoute,
+          body: "Remind me in ten minutes to drink water.", messageType: "text", rawPayload: {} },
+        privateTurnsEnabled: true, conversationPlanner: mockConversationPlanner,
+      });
+      interactive = (review.outboundMessage?.rawPayload as { interactive: WhatsAppInteractiveMessage }).interactive;
+      if (input === "expired") await db.execute("UPDATE platform_pending_confirmations SET expires_at='2000-01-01T00:00:00.000Z'");
+    } else interactive = input;
     await enqueueOutboxCommand<WhatsAppSendCommandPayload>(db, {
       commandType: "whatsapp_send", aggregateType, aggregateId: phone,
       payload: { sourceEventId,
-        message: { toPhoneNumber: phone, messageType: "interactive", body: interactive.body, interactive } },
+        message: { toPhoneNumber: phone,
+          ...(typeof input === "string" ? { channelAddress: { routeId: alertRoute.routeId, businessAccountId: alertRoute.accountId, phoneNumberId: alertRoute.addressId } } : {}),
+          messageType: "interactive", body: interactive.body, interactive } },
       idempotencyKey: "source-event:whatsapp_response:0", orderingSequence: 0, provider: provider.name,
     });
     const handlers = createRuntimeWorkerHandlers(db, { whatsappProvider: provider, paymentProvider: mockPaymentProvider,
@@ -101,4 +114,19 @@ test("only a choice that works when typed is listed", async () => {
 test("a fallback with an unknown outcome is not sent again", async () => {
   const sent = await send(buttons, [{ status: 400, code: 131009 }, "timeout"]);
   assert.deepEqual(sent.map((message) => message.type), ["interactive", "text"]);
+});
+
+test("a rejected reminder review offers only current typed choices and never exposes callback IDs", async () => {
+  const titles = ["Confirm reminder", "Change time", "Cancel"];
+  const sent = await send("review", [{ status: 400, code: 131009 }]);
+  assert.equal(sent.length, 2);
+  const buttons = sent[0]!.interactive.action.buttons;
+  assert.deepEqual(buttons.map((b: { reply: { title: string } }) => b.reply.title), titles);
+  for (const [i, button] of buttons.entries()) assert.match(button.reply.id, new RegExp("^rt:[a-f0-9-]+:" + i + "$"));
+  assert.match(sent[1]!.text.body, /Options:\n- Confirm reminder\n- Change time\n- Cancel/);
+  assert.doesNotMatch(sent[1]!.text.body, /rt:|need a tap/);
+  assert.match(sent[0]!.interactive.body.text, /Confirm reminder/);
+  const expired = await send("expired", [{ status: 400, code: 131009 }]);
+  assert.match(expired[1]!.text.body, /Show pending reminders/);
+  assert.doesNotMatch(expired[1]!.text.body, /rt:|Confirm reminder|Change time|drink water/);
 });

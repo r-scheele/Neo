@@ -125,7 +125,7 @@ export async function taskConversation(db: AppDatabase, input: Input): Promise<R
     const at = d.when.kind === "once" ? d.when.at : resolveNeoTaskWallTime(d.when.local, d.zone);
     if (Date.parse(at) <= Date.parse(now)) return show("That time has passed. Choose a future time.", { ...d, when: undefined, options: [discard] });
     const cadence = d.when.kind === "once" ? "One-time" : d.when.kind;
-    return show(d.text + "\n" + display(at, now, d.zone) + "\n" + cadence + " reminder\nConfirm to allow WhatsApp task updates, including this reminder." + await deliveryNote(at),
+    return show(d.text + "\n" + display(at, now, d.zone) + "\n" + cadence + " reminder\nChoose “Confirm reminder” to allow WhatsApp task updates, including this reminder." + await deliveryNote(at),
       { ...d, options: [{ title: "Confirm reminder", action: "save" }, { title: "Change time", action: "change" }, discard] });
   }
   const activeReminders = async () => (await listReminders(db, actor)).filter(r => r.state === "scheduled" || r.state === "paused");

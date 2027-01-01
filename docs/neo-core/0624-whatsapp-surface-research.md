@@ -210,7 +210,7 @@ listing after STOP. It checks that no property notification was queued or sent.
 | Customer intent | Expected and implemented surface | Operation and fallback | Check |
 | --- | --- | --- | --- |
 | Fact or web lookup | Text, no invented controls | Read-only answer or clarification | Ordinary assistant path, private-presentation.test.ts |
-| Create or change a reminder | Local time and three review buttons | Confirm, change time or cancel by tap or text. Unavailable delivery is disclosed | private-turn.test.ts |
+| Create or change a reminder | Local time and three review buttons | Tap or type Confirm reminder, Change time or Cancel. If WhatsApp rejects the buttons, Neo lists those replies for a current review or directs the sender to Show pending reminders for an expired review. Unavailable delivery is disclosed | private-turn.test.ts, interactive-reply-fallback.test.ts |
 | Manage reminders | Described list, then management choices | Load own reminders and resolve current selection. Type Reminder 1 or ask again after expiry | private-turn.test.ts |
 | Check activity | Text summary, no cross-domain management menu | Read current activity. Ask for reminders to manage them | activity-turn.ts |
 | Find an apartment | Rent, Buy, Short stay | Continue the same search. Explain unsupported tenures | private-turn.test.ts |
