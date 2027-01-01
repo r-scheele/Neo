@@ -480,6 +480,13 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
     legalHold: "not_applicable",
   },
   {
+    table: "neo_assistant_preferences", category: "workspace_metadata",
+    privacySensitiveFields: ["participant_id", "value", "source_event_id"],
+    retention: { kind: "fixed_days", days: 90, note: "An explicitly saved reply preference expires 90 days after the last save." },
+    deletion: { method: "participant_erase", note: "Forgetting clears the choice immediately. Privacy fulfilment erases all remaining choices under its scoped hold rules." },
+    legalHold: "supported",
+  },
+  {
     table: "neo_profile_memory", category: "workspace_metadata",
     privacySensitiveFields: ["participant_id", "value", "source_event", "consent_source_event"],
     retention: { kind: "fixed_days", days: 90, note: "Consent and choices expire 90 days after grant." },

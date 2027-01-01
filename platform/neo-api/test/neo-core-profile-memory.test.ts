@@ -6,6 +6,7 @@ import { createUser } from "../src/commerce/commerce";
 import { webResponseForRequest } from "../src/entry/web";
 import { createHomesMobileSession, homesMobileSessionCookie } from "../src/homes/homes-mobile-auth";
 import { acceptNeoWorkspaceInvitation, createNeoWorkspaceInvitation } from "../src/neo-core/membership";
+import { assistantPreferenceReply, readAssistantPreferences } from "../src/neo-core/assistant-preferences";
 import {
   changeProfileMemory, hasParticipantProfileMemory, PROFILE_MEMORY_FORM_MS, PROFILE_MEMORY_PURPOSE, ProfileMemoryError,
   profileMemoryForInsights, purgeExpiredProfileMemory, readProfileMemory,
@@ -13,6 +14,8 @@ import {
 } from "../src/neo-core/profile-memory";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
+import { claimNextInboxEvent, completeInboxEvent, receiveInboxEvent } from "../src/shared/durable-queue";
+import { canonicalEntryFromVerifiedRoute } from "../src/shared/identity";
 import { createPrivacyDeletionRequest, privacyFulfilmentTasksForRequest, reviewPrivacyRequest } from "../src/shared/privacy";
 import { verifiedHomesParticipant } from "./canonical-participant-fixture";
 
@@ -150,6 +153,74 @@ test("privacy fulfilment erases choices and audit across the participant's works
   assert.deepEqual(await insights({ ...actor, workspaceId: extra.id }), {});
   assert.deepEqual(await insights(other), { reportingFocus: "finance" });
   await assert.rejects(changeProfileMemory(db, actor, prior, NOW), refusal("unavailable"));
+});
+
+test("reply preferences need an explicit choice and support correction, expiry, forgetting and privacy erasure", async () => {
+  const person = await owner("+2348010177019");
+  const other = await owner("+2348010177020");
+  const admin = await createUser(db, { phoneNumber: "+2348010177021", roles: ["ops_admin"] });
+  const route = { tenantId: "neo", routeId: "reply-test", domain: "commerce" };
+  const at = NOW.toISOString();
+  const context = canonicalEntryFromVerifiedRoute(route, person.phoneNumber)!;
+  let lastInboxId: string | undefined;
+  const reply = async (body: string, forwarded = false, messageType = "text") => {
+    const { event } = await receiveInboxEvent(db, { tenantId: route.tenantId, domain: route.domain, provider: "meta",
+      eventType: "whatsapp_message", providerEventId: randomUUID(), conversationKey: `${route.routeId}:${person.phoneNumber}`,
+      payload: { channelRoute: route, fromPhoneNumber: person.phoneNumber, messageType, body, forwarded }, now: at });
+    const claimed = await claimNextInboxEvent(db, "preferences-test", { now: at });
+    assert.equal(claimed?.id, event.id);
+    lastInboxId = event.id;
+    try {
+      return await assistantPreferenceReply(db, canonicalEntryFromVerifiedRoute(route, person.phoneNumber, event.id)!,
+        { body, forwarded, messageType, now: at });
+    } finally {
+      await completeInboxEvent(db, event.id, undefined, at);
+    }
+  };
+  assert.deepEqual(await readAssistantPreferences(db, context, at), {});
+  assert.equal(await reply("I usually write short messages"), undefined);
+  assert.equal(await reply("Remember my reply language: Pidgin", true), undefined);
+  assert.equal(await reply("Remember my reply language: Pidgin", false, "interactive"), undefined);
+  assert.match((await reply("Remember my reply language: my passcode is 123456"))!, /Nothing was saved/);
+  assert.match((await assistantPreferenceReply(db, canonicalEntryFromVerifiedRoute(route, person.phoneNumber, "wamid.unbound")!,
+    { body: "Remember my reply language: Pidgin", forwarded: false, messageType: "text", now: at }))!, /unchanged/);
+  assert.deepEqual(await readAssistantPreferences(db, context, at), {});
+
+  assert.match((await reply("Remember my reply language: Pidgin"))!, /90 days/);
+  const rememberedInboxId = lastInboxId;
+  assert.match((await reply("Show my reply preferences"))!, /Language: Pidgin/);
+  await reply("Remember my reply length: brief");
+  await reply("Remember my reply language: English");
+  assert.deepEqual(await readAssistantPreferences(db, context, at), { language: "english", length: "brief" });
+  assert.deepEqual(await insights(person), {});
+  assert.deepEqual(await readAssistantPreferences(db, canonicalEntryFromVerifiedRoute(route, other.phoneNumber)!, at), {});
+  assert.deepEqual(await readAssistantPreferences(db, canonicalEntryFromVerifiedRoute(
+    { ...route, tenantId: "neo-homes" }, person.phoneNumber)!, at), {});
+  const provenance = await db.queryOne<{ source_event_id: string; purpose: string }>(
+    "SELECT source_event_id,purpose FROM neo_assistant_preferences WHERE participant_id=$1 AND kind='language'", [person.actorUserId]);
+  assert.match(provenance!.source_event_id, /^[\da-f-]{36}$/);
+  assert.equal(provenance!.purpose, "assistant_replies");
+  assert.deepEqual(await readAssistantPreferences(db, context, END.toISOString()), {});
+  await reply("Forget my reply language");
+  assert.deepEqual(await readAssistantPreferences(db, context, at), { length: "brief" });
+  await reply("Forget my reply preferences");
+  assert.equal(await hasParticipantProfileMemory(db, person.actorUserId), false);
+  assert.match((await assistantPreferenceReply(db, canonicalEntryFromVerifiedRoute(route, person.phoneNumber, rememberedInboxId)!,
+    { body: "Remember my reply language: Pidgin", forwarded: false, messageType: "text", now: at }))!, /unchanged/);
+  assert.deepEqual(await readAssistantPreferences(db, context, at), {});
+  await reply("Remember my reply language: English");
+  await purgeExpiredProfileMemory(db, END);
+  assert.equal(await hasParticipantProfileMemory(db, person.actorUserId), false);
+
+  await reply("Remember my reply length: brief");
+  const { request } = await createPrivacyDeletionRequest(db, { userId: person.actorUserId, phoneNumber: person.phoneNumber });
+  assert.equal(await readAssistantPreferences(db, context, at), undefined);
+  await reviewPrivacyRequest(db, { actor: { actorType: "admin", actorId: admin.id }, requestId: request.id,
+    status: "completed", notes: "Verify local reply preference erasure.", executionEnabled: true });
+  const tasks = await privacyFulfilmentTasksForRequest(db, request.id);
+  assert.equal(tasks.find(({ subjectReference }) => subjectReference === `profile-memory:${person.actorUserId}`)?.reasonCode, "handler_complete");
+  assert.equal(await hasParticipantProfileMemory(db, person.actorUserId), false);
+  assert.match((await reply("Remember my reply language: Pidgin"))!, /unavailable/);
 });
 
 test("the signed-in canonical participant can manage choices through the private route", async () => {
