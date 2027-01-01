@@ -365,6 +365,15 @@ hides the error. Import it in a new test that uses a real provider client. It do
 UDP, worker threads, separate processes such as a browser, or a custom lookup that points `localhost` elsewhere. Run
 the tests without another network blocker in `NODE_OPTIONS`: it can hide a call from this one.
 
+Homes alerts have their own sender and the same rule. Check it with `test/homes-alert-stop.test.ts`.
+
+**Migration 220, upgrade and rollback.** It changes one saved order on apartment permissions that are already off. It
+adds no column, so the version before it runs on the upgraded database and no step is needed to roll back. Stop the old
+worker before upgrading. After any time on the older version, run the statement in
+`db/migrations/220_apartment_alert_stop_order.sql` again once the new version is up: the migration does not repeat by
+itself, and the older version does not save when someone stopped promotions. A full STOP needs no step. Each run means
+people whose apartment alerts are off must agree to Homes alerts again. Keep Homes alerts off until it is done.
+
 To see what happened to one occurrence use `reminderDeliveryStatus`. `accepted` means the provider took the message,
 not that the phone received it. `unknown` (a timeout) is never resent.
 

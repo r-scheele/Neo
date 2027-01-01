@@ -21,6 +21,8 @@ import {
   type HomesSearchScope,
   type HomesSearchSubscription,
 } from "../../../platform/neo-api/src/homes/homes-searches";
+import { setHomesSearchAlertConsent } from "../../../platform/neo-api/src/homes/mobile-privacy-notifications/alert-consents";
+import { apartmentAlertsStopped } from "../../../platform/neo-api/src/shared/notifications/preferences";
 import { evaluateHomesSearchMatches } from "../../../platform/neo-api/src/homes/homes-matching";
 import { findHomesRequestedListings } from "../../../platform/neo-api/src/homes/homes-matching";
 import { getHomesMobilePublishedListing } from "../../../platform/neo-api/src/homes/mobile-listings/service";
@@ -61,6 +63,7 @@ import {
 const MOVE_IN_DATE_OFFER_PURPOSE = "homes:search:set-move-in";
 const CONSENT_OFFER_PURPOSE = HOMES_ALERTS_PURPOSE;
 /** Typed words that decline the alerts question whenever it is the next thing missing. */
+const ALERTS_ACCEPT = /^(?:yes,? )?notify me[.!]*$/i;
 const ALERTS_DECLINE = /^(?:no|no thanks|not now|don't notify me|do not notify me)$/i;
 /** Ordinal replies ("1st", "the 2nd", "the third one") resolve to a position and must not on this step. */
 const ORDINAL_REPLY = /^(?:the\s+)?(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|1st|2nd|3rd|4th|5th|6th|7th|8th|9th|10th)(?:\s+(?:one|option|choice|item))?$/;
@@ -160,12 +163,34 @@ export async function processHomesDemandConversation(
     if(/^remove\b/i.test(body))return response("homes_search_edit_clarification","Send the replacement area. Neo will not silently broaden your search.",0,draft.id);
   }
 
+  // A stop outlives START, so a saved search needs a new agreement before its alerts return.
+  if (!draft && participant && ALERTS_ACCEPT.test(body)) {
+    const stopped = await stoppedSearches(db, participant, input.tenantId);
+    const search = stopped[0];
+    if (search) {
+      if (await apartmentAlertsStopped(db, participant.canonicalPhone, { at: now, eventId: input.sourceEventId })) {
+        return response("homes_search_alerts_stopped", ALERTS_BLOCKED, 0, search.id);
+      }
+      await setHomesSearchAlertConsent(db, { tenantId: input.tenantId, participantId: participant.id, searchId: search.id,
+        consent: true, sourceEventId: input.sourceEventId, traceId: input.traceId, now });
+      return response("homes_search_alerts_on", [`Alerts are on again for this search: ${searchDetails(search)}.`,
+        search.status === "paused" ? "The search is paused, so none will be sent until you reply “resume search”." : "",
+        stopped.length > 1 ? "Another saved search still has alerts off. To turn them on, reply “notify me” again." : ""].filter(Boolean).join(" "), 1, search.id);
+    }
+  }
+
   if (!draft && !isHomesDemandIntent(body)) {
     if (!participant) return undefined;
     const searches = await listHomesSearches(db, { tenantId: input.tenantId, participantId: participant.id });
     const current = searches.find((item) => item.status === "active" || item.status === "paused");
     if (!current || !/^(?:resume|continue|hi|hello|hey|menu)$/i.test(body)) return undefined;
-    return response("homes_search_status", homesReply(`Your latest Homes search is ${current.status}.`, searchStatusChoices(current.status)), 0, current.id);
+    const status = `Your latest Homes search is ${current.status}.`;
+    if (!(await stoppedSearches(db, participant, input.tenantId)).some((search) => search.id === current.id)) {
+      return response("homes_search_status", homesReply(status, searchStatusChoices(current.status)), 0, current.id);
+    }
+    const blocked = await apartmentAlertsStopped(db, participant.canonicalPhone, { at: now, eventId: input.sourceEventId });
+    return response("homes_search_status", homesReply(`${status} ${blocked ? ALERTS_BLOCKED : "Its alerts are off because you stopped them. To turn them on again, reply “notify me”."}`,
+      [...(blocked ? [] : [{ id: "notify me", title: "Turn on alerts" }]), ...searchStatusChoices(current.status)]), 0, current.id);
   }
 
   if (!draft) {
@@ -276,6 +301,18 @@ export async function processHomesDemandConversation(
   return await stageAction(db, input, participant!, draft, draft.status==='paused'?"resume_search":"activate_search", now, note, shortNote);
 }
 
+const ALERTS_BLOCKED = "You stopped notifications, so Neo will not send alerts. To allow them again, reply START NOTIFICATIONS, then reply “notify me”.";
+
+/** Saved searches, newest first, whose agreement to alerts was given before the person's latest stop. */
+async function stoppedSearches(db: AppDatabase, participant: HomesParticipant, tenantId: string): Promise<HomesSearchSubscription[]> {
+  const stopped: HomesSearchSubscription[] = [];
+  for (const search of await listHomesSearches(db, { tenantId, participantId: participant.id })) {
+    if (["active", "paused"].includes(search.status) && search.notificationConsent && await apartmentAlertsStopped(db, participant.canonicalPhone,
+      { at: search.notificationConsentAt, eventId: search.notificationConsentEventId })) stopped.push(search);
+  }
+  return stopped;
+}
+
 async function requestedResults(db: AppDatabase, input: { tenantId: string; sourceEventId: string; traceId: string; event: WhatsAppInboundWebhookEvent }, search: HomesSearchSubscription, now: string, declined = false): Promise<HomesSupplyConversationResult> {
   const ids = await findHomesRequestedListings(db, { tenantId: input.tenantId, criteria: search, now, limit: 3 });
   const summaries: string[] = [];
@@ -318,7 +355,7 @@ async function applyAnswer(db: AppDatabase, scope: HomesSearchScope, search: Hom
   }
   if (missing === "notification consent") {
     // After a "no", only words that ask for alerts turn them on.
-    const accepted = await hasDeclinedHomesAlerts(db, scope.tenantId, search.id) ? /^(?:yes,? )?notify me[.!]*$/i : /^(?:yes|i agree|consent|notify me|yes,? notify me)$/i;
+    const accepted = await hasDeclinedHomesAlerts(db, scope.tenantId, search.id) ? ALERTS_ACCEPT : /^(?:yes|i agree|consent|notify me|yes,? notify me)$/i;
     if (!accepted.test(body)) return false;
     await updateHomesSearch(db, { ...scope, expectedVersion: search.version, notificationConsent: true,
       notificationPreference: search.notificationPreference ?? "standard", expiresAt: new Date(Date.parse(now) + 30 * 24 * 60 * 60_000).toISOString(), sourceEventId, traceId, now }); return true;
