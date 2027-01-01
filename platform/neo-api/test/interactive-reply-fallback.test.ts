@@ -1,4 +1,5 @@
 // A button or list reply that Meta rejects as unsupported is answered once in plain text.
+import "./support/block-network";
 import assert from "node:assert/strict";
 import test from "node:test";
 

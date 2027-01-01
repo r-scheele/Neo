@@ -294,6 +294,19 @@ Keep local checks short:
 > checks set distinct `PLAYWRIGHT_LAB_APP_PORT`, `PLAYWRIGHT_LAB_PORT` and `NEO_LAB_DATABASE_URL`
 > values and verify the ports and database before starting.
 
+**Tests never contact Meta.** Every test file that can reach code calling Meta, directly or through something it
+imports, starts with `import "./support/block-network";`. The file then refuses every connection except to this machine,
+and fails even if the code under test hides the error. It works the same alone, through npm and in CI.
+
+- `test/offline-meta-tests.test.ts` fails and names the file when a new test needs the import. Put it with the imports at
+  the top: the check ignores one that comes after other code. It needs no database:
+  `node --test --import tsx test/offline-meta-tests.test.ts`.
+- The check finds paths in quotes that start with `.` or `/`. It misses a path built while the test runs, or one written
+  from the package folder, such as `scripts/x.ts`. Add the import yourself in those cases.
+- The import protects only its own process. If a test starts a command that holds a Meta token, even a made-up one, add
+  `"--import", "./test/support/block-network.ts"` to that command as well. The check does not look for this.
+- Live Meta checks are commands in `scripts/`, never test files. They need their own approval and are not affected.
+
 Focused suites available during iteration:
 
 - `npm run test:platform`

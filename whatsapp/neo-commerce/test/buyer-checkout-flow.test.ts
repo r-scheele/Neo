@@ -1,3 +1,4 @@
+import "../../../platform/neo-api/test/support/block-network";
 import { sensitiveCheckoutFields } from "../../../platform/neo-api/src/shared/checkout-address-privacy";
 import type { RuntimeEnv } from "../../../platform/neo-api/src/shared/env";
 import assert from "node:assert/strict";

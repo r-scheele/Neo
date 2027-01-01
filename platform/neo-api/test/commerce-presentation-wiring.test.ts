@@ -1,3 +1,4 @@
+import "./support/block-network";
 import { seedExistingSeller } from "./support/existing-seller";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";

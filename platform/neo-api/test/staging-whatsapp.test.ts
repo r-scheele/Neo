@@ -1,3 +1,4 @@
+import "./support/block-network";
 import { seedExistingSeller } from "./support/existing-seller";
 import { stagingCommerceWriteRefusal } from "../src/commerce/staging-writes";
 import { closedBetaPolicy, commerceWhatsAppAccessPolicy, homesClosedBetaPolicy, isClosedBetaPhoneAuthorized } from "../src/shared/closed-beta";

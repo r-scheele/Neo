@@ -1,4 +1,5 @@
 // On open staging, uncertified, the text copy of a rejected reply goes only where the reply itself could go.
+import "./support/block-network";
 import assert from "node:assert/strict";
 import test from "node:test";
 

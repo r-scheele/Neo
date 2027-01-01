@@ -1,3 +1,4 @@
+import "./support/block-network";
 import assert from "node:assert/strict";
 import test from "node:test";
 import * as replay from "../src/shared/conversation-replay";

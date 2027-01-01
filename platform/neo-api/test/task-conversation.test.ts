@@ -1,3 +1,4 @@
+import "./support/block-network";
 import { activityReply } from "../../../whatsapp/neo-commerce/src/activity-turn";
 import { alertRoute } from "./neo-demand-receipt-fixture";
 import { neoTaskWakeOutbox, sweepNeoTaskWakes } from "../src/neo-core/task-wakes";

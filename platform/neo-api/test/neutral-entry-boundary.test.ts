@@ -1,5 +1,6 @@
 // What a neutral "which workflow is this?" step must keep, and what it should newly do.
 // The planner and assistant are stand-ins that only count calls. No model, provider or network is used.
+import "./support/block-network";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, before, test } from "node:test";

@@ -1,3 +1,4 @@
+import "./support/block-network";
 import { itemInterestIntent, itemInterestReply } from "../../../whatsapp/neo-commerce/src/item-interest-turn";
 import { alertRoute } from "./neo-demand-receipt-fixture";
 import type { WhatsAppInboundWebhookEvent } from "../src/shared/whatsapp-contracts";

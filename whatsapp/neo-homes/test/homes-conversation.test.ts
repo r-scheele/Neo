@@ -1,3 +1,4 @@
+import "../../../platform/neo-api/test/support/block-network";
 import { confirmFixtureRentalCosts } from "../../../platform/neo-api/test/homes-rental-cost-fixture";
 import assert from "node:assert/strict";
 import test from "node:test";

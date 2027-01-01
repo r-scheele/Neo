@@ -1,3 +1,4 @@
+import "./support/block-network";
 import type { NotificationRuntime } from "../src/shared/notifications/dispatch";
 import assert from "node:assert/strict";
 import { AsyncResource } from "node:async_hooks";

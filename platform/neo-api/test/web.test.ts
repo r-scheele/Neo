@@ -1,3 +1,4 @@
+import "./support/block-network";
 import { createBuyerOrderAuthChallenge } from "../src/commerce/buyer-auth";
 import { createCreatorAuthChallenge } from "../src/shared/creator-auth";
 import { mkdtempSync, rmSync } from "node:fs";

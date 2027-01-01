@@ -1,3 +1,4 @@
+import "./support/block-network";
 import { capabilitiesForTurn } from "../src/shared/turn-capabilities";
 import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";

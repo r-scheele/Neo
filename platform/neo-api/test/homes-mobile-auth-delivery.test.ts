@@ -1,3 +1,4 @@
+import "./support/block-network";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";

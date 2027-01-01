@@ -1,3 +1,4 @@
+import "./support/block-network";
 import assert from "node:assert/strict";
 import dns from "node:dns/promises";
 import { once } from "node:events";
