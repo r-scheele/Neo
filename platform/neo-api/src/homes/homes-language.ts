@@ -42,31 +42,38 @@ export function extractHomesInitialDemandCriteria(body: string, now: string | un
 export function extractHomesFollowUpDemandCriteria(body: string, now: string | undefined, context: HomesDemandContext = {}): HomesDemandCriteriaExtraction {
   const result: HomesInitialDemandCriteria = {};
   const hard=body.match(/\b(?:must(?: have| be)?|non-negotiable|require)\s+([^.;!?]{1,500})/i);
-  const preference=body.match(/\b(?:(?:I )?prefer(?:ably)?|(?:(?:a|my) )?preference (?:for|is)|ideally(?!,?\s+(?:i|we|my|our)\b))[,:]?\s+([^.;!?]{1,500})/i);
+  const preference=body.match(/\b(?:(?:I )?prefer(?:ably)?|(?:(?:a|my) )?preference (?:for|is)|(?<!\b(?:budget|limit|rent)\s+(?:is|na)\s+)ideally(?!,?\s+(?:i|we|my|our|located|situated)\b))[,:]?\s+([^.;!?]{1,500})/i);
   const apartment = body.match(/\b((?:studio|duplex|bungalow|self[- ]contain(?:ed)?)|(?:(?:one|two|three|four|1|2|3|4)[- ]*bed(?:room)?)(?:\s+(?:flat|apartment|house|home|duplex|bungalow))?|(?:flat|apartment|house|home|duplex|bungalow))\b/i);
   if (apartment) result.apartmentType = apartment[1].trim();
 
-  const directArea = body.match(directLocation);
-  const proximity = body.match(proximityLocation);
-  const area = locationSpan(directArea ?? proximity) ?? homeAreaBeforeNaira(body, context.areaKnown);
-  const proximityReference = directArea ? locationSpan(proximity)?.label : undefined;
+  const directArea = placeSpan(body, body.match(directLocation), context.areaKnown);
+  const nearby = locationSpan(body.match(proximityLocation));
+  // “In a quiet area near a school” names no area, so the landmark stays a preference.
+  const landmarkOnly = !!directArea || (inDescription.test(body) && !!nearby && !/^[A-Z]/.test(nearby.label));
+  const area = directArea ?? (landmarkOnly ? undefined : nearby) ?? homeAreaBeforeNaira(body, context.areaKnown);
+  const proximityReference = landmarkOnly ? nearby?.label : undefined;
   const searchTermsEnd = context.pendingBudget ? directSearchTermsEnd(body, apartment, area) : undefined;
-  const { budget, question, amounts } = readBudget(body, context, searchTermsEnd, now);
+  const { budget, question, amounts, limits = [] } = readBudget(body, context, searchTermsEnd, now);
   if (area) {
     const start = area.end - area.label.length;
     const amount = amounts.find(({ at }) => at > start && at < area.end);
     result.areaLabel = (amount ? body.slice(start, amount.start).replace(/,[^,]*$|\s+(?:for|at|with|of)\s*$/i, "") : area.label).replace(/,\s*(?:i|we|my|our|they|it)\b.*$/i, "").trim();
   }
-  const budgetStart = Object.keys(budget).length ? (after: number) => amounts.find(({ at }) => at > after)?.start : () => undefined;
-  if (hard) result.hardRequirements = statedWish(body, hard, budgetStart).replace(/[\s,]+(?:(?:and|but)\s+)?(?:i(?:['’]d)?\s+)?(?:prefer(?:ably)?|ideally)\b.*$/is, "");
-  const wish = preference && statedWish(body, preference, budgetStart, area, apartment?.[0]);
-  if (wish) result.preferences = wish;
+  const requirement = hard && statedWish(body, hard, limits)?.replace(/[\s,]+(?:(?:and|but|or|as|because)\s+)?(?:i(?:['’]d)?\s+)?(?:prefer(?:ably)?|ideally)\b.*$/is, "");
+  if (requirement) result.hardRequirements = requirement;
+  // “Ideally ₦4m per year” is about money, whether or not Neo could read it as the limit.
+  const wish = preference && statedWish(body, preference, amounts.map(amount => ({ ...amount, asked: true }))) ? statedWish(body, preference, limits, area, apartment?.[0]) : undefined;
+  const { window, clarify } = parseMoveWindow(body, now);
+  // “Ideally next month” is the move-in date, and “Ideally Karsana” answers Neo's question about the area. “Preferably from March”
+  // inside a longer request stays a preference, because no date can be read from it.
+  const reply = preference?.index === 0;
+  const answer = wish && (onlyDateWords(wish) ? reply || clarify || window.moveInStart : reply && !context.areaKnown && !apartment && namedPlace.test(wish) && body.trim().replace(/[.!]+$/, "").endsWith(wish));
+  if (wish && !answer) result.preferences = wish;
   if (proximityReference && !result.preferences?.toLowerCase().includes(proximityReference.toLowerCase())) {
     result.preferences = [result.preferences, `Close to ${proximityReference}`].filter(Boolean).join("; ");
   }
 
   Object.assign(result, budget);
-  const { window, clarify } = parseMoveWindow(body, now);
   Object.assign(result, window);
   const unread = context.allowBareBudget && !clarify && !Object.keys(result).length && /\d/.test(body);
   const budgetQuestion = question ?? (unread ? "I couldn't find a Naira amount in that message. What is your limit, " + exampleLimit + "?" : undefined);
@@ -143,7 +150,7 @@ const conditionLead = String.raw`(?:if|unless|once|assuming|provided|as long as|
 const locationCondition = String.raw`(?:[ \t]*,[ \t]*|[ \t]+)${conditionLead}`;
 // Words that open a wish about the home. “In an estate” likewise describes the home and never names its area.
 const wishLead = String.raw`(?:must|prefer\w*|ideally|require)`;
-const directLocation = new RegExp(String.raw`\b(?:around|in)\s+(?!an?\s)([A-Za-z][A-Za-z0-9 ,.'-]{1,60}?)(?=${locationCondition}|\s*(?:[.!?;\r\n]|(?:\(|\s[-–—]\s)\s*(?:${wishLead}\b|in\s+an?\s)|,\s*in\s+an?\s|,\s*(?:(?:and|but|with)\s+)?(?:${wishLead}\b|my\s+(?:entire\s+)?budget|entire\s+budget|annual\s+rent|monthly\s+rent|rent\b|total\b|upfront\b|it\b|nothing\s+pass|no\s+pass|under|below|max(?:imum)?|budget|up\s+to|when|by|immediately|this\s+month|next\s+month|close|near|within)|\s+(?:(?:with|and)\s+)?(?:${wishLead}\b|my\s+(?:entire\s+)?budget|entire\s+budget|annual\s+rent|monthly\s+rent|rent\b|total\b|upfront\b|nothing\s+pass|no\s+pass|under|below|max(?:imum)?|budget|up\s+to|when|by|immediately|this\s+month|next\s+month|close|near|within)\b|$))`, "i");
+const directLocation = new RegExp(String.raw`\b(?:around|in)\s+(?!an?\s)([A-Za-z][A-Za-z0-9 ,.'-]{1,60}?)(?=${locationCondition}|\s*(?:[.!?;\r\n]|(?:\(|\s[-–—]\s)\s*(?:${wishLead}\b|in\s+an?\s)|,\s*(?:(?:and|but|with)\s+)?(?:${wishLead}\b|my\s+(?:entire\s+)?budget|entire\s+budget|annual\s+rent|monthly\s+rent|rent\b|total\b|upfront\b|it\b|nothing\s+pass|no\s+pass|under|below|max(?:imum)?|budget|up\s+to|when|by|immediately|this\s+month|next\s+month|close|near|within)|\s+(?:(?:with|and)\s+)?(?:${wishLead}\b|my\s+(?:entire\s+)?budget|entire\s+budget|annual\s+rent|monthly\s+rent|rent\b|total\b|upfront\b|nothing\s+pass|no\s+pass|under|below|max(?:imum)?|budget|up\s+to|when|by|immediately|this\s+month|next\s+month|close|near|within)\b|$))`, "i");
 // “I need a flat in Karsana for ₦3m a year”: directLocation has no way past a ₦. This last resort reads a place only when
 // the whole message is a request for one home in one named place at one price. Otherwise the person is asked.
 // A bare “House in Kano for ₦3m” may be a remark, so it fills an empty area but never replaces a saved one.
@@ -178,24 +185,74 @@ function locationSpan(match: RegExpMatchArray | null): LocationSpan | undefined 
   return { label, start, end: start + match[0].length - (raw.length - label.length) };
 }
 
-// “…, my budget is”, “ for”, “ and rent of”: what leads into an amount, not part of the wish before it.
-const budgetLeadIn = /(?:^|[\s,]+)(?:(?:and|but|with|for|at|around|about|like|up to|under|below|max(?:imum)?|my|our|the|a|annual|yearly|monthly|total|budget|rent|limit|price|package|is|of)[\s:,]*)*$/i;
+const inDescription = /\b(?:around|in)\s+an?\s/i;
+const calendarWord = /\b(?:January|February|March|April|May|June|July|August|September|October|November|December|(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day)\b/;
+const capitalisedName = /^[A-Z][\w'’-]*(?:,? (?:[A-Z][\w'’-]*|\d{1,2}))*$/;
 
+/** The place `directLocation` found, unless the message only describes the home or makes a remark with a price. */
+function placeSpan(body: string, match: RegExpMatchArray | null, areaKnown = false): LocationSpan | undefined {
+  const span = locationSpan(match);
+  if (!match || !span) return undefined;
+  const label = span.label.replace(/[\s,]+in\s+an?\s.*$/i, "");
+  const end = span.end - (span.label.length - label.length), rest = body.slice(end);
+  const named = capitalisedName.test(label) && !calendarWord.test(label);
+  // After “in a quiet area”, a later “in …” may be “in good condition”. Only a written name is the area.
+  if (inDescription.test(body.slice(0, span.start)) && !(named && /^[a-z]/.test(match[0]))) return undefined;
+  // “House in Kano (preferably new) ₦3m” may be a remark, as in `homeAreaBeforeNaira`.
+  const remark = /^[\s,]*(?:(?:and|but|with)\s+)?(?:[(–—-]|prefer\w+|ideally)/i.test(rest) && /^[^.!?;\n]*(?:₦|\d\s?(?:k|m|million)\b)/i.test(rest);
+  if (remark && !isHomesDemandIntent(body) && (areaKnown || !named)) return undefined;
+  return { label, start: span.start, end };
+}
+
+// The words that lead into an amount (“…, my budget is”, “ for”, “ and rent of”) or follow it (“ per year max”) belong to the budget.
+const budgetWord = String.raw`(?:and|but|or|with|for|at|around|about|like|up to|under|below|max(?:imum)?|my|our|the|an?|annual|yearly|monthly|total|entire|whole|budget|rent|limit|price|package|money|is|na|be|of|to|i|we|have|can|could|will|should|must|not|no|never|exceed|pass|more|than|pay|spend|afford|offer)`;
+const budgetClause = new RegExp(String.raw`^[\s:]*(?:${budgetWord}\b[\s:]*)*$`, "i");
+const budgetLead = new RegExp(String.raw`\s+(?:and|but|or|with|for|at|around|about|under|below|up to|max(?:imum)?|my|our|budget|rent)\b(?:[\s:]+${budgetWord}\b)*[\s:]*$`, "i");
+const budgetTail = /^(?:\s+(?:(?:is|na)\s+)?(?:(?:my|our|the)\s+)?(?:max(?:imum)?|only|rent|total|package|upfront|budget|limit)\b)*(?:\s*\))?/i;
 // In “I prefer to pay ₦3m” the amount is the wish itself.
-const payVerbEnd = new RegExp(String.raw`\b${pay}$`, "i");
+const payVerbEnd = new RegExp(String.raw`\b${pay}\s*$`, "i");
 
-/** The words of a stated wish, without the budget, the area or the home type that the same sentence goes on to give. */
-function statedWish(body: string, match: RegExpMatchArray, budgetStart: (after: number) => number | undefined, area?: LocationSpan, home?: string): string {
-  const all = match[1]!.trim(), start = match.index! + match[0].length - match[1]!.length, end = start + match[1]!.length;
-  const amount = budgetStart(start);
-  const beforeBudget = amount !== undefined && amount < end ? body.slice(start, amount).replace(budgetLeadIn, "") : "";
-  let text = beforeBudget && !payVerbEnd.test(beforeBudget) ? beforeBudget : all;
-  if (area && area.start >= start && area.start < start + text.length) {
-    const before = body.slice(start, area.start).replace(/[\s,]+$/, ""), after = body.slice(area.end, start + text.length).replace(home ?? "", "");
-    if (before && !/[\p{L}\d]/u.test(after)) text = before;
-    if (home && before.replace(/^an?\s+/i, "").toLowerCase() === home.toLowerCase()) return "";
+/** `asked`: Neo is still asking whether this amount is the limit. */
+type Span = { start: number; end: number; asked?: boolean };
+
+/** The whole phrase that states an accepted budget, looking back no further than `from`. */
+function budgetPhrase(body: string, from: number, { start, end, asked }: Span): Span | undefined {
+  const before = body.slice(from, start), clauseAt = /(?:^|[,;(–—]|\s-\s)([^,;(–—]*)$/.exec(before.replace(/\s-\s(?!.*\s-\s)/, " – "));
+  const clause = clauseAt?.[1] ?? before;
+  const lead = budgetClause.test(clause) ? clause.length : (budgetLead.exec(before)?.[0].length ?? 0);
+  if (lead === before.length && payVerbEnd.test(before)) return undefined;
+  // An unconfirmed “fee under ₦200k” keeps its amount. One that stands alone, as in “gated, ₦3m per year”, is the budget in question.
+  if (asked && !budgetClause.test(clause)) return undefined;
+  const after = body.slice(end), period = localPeriod(after);
+  const tail = end + (period && /^[\s,(]*(?:for\s+)?$/i.test(after.slice(0, period.start)) ? period.end : 0);
+  return { start: start - lead, end: tail + budgetTail.exec(body.slice(tail))![0].length };
+}
+
+/** A stated wish without the budget, area or home type given in the same sentence. Every other word is kept. */
+function statedWish(body: string, match: RegExpMatchArray, limits: Span[], area?: LocationSpan, home?: string): string | undefined {
+  const end = match.index! + match[0].length, start = end - match[1]!.length;
+  const without = (from: number, to: number) => {
+    const parts: string[] = [];
+    for (const limit of limits) {
+      const cut = limit.start >= from && limit.start < to ? budgetPhrase(body, from, limit) : undefined;
+      if (cut) { parts.push(body.slice(from, cut.start)); from = Math.min(cut.end, to); }
+    }
+    return [...parts, body.slice(from, to)].map((part, index) => part.replace(/[\s,;:(–—-]+$/, "").replace(index ? /^[\s,;:)–—-]*(?:(?:and|but)\b[\s,]*)?/i : /^\s+/, ""))
+      .filter(part => /[\p{L}\d]/u.test(part)).join(", ");
+  };
+  let text = without(start, end);
+  if (area && area.start >= start && area.start < end) {
+    const before = without(start, area.start), after = without(area.end, end).replace(/^[\s,]+/, "");
+    if (home && before.replace(/^an?\s+/i, "").toLowerCase() === home.toLowerCase()) text = after;
+    else if (before && !/[\p{L}\d]/u.test(after.replace(home ?? "", ""))) text = before;
   }
-  return text.includes("(") ? text.trim() : text.replace(/\)\s*$/, "").trim();
+  return (text.includes("(") ? text : text.replace(/\)\s*$/, "")).trim() || undefined;
+}
+
+const dateWords = new RegExp(String.raw`\b(?:${calendarWord.source}|(?:from|by|on|in|around|before|after|this|next|month|week|today|tomorrow|immediately|asap|right away|the|of|or|\d{1,2}(?:st|nd|rd|th))\b)`, "gi");
+
+function onlyDateWords(text: string): boolean {
+  return /[a-z]/i.test(text) && !/[a-z]/i.test(text.replace(dateWords, ""));
 }
 
 const directSearchLead = /^\s*(?:please[,\s]+)?(?:(?:(?:i|we)\s+)?(?:need|want|find|dey find)|(?:(?:i am|i['’]m|we are|we['’]re)\s+)?(?:looking|searching) for)\s+(?:an?\s+|the\s+)?(?:(?:un)?furnished\s+)?$/i;
@@ -217,7 +274,9 @@ function hasOwnLabel(text: string, allowLocation = false): boolean {
   return /[a-z\d]/i.test(rest.replace(plainWords, "|"));
 }
 
-type BudgetReading = { amounts: ReturnType<typeof scanLocalValues>["amounts"]; budget: HomesInitialDemandCriteria; question?: string };
+type BudgetReading = { amounts: ReturnType<typeof scanLocalValues>["amounts"]; budget: HomesInitialDemandCriteria; question?: string;
+  /** Where the message states its own limit, read or still to be confirmed. */
+  limits?: Span[] };
 const exampleLimit = "for example ₦2m a year";
 
 const budgetCommitment = /^(?:(?:please|abeg)\s+)?(?:(?:make|keep|put) (?:it|e|am)|(?:set|change|update|raise|lower|increase|reduce) (?:(?:(?:my|the) )?(?:rent|budget|limit)|it) to|(?:(?:i|we)\s+(?:can|will|fit)|(?:i|we)['’]ll) (?:pay|spend|afford|do|offer|manage))\b\s*/i;
@@ -371,6 +430,7 @@ function readBudget(body: string, { allowBareBudget, budgetKnown, replacingBudge
   const choose = (from: typeof readings) => [...new Set(from.flatMap(({ values }) => values))].map(value => formatNaira(value)).join(" or ");
 
   const limits = readings.filter(({ limit }) => limit);
+  const stated = limits.map(({ amount }) => amount);
   const exact: typeof limits = [];
   for (const reading of limits.filter(({ amount, values }) => values[0] && !amount.range && /^(?:exact|cap)$/.test(amount.qualifier))) {
     const same = exact.find(other => other.values[0] === reading.values[0] && other.total === reading.total);
@@ -382,7 +442,7 @@ function readBudget(body: string, { allowBareBudget, budgetKnown, replacingBudge
   }
   const packages = exact.filter(({ total }) => total).length;
   if (limits.some(({ amount, values }) => amount.range && values[0] !== values[1]) || packages > 1 || exact.length - packages > 1 || (exact.length === 2 && limits.some(({ joined }) => joined))) {
-    return ask(`Which is your exact limit, ${choose(limits)}?`);
+    return { ...ask(`Which is your exact limit, ${choose(limits)}?`), limits: stated };
   }
   if (exact.length) {
     const budget: HomesInitialDemandCriteria = {};
@@ -392,7 +452,7 @@ function readBudget(body: string, { allowBareBudget, budgetKnown, replacingBudge
       else if (period) Object.assign(budget, { maxRentMinorUnits: value, maxRentPeriod: period });
       else question = meaning(value!);
     }
-    return { amounts, ...question, budget: { ...budget, ...question?.budget } };
+    return { amounts, ...question, limits: stated, budget: { ...budget, ...question?.budget } };
   }
 
   const other = readings.filter(({ amount }) => !budgetKnown || allowBareBudget || (amount.evidence && /\b(?:budget|limit)\b/i.test(body.slice(0, amount.at))));
@@ -406,7 +466,7 @@ function readBudget(body: string, { allowBareBudget, budgetKnown, replacingBudge
   if (first.refused || first.amount.qualifier === "unclear") {
     return ask(`What is the most you can spend, ${exampleLimit}?`);
   }
-  return confirm(first.values[0]!, first.period);
+  return { ...confirm(first.values[0]!, first.period), limits: stated.length ? stated : [{ ...first.amount, asked: true }] };
 }
 
 export function homesBudgetQuestion({ minorUnits, unconfirmedPeriod }: HomesPendingBudget): string {

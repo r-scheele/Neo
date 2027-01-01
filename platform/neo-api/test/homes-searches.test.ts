@@ -322,6 +322,17 @@ test("a stated preference is saved apart from the area and survives follow-ups",
       const { reply } = await say(phone, "resume");
       assert.match(reply, /Area: Karsana\n/); assert.match(reply, /Preferences: a balcony;/);
     }
+    // Later replies never turn a date or a remark into a preference or an area.
+    const phone = "+2348000000099", kept = { ...first, hard_requirements: "a borehole, no shared compound" };
+    assert.deepEqual((await say(phone, "I need a one-bedroom apartment in Karsana, must have a borehole, budget ₦3m per year, no shared compound. Preferably in an estate")).saved, kept);
+    assert.equal((await say(phone, "House in Kano, in an estate for ₦3m")).saved?.area_label, "Karsana");
+    assert.deepEqual((await say(phone, "Ideally next month")).saved, { ...kept, apartment_type: "House", move_in_start: "2027-02-01" });
+    // The area question takes a name, not a description of the home.
+    const asked = "+2348000000098";
+    await say(asked, "I need a one-bedroom apartment. Budget ₦3m per year");
+    const described = await say(asked, "In an estate");
+    assert.equal(described.saved?.area_label, null); assert.match(described.reply, /Which area do you want\?/);
+    assert.equal((await say(asked, "Ideally Karsana")).saved?.area_label, "Karsana");
     const { criteria } = await homesCanonicalSearchPlanner.capture({ text: "I’m looking for a one-bedroom apartment in Karsana, preferably in an estate. My budget is ₦3 million per year.", now: "2027-01-01T12:00:00Z", search: {} as HomesSearchSubscription, missingFields: [] });
     assert.deepEqual([criteria.areaLabel, criteria.preferences, criteria.apartmentType, criteria.maxRentMinorUnits], ["Karsana", "in an estate", "one-bedroom apartment", 300_000_000], "the app reads it the same way");
   } finally { await db.close(); }

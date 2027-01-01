@@ -272,7 +272,10 @@ async function applyAnswer(db: AppDatabase, scope: HomesSearchScope, search: Hom
     await updateHomesSearch(db, { ...scope, expectedVersion: search.version, apartmentType: body, sourceEventId, traceId, now }); return true;
   }
   if (missing === "desired area or reference location") {
-    await updateHomesSearch(db, { ...scope, expectedVersion: search.version, areaLabel: body, sourceEventId, traceId, now }); return true;
+    // “In an estate” describes the home. It is not the name of an area.
+    const areaLabel = body.replace(/^\s*(?:ideally|preferably)[,\s]+/i, "");
+    if (/^\s*(?:(?:in|around)\s+)?an?\s/i.test(areaLabel)) return false;
+    await updateHomesSearch(db, { ...scope, expectedVersion: search.version, areaLabel, sourceEventId, traceId, now }); return true;
   }
   if (missing === "move-in date") {
     const window = extractHomesInitialDemandCriteria(body, sourceTime);

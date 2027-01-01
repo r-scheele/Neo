@@ -121,6 +121,29 @@ test("the area, the preference, the home type and the budget come apart in any o
   assert.deepEqual([both.areaLabel, both.hardRequirements, both.preferences, both.maxRentMinorUnits], ["Karsana", "a borehole", "in an estate", 300_000_000]);
   assert.equal(extractHomesFollowUpDemandCriteria(`${ask}, preferably close to a school. ${budget}`, "2027-01-01T12:00:00Z").criteria.preferences, "close to a school");
   // Money that is not a stated budget stays in the wish, so nothing the customer said is lost.
+  // Only the budget phrase leaves the wish. Words after it and other amounts stay.
+  const wishes = (body: string, context = {}) => { const { areaLabel, hardRequirements, preferences } = extractHomesFollowUpDemandCriteria(body, "2027-01-01T12:00:00Z", context).criteria; return [areaLabel, hardRequirements, preferences]; };
+  for (const [body, hard, preference] of [
+    ["must have a borehole, budget ₦3m per year, no shared compound", "a borehole, no shared compound", undefined],
+    ["preferably in an estate, budget ₦3m per year, with a balcony and parking", undefined, "in an estate, with a balcony and parking"],
+    ["must be tiled, max ₦3m per year, must have prepaid meter", "tiled, must have prepaid meter", undefined],
+    ["preferably gated, ₦3m per year, close to the main road", undefined, "gated, close to the main road"],
+    ["preferably in an estate (₦3m per year)", undefined, "in an estate"],
+    ["preferably in an estate, rent should not exceed ₦3m per year", undefined, "in an estate"],
+    ["must have caution fee under ₦200k. Budget ₦3m per year", "caution fee under ₦200k", undefined],
+    ["must have service charge not more than ₦200k a year and parking. My budget is ₦3m per year", "service charge not more than ₦200k a year and parking", undefined],
+    ["preferably with service charge below ₦200k, budget ₦3m per year", undefined, "with service charge below ₦200k"],
+    ["preferably from March. Budget ₦3m per year", undefined, "from March"],
+  ] as const) assert.deepEqual(wishes(`I need a flat in Karsana, ${body}`), ["Karsana", hard, preference], body);
+  assert.deepEqual(wishes("I prefer a one bedroom in Karsana, in an estate, with a balcony. Budget ₦3m per year"), ["Karsana", undefined, "in an estate, with a balcony"]);
+  assert.deepEqual(wishes("I prefer a house with low rent, budget ₦3m per year"), [undefined, undefined, "a house with low rent"]);
+  // After “in an estate”, a later “in …” is the area only when it is a name.
+  for (const body of ["in a quiet area, must be in good condition", "in an estate, available in January", "in a nice area, rent to be paid in advance", "in a quiet street with light in the compound", "in a quiet area near a school"]) assert.equal(wishes(`I need a flat ${body}. Budget ₦3m per year`)[0], undefined, body);
+  // A remark with a price never replaces a saved area. A date, an amount or a place name alone is not a preference.
+  for (const body of ["House in Kano, in an estate for ₦3m", "House in Kano (preferably new) ₦3m", "House in Kano, preferably new ₦3m", "House in Kano - in a good street ₦3m", "I want it in a quiet street with light in the compound"]) assert.equal(wishes(body, { areaKnown: true, budgetKnown: true })[0], undefined, body);
+  assert.equal(wishes("House in most places, in an estate ₦3m")[0], undefined);
+  for (const body of ["Ideally next month", "Preferably next month", "Ideally by March 10", "Ideally ₦4m per year", "My budget is ideally ₦4m per year"]) assert.equal(wishes(body, { areaKnown: true, budgetKnown: true })[2], undefined, body);
+  assert.deepEqual(wishes("Ideally Karsana"), [undefined, undefined, undefined]);
   assert.equal(extractHomesFollowUpDemandCriteria("I prefer to pay ₦3m per year", "2027-01-01T12:00:00Z").criteria.preferences, "to pay ₦3m per year");
   // A dash or bracket before a price or a second name does not decide the area.
   for (const body of ["flat in Abuja (Karsana) for ₦3m", "House in Kano - ₦3m"]) assert.equal(read(body)[0], undefined, body);
