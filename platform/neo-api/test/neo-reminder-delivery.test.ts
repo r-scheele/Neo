@@ -794,6 +794,46 @@ for (const [when, drops, committed] of [["several times", 5, false], ["after the
   }));
 }
 
+// Both end with nothing handed to the provider. Today the next worker finds the unused marker and cannot tell.
+for (const cause of ["the database stays away past every try to put it back", "another worker takes the lease first"] as const) {
+  test(`a paid reminder that never left is not recorded as unknown when ${cause}`, () => withDb(async (f) => {
+    const staged = await paidReminder(f);
+    const later = () => new Date(Date.now() + 120_000).toISOString();
+    const lock = f.db.withAdvisoryLock.bind(f.db);
+    const { occurrenceId } = await f.publish();
+    if (cause.startsWith("another")) {
+      const check = staged.delivery.runtime.sendStillFree!;
+      let taken = false;
+      staged.delivery.runtime.sendStillFree = async (...args) => {
+        if (!taken) {
+          taken = true;
+          await staged.tick(later());
+        }
+        await check(...args);
+        return false;
+      };
+      await staged.tick();
+      assert.equal(taken, true);
+    } else {
+      const seen = dropConnection(staged, 3);
+      let away = true;
+      let dropped = 0;
+      f.db.withAdvisoryLock = (async (...args: Parameters<typeof lock>) => {
+        if (!away || seen.reads < 3) return await lock(...args);
+        dropped += 1;
+        throw Object.assign(new Error("Connection terminated unexpectedly"), { code: "57P01" });
+      }) as typeof f.db.withAdvisoryLock;
+      await staged.tick().catch(() => undefined);
+      away = false;
+      assert.equal(dropped, 20, "every try to put it back was used");
+      await staged.tick(later());
+    }
+    assert.equal(staged.sends.length, 0, "nothing was handed to the provider");
+    assert.notEqual((await f.status(occurrenceId))?.state, "unknown");
+    assert.deepEqual((await staged.holds()).filter((hold) => hold.open), [], "no money stays held");
+  }));
+}
+
 test("a STOP check that cannot be read sends nothing and waits before trying again", () => withDb(async (f) => {
   const staged = await pricedStaging(f);
   const { occurrenceId } = await f.publish();
