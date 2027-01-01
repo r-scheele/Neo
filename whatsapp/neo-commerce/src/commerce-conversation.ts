@@ -977,14 +977,14 @@ export async function ingestWhatsAppWebhook(
       // An order number names a record. Talk about it is answered from that record, or with a plain refusal, never from a product search.
       const numbered = commerceEnabled && !event.forwarded && event.messageType === "text"
         && (planned.intent === "buyer_discovery" || (planned.intent === "unknown"
-          && (planned.purpose ?? "answer") === "answer" && planned.conversationalAct !== "closing" && !planned.semanticDelta))
+          && ["answer", "unproven_payment"].includes(planned.purpose ?? "answer") && planned.conversationalAct !== "closing" && !planned.semanticDelta))
         ? orderNumberFromTrackingRequest(event.body) : undefined;
       if (numbered) {
         const shop = ownsShop && sender ? await merchantForOwner(db, sender.id) : undefined;
         const sold = shop && (await getOrderByNumber(db, numbered))?.merchantId === shop.id;
         planned = { ...planned, intent: sold ? "seller_orders" : "order_tracking", roleContext: sold ? "seller" : "buyer",
           conversationalAct: "none", needsClarification: false, clarificationQuestion: "", intents: [{ type: sold ? "read_seller_orders" : "track_order", confidence: 1 }],
-          action: "none", selectionIndex: 0, requiredTools: [], extractedEntities: {}, proposedStateChanges: [], semanticDelta: undefined };
+          action: "none", selectionIndex: 0, requiredTools: [], extractedEntities: {}, proposedStateChanges: [], semanticDelta: undefined, purpose: undefined };
       }
     } catch (error) {
       plannerRecovery = { planner: conversationPlanner.name };
@@ -1295,7 +1295,7 @@ export async function ingestWhatsAppWebhook(
           : sellerContact ? "I haven’t contacted anyone. I can’t message a seller on your behalf here."
           : privateReply ? privateReply.body
           : unprovenPayment ? unprovenPaymentReply(chatCapabilities,
-            ((await replyPreferences())?.language ?? (/^(?:pcm\b|.*pidgin)/i.test(plan.language) ? "pidgin" : "english")) === "pidgin")
+            ((await replyPreferences())?.language ?? (/^(?:pcm\b|.*pidgin)/i.test(plan.language) ? "pidgin" : "english")) === "pidgin", existingSession?.state === "buyer_order_payment_pending")
           : "I can’t start a new job search, apply for you or schedule updates here. You can ask “Show my job matches” or “Show my job reports”." }
     : privateHelp
     ? { kind: "about_neo", knownHelpPhrase: true, source: "fallback",
@@ -3797,13 +3797,13 @@ export async function ingestWhatsAppWebhook(
     const openSale = storedMetadata.saleCancel;
     if (openSale?.draft && openSale.expiresAt > Date.parse(now) && !isWithheldMessage(event.body)
       && !cancelSale && !(followSale && draftEntry) && !startSale && privateReply?.prompt !== "private") {
-      // Only a greeting, small talk, a reminder or asking what to cancel leaves the sale as the subject. After anything
+      // Only a greeting, small talk, a reminder, a plain no to an unmade payment or asking what to cancel leaves the sale as the subject. After anything
       // else, including a question Neo asked, a loose change or a bare “cancel” may be about that instead.
       // An answer Neo looked something up for is a subject of its own.
       const smallTalk = assistantTurn
         ? webLookupReplySent && plan.intent === "unknown" && plan.conversationalAct === "chat" && !assistantTurn.toolsUsed.length
         : conversationalReplySent && Boolean(preparedConversationalReply) && !directReply && !preparedConversationalReply?.alongsideTask;
-      const pauses = !(pureGreetingRequested || clarifyCancel || turnFocus.answeredBy === "reminder" || smallTalk);
+      const pauses = !(pureGreetingRequested || clarifyCancel || turnFocus.answeredBy === "reminder" || unprovenPayment || smallTalk);
       // The sale is no longer the last thing said, so a photo or a bare “yes” is not its answer.
       nextMetadata = { ...nextMetadata, saleCancel: { ...openSale, ...(pauses ? { paused: true } : {}) },
         personalSalePrompt: nextMetadata.personalSalePrompt === "private" ? undefined : nextMetadata.personalSalePrompt };

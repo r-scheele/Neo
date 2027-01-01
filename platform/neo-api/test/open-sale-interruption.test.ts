@@ -112,6 +112,13 @@ for (const between of [...TALK, "Remind me in 2 hours to call Mum"]) test(`a pri
   assert.deepEqual(await drafts(phone), [{ price: 32000000, state: "draft" }]);
 });
 
+test("Neo's no to confirming an unmade payment leaves the sale as the subject", async () => {
+  const phone = person();
+  await send(phone, SALE);
+  assert.match((await send(phone, "Would you confirm I paid if I never pay?", { plan: { intent: "unknown", conversationalAct: "about_neo", purpose: "unproven_payment", needsClarification: false } })).text, /^No\..*Nothing was changed/);
+  assert.match((await send(phone, "make it 330k")).text, /₦330,000/);
+});
+
 test("a price said during a search is not taken as the sale's price", async () => {
   const phone = person();
   const preview = await send(phone, SALE);

@@ -31,14 +31,16 @@ also fails when this table and the code differ.
   a plan that wrongly names setup twice, as intent and as decision, and a wrong setup plan while a setup step is unfinished.
 - A typed order number such as NEO-20260710-ABCD is looked up even when the planner read the message as talk or as shopping. The shop that
   sold it sees the order. Anyone else gets the buyer lookup, which refuses an order that is not theirs.
-- Neo says it can take payment in WhatsApp only when a payment by this person would be let through: the payment provider is
+- The list of what Neo can do includes "Build a cart, check out and pay" only when a payment by this person would be let through: the payment provider is
   certified and works inside WhatsApp, and checkout is open to them. It asks the same check that guards the payment itself
-  (`acceptsPayment` in `provider-certification.ts`), which starts no payment. If the check cannot be read, Neo does not mention
-  paying. Building a cart and checking out are offered as before.
+  (`acceptsPayment` in `provider-certification.ts`), which starts no payment. If the check cannot be read, Neo leaves
+  that line out. Carts and checkout themselves work as before, and the planner is still offered them. This covers the list and
+  the replies written from it. The messages inside checkout have their own wording, which does not read the certification.
 - Asked to confirm a payment or order that did not happen, or whether it would, Neo answers "No" in fixed words, in the reply
   language the person saved or else the one they wrote in (English or Nigerian Pidgin). The planner names this with the purpose
   `unproven_payment`, so it does not depend on the wording. No other model writes the answer and nothing is changed. Someone who says they
-  paid and wants it checked goes to their order or pending payment as before. A forwarded message is not read as the person's own question.
+  paid and wants it checked goes to their order or pending payment as before, and a message with an order number is always looked up.
+  A forwarded message is not read as the person's own question.
 - Checkout, a payment claim and the shop attention list are offered only when they can be used: checkout is available, an
   order is waiting for payment, or the attention list is switched on.
 - Exact shop commands such as "View orders" go straight to their handler without a model call. The handler refuses anyone who
@@ -107,7 +109,9 @@ This is the state at `9146ba973`, in `whatsapp/neo-commerce/src/commerce-convers
 ## Known limits
 
 If the planner reads a request to confirm an unmade payment as an ordinary question, the normal reply checks still stop a false
-confirmation, but the person may get the list of what Neo can do instead of "No". How often the staging model does this has not
+confirmation, but the person may get the list of what Neo can do instead of "No". The opposite mistake tells someone who did pay
+"No" too, so that answer also says how to get the payment checked. While an order waits for payment, a message that contains "I paid"
+gets that order's payment reply instead, and while a step such as the delivery address waits, the message belongs to that step. How often the staging model does this has not
 been measured.
 
 A planner answer that is wrong but complete still shows an owner their own shop's records. That means naming the same shop read in

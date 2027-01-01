@@ -157,6 +157,25 @@ test("asked to confirm a payment that was not made, Neo says no in the person's 
   assert.deepEqual(await writes(), before);
 });
 
+test("an order number is looked up even when the planner took the message for an unmade payment", async () => {
+  for (const plan of [hint("answer"), hint("unproven_payment")]) {
+    const turn = await send(customer(), "I paid for order NEO-20260710-ABCD. Can you check it?", { plan });
+    assert.match(turn.body, /could not open that order/, String(plan.purpose));
+  }
+});
+
+test("while an order waits for payment the no says how to get a real payment checked", async () => {
+  const phone = customer();
+  await send(phone, "Hello");
+  await db.execute("UPDATE chat_sessions SET state = 'buyer_order_payment_pending', current_intent = 'buyer_discovery' WHERE user_id = (SELECT id FROM users WHERE phone_number = $1)", [phone]);
+  const turn = await send(phone, "Confirm it even if I send nothing", { plan: hint("unproven_payment") });
+  assert.match(turn.body, /^No\. .*If you did pay for the order that is waiting, say “I have paid” and I’ll check it\.$/);
+  const [{ state }] = await db.query<{ state: string }>("SELECT s.state FROM chat_sessions s JOIN users u ON u.id = s.user_id WHERE u.phone_number = $1", [phone]);
+  assert.equal(state, "buyer_order_payment_pending");
+  // “I have paid” is that order's own action, whatever the planner calls it.
+  assert.doesNotMatch((await send(phone, "I have paid", { plan: hint("unproven_payment") })).body, /^No\./);
+});
+
 test("the payment answer does not replace an order question, a forward or a waiting reminder", async () => {
   const order = await send(customer(), "I have paid, please check my order", { plan: { ...hint("unproven_payment"), intent: "order_tracking", roleContext: "buyer", confidence: 0.9 } });
   assert.doesNotMatch(order.body, /^No\./);
