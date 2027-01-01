@@ -1,4 +1,4 @@
-import { redactSecrets, redactSecretsDeep, WITHHELD_IDENTITY_MESSAGE, WITHHELD_MESSAGE } from "./secret-redaction";
+import { isWithheldMessage, redactSecrets, redactSecretsDeep, WITHHELD_IDENTITY_MESSAGE, WITHHELD_MESSAGE } from "./secret-redaction";
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { ProviderResponseError } from "./durable-queue";
 import type { RuntimeEnv } from "./env";
@@ -334,6 +334,12 @@ export function createOpenAiJsonPlannerTransport(config: OpenAiConversationPlann
 export function createOpenAiConversationPlannerProvider(config: OpenAiConversationPlannerConfig, bindings: { payload: (model: string, input: ConversationPlannerInput) => unknown; interpret: (output: Record<string, unknown>, input: ConversationPlannerInput) => ConversationPlan; promptVersion: string; schemaVersion: string }): ConversationPlanner {
   const { model, maximumAttempts, generate } = createOpenAiJsonPlannerTransport(config);
   const capturePlan = async (input: ConversationPlannerInput): Promise<ConversationPlannerCapture> => {
+    // Replay capture comes straight here with the stored body, so the webhook's own guard does not cover it.
+    if (isWithheldMessage(input.body)) {
+      const proposedOutput = { intent: "unknown", roleContext: "unknown", confidence: 1, replyMode: "text", action: "none", selectionIndex: 0,
+        needsClarification: false, clarificationQuestion: "", language: "en-NG", reason: "The message was withheld before planning" };
+      return { proposedOutput, effectiveOutput: bindings.interpret(proposedOutput, input) };
+    }
     const { proposedOutput, providerResponseId, providerUsage } = await generate((model) => bindings.payload(model, input));
     return {
       proposedOutput,
@@ -417,6 +423,12 @@ export function redactSensitiveIdentityEvent(event: WhatsAppInboundWebhookEvent)
     .replace(/\b(?:Bearer\s+)?(?:tok|sk|pk|access|refresh|provider|verification)[_-](?:live|test)?[_-]?[A-Za-z0-9._-]{4,}\b/gi, "[REDACTED SECRET]")
     .replace(/\b\d{4,12}\b/g, "[REDACTED SECRET]"));
 
+  const clean = (text: string | undefined) => text && (isSensitiveIdentityMessage(text)
+    ? redactSecrets(text) === WITHHELD_MESSAGE ? WITHHELD_IDENTITY_MESSAGE : redact(text)
+    : dropUnbound(redactSecrets(text)));
+  // A display label is never a choice, so one that is only a button id is removed like the raw copy of it.
+  const label = (text: string) => clean(dropButtonId(text));
+
   const buyerCheckoutFlowResponse = isBuyerCheckoutFlowKey(event.flowResponse?.flow_type)
     || isBuyerCheckoutFlowKey(event.flowResponse?.flow_key);
   const blocked = buyerCheckoutFlowResponse && event.flowResponse ? sensitiveCheckoutFields(event.flowResponse) : [];
@@ -434,9 +446,13 @@ export function redactSensitiveIdentityEvent(event: WhatsAppInboundWebhookEvent)
 
   return {
     ...event,
-    body: event.body && (tappedId ?? (isSensitiveIdentityMessage(event.body)
-      ? redactSecrets(event.body) === WITHHELD_MESSAGE ? WITHHELD_IDENTITY_MESSAGE : redact(event.body)
-      : dropUnbound(redactSecrets(event.body)))),
+    body: event.body && (tappedId ?? clean(event.body)),
+    // The body can be a copy of any of these, and the whole event is stored.
+    ...(event.buttonText ? { buttonText: label(event.buttonText) } : {}),
+    ...(event.media?.fileName ? { media: { ...event.media, fileName: label(event.media.fileName) } } : {}),
+    ...(event.location ? { location: { ...event.location,
+      ...(event.location.name ? { name: label(event.location.name) } : {}),
+      ...(event.location.address ? { address: label(event.location.address) } : {}) } } : {}),
     flowResponse: redactedFlowResponse,
     // The original nfm_reply also carries an encoded copy of the address.
     rawPayload: blocked.length ? {} : keepTappedId(event.rawPayload,

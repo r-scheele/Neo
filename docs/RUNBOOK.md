@@ -698,6 +698,8 @@ The separate `mock` verifier is required for contact verification and disclosure
 adapters out of deployed environments. To check both people on loopback with test data, run
 `NEO_BROWSER_FIXTURE_EVIDENCE=/tmp/interest-check node --test --import tsx test/item-interest-http.test.ts`
 with local Playwright Chromium installed. It uses fixture link callbacks and writes screenshots.
+The WhatsApp privacy check ignores only the local test server’s exact origin at the start of a link.
+It still checks the path, query and surrounding text, including when the test port is 33067.
 With the same mock setup, open a permitted sold or expired notice and click **Find another**.
 Buyer sign-in returns only to `/interest/find-another` with no query. Enter fresh criteria and
 review, then discard or confirm. Run `NEO_BROWSER_FIXTURE_EVIDENCE=/tmp/item-check node --test --import tsx test/public-item.test.ts`

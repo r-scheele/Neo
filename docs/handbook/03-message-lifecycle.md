@@ -10,6 +10,8 @@ Example:
 
 Meta sends a signed webhook to Neo.
 
+If a Homes message or caption was withheld for privacy, Neo asks the sender to try again without the secret. It skips the attachment and leaves the current question open.
+
 The HTTP boundary verifies the request, resolves the signed receiving WABA and `phone_number_id` to one enabled vertical route, normalizes and redacts the payload, and writes an inbox event before returning success to Meta. Each receipt gets its own server-generated `x-request-id`. The inbox assigns an independent execution trace that stays with the queue work through retries. Duplicate receipts keep the original trace. A verified receipt returns the execution trace in `X-Neo-Execution-Trace`. Retained receipt logs use the separate acknowledgement ID. An unknown or disabled number is rejected before durable receipt. Planning does not happen inside the webhook response.
 
 ```mermaid

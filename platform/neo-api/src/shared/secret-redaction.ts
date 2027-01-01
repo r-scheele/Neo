@@ -8,6 +8,11 @@ export const WITHHELD_MESSAGE = "[REDACTED SECRET: message mentioning a password
 // For a message that also carries an identity number or one-time code, so the existing identity notice still applies.
 export const WITHHELD_IDENTITY_MESSAGE = "[REDACTED SECRET: message mentioning an OTP, password or PIN]";
 
+/** The whole message was withheld. No model may see the turn, not even the notice that replaced it. */
+export function isWithheldMessage(text: string | undefined): boolean {
+  return text === WITHHELD_MESSAGE || text === WITHHELD_IDENTITY_MESSAGE;
+}
+
 const SECRET_TERM = /(?<![\p{L}])(?:(?:my)?pins?(?:\s*code)?|p(?:\.\s*|\s+)i(?:\.\s*|\s+)n|c\.\s*v\.\s*v|(?:my)?(?:pass[\s\p{Pd}]*(?:word|wrd|code|phrase)|pas+word|passward|passwrd)s?|pwd|pw|cvv2?|cvc2?|otp|(?:security|card|atm|secret)\s+(?:code|number)|(?:three|3)\s+digits?\s+(?:at|on|behind)\b|the\s+code\s+(?:is|na)|(?:seed|recovery)[\s\p{Pd}]*phrase|api[\s\p{Pd}_]*key|(?:access|auth|refresh|secret)[\s\p{Pd}_]*(?:token|key)|client[\s\p{Pd}_]*secret|log[\s-]?in(?:\s+details)?\s*(?:is\b|na\b|[:=]))(?![\p{L}])/iu;
 // “my code is 4821” names no kind of code; it counts only beside a number.
 const OWN_CODE = /\bmy\s+code\b/iu;

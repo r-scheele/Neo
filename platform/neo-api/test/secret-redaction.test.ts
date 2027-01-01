@@ -261,4 +261,12 @@ test("a withheld message gets a fixed notice and nothing is done with it", async
   });
   assert.match(result.outboundMessage?.body ?? "", /Send your request again without it/);
   assert.equal(result.message.body, "[REDACTED SECRET: message mentioning a password or PIN]");
+  assert.equal(requests, 0, "a withheld message reached a model");
+  // The control: the same planner and sender do reach the model when nothing is withheld.
+  const controlId = randomUUID();
+  await ingestWhatsAppWebhook(db, {
+    verifiedEvent: { eventId: controlId, providerMessageId: controlId, fromPhoneNumber: "+2348022277003", channelRoute, body: "find me shoes", messageType: "text", rawPayload: {} },
+    conversationPlanner: planner,
+  });
+  assert.ok(requests > 0, "the control made no hosted request");
 });
