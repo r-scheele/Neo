@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -50,11 +50,17 @@ test("beside a clean file, a passing test that hides an outside fetch fails its 
       writeFileSync(path, `import test from "node:test";\nimport ${guard};\ntest("passes", async () => { ${body} });\n`);
       return path;
     };
-    const files = [file("clean.test.mjs", ""), file("hides.test.mjs", `await fetch("https://203.0.113.1/").catch(() => {});`)];
+    // The runner waits for a file's exit and output, not its error output, so the guard's last line can be lost there.
+    // The file keeps its own copy of what the guard said.
+    const said = join(folder, "said.txt");
+    const keep = `const { appendFileSync } = await import("node:fs"); const say = console.error;
+      console.error = (line) => { appendFileSync(${JSON.stringify(said)}, line + "\\n"); say(line); };`;
+    const files = [file("clean.test.mjs", ""), file("hides.test.mjs", `${keep} await fetch("https://203.0.113.1/").catch(() => {});`)];
     const result = spawnSync(process.execPath, ["--test", "--import", import.meta.resolve("tsx"), "--test-reporter=tap", ...files],
       { encoding: "utf8", timeout: 60_000, env });
     assert.equal(result.status, 1, result.stdout + result.stderr);
-    assert.match(result.stdout, /refused 1 connection\(s\): 203\.0\.113\.1/);
+    assert.match(readFileSync(said, "utf8"), /^Test network guard refused 1 connection\(s\): 203\.0\.113\.1$/m);
+    assert.match(result.stdout, /^ok .*passes/m);
     assert.match(result.stdout, /^not ok .*hides\.test\.mjs/m);
     assert.doesNotMatch(result.stdout, /^not ok .*clean\.test\.mjs/m);
   } finally {

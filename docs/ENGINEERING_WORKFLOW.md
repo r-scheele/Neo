@@ -305,6 +305,8 @@ and fails even if the code under test hides the error. It works the same alone, 
   from the package folder, such as `scripts/x.ts`. Add the import yourself in those cases.
 - The import protects only its own process. If a test starts a command that holds a Meta token, even a made-up one, add
   `"--import", "./test/support/block-network.ts"` to that command as well. The check does not look for this.
+- The guard prints which address it refused as the file exits. Node's test runner can lose that line, so a file can show as
+  failed with exit code 1 and no reason, even though all its tests passed. Run that file alone to see the line.
 - Live Meta checks are commands in `scripts/`, never test files. They need their own approval and are not affected.
 
 Focused suites available during iteration:
