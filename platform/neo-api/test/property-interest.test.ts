@@ -22,6 +22,7 @@ async function setup(t: TestContext) {
     operationalProfile: { displayAddress: "+2348019000011", credentialProfileId: "fake", credentialVersion: "v1",
       featureProfileId: "test", templateProfileId: "test", flowProfileId: "test", evidenceProfileId: "test" },
   });
+  const offline = new Set(["+2348019700033"]);
   const replies: string[] = [];
   const buttons: {id: string; title: string}[] = [];
   const handlers = createRuntimeWorkerHandlers(db, {
@@ -34,7 +35,7 @@ async function setup(t: TestContext) {
     whatsappDeliveryMode: "direct", paymentDeliveryMode: "outbox", logisticsDeliveryMode: "outbox",
     automatedCommerceWritesEnabled: false, commerceEnabled: true, privateTurnsEnabled: true,
     reminderDeliveryAvailable: async () => true,
-    homesBrowseTenantId: "neo-homes", propertyDeliveryAvailable: async (_, phone) => phone !== "+2348019700033",
+    homesBrowseTenantId: "neo-homes", propertyDeliveryAvailable: async (_, phone) => !offline.has(phone),
   });
   async function send(phone: string, body: string, messageType = "text") {
     t.mock.timers.tick(1000);
@@ -55,7 +56,7 @@ async function setup(t: TestContext) {
     return replies.join(" ");
   }
   const question = "I’m looking for a one-bedroom apartment in Karsana, preferably an estate. My budget is like 3m per year.";
-  return { db, send, question, buttons };
+  return { db, send, question, buttons, offline };
 }
 
 test("signed interest follow-up describes the owned search and still requires explicit permission", async t => {
@@ -400,6 +401,52 @@ test("a saved area changes only after an explicit answer, and alerts stay as the
   await send(disabled, question); await send(disabled, "Change the area to Lekki");
   await tap(disabled, "Confirm change");
   assert.deepEqual([await saved(disabled), buttons.map(b => b.title)], [{ ...karsana, area: "Lekki" }, ["Edit search", "Nearby areas"]]);
+});
+
+test("an area change never answers an old button, and never leaves alerts on without delivery", async t => {
+  const { db, send, question, buttons, offline } = await setup(t);
+  const saved = (phone: string) => db.queryOne<{ version: number }>(`SELECT s.area_label AS area, s.status, s.notification_consent AS consent, s.version::int AS version
+    FROM homes_search_subscriptions s JOIN homes_participants p ON p.id=s.participant_id WHERE p.canonical_phone=$1`, [phone]);
+  const ask = async (phone: string, area: string) => {
+    await send(phone, "Change my apartment area to " + area);
+    return ["Confirm change", "Keep old search"].map(title => buttons.find(b => b.title === title)!.id) as [string, string];
+  };
+  const stale = async (phone: string, ids: string[], why: string) => {
+    const before = await saved(phone);
+    for (const id of ids) assert.match(await send(phone, id, "interactive"), /no longer current/i, why);
+    assert.deepEqual(await saved(phone), before, why);
+  };
+  for (const [phone, status, steps] of [["+2348019700611", "draft", []], ["+2348019700612", "active", ["Notify me", "Flexible", "Allow alerts"]],
+    ["+2348019700613", "paused", ["Notify me", "Flexible", "Allow alerts", "Pause my property alerts"]]] as const) {
+    for (const message of [question, ...steps]) await send(phone, message);
+    const before = await saved(phone);
+    assert.partialDeepStrictEqual(before, { area: "Karsana", status, consent: status !== "draft" });
+    const expired = await ask(phone, "Lekki");
+    t.mock.timers.tick(16 * 60_000);
+    await stale(phone, expired, status + ": expired");
+    const replaced = await ask(phone, "Lekki"), current = await ask(phone, "Gwarinpa");
+    await stale(phone, replaced, status + ": replaced by a newer request");
+    await send(phone, current[1], "interactive");
+    await stale(phone, current, status + ": already kept");
+    const confirmed = await ask(phone, "Gwarinpa");
+    assert.deepEqual(await saved(phone), before);
+    await send(phone, confirmed[0], "interactive");
+    assert.partialDeepStrictEqual(await saved(phone), { area: "Gwarinpa", status, consent: status !== "draft" });
+    await stale(phone, confirmed, status + ": already confirmed");
+    const overtaken = await ask(phone, "Lekki");
+    await db.execute("UPDATE homes_search_subscriptions SET version=version+1 WHERE participant_id=(SELECT id FROM homes_participants WHERE canonical_phone=$1)", [phone]);
+    await stale(phone, overtaken, status + ": the search changed elsewhere");
+  }
+  // Delivery or permission that is gone when the customer confirms pauses the alerts, and the reply says so.
+  for (const [phone, lose] of [["+2348019700614", async (phone: string) => void offline.add(phone)],
+    ["+2348019700615", async () => void await db.execute("UPDATE neo_notification_permissions SET granted=false WHERE scope_key='apartment_match_alerts'")]] as const) {
+    for (const message of [question, "Notify me", "Flexible", "Allow alerts"]) await send(phone, message);
+    assert.partialDeepStrictEqual(await saved(phone), { area: "Karsana", status: "active" });
+    const [confirm] = await ask(phone, "Lekki");
+    await lose(phone);
+    assert.match(await send(phone, confirm, "interactive"), /updated your search.*Lekki.*alerts are now paused/is);
+    assert.partialDeepStrictEqual(await saved(phone), { area: "Lekki", status: "paused" });
+  }
 });
 
 test("an independent reminder can interrupt a rental preview without confirming either one", async t => {
