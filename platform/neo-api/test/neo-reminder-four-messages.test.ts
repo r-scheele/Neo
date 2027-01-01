@@ -491,6 +491,20 @@ for (const certified of [false, true])
     assert.equal((await s.steps()).length, 4);
   });
 
+journey("after an erasure, while the setting is still there, what the person sent during the test and arrives late gets no answer, and nobody else is affected", async (s) => {
+  const { reminder } = await s.remind();
+  const at = Date.now();
+  await s.says(owner, s.button(reminder, "Done"));
+  await s.erase();
+  await s.restart();
+  await s.later(1);
+  for (const input of ["What is the weather?", "Show my reminders", ask]) assert.deepEqual((await s.says(owner, input, { at })).out, [], input);
+  assert.equal((await s.says(other, "What is the weather?", { at })).out.length, 1, "somebody else's message of the same moment");
+  assert.equal((await s.says(other, "OK", { at, quoted: "wamid.unknown" })).out.length, 1);
+  assert.equal(await hello(s), 1, "written after the test");
+  assert.deepEqual(await s.steps(), ["question", "saved", "reminder", "last"]);
+});
+
 // Erasure deletes the reminder's WhatsApp id, and nothing else is kept to know it by. This is the one reply of the test
 // known to get out, so it is the reason to hold activation. See docs/RUNBOOK.md, "Known limits".
 journey("KNOWN LIMIT: after an erasure and an emptied setting, words quoting the reminder are answered as a new request", async (s) => {

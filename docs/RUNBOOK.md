@@ -410,8 +410,11 @@ Limits to know:
 - **One message can still get out, so the test must stay off.** Erasure deletes the reminder's WhatsApp id and the
   person's number. If the setting is emptied as well, Neo cannot tell that words quoting the reminder are about it, and
   answers them as a new request at their own cost. The same is true of a quote of any test message whose id never came back,
-  and of a message written during the test that first arrives after both. Keep the setting unchanged until the test is over and
-  its messages have been answered. `KNOWN LIMIT` in `test/neo-reminder-four-messages.test.ts` shows it.
+  and of a message written during the test that first arrives after both. `KNOWN LIMIT` in
+  `test/neo-reminder-four-messages.test.ts` shows it. While the setting is still there, Neo suppresses all of these, for
+  that person only: late messages by the time WhatsApp signed on them, and any quote it cannot place. So keep the setting
+  unchanged until the test is over and its messages have been answered. Do not name someone else after an erasure either:
+  their own messages from those ten minutes would be taken for the test's.
 - **Do not run the real test until the button fix (#1063) is on staging.** Since #1049, about 1 in 280 button taps is
   damaged by redaction before Neo reads it. If that is the tap on "Confirm reminder", no reminder is saved and the test
   is used up. If a reminder does not appear after a tap, look for the damage before anything else:
