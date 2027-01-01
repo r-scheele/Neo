@@ -133,12 +133,11 @@
     "calls": [
       "createOutboxWhatsAppProvider.sendMessage enqueueOutboxCommand",
       "createRoutedWhatsAppProvider.sendMessage sendMessage",
-      "createRuntimeWorkerHandlers.domain_notification.prepareMessageSend prepareMessageSend",
-      "createRuntimeWorkerHandlers.domain_notification.prepareMessageSend sendMessage",
-      "createRuntimeWorkerHandlers.domain_notification.sendMessage sendMessage",
       "createRuntimeWorkerHandlers.whatsapp_message sendMessage",
       "deliverWhatsAppOutboxCommand sendMessage",
-      "enqueueWhatsAppFailureFallback enqueueOutboxCommand"
+      "enqueueWhatsAppFailureFallback enqueueOutboxCommand",
+      "sendHomesNoticeOnce.prepareMessageSend prepareMessageSend",
+      "sendHomesNoticeOnce.prepareMessageSend sendMessage"
     ]
   },
   "platform/neo-api/src/shared/retention-notifications.ts": {
