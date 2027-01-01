@@ -779,3 +779,89 @@ test("a refused replacement stays cancelled and a completed one identifies the n
   await send(phone, "Replace search");
   assert.match(await send(phone, "Are you watching for me?"), /draft.*Jabi.*off/is);
 });
+
+test("home details add up over several messages, and Neo asks only for what is missing", async t => {
+  const { send, state } = await quoting(t);
+  let count = 0;
+  for (const [messages, home, rent] of [
+    [["I need an apartment", "Rent", "Apartment for Ilorin, two bedroom, 500k per annum"], "two bedroom apartment in Ilorin", 500_000],
+    // A yearly rent also answers “rent, buy or short stay?”, and the bedrooms named before it are kept.
+    [["I want to rent an apartment", "Apartment in Ilorin, two bedroom, 500k per annum"], "two bedroom apartment in Ilorin", 500_000],
+    [["I need a two bedroom apartment", "Rent", "ilorin", "500k"], "two bedroom apartment in ilorin", 500_000],
+    [["I need an apartment", "Rent", "Ilorin, 500k", "two bedroom"], "two bedroom in Ilorin", 500_000],
+    [["I need a two bedroom flat in Abuja", "my budget is 1m a year"], "two bedroom flat in Abuja", 1_000_000],
+    [["I need an apartment", "Rent", "Ilorin, Kwara", "₦450,000", "3 bedrooms"], "3 bedroom in Ilorin, Kwara", 450_000],
+  ] as const) {
+    const phone = "+23480197007" + String(++count).padStart(2, "0");
+    let reply = "";
+    for (const message of messages) reply = await send(phone, message);
+    assert.match(reply, new RegExp("You asked for a " + home + ", up to ₦" + rent.toLocaleString("en-NG")), messages.join(" > "));
+    assert.partialDeepStrictEqual(await state(phone), { rent, step: "results", status: "draft", consent: false });
+  }
+  const phone = "+2348019700720";
+  assert.equal(await send(phone, "I need a two bedroom flat in Abuja"), "So far I have: two bedroom flat, Abuja. What yearly rent limit should I check?");
+  assert.match(await send(phone, "50k per month"), /only check yearly rent/i);
+  // A new request starts again. Nothing of the unfinished one is carried into it.
+  await send(phone, "Find me black sneakers under ₦20,000.");
+  assert.equal(await send(phone, "I need an apartment in Lekki"), "So far I have: apartment, Lekki. What yearly rent limit should I check?");
+});
+
+test("an unfinished home search never takes a budget, name or remark about something else", async t => {
+  const { db, send, state } = await quoting(t);
+  const phone = "+2348019700730", first = "+2348019700731";
+  const unfinished = async () => { await send(phone, "I need a two bedroom flat in Abuja"); return state(phone); };
+  for (const messages of [["Increase the second budget by ₦10,000."], ["my budget for a phone is 100k"], ["Increase my budget by ₦10,000"], ["iPhone 13, 500k"],
+    ["I have two budgets: ₦100,000 for a phone and ₦30,000 for headphones.", "Increase the second budget by ₦10,000.", "What are my two budgets now?", "500k"]]) {
+    const before = await unfinished();
+    for (const message of messages) assert.doesNotMatch(await send(phone, message), /apartment type|yearly rent|So far I have/i, message);
+    assert.deepEqual(await state(phone), before, messages.join(" > "));
+  }
+  // After another topic, naming the home goes on with it.
+  assert.match(await send(phone, "two bedroom flat, 900k per annum"), /two bedroom flat in Abuja, up to ₦900,000/i);
+  // A word that is not a place never becomes the area.
+  for (const message of ["Why", "Hello", "Yes", "March", "Lekki or Ajah", "Anywhere"]) {
+    await send(first, "I need an apartment"); await send(first, "Rent");
+    await send(first, message);
+    assert.equal(await state(first), undefined, message);
+  }
+  assert.deepEqual(await db.query("SELECT 1 FROM homes_search_subscriptions WHERE status<>'draft' OR notification_consent"), []);
+});
+
+test("a detail that quotes another message is not an answer to the home question", async t => {
+  const { send, say, state } = await quoting(t);
+  const phone = "+2348019700740";
+  const other = await say(phone, "Find me black sneakers under ₦20,000."), asked = await say(phone, "I need a two bedroom flat in Abuja"), before = await state(phone);
+  await say(phone, "500k", other.id);
+  assert.deepEqual(await state(phone), before);
+  assert.match((await say(phone, "500k", asked.id)).reply, /two bedroom flat in Abuja, up to ₦500,000/i);
+  assert.match(await send(phone, "Any updates on the apartment?"), /Abuja, up to ₦500,000/i);
+});
+
+test("details of another home add up while a saved search stays as it is", async t => {
+  const { send, question, state } = await quoting(t);
+  const draft = "+2348019700750", active = "+2348019700751";
+  await send(draft, question);
+  const saved = await state(draft);
+  for (const [message, reply] of [["I need a two bedroom apartment", /rent, buy/i], ["Rent", /two bedroom apartment\. What area and yearly rent limit/i],
+    ["Ilorin", /two bedroom apartment, Ilorin\. What yearly rent limit.*Your Karsana search is unchanged/i]] as const) {
+    assert.match(await send(draft, message), reply, message);
+    assert.deepEqual(await state(draft), saved, message);
+  }
+  assert.match(await send(draft, "500k"), /two bedroom apartment in Ilorin, up to ₦500,000.*replace your Karsana search/is);
+  assert.partialDeepStrictEqual(await state(draft), { area: "Karsana", rent: 3_000_000 });
+  await send(draft, "Replace search");
+  assert.partialDeepStrictEqual(await state(draft), { area: "Ilorin", rent: 500_000, step: "results" });
+  // After “Edit search”, one detail changes only that detail, and only after an answer.
+  await send(draft, "Edit search");
+  assert.match(await send(draft, "650k"), /two bedroom apartment in Ilorin, up to ₦650,000.*Confirm change.*nothing has changed yet/is);
+  assert.partialDeepStrictEqual(await state(draft), { area: "Ilorin", rent: 500_000 });
+  await send(draft, "Confirm change");
+  assert.partialDeepStrictEqual(await state(draft), { area: "Ilorin", rent: 650_000, step: "results" });
+  // A running watch is never changed by details of another home.
+  for (const message of [question, "Notify me", "Flexible", "Allow alerts"]) await send(active, message);
+  const watching = await state(active);
+  assert.partialDeepStrictEqual(watching, { status: "active", area: "Karsana" });
+  assert.match(await send(active, "I need a flat in Ilorin"), /flat, Ilorin\. What yearly rent limit.*Your Karsana search is unchanged/i);
+  assert.match(await send(active, "500k"), /flat in Ilorin, up to ₦500,000.*Your Karsana search is unchanged/is);
+  assert.partialDeepStrictEqual(await state(active), { status: "active", area: "Karsana", rent: 3_000_000, version: (watching as { version: number }).version, consent: true });
+});

@@ -365,6 +365,15 @@ Run `node --import tsx --test test/property-interest.test.ts` to check these cas
 Asking about interest does not grant permission. Test this locally with
 `node --import tsx --test --test-name-pattern='signed rental interest' test/open-staging-customers.test.ts` from `platform/neo-api`.
 
+Give the details of a home in any order and over several messages: “I need an apartment”, **Rent**, “Apartment for Ilorin, two bedroom, 500k per annum”.
+Neo keeps each detail and asks only for what is missing, for example “So far I have: two bedroom flat, Abuja. What yearly rent limit should I check?”.
+The unfinished search is a draft with no alerts. “500k” or “Ilorin” alone counts only right after Neo asked about the home, or as a reply to that message, and only
+when the message says nothing else. So “Increase the second budget by ₦10,000” after two shopping budgets never gets the home question.
+After another topic, name the home again (“two bedroom flat, 900k per annum”): Neo still has the area. “I need…” or “I’m looking for…” after another topic starts a new search.
+With a saved search, details of another home add up the same way, and the saved search changes only after “Replace search”. An active watch is never changed this way.
+After “Edit search”, a single detail such as “650k” offers that one change for “Confirm change”.
+A lowercase place inside a longer message (“apartment for ilorin, two bedroom”) is not read as the area, so Neo asks for the area only.
+
 With a saved search, send “Change the area to Lekki”. “Change my search to a flat in Lekki for ₦5m per year”, “Actually in Lekki” and “I meant Lekki” work the same way.
 Neo shows the new search and asks for “Confirm change” or “Keep old search”. Check that nothing changes before the answer, and that the
 home type, rent limit and preference stay unless the message changed them. Neo names any part it did not use.

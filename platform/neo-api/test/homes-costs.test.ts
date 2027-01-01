@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { homesCostBreakdown, homesCostDescription } from "../src/homes/homes-costs";
-import { extractHomesFollowUpDemandCriteria, readHomesSearchEdit, type HomesSearchEdit } from "../src/homes/homes-language";
+import { extractHomesFollowUpDemandCriteria, readHomesDetails, readHomesSearchEdit, type HomesSearchEdit } from "../src/homes/homes-language";
 
 test("Homes intake separates stated caps without inventing rent from move timing", () => {
   const now = "2026-08-03T12:00:00.000Z";
@@ -263,4 +263,23 @@ test("a later sentence of an explicit change is read or named, never dropped", (
     const { criteria, unread } = read(rest);
     assert.deepEqual([criteria, unread], [{ areaLabel: "Lekki", preferences: "in an estate" }, [rest]], rest);
   }
+});
+
+test("home details are read in any order, and only when the message says nothing else", () => {
+  const now = "2027-01-01T10:00:00.000Z";
+  const all = { areaLabel: "Ilorin", apartmentType: "two bedroom apartment", maxRentMinorUnits: 50_000_000 };
+  for (const text of ["Apartment for Ilorin, two bedroom, 500k per annum", "a two bedroom apartment in Ilorin, ₦500,000 a year", "I need an apartment in Ilorin, two bedroom, my budget is 500k",
+    "Please find me a two bedroom apartment for Ilorin 500k yearly", "500k per annum, two bedroom apartment, Ilorin"]) assert.deepEqual(readHomesDetails(text, now), all, text);
+  for (const [text, expected] of [["Ilorin", { areaLabel: "Ilorin" }], ["in ilorin please", { areaLabel: "ilorin" }], ["Ilorin, Kwara", { areaLabel: "Ilorin, Kwara" }],
+    ["Lekki Phase 1, 2 bedrooms", { areaLabel: "Lekki Phase 1", apartmentType: "2 bedroom" }], ["N1.5m", { maxRentMinorUnits: 150_000_000 }], ["400k to 500k", {}]] as const)
+    assert.deepEqual(readHomesDetails(text, now, true), expected, text);
+  // A name at the start counts only when Neo asked for the area.
+  assert.equal(readHomesDetails("Ilorin, two bedroom, 500k", now), undefined);
+  for (const text of ["Increase the second budget by ₦10,000.", "I have two budgets: ₦100,000 for a phone and ₦30,000 for headphones.", "my budget for a phone is 100k", "iPhone 13, 500k",
+    "Furnished, two bedroom, 500k", "Lekki or Ajah", "March", "08031234567", "50k per month", "Total package 500k", "I have an apartment in Ilorin, two bedroom, 500k per annum"])
+    assert.equal(readHomesDetails(text, now, true), undefined, text);
+  // The ordinary reader keeps the bedrooms out of the area as well.
+  assert.deepEqual(extractHomesFollowUpDemandCriteria("Apartment for my mum in Ilorin, two bedroom, 500k per annum", now).criteria,
+    { ...all, maxRentPeriod: "annual" });
+  assert.equal(extractHomesFollowUpDemandCriteria("I need a flat in Asokoro Extension, Abuja, 2 bedroom", now).criteria.areaLabel, "Asokoro Extension, Abuja");
 });
