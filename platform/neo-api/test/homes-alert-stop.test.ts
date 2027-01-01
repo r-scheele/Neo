@@ -15,6 +15,7 @@ import { createCertifiedWhatsAppProvider, recordProviderCertification, requiredC
 import { observeWhatsAppProvider } from "../src/shared/provider-operations";
 import { createRuntimeWorkerHandlers } from "../src/shared/provider-runtime";
 import { createMetaWhatsAppProvider, mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
+import "./support/block-network";
 
 // The real worker handler, Homes sender, send guard and Meta provider run. Only the HTTP call is replaced.
 const tenantId = "neo-homes";
