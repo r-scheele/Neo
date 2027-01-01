@@ -365,6 +365,14 @@ Run `node --import tsx --test test/property-interest.test.ts` to check these cas
 Asking about interest does not grant permission. Test this locally with
 `node --import tsx --test --test-name-pattern='signed rental interest' test/open-staging-customers.test.ts` from `platform/neo-api`.
 
+With a saved search, send “Change the area to Lekki”. “Change my search to a flat in Lekki for ₦5m per year”, “Actually in Lekki” and “I meant Lekki” work the same way.
+Neo shows the new search and asks for “Confirm change” or “Keep old search”. Check that nothing changes before the answer, and that the
+home type, rent limit and preference stay unless the message changed them. Neo names any part it did not use.
+A draft stays without alerts, an active search keeps its alerts only while permission and delivery still hold, and a paused one stays paused.
+A confirmed change ends an open alert question about the old search; choose “Notify me” again. The change also works after “Edit search”.
+The answer expires after 15 minutes. After another topic, name the home (“Change my apartment area to Lekki”).
+Must-haves and move-in dates cannot be changed this way on the Commerce number yet.
+
 “Let me know when you find one” follows the last rental details, including a guided Rent reply,
 only when that message updated this search version on the same account and route within 15 minutes.
 “Stop monitoring the apartment” pauses a single active watch or cancels a pending watch confirmation

@@ -382,7 +382,7 @@ const CONSENT_ID = `confirm_order:${UUID}:${DIGEST}|(?:dismiss_checkout|(?:confi
 // Every shape Neo emits as a button or list id. Add a new one here; a UUID alone earns no exemption.
 const ACTION_ID = new RegExp(`^(?:${[
   CONSENT_ID,
-  "pw:(?:(?:rent|replace|activity|allow):)?[0-9a-f]{32}",
+  "pw:(?:(?:rent|edit|replace|activity|allow):)?[0-9a-f]{32}",
   `rt:(?:due:(?:done|snooze|reschedule):)?${UUID}:\\d+`,
   `neo-notification:${UUID}:\\d`,
   `confirm_(?:cancel_order|refund_request|group_deal|privacy_request):${UUID}:${DIGEST}`,
