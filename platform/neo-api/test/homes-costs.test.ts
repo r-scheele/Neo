@@ -199,6 +199,13 @@ test("the area is the place of the home asked for, without a date or a descripti
     ["I need a flat in Gwarinpa, I work in Maitama", "Gwarinpa"],
     ["I live in Kubwa but I need a flat in Gwarinpa for ₦3m per year", "Gwarinpa"],
     ["I stay in Kubwa. I need a flat in Port Harcourt in a quiet area, ₦3m per year", undefined],
+    ["I stay in Kubwa. I need a flat in victoria island", "victoria island"],
+    ["I stay in Kubwa. I need accommodation in Gwarinpa", "Gwarinpa"],
+    ["3 bedroom flat in Lekki, budget ₦5m per year. I need to leave my current place in Ajah by March", "Lekki"],
+    ["2 bedroom in Yaba. I no want house in Karu", "Yaba"],
+    ["Flat in Lekki. I have stopped looking for a flat in Ajah", "Lekki"],
+    ["In Lekki. I want to sell my house in Ajah", "Lekki"],
+    ["I am looking in Lekki. I need a flat in Phase 1", "Lekki"],
     ["In Lekki. I need a flat in good condition", "Lekki"],
     ["In Karsana, I need a flat in an estate", "Karsana"],
     ["I need a flat in Lekki from March", "Lekki"],
@@ -208,6 +215,7 @@ test("the area is the place of the home asked for, without a date or a descripti
     ["I need a flat (in an estate) in lekki phase 1", "lekki phase 1"],
     ["I need a flat in an estate in lekki phase 1", "lekki phase 1"],
     ["I need a flat (in a quiet area) in good condition", undefined],
+    ["I need a flat (in a gated estate) in the next month", undefined],
   ] as const) for (const areaKnown of [false, true]) assert.equal(extractHomesFollowUpDemandCriteria(message, now, { areaKnown }).criteria.areaLabel, area, message);
 });
 
@@ -215,7 +223,7 @@ test("a later sentence of an explicit change is read or named, never dropped", (
   const read = (rest: string) => readHomesSearchEdit(`Change the area to Lekki, preferably in an estate. ${rest}`, "2027-01-01T12:00:00Z", { areaLabel: "Karsana", apartmentType: "2 bedroom flat" }) as HomesSearchEdit;
   for (const rest of ["I can pay ₦5m per year", "I want to pay ₦5m per year", "Put my budget at ₦5m per year"]) assert.deepEqual([read(rest).criteria.maxRentMinorUnits, read(rest).unread], [500_000_000, []], rest);
   for (const rest of ["I can move in on 10 May", "Move in 10 May"]) assert.deepEqual([read(rest).criteria.moveInStart, read(rest).unread], ["2027-05-10", []], rest);
-  for (const rest of ["I can pay monthly", "No limit", "My budget can be more", "Total package", "Move in between 10 May and 10 June", "I can pay ₦50k per month for parking"]) {
+  for (const rest of ["I can pay monthly", "No limit", "My budget can be more", "Total package", "Total ₦200k", "Move in between 10 May and 10 June", "I can pay ₦50k per month for parking"]) {
     const { criteria, unread } = read(rest);
     assert.deepEqual([criteria, unread], [{ areaLabel: "Lekki", preferences: "in an estate" }, [rest]], rest);
   }
