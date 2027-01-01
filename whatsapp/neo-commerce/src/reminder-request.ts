@@ -6,21 +6,32 @@ const amounts = ["zero", "one", "two", "three", "four", "five", "six", "seven", 
 const relative = /\bin (\d{1,5}|[a-z]+) (mins?|minutes?|hours?|days?|weeks?)\b/i;
 const calendar = /\b(?:on (?:the )?(\d{1,2})(?:st|nd|rd|th)? of every month|every day|(?:every |on )?(monday|tuesday|wednesday|thursday|friday|saturday|sunday)|daily|tomorrow|today|\d{4}-\d{2}-\d{2})\b/i;
 const shortWeekday = /(?:^|\bon |(?<=\d[ap]m |\d:\d\d )|(?=\w{3,5}[.,]? (?:at\b|\d)))\b(?:mon|tues?|wed|thu(?:rs?)?|fri|sat|sun)\b/i;
-const namedDate = /\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b/i;
+const namedDate = /\b(?:jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sept?(?:ember)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?)\b/gi;
+const writtenDay = /\b(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|eleventh|twelfth|thirteenth|fourteenth|fifteenth|sixteenth|seventeenth|eighteenth|nineteenth|twentieth|thirtieth)\b/i;
 const clock = /(?:^|\s)(?:at )?(\d{1,2})(?::(\d\d))?\s*(am|pm)\b|(?:^|\s)(?:at )?(\d{1,2}):(\d\d)\b/i;
 
 export function localDay(now: string, zone: string) {
   return new Intl.DateTimeFormat("sv-SE", { timeZone: zone, dateStyle: "short" }).format(new Date(now));
 }
 
-export function reminderRequest(raw: string, now: string, zone: string): { text: string; when?: Timing; date?: string } {
+export function reminderRequest(raw: string, now: string, zone: string): { text: string; when?: Timing; date?: string; needsDate?: true } {
   const value = raw.trim().replace(/[.!?]+$/, "").replace(/\s+/g, " ").replace(/\bremind me\b/i, "").trim();
+  const unclear = { text: "", needsDate: true } as const;
   // Don't drop an uncertain weekday and silently use today's clock time.
   if (shortWeekday.test(value)
-      || /\b(?:last|this|coming) (?:mon|tues|wednes|thurs|fri|satur|sun)day\b/i.test(value)) return { text: "" };
+      || /\b(?:last|this|coming) (?:mon|tues|wednes|thurs|fri|satur|sun)day\b/i.test(value)) return unclear;
   const rel = relative.exec(value);
   const day = calendar.exec(value);
   const time = clock.exec(value);
+  const rest = value.replace(/\bon (?=\d{4}-\d{2}-\d{2}\b)/i, "").replace(calendar, " ").replace(clock, " ").replace(/\s+/g, " ");
+  // Reject leftover date fragments before either a relative time or today's clock can win.
+  const fragment = rest.replace(relative, " ");
+  for (const month of fragment.matchAll(namedDate)) {
+    if (writtenDay.test(fragment) || /\b(?:on|in|of|\d{1,2}(?:st|nd|rd|th)?)\s+$/i.test(fragment.slice(0, month.index))
+        || /^[., ]+(?:the\b|\d)/i.test(fragment.slice(month.index + month[0].length))) return unclear;
+  }
+  if (/\b\d{1,2}[./-]\d{1,2}\b|\bon (?:the )?\d{1,2}(?:st|nd|rd|th)?\b/i.test(rest)
+      || calendar.test(rest)) return unclear;
   const clean = (s: string) => s.replace(/^[ ,]+|[ ,]+$/g, "").replace(/^to /i, "").trim();
   // Only treat “next match” as a subject when the user supplies the timing.
   const timing = time || rel ? value.replace(/\b(to|about) ([^,]*? )?next match\b/i, "$1 $2match") : value;
@@ -36,12 +47,9 @@ export function reminderRequest(raw: string, now: string, zone: string): { text:
     return { text: clean(rest), when: { kind: "once", at: new Date(Date.parse(now) + minutes * 60000).toISOString() } };
   }
   const date = day?.[0].toLowerCase();
-  const rest = value.replace(calendar, " ").replace(clock, " ").replace(/\s+/g, " ");
   // A weekday plus a calendar day needs an exact date, not the nearest weekday.
-  if (day?.[2] && /^,? (?:the )?\d{1,2}(?:st|nd|rd|th)?\b/i.test(value.slice(day.index + day[0].length).replace(clock, " "))) return { text: "" };
-  if (day?.[2] && (namedDate.test(rest) && /\b\d{1,2}(?:st|nd|rd|th)?\b/i.test(rest)
-      || /\b\d{1,2}[/-]\d{1,2}\b/.test(rest))) return { text: "" };
-  if (calendar.test(rest) || clock.test(rest) || /\bat \d|\bevery\b/i.test(rest)) return { text: "" };
+  if (day?.[2] && /^,? (?:the )?\d{1,2}(?:st|nd|rd|th)?\b/i.test(value.slice(day.index + day[0].length).replace(clock, " "))) return unclear;
+  if (clock.test(rest) || /\bat \d|\bevery\b/i.test(rest)) return { text: "" };
   const text = clean(rest);
   if (!time) return { text, date };
   const hour = Number(time[1] ?? time[4]);

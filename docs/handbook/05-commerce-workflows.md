@@ -35,6 +35,9 @@ Tuesday, Neo uses today’s 8pm if still ahead, otherwise next Tuesday’s.
 You can also reply “Tuesday at 8pm” when Neo asks for a time.
 Use a full weekday name or an ISO date such as “2027-01-12”. Neo does not
 guess a date from “Tue at 8pm”, “Tuesday the 12th” or “Tuesday 12 January”.
+For “12 January”, “January 12” or “12/01”, resend the reminder with a full
+date such as “2027-01-12” and a time. Ending a request with “. Never mind”
+leaves any earlier review unchanged and opens no new review.
 
 “Remind me tomorrow at 8pm to check the next match” uses the time you give.
 “In an hour” and “in a minute” count from when Neo receives the message.
