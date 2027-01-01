@@ -242,6 +242,29 @@ for (const [name, options, accepts, type, sent] of replacements) {
     }
   }));
 
+  test(`${name} accepted before a crash stays unknown when the next worker cannot read the database`, () => withDb(async (db) => {
+    await asked(db, options);
+    const meta = transport(db, [...accepts], (request, nth) => request === type && nth === 1 ? "hang" : "ok");
+    try {
+      await meta.pass();
+      void meta.pass().catch(() => {});
+      await meta.hung;
+      const queryOne = db.queryOne.bind(db);
+      let failed = 0;
+      db.queryOne = (async (sql: string, params?: unknown[]) => {
+        if (!failed && sql.includes("FROM message_events WHERE direction = 'outbound' AND provider_message_id <> $1")) { failed++; throw new Error("deadlock detected"); }
+        return await queryOne(sql, params);
+      }) as typeof db.queryOne;
+      await meta.pass(1);
+      assert.equal(failed, 1);
+      assert.equal((await commands(db)).at(-1)!.status, "reconciling");
+      for (let minutes = 2; minutes <= 3; minutes += 1) await meta.pass(minutes);
+      assert.deepEqual(meta.requests, sent);
+    } finally {
+      meta.restore();
+    }
+  }));
+
   test(`${name} from a stalled worker settles as sent when that worker finishes`, () => withDb(async (db) => {
     await asked(db, options);
     const meta = transport(db, [...accepts], (request, nth) => request === type && nth === 1 ? "hang" : "ok");
