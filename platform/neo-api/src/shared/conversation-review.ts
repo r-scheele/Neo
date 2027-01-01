@@ -1,3 +1,4 @@
+import { redactSecretsDeep } from "./secret-redaction";
 import { createHash, randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "./db";
@@ -148,7 +149,7 @@ export function createOpenAiConversationQualityReviewer(
               content:
                 "You review redacted Neo commerce conversations after processing. Judge the first point of failure, state preservation, tool grounding, unsupported claims, transaction progress, unnecessary questions, and confirmation safety. Suggest one regression case and an optional prompt change. Never approve or deploy changes; every suggestion goes to human review. Return only the required JSON.",
             },
-            { role: "user", content: JSON.stringify(input) },
+            { role: "user", content: JSON.stringify(redactSecretsDeep(input)) },
           ],
           text: {
             format: {
