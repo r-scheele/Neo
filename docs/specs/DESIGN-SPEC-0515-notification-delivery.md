@@ -106,7 +106,9 @@ requests. The maximum verification age defaults to 24 hours and can be set with
   Taking back changes the same row and needs it to be `pending`, so either the handover or the
   take-back happens, never both. This also covers a slow first worker that wakes up later. If the
   reply to the handover is lost, nothing is sent, but one that was saved counts as `sending`. A
-  notice with no tries left fails as `dispatch_error` and holds no money. The column has no default
+  notice with no tries left fails as `dispatch_error` and holds no money. When a worker fails, the command,
+  the attempt and the hold are saved in one transaction. If that is lost too, the claim runs out and
+  the next worker recovers the notice, even after the last try. The column has no default
   and must never be backfilled. Older workers ignore it and mark such attempts unknown, as before.
   Run migration 220 before starting workers with this code. Check it with the handover tests in
   `test/neo-reminder-delivery.test.ts`.

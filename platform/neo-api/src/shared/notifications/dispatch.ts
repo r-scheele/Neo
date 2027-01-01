@@ -634,6 +634,7 @@ async function settleUnknown(tx: AppDatabase, command: OutboxCommand<unknown, st
     new AmbiguousProviderError("Notification outcome requires a receipt.", attempt.provider_reference ?? undefined), now);
 }
 
+/** Runs in the transaction that records the failed command, whose row stays locked, so no other worker can claim it in between. */
 export async function recordNotificationQueueFailure(db: AppDatabase, command: OutboxCommand, now: string) {
   if (command.commandType !== NEO_NOTIFICATION) return;
   await db.transaction(async (tx) => {
