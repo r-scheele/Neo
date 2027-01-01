@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { alertRoute } from "./neo-demand-receipt-fixture";
+import { canonicalEntryFromVerifiedRoute } from "../src/shared/identity";
+import { listReminders, pauseReminder } from "../src/neo-core/reminders";
 import { openTestDatabase, runMigrations } from "../src/shared/db";
 import { enqueueOutboxCommand, runDurableWorkerOnce } from "../src/shared/durable-queue";
 import { mockLogisticsProvider } from "../src/shared/shipments";
@@ -17,7 +19,7 @@ const buttons: WhatsAppInteractiveMessage = { type: "button", body: "Tap to conf
   buttons: [{ id: "Confirm reminder", title: "Confirm reminder" }, { id: "Cancel", title: "Cancel" }] };
 
 /** Sends one queued reply through the real Meta adapter. `answers` are the provider's responses in order. */
-async function send(input: WhatsAppInteractiveMessage | "review" | "expired", answers: Array<{ status: number; code?: number } | "timeout">,
+async function send(input: WhatsAppInteractiveMessage | "review" | "expired" | "reminders" | "stop" | "actions" | "changed" | "replaced" | "wrongOwner", answers: Array<{ status: number; code?: number } | "timeout">,
   { aggregateType = "conversation", sourceEventId = "source-event" } = {}) {
   const db = openTestDatabase();
   const original = globalThis.fetch;
@@ -33,19 +35,32 @@ async function send(input: WhatsAppInteractiveMessage | "review" | "expired", an
     await runMigrations(db);
     const provider = createMetaWhatsAppProvider({ appSecret: "secret", accessToken: "token", phoneNumberId: "phone" });
     let interactive: WhatsAppInteractiveMessage;
+    let turn = 0;
+    const reply = (body: string) => ingestWhatsAppWebhook(db, {
+      verifiedEvent: { eventId: "request-" + ++turn, providerMessageId: "request-" + turn, fromPhoneNumber: phone,
+        channelRoute: alertRoute, body, messageType: "text", rawPayload: {} },
+      privateTurnsEnabled: true, conversationPlanner: mockConversationPlanner,
+    });
     if (typeof input === "string") {
-      const review = await ingestWhatsAppWebhook(db, {
-        verifiedEvent: { eventId: "request", providerMessageId: "request", fromPhoneNumber: phone, channelRoute: alertRoute,
-          body: "Remind me in ten minutes to drink water.", messageType: "text", rawPayload: {} },
-        privateTurnsEnabled: true, conversationPlanner: mockConversationPlanner,
-      });
+      let review = await reply("Remind me in ten minutes to drink water.");
+      if (input !== "review" && input !== "expired") {
+        await reply("Confirm reminder");
+        review = await reply(input === "stop" ? "Stop everything" : "Show my reminders");
+        if (input !== "reminders" && input !== "stop") review = await reply("Reminder 1");
+        if (input === "replaced") await reply("Show my reminders");
+        if (input === "changed") {
+          const actor = { context: canonicalEntryFromVerifiedRoute(alertRoute, phone)!, routeId: alertRoute.routeId, now: new Date().toISOString() };
+          const [saved] = await listReminders(db, actor);
+          await pauseReminder(db, actor, { reminderId: saved.id, expectedVersion: saved.version, requestId: "pause-elsewhere" });
+        }
+      }
       interactive = (review.outboundMessage?.rawPayload as { interactive: WhatsAppInteractiveMessage }).interactive;
       if (input === "expired") await db.execute("UPDATE platform_pending_confirmations SET expires_at='2000-01-01T00:00:00.000Z'");
     } else interactive = input;
     await enqueueOutboxCommand<WhatsAppSendCommandPayload>(db, {
       commandType: "whatsapp_send", aggregateType, aggregateId: phone,
       payload: { sourceEventId,
-        message: { toPhoneNumber: phone,
+        message: { toPhoneNumber: input === "wrongOwner" ? "+2348000000047" : phone,
           ...(typeof input === "string" ? { channelAddress: { routeId: alertRoute.routeId, businessAccountId: alertRoute.accountId, phoneNumberId: alertRoute.addressId } } : {}),
           messageType: "interactive", body: interactive.body, interactive } },
       idempotencyKey: "source-event:whatsapp_response:0", orderingSequence: 0, provider: provider.name,
@@ -54,6 +69,13 @@ async function send(input: WhatsAppInteractiveMessage | "review" | "expired", an
       logisticsProvider: mockLogisticsProvider, conversationPlanner: mockConversationPlanner,
       whatsappDeliveryMode: "outbox", paymentDeliveryMode: "outbox", logisticsDeliveryMode: "outbox", automatedCommerceWritesEnabled: true });
     for (let pass = 0; pass < 4; pass += 1) await runDurableWorkerOnce(db, handlers);
+    if (input === "reminders" || input === "stop" || input === "actions") {
+      const label = input === "actions" ? "Pause reminder" : "Reminder 1";
+      assert.ok(sent[1]?.text.body.includes("- " + label), sent[1]?.text.body);
+      const result = await reply(label);
+      if (input !== "actions") assert.match(result.outboundMessage!.body!, /drink water/i);
+      else assert.equal((await db.queryOne<{state: string}>("SELECT state FROM neo_tasks"))?.state, "paused");
+    }
     return sent;
   } finally {
     globalThis.fetch = original;
@@ -129,4 +151,19 @@ test("a rejected reminder review offers only current typed choices and never exp
   const expired = await send("expired", [{ status: 400, code: 131009 }]);
   assert.match(expired[1]!.text.body, /Show pending reminders/);
   assert.doesNotMatch(expired[1]!.text.body, /rt:|Confirm reminder|Change time|drink water/);
+});
+
+test("rejected reminder menus list usable typed actions only for the current reminder", async () => {
+  for (const menu of ["reminders", "stop", "actions", "changed", "replaced", "wrongOwner"] as const) {
+    const sent = await send(menu, [{ status: 400, code: 131009 }]);
+    assert.deepEqual(sent.map(m => m.type), ["interactive", "text"]);
+    const body = sent[1]!.text.body;
+    assert.doesNotMatch(body, /rt:|need a tap/);
+    if (menu === "stop") assert.match(body, /^Nothing stopped yet\..*Your reminders.*- Reminder 1/s);
+    if (menu === "actions") assert.match(body, /Done.*Snooze 15 mins.*Reschedule.*Pause reminder.*Cancel reminder/s);
+    if (menu === "changed" || menu === "replaced" || menu === "wrongOwner") {
+      assert.match(body, /Show my reminders/);
+      assert.doesNotMatch(body, /drink water|Pause reminder|Cancel reminder/i);
+    }
+  }
 });

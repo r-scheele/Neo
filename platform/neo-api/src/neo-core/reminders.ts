@@ -120,6 +120,15 @@ async function read(tx: AppDatabase, me: Me, id: string): Promise<Row> {
   return row;
 }
 
+/** Recheck a delayed menu against the same task and wake versions used when a person replies. */
+export async function reminderTargetsCurrent(db: AppDatabase, owner: { userId: string; routeId: string; tenantId: string },
+  targets: Target[]): Promise<boolean> {
+  if (!targets.length) return true;
+  const rows = await db.query<Row>(`${SELECT} AND t.id = ANY($4::text[])`,
+    [owner.userId, owner.routeId, owner.tenantId, targets.map(t => t.reminderId)]);
+  return targets.every(t => rows.some(row => row.id === t.reminderId && reminder(row).version === t.expectedVersion));
+}
+
 type NewReminder = { requestId: string; text: string; when: ReminderWhen; zone?: string };
 
 export function createReminder(db: AppDatabase, actor: ReminderActor, input: NewReminder): Promise<Reminder> {
