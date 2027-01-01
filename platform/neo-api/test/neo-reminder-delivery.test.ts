@@ -699,14 +699,14 @@ test("a paid reminder retries a definitive 429 once under a one-send cap", () =>
 }));
 
 /** Meta's signed "delivered" receipt for the only attempt, as the webhook receives it. Runs outside any transaction of its caller. */
-async function signedReceipt(f: Fixture, staged: Awaited<ReturnType<typeof pricedStaging>>, type = "regular", billable = true) {
+async function signedReceipt(f: Fixture, staged: Awaited<ReturnType<typeof pricedStaging>>, type = "regular", billable = true, attemptId?: string) {
   const { createHmac } = await import("node:crypto");
   const { createChannelRouteDirectory } = await import("../src/shared/platform/channel-routing");
   const { receiveWhatsAppCallback } = await import("../src/shared/provider-runtime");
   const { createMetaWhatsAppProvider } = await import("../src/shared/whatsapp-provider");
   const secret = "reminder-receipt-test-secret";
   return AsyncResource.bind(async () => {
-    const attempt = (await f.db.queryOne<{ id: string; reference: string | null }>(
+    const attempt = attemptId ? { id: attemptId, reference: null } : (await f.db.queryOne<{ id: string; reference: string | null }>(
       "SELECT id, provider_reference AS reference FROM neo_notification_attempts"))!;
     const rawBody = JSON.stringify({ object: "whatsapp_business_account", entry: [{ id: route.accountId, changes: [{ field: "messages", value: {
       messaging_product: "whatsapp", metadata: { display_phone_number: "2348000000000", phone_number_id: route.addressId },
@@ -1123,6 +1123,44 @@ for (const [moment, handed] of [["before the handover", false], ["after the hand
     assert.deepEqual(await staged.holds(), [{ amount: 7, released: handed ? null : "not_sent", open: handed }]);
   }));
 }
+
+test("erasing a person once the handover is saved does not recall the send, and nothing of it is kept or tried again", () => withDb(async (f) => {
+  const staged = await paidReminder(f);
+  await f.publish();
+  const ids = async () => (await f.db.query<{ id: string }>("SELECT id FROM neo_notification_deliveries UNION ALL SELECT id FROM neo_notification_attempts")).map((row) => row.id);
+  let sent: string[] = [];
+  const erase = AsyncResource.bind(async () => {
+    sent = await ids();
+    await eraseParticipantNotifications(f.db, f.participantId, new Date().toISOString());
+  });
+  // The save succeeds, the person is erased, and only then does the worker learn that it may send.
+  atHandover(f, async (save) => {
+    const handed = await save();
+    await erase();
+    return handed;
+  });
+  await staged.live();
+  assert.equal(staged.sends.length, 1, "a send already under way goes out");
+  await (await signedReceipt(f, staged, "regular", true, sent[1]))();
+  for (const ms of [120_000, 240_000, 360_000]) await staged.live(ahead(ms));
+  assert.equal(staged.sends.length, 1, "and is never tried again");
+  assert.deepEqual(await staged.holds(), [{ amount: 7, released: null, open: true }]);
+  assert.deepEqual(await f.db.query(`SELECT status, canonical_payload_json AS payload, provider_reference AS reference, privacy_erased_at IS NOT NULL AS erased
+    FROM outbox_commands WHERE command_type = 'neo_notification'`), [{ status: "cancelled", payload: "{}", reference: null, erased: true }]);
+  // Only the money rows, which name no person, may still carry the send's own ids. Its words are nowhere.
+  const tables = await f.db.query<{ name: string }>(`SELECT table_name AS name FROM information_schema.tables
+    WHERE table_schema = current_schema() AND table_type = 'BASE TABLE'`);
+  const found: string[] = [];
+  for (const { name } of tables) {
+    const traces = name.startsWith("neo_cost_") ? [f.participantId, phone.slice(1), "Drink water"] : [...sent, "Drink water"];
+    if (await f.db.queryOne(`SELECT 1 FROM "${name}" t WHERE to_jsonb(t)::text LIKE ANY($1::text[])`, [traces.map((trace) => `%${trace}%`)])) found.push(name);
+  }
+  assert.equal(sent.length, 2);
+  assert.deepEqual(found, []);
+  for (const table of ["deliveries", "intents", "windows", "permissions", "preferences"]) {
+    assert.deepEqual(await f.db.query(`SELECT 1 FROM neo_notification_${table} WHERE participant_id = $1`, [f.participantId]), [], table);
+  }
+}));
 
 test("erasing a person whose worker died before the handover releases the money held", () => withDb(async (f) => {
   const staged = await paidReminder(f);
