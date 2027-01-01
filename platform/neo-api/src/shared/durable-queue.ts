@@ -346,9 +346,34 @@ const AGGREGATE = "command.aggregate_type || ':' || command.aggregate_id";
  * have arrived, so only proof of success settles it. It is never sent again, and so it holds nothing back.
  */
 const REPLACEMENT_KEY = ":(flow_failure_fallback|text_fallback)$";
-export const isReplacementReply = (command: { commandType: string; idempotencyKey: string }) =>
-  command.commandType === "whatsapp_send" && new RegExp(REPLACEMENT_KEY).test(command.idempotencyKey);
-const UNKNOWN_REPLACEMENT = "This WhatsApp fallback may have arrived. It cannot be replayed or marked unsent without verified provider evidence.";
+/** Tells a person that the rental costs of a home changed. One that may have arrived is not sent again either. */
+const RENTAL_COST_KEY = "^homes-cost-change:";
+/** The commands that follow this rule. Each saves a mark before its send, see `startSingleSend`. */
+export const isSentOnce = (command: { commandType: string; idempotencyKey: string }) =>
+  (command.commandType === "whatsapp_send" && new RegExp(REPLACEMENT_KEY).test(command.idempotencyKey))
+    || (command.commandType === "domain_notification" && new RegExp(RENTAL_COST_KEY).test(command.idempotencyKey));
+const sentOnce = (command: string) => `((${command}.command_type = 'whatsapp_send' AND ${command}.idempotency_key ~ '${REPLACEMENT_KEY}')
+  OR (${command}.command_type = 'domain_notification' AND ${command}.idempotency_key ~ '${RENTAL_COST_KEY}'))`;
+const UNKNOWN_SINGLE_SEND = "This WhatsApp message may have arrived. It cannot be replayed or marked unsent without verified provider evidence.";
+
+/** A command still carrying the mark was being sent by a worker that never settled it. */
+export function refuseSecondSend(command: OutboxCommand): void {
+  if (isSentOnce(command) && command.response && typeof command.response === "object" && "dispatchState" in command.response) {
+    // The mark is kept, so the worker that made it can still settle this with the provider's answer.
+    throw new AmbiguousProviderError("An earlier send of this message has no proved outcome.", undefined, command.response);
+  }
+}
+
+/** Saved before the send, so a crash after the provider takes the message cannot lead to a second one. */
+export async function startSingleSend(db: AppDatabase, command: OutboxCommand): Promise<void> {
+  const marked = await db.execute(
+    "UPDATE outbox_commands SET response_json = $1 WHERE id = $2 AND status = 'processing' AND lease_owner = $3",
+    [JSON.stringify({ dispatchState: "started", claim: command.leaseOwner }), command.id, command.leaseOwner],
+  );
+  // Each claim has its own owner, so a worker that has been replaced sends nothing and settles nothing.
+  if (Number(marked.changes) !== 1) throw new TransientProviderError("This message was claimed again before it was sent.");
+}
+
 /** What any process is sending at the moment, by aggregate and person. */
 const SENDING = `SELECT command.id, ${AGGREGATE} AS aggregate, ${RECIPIENT} AS person FROM outbox_commands command
   WHERE command.status = 'processing' AND command.lease_expires_at > $1`;
@@ -421,7 +446,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
                    AND COALESCE(earlier.error_type IN ('ProviderOutcomeClosedUnknown', 'ErasedAttemptClosedUnknown'), FALSE)
                  )))
                AND NOT (command.command_type = 'whatsapp_send' AND earlier.status = 'dead_letter')
-               AND NOT (earlier.command_type = 'whatsapp_send' AND earlier.status = 'reconciling' AND earlier.idempotency_key ~ '${REPLACEMENT_KEY}')
+               AND NOT (earlier.status = 'reconciling' AND ${sentOnce("earlier")})
                AND NOT ${HELD_BY_ANOTHER_LANE_UNKNOWN}
            )`;
       const inOrder = "ORDER BY command.priority, command.created_at, command.ordering_sequence";
@@ -438,7 +463,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
            attempts = command.attempts + CASE WHEN candidate.lease_exhausted THEN 0 ELSE 1 END,
            lease_owner = CASE WHEN command.command_type IN ('neo_scheduled_action', 'neo_task_wake', 'neo_application_message', 'neo_browser_step', 'neo_procedure_step', 'neo_notification')
              OR command.command_type = ANY($4::text[])
-             OR (command.command_type = 'whatsapp_send' AND command.idempotency_key ~ '${REPLACEMENT_KEY}')
+             OR ${sentOnce("command")}
              OR ((command.domain = 'neo-registration' OR command.aggregate_type = 'retention_notification') AND command.command_type = 'whatsapp_send') THEN $10 ELSE $8 END,
            lease_expires_at = $9, error_type = NULL, error_message = NULL, updated_at = $1
          FROM candidate WHERE command.id = candidate.id AND ${lapsedOrDue}
@@ -496,7 +521,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
            AND NOT (earlier.status = 'pending' AND earlier.next_attempt_at > $1)
            AND NOT (earlier.status = 'dead_letter' AND earlier.reconciliation_status = 'failed')
            AND NOT (command.command_type = 'whatsapp_send' AND earlier.status = 'dead_letter')
-           AND NOT (earlier.command_type = 'whatsapp_send' AND earlier.status = 'reconciling' AND earlier.idempotency_key ~ '${REPLACEMENT_KEY}')
+           AND NOT (earlier.status = 'reconciling' AND ${sentOnce("earlier")})
            AND NOT ${HELD_BY_ANOTHER_LANE_UNKNOWN}
        )
        ORDER BY command.priority ASC, command.created_at ASC, command.ordering_sequence ASC LIMIT 1`,
@@ -848,10 +873,10 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
             "WhatsApp registration was accepted but local completion failed.", result.providerReference, result.response,
           );
         }
-        // The provider has the fallback, so a completion that failed here must never look like a send that did not happen.
-        if (isReplacementReply(outbox) && result?.providerReference) {
+        // The provider has the message, so a completion that failed here must never look like a send that did not happen.
+        if (isSentOnce(outbox) && result?.providerReference) {
           throw new AmbiguousProviderError(
-            "WhatsApp accepted the fallback but local completion failed.", result.providerReference, result.response,
+            "WhatsApp accepted the message but local completion failed.", result.providerReference, result.response,
           );
         }
         throw error;
@@ -886,7 +911,7 @@ function isRegistrationDelivery(command: { domain: string; commandType: string }
 }
 
 function usesFencedOutboxClaim(command: { domain: string; commandType: string; aggregateType?: string; idempotencyKey: string }): boolean {
-  return isReplacementReply(command) || command.commandType === NEO_NOTIFICATION || (command.commandType === "whatsapp_send" && command.aggregateType === "retention_notification")
+  return isSentOnce(command) || command.commandType === NEO_NOTIFICATION || (command.commandType === "whatsapp_send" && command.aggregateType === "retention_notification")
     || command.commandType === NEO_APPLICATION_MESSAGE || command.commandType === NEO_BROWSER_STEP
     || command.commandType === NEO_PROCEDURE_STEP || usesDurableOutboxDispatch(command) || isRegistrationDelivery(command);
 }
@@ -1069,10 +1094,10 @@ async function settleOutboxFailure(db: AppDatabase, command: OutboxCommand, erro
 }
 
 /**
- * Settles a Flow fallback or text copy for the claim that ran it. A claim that has since been taken over changes
+ * Settles a message that is sent once for the claim that ran it. A claim that has since been taken over changes
  * nothing, unless its own mark is still there: it is then the only one that sent, so its answer is the evidence.
  */
-async function settleReplacementClaim<T>(
+async function settleSingleSendClaim<T>(
   db: AppDatabase, command: OutboxCommand, settle: (db: AppDatabase) => Promise<T>, failure: { error: unknown } | undefined,
 ): Promise<T | undefined> {
   return await db.transaction(async (transaction) => {
@@ -1102,7 +1127,7 @@ async function settleOutboxClaim<T>(
   db: AppDatabase, command: OutboxCommand, time: string | undefined, settle: (db: AppDatabase) => Promise<T>,
   failure?: { error: unknown },
 ): Promise<T | undefined> {
-  if (isReplacementReply(command)) return await settleReplacementClaim(db, command, settle, failure);
+  if (isSentOnce(command)) return await settleSingleSendClaim(db, command, settle, failure);
   if (!usesFencedOutboxClaim(command)) return await settle(db);
   return await db.transaction(async (transaction) => {
     const leaseExpiresAt = await lockMessageClaim(transaction, command);
@@ -1184,7 +1209,7 @@ export async function replayOutboxCommand(db: AppDatabase, id: string, actor: Au
     if (isRegistrationDelivery(before) && (before.status === "reconciling" || before.response)) {
       throw new Error("WhatsApp registration delivery requires verified provider evidence and cannot be replayed.");
     }
-    if (before.status === "reconciling" && isReplacementReply(before)) throw new Error(UNKNOWN_REPLACEMENT);
+    if (before.status === "reconciling" && isSentOnce(before)) throw new Error(UNKNOWN_SINGLE_SEND);
     if (!["dead_letter", "reconciling"].includes(before.status)) throw new Error("Only dead-letter or reconciling outbox commands can be replayed.");
     const changed = await transaction.execute(
       `UPDATE outbox_commands SET status = 'pending', attempts = 0, next_attempt_at = $1, reconciliation_status = 'none',
@@ -1386,7 +1411,7 @@ export async function resolveOutboxReconciliation(
     && (before.commandType === NEO_APPLICATION_MESSAGE || before.commandType === NEO_NOTIFICATION);
   if (before.status !== "reconciling" && !lateMessageDelivery) throw new Error("Only reconciling outbox commands can be resolved.");
   // No stored receipt ties a failure to one of these, so a note or a supplied reference cannot settle it as unsent.
-  if (input.outcome !== "succeeded" && isReplacementReply(before)) throw new Error(UNKNOWN_REPLACEMENT);
+  if (input.outcome !== "succeeded" && isSentOnce(before)) throw new Error(UNKNOWN_SINGLE_SEND);
   // A saved search alert is settled only by its provider receipt, never by a supplied reference or note.
   if (before.aggregateType === "retention_notification" && !input.evidence?.verified && !await db.queryOne(
     "SELECT 1 FROM buyer_notification_deliveries WHERE outbox_command_id = $1 AND trigger_type = 'quote_expiry'", [id])) {

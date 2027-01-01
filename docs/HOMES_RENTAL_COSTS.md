@@ -58,6 +58,24 @@ matches and enqueue notifications through the existing authorised path. Both fin
 seeker and lister consent lock and verify the current listing disclosure. Old reviews
 remain unchanged. Retries cannot confirm twice; an expired review needs a fresh receipt.
 
+## Rental cost notices
+
+A published change queues one WhatsApp notice for each person who expressed interest. It is sent at most once.
+
+- The worker saves a mark in the command before it calls Meta, then reads STOP and permission a last time.
+- A later worker that finds the mark does not send. The command becomes `reconciling`, also when Homes
+  matching is switched off meanwhile.
+- After a timeout, a 5xx answer or an answer that cannot be read, the notice may have arrived. It stays
+  `reconciling` and is never sent again. So a few people may miss a notice, for example when a worker dies
+  between the mark and the call.
+- A 4xx answer other than 408 proves that Meta did not take it. The usual retry rules apply.
+- `queue:ops` refuses `replay` and `reconcile-failed` for an unknown notice. It does not hold back later
+  notices for the same home.
+- Workers from before this change ignore the mark and can still send twice. Turn on `HOMES_MATCHING_ENABLED`
+  only after every worker runs this version.
+
+Check it with `test/homes-alert-stop.test.ts`. Other Homes notices do not have this protection yet.
+
 ## Search and thank-you integration
 
 The existing `homes.search.set_budget`, `unresolvedBudgetMinorUnits`, rent fields and

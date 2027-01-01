@@ -2186,6 +2186,8 @@ test("rental costs match the chosen basis, preserve stale disclosures and notify
     assert.equal((await db.query<{ id: string }>("SELECT id FROM outbox_commands WHERE canonical_payload_json::jsonb->>'kind'='rental_cost_change'")).length, 1);
     const sent: WhatsAppOutboundMessage[] = [];
     const provider: WhatsAppProvider = { ...mockWhatsAppProvider, sendMessage(message) { sent.push(message); return { providerMessageId: "wamid.cost-change", rawPayload: {} }; } };
+    // Only the worker that holds the notice may send it.
+    await db.execute("UPDATE outbox_commands SET status='processing',lease_owner='fixture',lease_expires_at='2026-08-03T12:01:00.000Z' WHERE id=$1", [notices[0]!.id]);
     const command = await getOutboxCommand<HomesDomainNotificationCommandPayload>(db, notices[0]!.id);
     await deliverHomesDomainNotification(db, command, provider);
     assert.equal(sent.length, 1);

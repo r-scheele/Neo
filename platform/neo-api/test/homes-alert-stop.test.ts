@@ -314,6 +314,53 @@ test(`${rental}: a worker that dies before sending leaves it to the next one`, (
   assert.deepEqual(await f.notices(), [{ status: "completed" }]);
 }));
 
+test(`${rental}: an unknown one stays unknown when Homes matching is switched off`, (t) => withHomes(t, async (f) => {
+  await f.queue(rental);
+  await f.deliver();
+  (f.dependencies as { homesMatchingEnabled: boolean }).homesMatchingEnabled = false;
+  for (const ms of later) await f.tick(ms);
+  assert.deepEqual(await f.notices(), [{ status: "reconciling" }]);
+}));
+
+for (const [name, mark] of [["the mark cannot be saved", true], ["the last STOP check cannot be read", false]] as const) {
+  test(`${rental}: when ${name}, nothing is sent and it is tried again`, (t) => withHomes(t, async (f) => {
+    await f.queue(rental);
+    f.during.guard = async () => {
+      const own = mark ? "execute" : "queryOne";
+      const original = f.db[own].bind(f.db) as (sql: string, params?: unknown[]) => Promise<never>;
+      let broken = true;
+      (f.db as unknown as Record<string, unknown>)[own] = async (sql: string, params?: unknown[]) => {
+        if (broken && sql.includes(mark ? "SET response_json = $1 WHERE id = $2" : "i.status='expressed'")) {
+          broken = false;
+          throw new Error("Connection terminated unexpectedly");
+        }
+        return await original(sql, params);
+      };
+    };
+    assert.equal((await f.tick())?.status, "retry");
+    assert.equal(f.seen.calls.length, 0);
+    for (const ms of later) await f.tick(ms);
+    assert.equal(f.seen.calls.length, 1);
+    assert.deepEqual(await f.notices(), [{ status: "completed" }]);
+  }));
+}
+
+test(`${rental}: a STOP saved with the mark still prevents it, and no mark is left`, (t) => withHomes(t, async (f) => {
+  await f.queue(rental);
+  f.during.guard = async () => {
+    const execute = f.db.execute.bind(f.db);
+    f.db.execute = (async (sql: string, params?: unknown[]) => {
+      const result = await execute(sql, params);
+      if (sql.includes("SET response_json = $1 WHERE id = $2")) { f.db.execute = execute; await f.receive("STOP"); }
+      return result;
+    }) as typeof f.db.execute;
+  };
+  const settled = await f.tick();
+  assert.match(settled?.providerReference ?? "", /:suppressed$/);
+  assert.equal(settled?.response, undefined);
+  assert.equal(f.seen.calls.length, 0);
+}));
+
 test(`${rental}: a clear temporary refusal is tried again and sent once`, (t) => withHomes(t, async (f) => {
   await f.queue(rental);
   f.during.call = async () => meta(429, { error: { message: "Rate limit hit", code: 130429 } });

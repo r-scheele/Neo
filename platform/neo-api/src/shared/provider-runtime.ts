@@ -37,7 +37,7 @@ import { type HomesDomainNotificationCommandPayload } from "../homes/homes-match
 import { completeMerchantNinVerification, type NinVerificationProvider } from "./nin-verification";
 import type { UploadStorage } from "./uploads";
 import { HOMES_ACCESS_STANDARD_ALERT_DELAY_MINUTES } from "../homes/mobile-access-passes/access-pass-entitlements";
-import { AmbiguousProviderError, DeferredCommandError, ProviderResponseError, TransientProviderError, enqueueOutboxCommand, getOutboxCommand, inboxEventPrivacyErased, isAmbiguousProviderFailure, isReplacementReply, isRetryableDurablePreDispatchDatabaseError, isRetryablePostgresError, receiveInboxEvent, resolveOutboxReconciliation, type DeliveryMode, type InboxEvent, type OutboxCommand } from "./durable-queue";
+import { AmbiguousProviderError, DeferredCommandError, ProviderResponseError, TransientProviderError, enqueueOutboxCommand, getOutboxCommand, inboxEventPrivacyErased, isAmbiguousProviderFailure, isSentOnce, isRetryableDurablePreDispatchDatabaseError, isRetryablePostgresError, receiveInboxEvent, resolveOutboxReconciliation, refuseSecondSend, startSingleSend, type DeliveryMode, type InboxEvent, type OutboxCommand } from "./durable-queue";
 import { deliverPaymentInitializationCommand, recoverPaymentInitializationCommand, type PaymentInitializeCommandPayload, type PaymentProvider, type PaymentProviderInitiation, type PaymentWebhookEvent } from "./payments";
 import { deliverPaymentRefundCommand, processPaymentAdjustmentInboxEvent, type PaymentRefundCommandPayload } from "../commerce/payment-adjustments";
 import type { PaymentAdjustmentWebhookEvent, PaymentProviderEvent } from "./payments";
@@ -236,12 +236,8 @@ export async function deliverWhatsAppOutboxCommand(
     }
   }
 
-  // A Flow fallback or text copy still carrying this mark was being sent by a worker that never settled it.
-  const replacement = isReplacementReply(command);
-  if (replacement && command.response && typeof command.response === "object" && "dispatchState" in command.response) {
-    // The mark is kept, so the worker that made it can still settle this with the provider's answer.
-    throw new AmbiguousProviderError("An earlier send of this fallback has no proved outcome.", undefined, command.response);
-  }
+  const replacement = isSentOnce(command);
+  refuseSecondSend(command);
 
   // A replayed reply that already has a Flow fallback or a text copy stays unsent, so the customer is not told twice.
   const replaced = command.payload.message.interactive && await db.queryOne(
@@ -301,15 +297,7 @@ export async function deliverWhatsAppOutboxCommand(
     if (unproven) throw new AmbiguousProviderError("An earlier saved search alert attempt has no proved outcome.");
   }
 
-  if (replacement) {
-    // Saved before the send, so a crash after the provider takes the message cannot lead to a second one.
-    const marked = await db.execute(
-      "UPDATE outbox_commands SET response_json = $1 WHERE id = $2 AND status = 'processing' AND lease_owner = $3",
-      [JSON.stringify({ dispatchState: "started", claim: command.leaseOwner }), command.id, command.leaseOwner],
-    );
-    // Each claim has its own owner, so a worker that has been replaced sends nothing and settles nothing.
-    if (Number(marked.changes) !== 1) throw new TransientProviderError("This fallback was claimed again before it was sent.");
-  }
+  if (replacement) await startSingleSend(db, command);
 
   let delivery;
   try {
@@ -1288,6 +1276,8 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         if (matchAlert && typed.response === HOMES_MATCH_QUOTA_SETTLEMENT) {
           return await settleHomesMatchAlertQuotaDenial(db, typed, matchAlert.alertId);
         }
+        // Before the switch below, which would record an unknown send as done.
+        refuseSecondSend(typed);
         if (!dependencies.homesEnabled || !dependencies.homesMatchingEnabled) return;
         const provider = whatsappProviderForRoute(dependencies, payload.routeId);
         // With urgency access a standard alert is first due 30 minutes after it was queued.
