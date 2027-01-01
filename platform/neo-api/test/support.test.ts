@@ -205,6 +205,10 @@ test("support automation scope escalates safely without blocking unrelated work"
 });
 
 const ASKS_FOR_A_PERSON = [
+  "Show me the customer care number",
+  "Please let me speak to human support",
+  "Transfer to live support",
+  "I need human support",
   "Please let me speak to a human support agent",
   "Please let me speak to someone",
   "Can I talk to a real person?",
@@ -233,6 +237,10 @@ const ASKS_FOR_A_PERSON = [
   "call support for me? no wait I want to speak to someone who can help",
 ];
 const ONLY_MENTIONS_ONE = [
+  "What is the customer care number for GTBank?",
+  "Save the support number of my internet provider",
+  "I need proper support for my back",
+  "Get a chair with real support",
   "Support, comfort and style",
   "I want a bra with good support, size 36",
   "My customers want fast delivery, customer service, and low prices",

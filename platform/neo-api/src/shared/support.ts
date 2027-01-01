@@ -134,7 +134,7 @@ const DESK = "(?:(?:(?:customer|technical|tech) (?:care|service|support)|support
 const WORKER = "(?:human(?: being)?|person|agent|rep|representative|operator|officer|advis[eo]r|staff|team|colleague|worker|member|people)s?";
 const REAL = "(?:(?:real|live|actual|proper|human|customer care|customer service|customer support|support|technical support|neo) )+";
 /** Plainly one of Neo's people, whatever the verb: "a real person", "customer care", "your supervisor", "someone from your team". */
-const NEO_PERSON = `(?:(?:an?|any|one|some|the|${YOUR}) )*(?:${REAL}${WORKER}|human being|human|customer (?:care|service|support)|(?:someone|somebody|anyone|anybody|one|member|person) (?:from|at|in|of|for) (?:${YOUR} |the )*(?:neo|${DESK}|${WORKER}|office|side|end|company)(?: ${WORKER})?)|${YOUR} (?:${DESK} )?(?:${WORKER}|manager|supervisor|boss)`;
+const NEO_PERSON = `(?:(?:an?|any|one|some|the|${YOUR}) )*(?:${REAL}${WORKER}|(?:live|human|neo) support|human being|human|customer (?:care|service|support)|(?:someone|somebody|anyone|anybody|one|member|person) (?:from|at|in|of|for) (?:${YOUR} |the )*(?:neo|${DESK}|${WORKER}|office|side|end|company)(?: ${WORKER})?)|${YOUR} (?:${DESK} )?(?:${WORKER}|manager|supervisor|boss)`;
 /** Enough once the act is talking: "a person", "someone", "an agent", "support". */
 const ANYBODY = `(?:${NEO_PERSON}|(?:an? |any |one )?(?:person|agent|representative|rep|operator)|someone|somebody|anyone|anybody|(?:the |${YOUR} )*${DESK})`;
 /** Nothing that follows makes it a thing or another sort of person: "human hair", "customer care job". */
@@ -151,7 +151,7 @@ const SUPPORT_REQUESTS = [
   // Have them call, answer or take over.
   `\\b(?:let|make|can|could|may|ask|get|have|want|need|would|for) (?:${NEO_PERSON}) (?:(?:at|from) neo )?(?:\\w+ )?(?:to )?(?:call|ring|phone|flash|message|contact|reach|reply|respond|answer|attend|take|handle|review|help|speak|talk|chat|look|join|enter|get back)(?: (?:out|back|over|to|with|into|in))* (?:me|us|this|my|here|instead)\\b`,
   // Ask for their number or address.
-  `\\b${YOUR} ${DESK} (?:${WORKER} )?(?:phone|number|line|e-?mail|contact)`,
+  `\\b(?:the|${YOUR}) ${DESK} (?:${WORKER} )?(?:phone|number|line|e-?mail|contact)s?\\b${NOT_ANOTHER}`,
   `\\b(?:number|line|e-?mail|contacts?|touch)(?: \\w+)? (?:for|of|with|to reach) (?:${YOUR} |the )+(?:${DESK}|${WORKER})\\b`,
   // Or the words alone: "customer care please", "Real person. Not bot."
   `(?:^|[.!?] )(?:(?:hi|hello|please|pls|abeg|neo|an?) )*(?:${REAL}${WORKER}|human being)(?: (?:please|pls|abeg|now|o+))*(?= ?(?:$|[^a-z0-9 ',]))`,
