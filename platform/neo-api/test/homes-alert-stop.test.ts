@@ -87,10 +87,11 @@ async function fixture(t: TestContext, db: AppDatabase) {
   }) as typeof db.queryOne;
   const provider = createCertifiedWhatsAppProvider(db, observeWhatsAppProvider(createMetaWhatsAppProvider({
     appSecret: "fake", accessToken: "fake", phoneNumberId: route.addressId })), { required: true, target });
-  const handlers = createRuntimeWorkerHandlers(db, {
+  const dependencies = {
     whatsappProvider: mockWhatsAppProvider, whatsappProvidersByRouteId: new Map([[route.routeId, provider]]),
     homesEnabled: true, homesMatchingEnabled: true,
-  } as unknown as Parameters<typeof createRuntimeWorkerHandlers>[1]);
+  } as unknown as Parameters<typeof createRuntimeWorkerHandlers>[1];
+  const handlers = createRuntimeWorkerHandlers(db, dependencies);
 
   /** A message as the webhook stores it. WhatsApp gives whole seconds, so `sentAt` can be before it was received. */
   const receive = AsyncResource.bind(async (body: string, apply = false, sentAt?: string) => {
@@ -121,8 +122,8 @@ async function fixture(t: TestContext, db: AppDatabase) {
   const deliver = async () => {
     const command = await claimNextOutboxCommand(db, "homes-stop");
     assert.ok(command, "one Homes notice is due");
-    const result = await handlers.outbox(command as never) as { providerReference: string };
-    return result.providerReference;
+    const result = await handlers.outbox(command as never) as { providerReference: string } | undefined;
+    return result?.providerReference as string;
   };
   const alert = () => db.queryOne<{ status: string; error_code: string | null }>("SELECT status, error_code FROM homes_match_alerts ORDER BY created_at DESC LIMIT 1");
   /** In the app the agreement has only a time. In WhatsApp it also names the message that gave it. */
@@ -132,16 +133,24 @@ async function fixture(t: TestContext, db: AppDatabase) {
   const agreeInApp = (sourceEventId: string, now?: string) => setHomesSearchAlertConsent(db, {
     tenantId, participantId: participant.id, searchId: subscription.id, consent: true, sourceEventId, now });
   /** The real Homes conversation, naming the stored message as the worker does. */
-  const say = async (body: string, sentAt?: string) => {
-    const stored = await receive(body, true, sentAt);
-    const event = { eventId: stored.id, providerMessageId: stored.id, fromPhoneNumber: seeker, messageType: "text" as const, body,
+  const say = async (body: string) => await handle(body, (await receive(body, true)).id);
+  const handle = async (body: string, eventId: string) => {
+    const event = { eventId, providerMessageId: eventId, fromPhoneNumber: seeker, messageType: "text" as const, body,
       channelAddress: { channel: "whatsapp" as const, provider: "mock" as const, ...channelAddress }, rawPayload: {} };
     return await processHomesConversation(db, { tenantId, conversationIdentity: "homes:seeker", routeId: route.routeId,
-      sourceEventId: stored.id, traceId: stored.id, event, provider: mockWhatsAppProvider });
+      sourceEventId: eventId, traceId: eventId, event, provider: mockWhatsAppProvider });
   };
+  const addSearch = async () => {
+    const id = randomUUID();
+    await db.execute(`INSERT INTO homes_search_subscriptions SELECT (jsonb_populate_record(s, jsonb_build_object('id', $1::text, 'source_event_id', $1::text, 'conversation_identity', 'homes:seeker:2', 'area_label', 'Lekki, Lagos'))).* FROM homes_search_subscriptions s LIMIT 1`, [id]);
+    return id;
+  };
+  /** When each search's agreement was given, its message and its version. */
+  const agreements = async () => Object.fromEntries((await db.query<{ id: string; saved: string }>(
+    "SELECT id, concat_ws(' ', notification_consent_at, notification_consent_event_id, version) AS saved FROM homes_search_subscriptions")).map((row) => [row.id, row.saved]));
   const timing = () => `STOP committed ${(seen.stopped - seen.guard).toFixed(1)} ms after the guard read began, ${seen.calls.length} provider call(s)`
     + (seen.calls.length ? ` at ${seen.calls.map((call) => (call - seen.guard).toFixed(1)).join(", ")} ms` : "");
-  return { db, userId, during, seen, receive, queue, deliver, alert, agree, agreeInApp, say, timing };
+  return { db, userId, during, seen, receive, queue, deliver, alert, agree, agreeInApp, say, handle, addSearch, agreements, searchId: subscription.id, dependencies, timing };
 }
 
 for (const kind of ["match alert", "rental cost change"] as const) {
@@ -197,7 +206,7 @@ for (const stop of ["STOP", "stop apartment alerts", "stop promotions"]) {
     await f.queue("match alert");
     assert.match(await f.deliver(), /:suppressed$/);
     assert.equal(f.seen.calls.length, 0);
-    await f.agree(new Date(Date.now() + 1000).toISOString());
+    await f.agree(new Date(Date.now() + 11_000).toISOString());
     await f.db.execute("UPDATE homes_match_alerts SET status = 'pending', error_code = NULL");
     await f.db.execute("UPDATE outbox_commands SET status = 'pending', lease_owner = NULL, lease_expires_at = NULL WHERE command_type = 'domain_notification'");
     assert.match(await f.deliver(), /^wamid\./);
@@ -229,9 +238,9 @@ for (const kind of ["match alert", "rental cost change"] as const) {
     }));
 
     test(`${kind}: an app agreement from before ${stop}, sent again after START, does not count as a new one`, (t) => withHomes(t, async (f) => {
-      const saved = await f.agreeInApp("app-request-1", ago(5000));
-      await f.receive(stop, true, ago(3000));
-      await f.receive("START NOTIFICATIONS", true, ago(2000));
+      const saved = await f.agreeInApp("app-request-1", ago(60_000));
+      await f.receive(stop, true, ago(30_000));
+      await f.receive("START NOTIFICATIONS", true, ago(20_000));
       assert.deepEqual(await f.agreeInApp("app-request-1", new Date(Date.now() + 1000).toISOString()), saved);
       await f.queue(kind);
       assert.match(await f.deliver(), /:suppressed$/);
@@ -241,9 +250,9 @@ for (const kind of ["match alert", "rental cost change"] as const) {
 }
 
 test("a new agreement in the app brings alerts back", (t) => withHomes(t, async (f) => {
-  await f.agreeInApp("app-request-1", ago(5000));
-  await f.receive("STOP", true, ago(3000));
-  await f.receive("START NOTIFICATIONS", true, ago(2000));
+  await f.agreeInApp("app-request-1", ago(60_000));
+  await f.receive("STOP", true, ago(30_000));
+  await f.receive("START NOTIFICATIONS", true, ago(20_000));
   await f.agreeInApp("app-request-2");
   await f.queue("match alert");
   assert.match(await f.deliver(), /^wamid\./);
@@ -251,15 +260,15 @@ test("a new agreement in the app brings alerts back", (t) => withHomes(t, async 
 
 for (const stop of ["STOP", "stop apartment alerts", "stop promotions"]) {
   test(`after ${stop}, a saved search can turn its alerts back on in WhatsApp`, (t) => withHomes(t, async (f) => {
-    await f.receive(stop, true, ago(5000));
+    await f.receive(stop, true, ago(30_000));
     if (stop === "STOP") {
       for (const body of ["hi", "notify me"]) assert.match((await f.say(body))!.message!.body!, /reply START NOTIFICATIONS, then reply “notify me”/);
       await f.receive("START NOTIFICATIONS", true, ago(3000));
     }
     const status = (await f.say("hi"))!.message!;
     assert.match(status.body!, /alerts are off because you stopped them/);
-    assert.match(JSON.stringify(status.interactive), /"id":"notify me","title":"Turn on alerts"/);
-    const on = (await f.say("notify me"))!;
+    const button = JSON.stringify(status.interactive).match(/"id":"(homes:search:alerts:[^"]+)","title":"Turn on alerts"/)![1]!;
+    const on = (await f.say(stop === "STOP" ? button : "notify me"))!;
     assert.equal(on.outcome, "homes_search_alerts_on");
     assert.match(on.message!.body!, /^Alerts are on again for this search: Two-bedroom flat in Yaba, Lagos/);
     assert.doesNotMatch((await f.say("hi"))!.message!.body!, /alerts are off/);
@@ -268,6 +277,77 @@ for (const stop of ["STOP", "stop apartment alerts", "stop promotions"]) {
     assert.equal(f.seen.calls.length, 1);
   }));
 }
+
+for (const kind of ["match alert", "rental cost change"] as const) for (const stop of ["STOP", "stop apartment alerts", "stop promotions"]) {
+  test(`${kind}: ${stop} sent after “notify me” but received before it still counts`, (t) => withHomes(t, async (f) => {
+    await f.receive(stop, true, ago(20_000));
+    const yes = await f.receive("notify me", true, ago(25_000));
+    await f.agree(new Date().toISOString(), yes.id);
+    await f.receive("START NOTIFICATIONS", true, ago(10_000));
+    await f.queue(kind);
+    assert.match(await f.deliver(), /:suppressed$/);
+    assert.equal(f.seen.calls.length, 0);
+  }));
+
+  test(`${kind}: ${stop} still counts when our clock was ahead of WhatsApp's at an app agreement`, (t) => withHomes(t, async (f) => {
+    await f.agree(ago(20_000));
+    await f.receive(stop, true, ago(25_000));
+    await f.receive("START NOTIFICATIONS", true, ago(10_000));
+    await f.queue(kind);
+    assert.match(await f.deliver(), /:suppressed$/);
+    assert.equal(f.seen.calls.length, 0);
+  }));
+}
+
+test("with two stopped searches, Neo asks which, and each button turns on only its own search once", (t) => withHomes(t, async (f) => {
+  const other = await f.addSearch();
+  await f.receive("stop apartment alerts", true, ago(30_000));
+  const before = await f.agreements();
+  const asked = (await f.say("notify me"))!;
+  assert.equal(asked.outcome, "homes_search_alerts_choice");
+  assert.deepEqual(await f.agreements(), before, "a typed reply that fits two searches changes nothing");
+  const ids = [...JSON.stringify(asked.message!.interactive).matchAll(/"id":"(homes:search:alerts:[^"]+)"/g)].map((match) => match[1]!);
+  assert.equal(ids.length, 2);
+  const own = ids.find((id) => id.includes(f.searchId))!;
+  assert.equal((await f.say(own))!.outcome, "homes_search_alerts_on");
+  const changed = await f.agreements();
+  assert.notEqual(changed[f.searchId], before[f.searchId]);
+  assert.equal(changed[other], before[other]);
+  // The same button again, and another search's ID with a wrong version or a past expiry, do nothing.
+  const [, , , , version, expiry] = ids.find((id) => id.includes(other))!.split(":");
+  for (const stale of [own, `homes:search:alerts:${other}:${Number(version) + 1}:${expiry}`, `homes:search:alerts:${other}:${version}:1`, `homes:search:alerts:${randomUUID()}:1:${expiry}`]) {
+    assert.equal((await f.say(stale))!.outcome, "homes_search_alerts_stale");
+  }
+  assert.deepEqual(await f.agreements(), changed);
+}));
+
+test("handling the same “notify me” twice answers again and changes nothing else", (t) => withHomes(t, async (f) => {
+  await f.receive("stop apartment alerts", true, ago(30_000));
+  const stored = await f.receive("notify me", true);
+  assert.equal((await f.handle("notify me", stored.id))!.outcome, "homes_search_alerts_on");
+  const saved = await f.agreements();
+  assert.equal((await f.handle("notify me", stored.id))!.outcome, "homes_search_alerts_on");
+  assert.deepEqual(await f.agreements(), saved);
+  await f.receive("stop apartment alerts", true, new Date(Date.now() + 1000).toISOString());
+  assert.equal((await f.handle("notify me", stored.id))!.outcome, "homes_search_alerts_stopped");
+}));
+
+for (const [name, change] of [["a Commerce property watch", "commerce_watch_step = 'watching'"], ["an expired search", "expires_at = '2026-01-01T00:00:00.000Z'"]] as const) {
+  test(`Homes does not offer or claim to turn on ${name}`, (t) => withHomes(t, async (f) => {
+    await f.receive("stop apartment alerts", true, ago(30_000));
+    await f.db.execute(`UPDATE homes_search_subscriptions SET ${change}`);
+    const before = await f.agreements();
+    for (const body of ["hi", "notify me"]) assert.doesNotMatch((await f.say(body))?.message?.body ?? "", /[Aa]lerts are (?:on|off)/);
+    assert.deepEqual(await f.agreements(), before);
+  }));
+}
+
+test("with Homes matching off, a queued notice is not sent", (t) => withHomes(t, async (f) => {
+  await f.queue("match alert");
+  f.dependencies.homesMatchingEnabled = false;
+  assert.equal(await f.deliver(), undefined);
+  assert.equal(f.seen.calls.length, 0);
+}));
 
 test("a stop leaves a person who never had a Commerce apartment permission able to be offered one", (t) => withHomes(t, async (f) => {
   await f.receive("STOP", true, ago(5000));
@@ -297,7 +377,7 @@ for (const stop of ["STOP", "stop promotions"]) for (const kind of ["match alert
     await f.queue(kind);
     assert.match(await f.deliver(), /:suppressed$/);
     assert.equal(f.seen.calls.length, 0);
-    assert.equal(await apartmentAlertsStopped(f.db, seeker, { at: new Date(Date.now() + 1000).toISOString(), eventId: "app-consent" }), false);
+    assert.equal(await apartmentAlertsStopped(f.db, seeker, { at: new Date(Date.now() + 11_000).toISOString(), eventId: "app-consent" }), false);
   }));
 }
 

@@ -63,6 +63,8 @@ import {
 const MOVE_IN_DATE_OFFER_PURPOSE = "homes:search:set-move-in";
 const CONSENT_OFFER_PURPOSE = HOMES_ALERTS_PURPOSE;
 /** Typed words that decline the alerts question whenever it is the next thing missing. */
+/** Names one saved search, its version and when the button expires, so an old button cannot act on another search. */
+const ALERTS_TAP = /^homes:search:alerts:([0-9a-f-]{36}):(\d+):(\d+)$/i;
 const ALERTS_ACCEPT = /^(?:yes,? )?notify me[.!]*$/i;
 const ALERTS_DECLINE = /^(?:no|no thanks|not now|don't notify me|do not notify me)$/i;
 /** Ordinal replies ("1st", "the 2nd", "the third one") resolve to a position and must not on this step. */
@@ -163,20 +165,10 @@ export async function processHomesDemandConversation(
     if(/^remove\b/i.test(body))return response("homes_search_edit_clarification","Send the replacement area. Neo will not silently broaden your search.",0,draft.id);
   }
 
-  // A stop outlives START, so a saved search needs a new agreement before its alerts return.
-  if (!draft && participant && ALERTS_ACCEPT.test(body)) {
-    const stopped = await stoppedSearches(db, participant, input.tenantId);
-    const search = stopped[0];
-    if (search) {
-      if (await apartmentAlertsStopped(db, participant.canonicalPhone, { at: now, eventId: input.sourceEventId })) {
-        return response("homes_search_alerts_stopped", ALERTS_BLOCKED, 0, search.id);
-      }
-      await setHomesSearchAlertConsent(db, { tenantId: input.tenantId, participantId: participant.id, searchId: search.id,
-        consent: true, sourceEventId: input.sourceEventId, traceId: input.traceId, now });
-      return response("homes_search_alerts_on", [`Alerts are on again for this search: ${searchDetails(search)}.`,
-        search.status === "paused" ? "The search is paused, so none will be sent until you reply “resume search”." : "",
-        stopped.length > 1 ? "Another saved search still has alerts off. To turn them on, reply “notify me” again." : ""].filter(Boolean).join(" "), 1, search.id);
-    }
+  const alertsTap = body.match(ALERTS_TAP);
+  if (participant && (alertsTap || (!draft && ALERTS_ACCEPT.test(body)))) {
+    const answer = await turnAlertsBackOn(db, input, participant, alertsTap, now);
+    if (answer) return answer;
   }
 
   if (!draft && !isHomesDemandIntent(body)) {
@@ -185,12 +177,13 @@ export async function processHomesDemandConversation(
     const current = searches.find((item) => item.status === "active" || item.status === "paused");
     if (!current || !/^(?:resume|continue|hi|hello|hey|menu)$/i.test(body)) return undefined;
     const status = `Your latest Homes search is ${current.status}.`;
-    if (!(await stoppedSearches(db, participant, input.tenantId)).some((search) => search.id === current.id)) {
+    const stopped = (await stoppedSearches(db, participant, input.tenantId, now)).find((search) => search.id === current.id);
+    if (!stopped) {
       return response("homes_search_status", homesReply(status, searchStatusChoices(current.status)), 0, current.id);
     }
     const blocked = await apartmentAlertsStopped(db, participant.canonicalPhone, { at: now, eventId: input.sourceEventId });
-    return response("homes_search_status", homesReply(`${status} ${blocked ? ALERTS_BLOCKED : "Its alerts are off because you stopped them. To turn them on again, reply “notify me”."}`,
-      [...(blocked ? [] : [{ id: "notify me", title: "Turn on alerts" }]), ...searchStatusChoices(current.status)]), 0, current.id);
+    return response("homes_search_status", homesReply(`${status} ${blocked ? ALERTS_BLOCKED : "Its alerts are off because you stopped them. To turn them on again, tap Turn on alerts or reply “notify me”."}`,
+      [...(blocked ? [] : [alertsButton(stopped, now, "Turn on alerts")]), ...searchStatusChoices(current.status)]), 0, current.id);
   }
 
   if (!draft) {
@@ -303,14 +296,47 @@ export async function processHomesDemandConversation(
 
 const ALERTS_BLOCKED = "You stopped notifications, so Neo will not send alerts. To allow them again, reply START NOTIFICATIONS, then reply “notify me”.";
 
-/** Saved searches, newest first, whose agreement to alerts was given before the person's latest stop. */
-async function stoppedSearches(db: AppDatabase, participant: HomesParticipant, tenantId: string): Promise<HomesSearchSubscription[]> {
+const alertsButton = (search: HomesSearchSubscription, now: string, title: string): HomesChoice =>
+  ({ id: `homes:search:alerts:${search.id}:${search.version}:${Math.floor((Date.parse(now) + HOMES_OFFER_TTL_MS) / 1000)}`, title });
+
+/**
+ * Current Homes searches, newest first, whose agreement to alerts was given before the person's latest stop. A Commerce
+ * property watch has its own permission and its own way back.
+ */
+async function stoppedSearches(db: AppDatabase, participant: HomesParticipant, tenantId: string, now: string): Promise<HomesSearchSubscription[]> {
+  const current = new Set((await db.query<{ id: string }>(
+    `SELECT id FROM homes_search_subscriptions WHERE tenant_id = $1 AND participant_id = $2 AND status IN ('active', 'paused')
+       AND notification_consent AND commerce_watch_step IS NULL AND (expires_at IS NULL OR expires_at > $3)`, [tenantId, participant.id, now])).map(({ id }) => id));
   const stopped: HomesSearchSubscription[] = [];
   for (const search of await listHomesSearches(db, { tenantId, participantId: participant.id })) {
-    if (["active", "paused"].includes(search.status) && search.notificationConsent && await apartmentAlertsStopped(db, participant.canonicalPhone,
+    if (current.has(search.id) && await apartmentAlertsStopped(db, participant.canonicalPhone,
       { at: search.notificationConsentAt, eventId: search.notificationConsentEventId })) stopped.push(search);
   }
   return stopped;
+}
+
+/** A stop outlives START, so a saved search needs a new agreement before its alerts return. Each one names its search. */
+async function turnAlertsBackOn(db: AppDatabase, input: { tenantId: string; sourceEventId: string; traceId: string }, participant: HomesParticipant,
+  tap: RegExpMatchArray | null, now: string): Promise<HomesSupplyConversationResult | undefined> {
+  const done = (await listHomesSearches(db, { tenantId: input.tenantId, participantId: participant.id }))
+    .find((search) => search.notificationConsent && search.notificationConsentEventId === input.sourceEventId);
+  const stopped = done ? [done] : await stoppedSearches(db, participant, input.tenantId, now);
+  if (!tap && !stopped.length) return undefined;
+  const search = done ?? (tap ? stopped.find((item) => item.id === tap[1]!.toLowerCase() && item.version === Number(tap[2]) && Date.parse(now) <= Number(tap[3]) * 1000) : stopped[0]);
+  if (!search) return response("homes_search_alerts_stale", "That button is out of date, so nothing changed. Reply “notify me” to see which searches have alerts off.", 0);
+  if (await apartmentAlertsStopped(db, participant.canonicalPhone, { at: now, eventId: input.sourceEventId })) {
+    return response("homes_search_alerts_stopped", ALERTS_BLOCKED, 0, search.id);
+  }
+  if (!tap && stopped.length > 1) {
+    const listed = stopped.slice(0, 9);
+    return response("homes_search_alerts_choice", homesReply(["Which search should send alerts again? Nothing has changed yet.",
+      ...listed.map((item, index) => `${index + 1}. ${searchDetails(item)}`)].join("\n"), listed.map((item, index) => alertsButton(item, now, `Turn on ${index + 1}`))), 0);
+  }
+  // A repeat of the same message finds its agreement saved, and only answers again.
+  if (!done) await setHomesSearchAlertConsent(db, { tenantId: input.tenantId, participantId: participant.id, searchId: search.id,
+    consent: true, sourceEventId: input.sourceEventId, traceId: input.traceId, now });
+  return response("homes_search_alerts_on", `Alerts are on again for this search: ${searchDetails(search)}.${search.status === "paused"
+    ? " The search is paused, so none will be sent until you reply “resume search”." : ""}`, done ? 0 : 1, search.id);
 }
 
 async function requestedResults(db: AppDatabase, input: { tenantId: string; sourceEventId: string; traceId: string; event: WhatsAppInboundWebhookEvent }, search: HomesSearchSubscription, now: string, declined = false): Promise<HomesSupplyConversationResult> {
