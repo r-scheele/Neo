@@ -295,6 +295,51 @@ test("an area before a naira sign fills an empty search and replaces a saved are
   } finally { await db.close(); }
 });
 
+test("a stated preference is saved apart from the area and survives follow-ups", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    let sequence = 0;
+    const say = async (phone: string, body: string) => {
+      const id = `area-preference-${++sequence}`;
+      const result = await processHomesConversation(db, { tenantId: "neo-homes", conversationIdentity: `homes-primary:${phone}`, routeId: "homes-primary", sourceEventId: id, traceId: id,
+        now: new Date(Date.UTC(2027, 0, 1, 12, 0, sequence)).toISOString(), provider: mockWhatsAppProvider,
+        event: { eventId: id, providerMessageId: id, fromPhoneNumber: phone, messageType: "text", body, rawPayload: {} } });
+      const saved = await db.queryOne<Record<string, unknown>>(`SELECT s.area_label, s.preferences, s.apartment_type, s.max_rent_minor_units::float8 AS rent, s.max_rent_period, s.hard_requirements, s.move_in_start, s.status
+        FROM homes_search_subscriptions s JOIN homes_participants p ON p.id=s.participant_id WHERE p.canonical_phone=$1`, [phone]);
+      return { saved, reply: result.message.body ?? "" };
+    };
+    const first = { area_label: "Karsana", preferences: "in an estate", apartment_type: "one-bedroom apartment", rent: 300_000_000, max_rent_period: "annual", hard_requirements: null, move_in_start: null, status: "draft" };
+    for (const [index, request] of ["I’m looking for a one-bedroom apartment in Karsana, preferably in an estate. My budget is ₦3 million per year.",
+      "I’m looking for a one-bedroom apartment in Karsana, preferably in an estate and my budget is ₦3m per year", "I need a one-bedroom apartment, ideally in an estate, in Karsana. Budget ₦3m per year"].entries()) {
+      const phone = `+234800000009${index}`;
+      assert.deepEqual((await say(phone, request)).saved, first, request);
+      // Each follow-up changes only what it names.
+      assert.deepEqual((await say(phone, "Change my budget to ₦4m per year")).saved, { ...first, rent: 400_000_000 });
+      assert.deepEqual((await say(phone, "2027-03-10")).saved, { ...first, rent: 400_000_000, move_in_start: "2027-03-10" });
+      assert.deepEqual((await say(phone, "I prefer a balcony, my budget is ₦5m per year")).saved, { ...first, rent: 500_000_000, move_in_start: "2027-03-10", preferences: "a balcony" });
+      await say(phone, "notify me");
+      const { reply } = await say(phone, "resume");
+      assert.match(reply, /Area: Karsana\n/); assert.match(reply, /Preferences: a balcony;/);
+    }
+    // Later replies never turn a date or a remark into a preference or an area.
+    const phone = "+2348000000099", kept = { ...first, hard_requirements: "a borehole, no shared compound" };
+    assert.deepEqual((await say(phone, "I need a one-bedroom apartment in Karsana, must have a borehole, budget ₦3m per year, no shared compound. Preferably in an estate")).saved, kept);
+    assert.equal((await say(phone, "House in Kano, in an estate for ₦3m")).saved?.area_label, "Karsana");
+    assert.deepEqual((await say(phone, "Ideally next month")).saved, { ...kept, apartment_type: "House", move_in_start: "2027-02-01" });
+    assert.deepEqual((await say(phone, "Actually in Gwarinpa, preferably with a balcony, budget ₦4m per year")).saved,
+      { ...kept, apartment_type: "House", move_in_start: "2027-02-01", area_label: "Gwarinpa", preferences: "with a balcony", rent: 400_000_000 });
+    // The area question takes a name, not a description of the home.
+    const asked = "+2348000000098";
+    await say(asked, "I need a one-bedroom apartment. Budget ₦3m per year");
+    const described = await say(asked, "In an estate");
+    assert.equal(described.saved?.area_label, null); assert.match(described.reply, /Which area do you want\?/);
+    assert.equal((await say(asked, "Ideally Karsana")).saved?.area_label, "Karsana");
+    const { criteria } = await homesCanonicalSearchPlanner.capture({ text: "I’m looking for a one-bedroom apartment in Karsana, preferably in an estate. My budget is ₦3 million per year.", now: "2027-01-01T12:00:00Z", search: {} as HomesSearchSubscription, missingFields: [] });
+    assert.deepEqual([criteria.areaLabel, criteria.preferences, criteria.apartmentType, criteria.maxRentMinorUnits], ["Karsana", "in an estate", "one-bedroom apartment", 300_000_000], "the app reads it the same way");
+  } finally { await db.close(); }
+});
+
 test("Both Homes deletion paths erase cash caps and unresolved budgets", async () => {
   const { deleteHomesParticipantData } = await import("../src/homes/homes-privacy");
   const db = openTestDatabase();
