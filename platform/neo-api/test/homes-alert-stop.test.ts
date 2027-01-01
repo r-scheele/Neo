@@ -297,6 +297,7 @@ for (const [name, answer] of [
   ["answers without a message id", () => meta(200, {})],
   ["answers 503", () => meta(503, { error: { message: "Service unavailable" } })],
   ["answers 408", () => meta(408, { error: { message: "Request timeout" } })],
+  ["answers 421", () => meta(421, { error: { message: "Misdirected request" } })],
 ] as const) {
   test(`${rental}: when Meta ${name}, it may have arrived and is not sent again`, (t) => withHomes(t, async (f) => {
     await f.queue(rental);
@@ -387,4 +388,38 @@ test(`${rental}: an unknown one cannot be replayed or marked unsent, and does no
   assert.equal(f.seen.calls.length, 2, "one send for each change");
   assert.deepEqual(await f.notices(), [{ status: "reconciling" }, { status: "completed" }]);
   assert.equal((await getOutboxCommand(f.db, unknown.id)).providerReference, undefined);
+}));
+
+test(`${rental}: two operators who replay a refused one at the same time do not get it sent twice`, (t) => withHomes(t, async (f) => {
+  await f.queue(rental);
+  f.during.call = async () => meta(400, { error: { message: "Bad request", code: 1 } });
+  const refused = await f.tick();
+  assert.equal(refused?.status, "dead_letter");
+  const actor = { actorType: "admin", actorId: "ops" } as const;
+  // The slow operator has read the refused notice and not yet put it back in the queue.
+  const queryOne = f.db.queryOne.bind(f.db);
+  let hasRead!: () => void; let goOn!: () => void;
+  const read = new Promise<void>((resolve) => { hasRead = resolve; });
+  const resumed = new Promise<void>((resolve) => { goOn = resolve; });
+  f.db.queryOne = (async (sql: string, params?: unknown[]) => {
+    const row = await queryOne(sql, params);
+    if (/FROM outbox_commands WHERE id = /.test(sql) && f.db.queryOne !== queryOne) { f.db.queryOne = queryOne; hasRead(); await resumed; }
+    return row;
+  }) as typeof f.db.queryOne;
+  const slow = replayOutboxCommand(f.db, refused.id, actor);
+  await read;
+  // The fast one replays it meanwhile. Meta takes it, but its answer never comes.
+  const fast = replayOutboxCommand(f.db, refused.id, actor).then(async () => {
+    f.during.call = async () => { throw Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" }); };
+    await f.tick();
+  });
+  const settled = Promise.allSettled([slow, fast]);
+  await Promise.race([fast.catch(() => undefined), new Promise((resolve) => setTimeout(resolve, 500))]);
+  goOn();
+  const results = await settled;
+  f.during.call ??= async () => { throw Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" }); };
+  for (const ms of later) await f.tick(ms);
+  assert.equal(results.filter(({ status }) => status === "fulfilled").length, 1, "only one replay counts");
+  assert.equal(f.seen.calls.length, 2, "one refused, one that may have arrived");
+  assert.deepEqual(await f.notices(), [{ status: "reconciling" }]);
 }));
