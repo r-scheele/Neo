@@ -28,6 +28,7 @@ import { formatNaira, homesCostBreakdown } from "../../../platform/neo-api/src/h
 import type { HomesParticipant } from "../../../platform/neo-api/src/homes/homes-listings";
 import {
   extractHomesFollowUpDemandCriteria,
+  homesAreaUnreadNote,
   extractHomesInitialDemandCriteria,
   homesBudgetQuestion,
   homesLocalValueClarification,
@@ -237,7 +238,7 @@ export async function processHomesDemandConversation(
       }
       const limit = [rentLimit(draft) && `rent limit is still ${rentLimit(draft)}`, packageLimit(draft) && `budget is still ${packageLimit(draft)}`].filter(Boolean).join(" and ");
       const sameLimit = amountInWish && limit && rentLimit(before) === rentLimit(draft) && packageLimit(before) === packageLimit(draft) && !change.budgetQuestion;
-      const rest = [leftOut, sameLimit && `Your ${limit}. To change it, send “Change my budget to” and the amount.`].filter(Boolean).join(" ");
+      const rest = [leftOut, extracted.areaUnread && homesAreaUnreadNote(extracted.areaUnread), sameLimit && `Your ${limit}. To change it, send “Change my budget to” and the amount.`].filter(Boolean).join(" ");
       note = [changedSearch(before, draft, !!edit), rest].filter(Boolean).join(" ");
       shortNote = [changedSearch(before, draft, !!edit, true), rest].filter(Boolean).join(" ");
       const clarification = clarificationPrompt(extracted);
