@@ -346,19 +346,20 @@ const AGGREGATE = "command.aggregate_type || ':' || command.aggregate_id";
  * have arrived, so only proof of success settles it. It is never sent again, and so it holds nothing back.
  */
 const REPLACEMENT_KEY = ":(flow_failure_fallback|text_fallback)$";
-/** Tells a person that the rental costs of a home changed. One that may have arrived is not sent again either. */
-const RENTAL_COST_KEY = "^homes-cost-change:";
-/** The commands that follow this rule. Each saves a mark before its send, see `startSingleSend`. */
+/** The commands that follow this rule: these replies and every Homes notice. Each saves a mark before its send, see `startSingleSend`. */
 export const isSentOnce = (command: { commandType: string; idempotencyKey: string }) =>
   (command.commandType === "whatsapp_send" && new RegExp(REPLACEMENT_KEY).test(command.idempotencyKey))
-    || (command.commandType === "domain_notification" && new RegExp(RENTAL_COST_KEY).test(command.idempotencyKey));
+    || command.commandType === "domain_notification";
 const sentOnce = (command: string) => `((${command}.command_type = 'whatsapp_send' AND ${command}.idempotency_key ~ '${REPLACEMENT_KEY}')
-  OR (${command}.command_type = 'domain_notification' AND ${command}.idempotency_key ~ '${RENTAL_COST_KEY}'))`;
+  OR ${command}.command_type = 'domain_notification')`;
 const UNKNOWN_SINGLE_SEND = "This WhatsApp message may have arrived. It cannot be replayed or marked unsent without verified provider evidence.";
 
 /** A command still carrying the mark was being sent by a worker that never settled it. */
+export const singleSendStarted = (command: OutboxCommand): boolean =>
+  isSentOnce(command) && Boolean(command.response) && typeof command.response === "object" && "dispatchState" in (command.response as object);
+
 export function refuseSecondSend(command: OutboxCommand): void {
-  if (isSentOnce(command) && command.response && typeof command.response === "object" && "dispatchState" in command.response) {
+  if (singleSendStarted(command)) {
     // The mark is kept, so the worker that made it can still settle this with the provider's answer.
     throw new AmbiguousProviderError("An earlier send of this message has no proved outcome.", undefined, command.response);
   }

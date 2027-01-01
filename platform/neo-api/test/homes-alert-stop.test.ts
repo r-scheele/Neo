@@ -6,7 +6,7 @@ import test, { type TestContext } from "node:test";
 import { createUser } from "../src/commerce/commerce";
 import { confirmAndQueueHomesIntroduction, confirmHomesInterest, evaluateHomesListingMatches, queueHomesListerConsentNotification, queueHomesMatchMediaNotifications, queueHomesRentalCostChangeNotifications, stageHomesInterest, stageHomesListerConsent } from "../src/homes/homes-matching";
 import { createOrResumeHomesListingDraft } from "../src/homes/homes-listings";
-import { createOrResumeHomesSearchDraft } from "../src/homes/homes-searches";
+import { createOrResumeHomesSearchDraft, updateHomesSearch } from "../src/homes/homes-searches";
 import { setHomesSearchAlertConsent } from "../src/homes/mobile-privacy-notifications/alert-consents";
 import { createNeoWorkspaceBilling } from "../src/neo-core/workspace-billing";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
@@ -167,13 +167,20 @@ async function fixture(t: TestContext, db: AppDatabase, tenantId = homes) {
     await assert.rejects(deliver());
     assert.equal(seen.calls.length, 1);
   };
+  /** The same person has a second search that fits the same home, and its alert is queued too. */
+  const queueFromSecondSearch = async () => {
+    await db.execute(`INSERT INTO homes_search_subscriptions SELECT (jsonb_populate_record(s, '{"id":"second-search","conversation_identity":"homes:second","status":"active","paused_at":null}')).*
+      FROM homes_search_subscriptions s WHERE s.id = $1`, [subscription.id]);
+    await evaluateHomesListingMatches(db, { tenantId, listingId: listing.id, routeId: route.routeId, channelAddress, sourceEventId: "second", traceId: "second" });
+    assert.equal((await db.query("SELECT 1 FROM homes_match_alerts")).length, 2);
+  };
   const alert = () => db.queryOne<{ status: string; error_code: string | null }>("SELECT status, error_code FROM homes_match_alerts ORDER BY created_at DESC LIMIT 1");
   /** The app's own agreement route. */
   const agreeInApp = (sourceEventId: string) => setHomesSearchAlertConsent(db, {
     tenantId, participantId: participant.id, searchId: subscription.id, consent: true, sourceEventId });
   const timing = () => `STOP committed ${(seen.stopped - seen.guard).toFixed(1)} ms after the guard read began, ${seen.calls.length} provider call(s)`
     + (seen.calls.length ? ` at ${seen.calls.map((call) => (call - seen.guard).toFixed(1)).join(", ")} ms` : "");
-  return { db, userId, listingId: listing.id, during, seen, receive, queue, deliver, tick, notices, dies, alert, agreeInApp, dependencies, timing };
+  return { db, userId, listingId: listing.id, during, seen, receive, queue, deliver, tick, notices, dies, queueFromSecondSearch, alert, agreeInApp, dependencies, timing };
 }
 
 for (const kind of ["match alert", "rental cost change"] as const) {
@@ -506,6 +513,27 @@ test("match alert: after that crash its delivery record claims nothing, and the 
   for (const ms of later) await f.tick(ms);
   assert.equal(f.seen.calls.length, 1);
   assert.equal((await delivery(f)).length, 1, "no second alert is created");
+}));
+
+test("match alert: while one may have arrived, the person's other search does not alert them to the same home", (t) => withHomes(t, async (f) => {
+  await f.queue("match alert");
+  await f.dies();
+  await f.queueFromSecondSearch();
+  for (const ms of [0, ...later, ...later]) await f.tick(ms);
+  assert.equal(f.seen.calls.length, 1);
+}));
+
+test("match alert: one that may have arrived still counts after its search is edited", (t) => withHomes(t, async (f) => {
+  await f.queue("match alert");
+  await f.dies();
+  await f.tick(60_000);
+  const search = (await f.db.queryOne<{ id: string; participant_id: string; version: number }>("SELECT id, participant_id, version FROM homes_search_subscriptions"))!;
+  await updateHomesSearch(f.db, { tenantId: homes, participantId: search.participant_id, subscriptionId: search.id, actorId: seeker, conversationIdentity: "homes:seeker", expectedVersion: search.version,
+    sourceEventId: "edit", traceId: "edit", maxRentMinorUnits: 390000000, maxRentPeriod: "annual" });
+  assert.equal((await f.alert())?.status, "suppressed");
+  await f.queueFromSecondSearch();
+  for (const ms of [0, ...later, ...later]) await f.tick(ms);
+  assert.equal(f.seen.calls.length, 1);
 }));
 
 test("match alert: a worker that dies once the delivery is saved leaves only the command to finish", (t) => withHomes(t, async (f) => {

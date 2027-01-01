@@ -71,7 +71,7 @@ Node's `fetch` sends a request a second time by itself when a server answers HTT
 | Paystack transfer | `sendOnce` | One send, a stable transfer reference and reconciliation |
 | Kwik and Sendbox booking | `sendOnce` | One send per attempt. Whether either courier refuses a repeated booking is unverified |
 | WhatsApp message | `sendOnce` | One send; a queued send with an unknown outcome is reconciled. A direct send only reports the error |
-| Rental cost notice on WhatsApp | `sendOnce` | A mark saved before the send. See [Rental cost notices](../HOMES_RENTAL_COSTS.md#rental-cost-notices) |
+| Homes notice on WhatsApp: match alert, consent request, introduction, match photo, rental cost | `sendOnce` | A mark saved before the send. See [Homes notices are sent at most once](../RUNBOOK.md#homes-notices-are-sent-at-most-once) |
 | Application form submission | Browser runtime, same one-shot body | Attempt reservation in `neo_application_attempts` |
 | Paystack transfer recipient, courier sign-in and quotes, WhatsApp media upload | `fetch` | Nothing is charged, booked or delivered by these |
 | Meta catalogue batch and permission removal | `fetch` | Repeating it gives the same result (upsert by retailer ID, removal) |

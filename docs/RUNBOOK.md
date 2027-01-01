@@ -375,14 +375,35 @@ Keep `HOMES_MATCHING_ENABLED=false` on every Neo application until all of these 
 - A separate change lets someone who stopped agree again, and the Homes chat and app show when alerts are stopped. Until
   then, anyone who ever sent **STOP**, **stop apartment alerts** or **stop promotions** gets no Homes alert, even after
   START or a new agreement, and Neo does not tell them why.
-- Every running worker sends a rental cost notice at most once. Older ones can send it twice after a crash or a
-  timeout. See [Rental cost notices](HOMES_RENTAL_COSTS.md#rental-cost-notices).
-- A separate change gives match alerts, lister consent, introduction and match media notices the same protection.
-  Today a match alert is sent twice when its worker dies after Meta took it.
+- Every running worker has the version that sends each Homes notice at most once. Older ones ignore the mark described
+  below and can send a notice twice after a crash or a timeout.
 - The owner approves turning alerts on.
 
 With the setting off, a worker finishes a queued Homes notice without sending it. The stop check needs no migration and
 no step for a deploy or rollback: it reads what older versions already save, so a stop they handled counts.
+
+#### Homes notices are sent at most once
+
+This covers match alerts, lister consent requests, introductions, match photos and rental cost notices.
+
+- The worker uses the message allowance, passes the send guard and saves a mark in the command. Then it calls Meta. For
+  match alerts and rental cost notices, STOP is read once more between the mark and the call.
+- The mark is saved on its own connection. Match alerts and introductions are sent inside a transaction, and the mark
+  stays when that transaction is lost.
+- A later worker that finds the mark does not send. The command becomes `reconciling`, also when Homes matching is
+  switched off meanwhile. It uses no second allowance.
+- After a timeout, a 408, 421 or 5xx answer, an answer that cannot be read, or a failure to save the delivery, the notice
+  may have arrived. It stays `reconciling` and is never sent again. So a few people may miss a notice, for example when
+  a worker dies between the mark and the call.
+- A 4xx answer other than 408 or 421 proves that Meta did not take it. The usual retry rules apply.
+- The record of an unknown match alert stays `pending`, not `delivered`. The same person gets no other alert for that
+  version of the home, also not from another search or after an edit.
+- When only the command was left to finish, because the alert was already saved as `delivered`, it is completed.
+- `queue:ops` refuses `replay` and `reconcile-failed` for an unknown notice. A refused one can be replayed. If two
+  operators replay it at the same time, only one replay counts.
+- An unknown notice does not hold back later ones. For example, an introduction still goes out after an unknown consent request.
+
+Check it with `test/homes-alert-stop.test.ts`. It uses the real worker and replaces only the HTTP call.
 
 To see what happened to one occurrence use `reminderDeliveryStatus`. `accepted` means the provider took the message,
 not that the phone received it. `unknown` (a timeout) is never resent.
