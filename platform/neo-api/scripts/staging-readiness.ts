@@ -174,7 +174,7 @@ export async function checkDeliveryRecords(db: AppDatabase, env: RuntimeEnv, pro
       ...(profile === "reminder" ? [
         { id: "reminder-cost", ok: !rates.includes(null),
           detail: "The Nigerian service rate and a current dollar exchange rate must be on record, and the test's four messages must fit US$0.05." },
-        { id: "reminder-attempt", ok: await ownerTestUnused(tx), detail: "The one approved reminder attempt must be unused." },
+        { id: "reminder-attempt", ok: await ownerTestUnused(tx), detail: "The one approved reminder attempt must be unused and its one-hour test not over." },
       ] : [{ id: profile + "-cost", ok: rates.every(rate => rate === 0),
         detail: rates.includes(null) ? "The Nigerian service rate or conversion is unavailable."
           : "The Nigerian service estimate must be zero, regardless of free units." }]),

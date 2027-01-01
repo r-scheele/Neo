@@ -363,29 +363,38 @@ each require all of this:
   message waiting to be read, and exactly the reminder's text and three buttons. It reads permission last, after the cost.
 - The attempt has not been used. It is used up as soon as it is taken, whatever follows: delivered, refused, rate
   limited, timed out, or stopped by a later check. Nothing gives it back, including a restart, an erasure or a new setting.
-- The whole test fits in US$0.05, as below.
+- The test is still on, Neo's reply to the request was counted in it, and the whole test fits in US$0.05, as below.
 
-**What the US$0.05 covers.** The test begins with Neo's first reply to a reminder request from that number
-(`notification.reminder_test_started` in `audit_logs`, which names the stored request and no person), and never restarts.
-From then on the send guard counts every message to that number at the recorded price, as if charged, whether or not
-Meta's free allowance covers it: replies, each retry, answers to the reminder's buttons however often they are tapped,
-the reminder, and messages that only Meta's receipts show. A message that would pass US$0.05 is refused and its queue
-command ends as a dead letter. Each send is recorded before it is counted, so messages leaving at the same moment cannot
-pass the limit between them. At US$0.0067 a message seven fit; the plain test uses four (the review, "saved", the
-reminder, and the reply to Done).
+**What the US$0.05 covers.** The test starts with the first message Neo sends that number while the setting is on, and
+ends by itself one hour later. During it the send guard pays for every message to that number before it leaves: questions,
+replies, each retry, the reminder and answers to its buttons. Each payment is one line in `audit_logs`
+(`notification.reminder_test_sent`) with the recorded price at that moment, as if charged, whether or not Meta's free
+allowance covers it. Lines are added one at a time under a lock and never changed, and they name nobody. So messages
+leaving together, a queue replay, a lower price or an erasure cannot give anything back. A message that would pass
+US$0.05 is refused and its queue command ends as a dead letter. At US$0.0067 a message seven fit; the plain test uses
+four (the review, "saved", the reminder, and the reply to Done).
 
-If a price, an exchange rate or any evidence is missing, or the request that began the test was erased, nothing more is
-sent to that number. A recorded certification changes none of this.
+**When the test is over**, ordinary replies follow the usual rules again with nothing to switch off. No reminder is sent,
+even if the attempt was not used. What belongs to the test is still paid for from the same US$0.05, however late: a
+message queued during the test, and a reply to a message that came in during the test, that taps or quotes a message
+from the test, or that changes a reminder made in it. A quote Neo cannot place counts while the id of any test message
+is unknown. Asking for a list of reminders is ordinary.
+
+During the test a missing price or exchange rate, a template, or a message no queue command names is refused. A recorded
+certification changes none of this. A reminder the guard refuses ends as `failed`, `send_refused`: it never reached WhatsApp.
 
 Limits to know:
 
-- After the seventh message Neo stays silent to that one number on staging, including sign-in codes, until
-  `STAGING_REMINDER_SENDS` is emptied. Incoming messages, STOP included, are still received. Nobody else is affected.
-- Messages from before the test began are not part of it. Earlier messages are counted at today's recorded price.
-- Replies on other staging numbers (Homes, registration) are counted but not stopped.
+- If the US$0.05 is spent before the hour ends, Neo is silent to that one number until it does, including sign-in codes.
+  Incoming messages, STOP included, are still received. Nobody else is affected.
+- The hour starts with that person's first reply from Neo, so the reminder request should be their first message. If the
+  hour passes unused, another try needs a new decision and a code change.
+- Messages sent before the setting was on are not part of the test. Replies from other staging numbers (Homes,
+  registration) are neither counted nor stopped.
+- The provider canary sends outside this guard, so it refuses to send while the setting is on.
 - "Once ever" is per database. The server cannot tell whose number it was given. Nigerian numbers only.
 
-Empty the setting when the test is over.
+To see what was spent: `SELECT created_at, after_snapshot FROM audit_logs WHERE action = 'notification.reminder_test_sent' ORDER BY created_at;`
 
 Before setting it, the server also needs:
 

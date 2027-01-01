@@ -217,6 +217,8 @@ export async function runProviderCanary(
       if (!env.META_WHATSAPP_TEST_RECIPIENT_PHONE || recipient !== env.META_WHATSAPP_TEST_RECIPIENT_PHONE) {
         throw new Error("Confirmed WhatsApp recipient must exactly match META_WHATSAPP_TEST_RECIPIENT_PHONE.");
       }
+      // It sends outside the send guard, so the staging reminder test could not count what it costs.
+      if (env.STAGING_REMINDER_SENDS) throw new Error("Clear STAGING_REMINDER_SENDS before a canary send.");
       if (!credentialsReady) {
         addActionEvidence(checks, "retry", now, { observation: "Canary send was skipped because current credential validation or recovery failed." });
       } else {

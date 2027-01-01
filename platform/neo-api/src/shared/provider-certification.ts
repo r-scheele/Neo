@@ -463,7 +463,7 @@ export function createCertifiedWhatsAppProvider(db: AppDatabase, provider: Whats
   const prepareMessageSend = async (message: WhatsAppOutboundMessage) => {
     const authorized = await isClosedBetaPhoneAuthorized(db, closedBeta, message.toPhoneNumber);
     const open = closedBeta?.openStaging;
-    const test = open?.reminderTest && await ownerTestDecision(db, message, open.reminderTest);
+    const test = open?.reminderTo && await ownerTestDecision(db, message, open.reminderTo);
     // Not even a certification sends it: the one reminder's own check failed, or the test would pass its cost.
     if (test === "refused") throw new ProviderCertificationRequiredError("This message is outside the one staging reminder test.");
     if (!authorized || (open && test !== "reminder" && !await isPublicStagingReply(db, message)

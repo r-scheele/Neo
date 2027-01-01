@@ -2,6 +2,7 @@ import type { AppDatabase } from "../db";
 import { getOutboxCommand, ProviderResponseError, resolveOutboxReconciliation } from "../durable-queue";
 import { withCanonicalParticipantLock } from "../identity";
 import type { ChannelRouteDirectory } from "../platform/channel-routing";
+import { ProviderCertificationRequiredError } from "../provider-certification";
 import type { WhatsAppOutboundMessage, WhatsAppProvider } from "../whatsapp-contracts";
 import type { MetaWhatsAppStatusReceipt } from "../whatsapp-provider";
 import { recordNotificationCost } from "./cost";
@@ -65,6 +66,8 @@ export function createNotificationWhatsAppAdapter(provider: WhatsAppProvider): N
                 throw new NotificationRejectedError("provider_rejected", error.status === 429);
               }
             }
+            // The send guard stopped it before WhatsApp saw it, so the outcome is known.
+            if (first?.eventType === "reminder" && error instanceof ProviderCertificationRequiredError) throw new NotificationRejectedError("send_refused");
             throw error;
           }
         },

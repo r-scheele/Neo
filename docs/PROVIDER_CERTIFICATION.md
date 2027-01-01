@@ -161,7 +161,7 @@ npm run providers:canary -- object_storage \
   --output=/secure/path/minio-read-canary.json
 ```
 
-External mutations require additional exact confirmation. Use only designated canary recipients, accounts, transactions, and the smallest approved amount:
+External mutations require additional exact confirmation. Use only designated canary recipients, accounts, transactions, and the smallest approved amount. The WhatsApp send is refused while `STAGING_REMINDER_SENDS` is set, because the [staging reminder test](RUNBOOK.md#the-one-staging-reminder-517) could not count its cost:
 
 ```sh
 npm run providers:canary -- whatsapp \

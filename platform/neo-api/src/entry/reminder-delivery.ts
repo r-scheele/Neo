@@ -66,7 +66,7 @@ export function composeReminderDelivery(db: AppDatabase, env: RuntimeEnv, routes
       if (first?.eventType !== "reminder") return await items?.sendStillFree?.(held, intents, at, send) ?? false;
       return await held.transaction(async (tx) => {
         if (fixture) return !!await notificationParticipant(tx, first.participantId);
-        const price = await ownerReminderPrice(tx, test, intents, new Date(at), send?.attemptId);
+        const price = await ownerReminderPrice(tx, test, intents, new Date(at));
         return price !== null && !!send && send.estimatedMinor !== null && price <= send.estimatedMinor;
       });
     },

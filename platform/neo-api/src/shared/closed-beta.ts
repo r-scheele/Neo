@@ -5,7 +5,6 @@ import type { AppDatabase } from "./db";
 import { createSortableId } from "./domain";
 import { applicationUrl, isRemoteDeployedEnv, stagingReminderRecipient, type RuntimeEnv } from "./env";
 import { normalizeNigerianWhatsAppPhone } from "./phone";
-import { configuredStagingWhatsAppRoute } from "./whatsapp-routing";
 
 export type ClosedBetaPolicy = {
   enabled: boolean;
@@ -16,8 +15,8 @@ export type ClosedBetaPolicy = {
   sandboxPayoutsEnabled: boolean;
   allowDurableEnrollments?: boolean;
   allowAnyPhone?: boolean;
-  /** `reminderTest` is the one number the owner approved one reminder for, and the route it is tested on. */
-  openStaging?: { signIn?: { origin: string; phoneNumberId: string }; reminderTest?: { recipient: string; routeId: string } };
+  /** `reminderTo` is the one number the owner approved one reminder for. */
+  openStaging?: { signIn?: { origin: string; phoneNumberId: string }; reminderTo?: string };
 };
 
 export type ClosedBetaInbound = {
@@ -50,15 +49,10 @@ export function commerceWhatsAppAccessPolicy(env: RuntimeEnv): ClosedBetaPolicy 
     openStaging: providerBeta.allowAnyPhone ? {
       signIn: env.META_WHATSAPP_PHONE_NUMBER_ID
         ? { origin: new URL(applicationUrl(env)).origin, phoneNumberId: env.META_WHATSAPP_PHONE_NUMBER_ID } : undefined,
-      reminderTest: reminderTest(env),
+      reminderTo: stagingReminderRecipient(env),
     } : undefined,
     allowDurableEnrollments: openBeta ? false : providerBeta.allowDurableEnrollments,
   };
-}
-
-function reminderTest(env: RuntimeEnv) {
-  const recipient = env.MOCK_WHATSAPP_PROVIDER ? undefined : stagingReminderRecipient(env);
-  return recipient ? { recipient, routeId: configuredStagingWhatsAppRoute(env).routeId } : undefined;
 }
 
 export function homesClosedBetaPolicy(env: RuntimeEnv): ClosedBetaPolicy {
