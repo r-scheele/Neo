@@ -26,7 +26,7 @@ Disabling private turns keeps the existing Commerce help.
 Run `node --import tsx --test --test-name-pattern="signed private follow-ups" test/open-staging-customers.test.ts`
 against the same private test setup. After viewing activity, “Change that reminder to five minutes.”
 must open a fresh review. The saved time changes only after confirmation.
-In reminder details and activity, “saved” confirms storage. It does not promise a WhatsApp message.
+Reminder details show “saved” and the activity overview shows “scheduled”. Neither promises WhatsApp delivery.
 When delivery is unavailable, the review and confirmation must say so. “Show me everything I’m tracking.”
 must show activity even after “Track my order”. A price request must not open order history or promise
 an alert. “Stop monitoring the apartment.” on a number without a Homes route must report that nothing
