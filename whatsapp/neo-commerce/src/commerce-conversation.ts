@@ -823,9 +823,9 @@ export async function ingestWhatsAppWebhook(
       inboxEvent: input.lateEvent ? undefined : input.inboxEvent,
       respond: async (tx, session) => conversationSupportHold || input.lateEvent
         // A reply still on its way, such as a checkout question, arrives instead of being replaced by this notice.
-        || await latestReplyPending(tx, session.id)
+        || (await queuedReplies(tx, session)).length
         ? { supersedes: false }
-        : sendOutOfDateReply(tx, session, provider, STALE_CHOICE_REPLY, now),
+        : sendOutOfDateReply(tx, await withoutSaleQuestion(tx, session), provider, STALE_CHOICE_REPLY, now),
     });
   }
   // A size tap cannot answer another workflow or supersede its pending reply.
@@ -1847,6 +1847,7 @@ export async function ingestWhatsAppWebhook(
     const applicableDecisionTrace = plan.intents?.length && plan.confidence < 0.55
       ? { ...decisionTrace, entities: {}, proposedStateChanges: [] }
       : decisionTrace;
+    let heldQuestions: Awaited<ReturnType<typeof queuedReplies>> = [];
     const turnFocus: import("./property-watch").TurnFocus = { sessionId: session.id, current: previousCommerceState.focus };
     let commerceState = applyConversationDecision(previousCommerceState, applicableDecisionTrace, now);
     if (plan.intent === "buyer_discovery" && event.messageType === "text" && event.body && !event.referredProduct) {
@@ -2862,6 +2863,10 @@ export async function ingestWhatsAppWebhook(
       const review = cancelSale && privateEnabled && channel && /^cancel[.?!]*$/i.test(event.body?.trim() ?? "")
         ? await reminderReviewCancel(transaction, { tenantId: channel.tenantId, routeId: channel.routeId, userId: user.id, now })
         : undefined;
+      // A newer reply replaces one that is still queued, so a checkout question caught by this is asked again below.
+      if (saleTurn && (session.state === "buyer_order_payment_pending" || awaitsTypedStepAnswer(session, activeMetadata, now))) {
+        heldQuestions = await queuedReplies(transaction, session);
+      }
       if (draftEntry && !review) {
         const result = await privateSale(transaction, {
           event, userId: user.id, messageId, sessionId: session.id, now, entry: draftEntry,
@@ -3781,6 +3786,13 @@ export async function ingestWhatsAppWebhook(
     }
     // Anything sent from here on would have no stored offer, so it keeps its own ids.
     turnChoices.sessionId = undefined;
+    for (const held of heldQuestions) {
+      if (!held.content) continue;
+      const asked = await insertOutboundWhatsAppMessage(transaction, session, provider, held.content, now);
+      if (nextMetadata.presentation?.choiceMessageId === held.id) {
+        nextMetadata = { ...nextMetadata, presentation: { ...nextMetadata.presentation, choiceMessageId: asked.id } };
+      }
+    }
 
     // An open sale outlives an interruption. Only saving, cancelling, replacing or its expiry closes it.
     const openSale = storedMetadata.saleCancel;
@@ -13571,11 +13583,27 @@ async function readSentReply(db: AppDatabase, messageId: string): Promise<{ pend
   return { pending: false, content: { messageType, body, mediaUrl, fileName, location, interactive } };
 }
 
-/** True while the last thing Neo said has not been sent yet. */
-async function latestReplyPending(db: AppDatabase, sessionId: string): Promise<boolean> {
-  const latest = await db.queryOne<{ id: string }>(
-    "SELECT id FROM message_events WHERE chat_session_id = $1 AND direction = 'outbound' ORDER BY created_at DESC, id DESC LIMIT 1", [sessionId]);
-  return Boolean(latest && (await readSentReply(db, latest.id)).pending);
+/** What the latest turn said that has not been sent yet. Advancing the event would drop it. */
+async function queuedReplies(db: AppDatabase, session: ChatSessionRecord): Promise<{ id: string; content?: WhatsAppOutboundMessageContent }[]> {
+  if (!session.latestProcessedEventId) return [];
+  const rows = await db.query<{ id: string }>(
+    `SELECT m.id FROM message_events m
+     JOIN outbox_commands c ON m.provider_message_id = 'outbox:' || c.id
+     WHERE m.chat_session_id = $1 AND m.direction = 'outbound'
+       AND c.status IN ('pending', 'processing', 'retry')
+       AND c.canonical_payload_json::jsonb->>'sourceEventId' = $2 ORDER BY m.created_at, m.id`,
+    [session.id, session.latestProcessedEventId]);
+  const replies = [];
+  for (const { id } of rows) replies.push({ id, content: (await readSentReply(db, id)).content });
+  return replies;
+}
+
+/** A notice is now the last thing said, so a photo or a bare “yes” no longer answers the sale. The sale itself stays. */
+async function withoutSaleQuestion(db: AppDatabase, session: ChatSessionRecord): Promise<ChatSessionRecord> {
+  const { personalSalePrompt, ...metadata } = readChatMetadata(session);
+  if (personalSalePrompt !== "private" || !metadata.saleCancel?.draft) return session;
+  await db.execute("UPDATE chat_sessions SET metadata_json = $1 WHERE id = $2", [JSON.stringify(metadata), session.id]);
+  return { ...session, metadata };
 }
 
 /** What the order's card shows now: status, payment, shipment, quote and next action. */
@@ -13624,15 +13652,8 @@ async function repeatLastChoiceReplies(
 
 /** A later tap on a confirmed publication card. A first reply still queued is left to arrive; otherwise the product is shown as it is now. */
 async function sendPublishedProductReply(db: AppDatabase, session: ChatSessionRecord, provider: WhatsAppProvider, now: string, stale: boolean): Promise<TapReply> {
-  // A newer turn may still be waiting to show its draft. Advancing the event would drop that reply.
-  if (session.latestProcessedEventId && await db.queryOne(
-    `SELECT 1 FROM message_events m
-     JOIN outbox_commands c ON m.provider_message_id = 'outbox:' || c.id
-     WHERE m.chat_session_id = $1 AND m.direction = 'outbound'
-       AND c.status IN ('pending', 'processing', 'retry')
-       AND c.canonical_payload_json::jsonb->>'sourceEventId' = $2 LIMIT 1`,
-    [session.id, session.latestProcessedEventId],
-  )) return { supersedes: false };
+  // A newer turn may still be waiting to show its draft.
+  if ((await queuedReplies(db, session)).length) return { supersedes: false };
 
   if (stale) return sendOutOfDateReply(db, session, provider, STALE_CHOICE_REPLY, now);
   const last = readChatMetadata(session).presentation!.lastPublication!;

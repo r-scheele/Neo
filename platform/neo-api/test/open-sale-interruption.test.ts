@@ -194,8 +194,9 @@ test("an out-of-date sale button does not replace a reply that is still being se
   assert.deepEqual(await drafts(phone), []);
 });
 
-test("sale buttons and labels work during a real checkout, which then carries on", async () => {
-  const phone = person();
+// A shop with one pair of shoes in stock, and a cart sent from its catalogue.
+let shoes: Promise<string> | undefined;
+async function createShoes() {
   const owner = await createUser(db, { phoneNumber: "+2348011119590", roles: ["merchant_owner"] });
   const pickup = await createAddress(db, { userId: owner.id, recipientName: "Shoes", phoneNumber: owner.phoneNumber, line1: "20 Warehouse Road", city: "Ikeja", state: "Lagos" });
   const merchant = await createMerchant(db, { ownerUserId: owner.id, businessName: "Shoes", category: "fashion", whatsappNumber: owner.phoneNumber, pickupAddressId: pickup.id, status: "active" });
@@ -206,11 +207,20 @@ test("sale buttons and labels work during a real checkout, which then carries on
   const at = new Date().toISOString();
   await db.execute(`INSERT INTO meta_catalog_items (product_variant_id, catalog_id, product_retailer_id, fingerprint, sync_status, last_synced_at, created_at, updated_at)
     VALUES ($1, 'catalog-1', $2, 'fingerprint', 'synced', $3, $3, $3)`, [variant.id, variant.sku, at]);
-
-  const preview = await send(phone, SALE);
+  return variant.sku;
+}
+async function startCheckout(phone: string, queued = false) {
+  const retailerId = await (shoes ??= createShoes());
   await send(phone, "Black loafer size 42", { plan: { ...SEARCH, extractedEntities: { productQuery: "black loafer" } } });
-  const cart = await send(phone, "catalog order", { event: { messageType: "order", catalogOrder: { catalogId: "catalog-1", items: [{ retailerId: variant.sku, quantity: 1 }] } } });
+  const cart = await send(phone, "catalog order", { queued, event: { messageType: "order", catalogOrder: { catalogId: "catalog-1", items: [{ retailerId, quantity: 1 }] } } });
   assert.equal(cart.session.state, "buyer_order_address_pending");
+  return cart;
+}
+
+test("sale buttons and labels work during a real checkout, which then carries on", async () => {
+  const phone = person();
+  const preview = await send(phone, SALE);
+  const cart = await startCheckout(phone);
   // Everything the checkout holds, except when it was last touched.
   const checkout = async () => ({
     session: (await db.query<{ state: string; metadata_json: string }>("SELECT state, metadata_json FROM chat_sessions WHERE id = $1", [cart.session.id]))
@@ -238,6 +248,61 @@ test("sale buttons and labels work during a real checkout, which then carries on
   // Anything else typed belongs to the checkout, not the sale.
   await send(phone, "Actually make it ₦330k.");
   assert.deepEqual(await drafts(phone), [{ price: 35000000, state: "draft" }]);
+});
+
+test("a sale button tapped before the checkout question went out does not lose that question", async () => {
+  const phone = person();
+  const preview = await send(phone, SALE);
+  const cart = await startCheckout(phone, true);
+  const saved = await send(phone, preview.id("Save private draft"), { tap: true, queued: true });
+  assert.match(saved.text, /Private draft · iPhone 13/);
+  assert.equal(saved.session.state, "buyer_order_address_pending");
+  const queue = await db.query<{ id: string }>(
+    "SELECT c.id FROM outbox_commands c JOIN message_events m ON m.provider_message_id = 'outbox:' || c.id WHERE m.chat_session_id = $1 ORDER BY m.created_at, m.id", [cart.session.id]);
+  const sent: WhatsAppSendCommandPayload["message"][] = [];
+  for (const { id } of queue) {
+    const command = await getOutboxCommand<WhatsAppSendCommandPayload>(db, id);
+    if (!(await deliverWhatsAppOutboxCommand(db, command, mockWhatsAppProvider)).providerReference.startsWith("superseded:")) sent.push(command.payload.message);
+  }
+  // The saved draft first, then the same address form, once.
+  assert.equal(sent.length, 2);
+  assert.match(JSON.stringify(sent[0]), /Private draft · iPhone 13/);
+  const form = sent[1]!.interactive as unknown as { flowToken: string; screen: string };
+  assert.ok(form.flowToken);
+  const addressed = await send(phone, "flow completed", { event: { messageType: "interactive", flowResponse: {
+    flow_type: DELIVERY_ADDRESS_FLOW_KEY, flow_version: DELIVERY_ADDRESS_FLOW_VERSION, screen: form.screen, flow_token: form.flowToken,
+    recipient_name: "Ada Nwosu", line1: "1 Admiralty Way", city: "Lekki", state: "Lagos", landmark: "Near the mall" } } });
+  assert.equal(addressed.session.state, "buyer_payment_method_pending");
+});
+
+test("a bare cancel at a checkout step leaves the sale and the reminder alone", async () => {
+  const phone = person();
+  const preview = await send(phone, SALE);
+  await send(phone, "Remind me in 2 hours to call Mum");
+  const reviews = () => db.query<{ status: string }>("SELECT id, status FROM platform_pending_confirmations ORDER BY id");
+  await startCheckout(phone);
+  const carts = () => db.query("SELECT c.id, c.status, i.quantity FROM carts c JOIN cart_items i ON i.cart_id = c.id ORDER BY i.id");
+  const before = { reviews: await reviews(), carts: await carts() };
+  assert.ok(before.reviews.some(review => review.status === "awaiting_confirmation"), JSON.stringify(before.reviews));
+  // It answers the checkout step only, which it leaves. Nothing else closes.
+  const cancelled = await send(phone, "Cancel");
+  assert.notEqual(cancelled.session.state, "buyer_order_address_pending");
+  assert.deepEqual({ reviews: await reviews(), carts: await carts() }, before);
+  // With no step waiting, the next one asks which of the two is meant.
+  assert.match((await send(phone, "Cancel")).text, /Which do you want to cancel/);
+  await send(phone, preview.id("Save private draft"), { tap: true });
+  assert.deepEqual(await drafts(phone), [{ price: 35000000, state: "draft" }]);
+});
+
+test("a photo after an out-of-date notice is not added to the sale", async () => {
+  const phone = person();
+  const draft = await send(phone, (await send(phone, SALE)).id("Save private draft"), { tap: true });
+  await send(phone, draft.id("Add photos"), { tap: true });
+  assert.match((await send(phone, draft.id("Review listing"), { tap: true })).text, OUT_OF_DATE);
+  assert.match((await send(phone, "", { image: true })).text, /buy or sell/i);
+  assert.deepEqual(photos, []);
+  // The sale itself is still open.
+  assert.match((await send(phone, "Actually make it ₦330k.")).text, /Private draft · iPhone 13 .*330,000/);
 });
 
 test("a cancel said while sign-in is down still closes the preview", async () => {
