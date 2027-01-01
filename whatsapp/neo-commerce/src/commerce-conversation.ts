@@ -3785,10 +3785,13 @@ export async function ingestWhatsAppWebhook(
     const openSale = storedMetadata.saleCancel;
     if (openSale?.draft && openSale.expiresAt > Date.parse(now)
       && !cancelSale && !(followSale && draftEntry) && !startSale && privateReply?.prompt !== "private") {
-      // Small talk and reminders leave the sale as the subject. A list does not, because a loose change could be for
-      // anything in it. Nor does a home search, asking for a person, or anything else that starts another subject.
-      const pauses = ownListing || activityTurn || homesSearch || Boolean(turnFocus.next) || (!pureGreetingRequested && (route.intent !== "unknown" || Boolean(itemSearch) || savedRequestOwned
-        || supportRequested || Boolean(command || notificationControl || savedIntentChoice || requestedPostPurchaseOperation || jobTurn || sellerContact)));
+      // Only a greeting, small talk, a reminder or asking what to cancel leaves the sale as the subject. After anything
+      // else, including a question Neo asked, a loose change or a bare “cancel” may be about that instead.
+      // An answer Neo looked something up for is a subject of its own.
+      const smallTalk = assistantTurn
+        ? webLookupReplySent && plan.intent === "unknown" && plan.conversationalAct === "chat" && !assistantTurn.toolsUsed.length
+        : conversationalReplySent && Boolean(preparedConversationalReply) && !directReply && !preparedConversationalReply?.alongsideTask;
+      const pauses = !(pureGreetingRequested || clarifyCancel || turnFocus.answeredBy === "reminder" || smallTalk);
       // The sale is no longer the last thing said, so a photo or a bare “yes” is not its answer.
       nextMetadata = { ...nextMetadata, saleCancel: { ...openSale, ...(pauses ? { paused: true } : {}) },
         personalSalePrompt: nextMetadata.personalSalePrompt === "private" ? undefined : nextMetadata.personalSalePrompt };

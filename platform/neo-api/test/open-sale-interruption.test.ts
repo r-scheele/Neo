@@ -27,10 +27,10 @@ const OUT_OF_DATE = /out of date/;
 const photos: string[] = [];
 let receiptOrder = 0;
 
-async function send(phone: string, body: string, options: { tap?: boolean; image?: boolean; signIn?: boolean; queued?: boolean; event?: Partial<WhatsAppInboundWebhookEvent>; plan?: Partial<ConversationPlan> } = {}) {
+async function send(phone: string, body: string, options: { tap?: boolean; image?: boolean; signIn?: boolean; queued?: boolean; event?: Partial<WhatsAppInboundWebhookEvent>; plan?: Partial<ConversationPlan>; assist?: ConversationPlanner["assist"] } = {}) {
   const eventId = randomUUID();
   const planner: ConversationPlanner = { ...mockConversationPlanner, ...(options.plan
-    ? { plan: input => ({ ...(mockConversationPlanner.plan(input) as ConversationPlan), ...options.plan }) } : {}) };
+    ? { plan: input => ({ ...(mockConversationPlanner.plan(input) as ConversationPlan), ...options.plan }) } : {}), ...(options.assist ? { assist: options.assist } : {}) };
   const result = await ingestWhatsAppWebhook(db, {
     verifiedEvent: { eventId, providerMessageId: eventId, fromPhoneNumber: phone, channelRoute: alertRoute, body, rawPayload: {},
       messageType: options.tap ? "interactive" : options.image ? "image" : "text", media: options.image ? { kind: "image", id: eventId } : undefined, ...options.event },
@@ -38,7 +38,7 @@ async function send(phone: string, body: string, options: { tap?: boolean; image
     ...(options.queued ? { provider: createOutboxWhatsAppProvider(db, mockWhatsAppProvider, { sourceEventId: eventId, aggregateId: phone, traceId: eventId }),
       inboxEvent: { id: eventId, occurredAt: new Date().toISOString(), receiptOrder: ++receiptOrder } } : {}),
     salePhoto: async (_tx, { media }) => { photos.push(media.id); return true; },
-    conversationPlanner: planner, privateTurnsEnabled: true, savedRequestsEnabled: true, homesBrowseTenantId: "neo-homes",
+    conversationPlanner: planner, assistantToolsEnabled: Boolean(options.assist), privateTurnsEnabled: true, savedRequestsEnabled: true, homesBrowseTenantId: "neo-homes",
     reminderDeliveryAvailable: async () => true, ownerEntry: async () => options.signIn === false ? undefined : "https://example.test/sell",
     identityHashSecret: "test-only-replay-key-of-enough-length", metaCatalogId: "catalog-1", addressFlowId: "flow-address", paymentFlowId: "flow-payment",
     paymentProvider: { ...mockPaymentProvider, name: "paystack" }, logisticsProvider: mockLogisticsProvider, appUrl: "https://example.test",
@@ -57,6 +57,10 @@ const drafts = (phone: string) => db.query<{ price: number; state: string }>(
    JOIN personal_web_submissions s ON s.reference = i.reference JOIN users u ON u.id = s.user_id WHERE u.phone_number = $1`, [phone]);
 
 const SEARCH = { intent: "buyer_discovery", roleContext: "buyer", extractedEntities: { productQuery: "laptop" } } as Partial<ConversationPlan>;
+// The stand-in planner does not label small talk, so these turns carry the label the real one gives.
+const label = (body: string): { plan?: Partial<ConversationPlan> } => ["How are you today?", "What is a good name for a cat?"].includes(body)
+  ? { plan: { intent: "unknown", conversationalAct: "chat", needsClarification: false } }
+  : body === "Thanks" ? { plan: { intent: "unknown", conversationalAct: "closing", needsClarification: false } } : {};
 const TALK = ["Hello", "How are you today?", "What is a good name for a cat?", "Thanks", "What can you do?"];
 const OTHER = ["My listings", "I no want again", "Find me a laptop under 300k", "Where is my order?", "Browse categories", "Remind me in 2 hours to call Mum",
   "Find me a 2 bedroom flat in Tanke under 500k", "I want to speak to a human agent"];
@@ -64,22 +68,34 @@ const OTHER = ["My listings", "I no want again", "Find me a laptop under 300k", 
 for (const between of [...TALK, ...OTHER]) test(`the preview can still be saved after “${between}”`, async () => {
   const phone = person();
   const preview = await send(phone, SALE);
-  await send(phone, between);
+  await send(phone, between, label(between));
   assert.match((await send(phone, preview.id("Save private draft"), { tap: true })).text, /Private draft · iPhone 13 .*350,000/);
   assert.deepEqual(await drafts(phone), [{ price: 35000000, state: "draft" }]);
 });
 
-for (const between of TALK) test(`a price change still reaches the sale after “${between}”`, async () => {
+test("only an assistant answer that looked nothing up leaves the sale as the subject", async () => {
+  const chat = { intent: "unknown", conversationalAct: "chat", needsClarification: false } as Partial<ConversationPlan>;
+  for (const { toolsUsed, reaches } of [{ toolsUsed: [], reaches: true }, { toolsUsed: ["web_search" as const], reaches: false }]) {
+    const phone = person();
+    await send(phone, SALE);
+    const answer = await send(phone, "What is a good phone for a student?", { plan: chat,
+      assist: async () => ({ reply: "Any phone with a good battery.", toolsUsed, sourceUrls: [], latencyMs: 1 }) });
+    assert.equal(answer.text, "Any phone with a good battery.");
+    assert.equal(/iPhone 13 .*330,000/.test((await send(phone, "Actually make it ₦330k.")).text), reaches);
+  }
+});
+
+for (const between of [...TALK, "Remind me in 2 hours to call Mum"]) test(`a price change still reaches the sale after “${between}”`, async () => {
   const phone = person();
   const first = await send(phone, SALE);
-  await send(phone, between);
+  await send(phone, between, label(between));
   const revised = await send(phone, "Actually make it ₦330k.");
   assert.match(revised.text, /iPhone 13 .*330,000/);
   // The old preview shows the old price, so its button must not save.
   assert.match((await send(phone, first.id("Save private draft"), { tap: true })).text, OUT_OF_DATE);
-  await send(phone, between);
+  await send(phone, between, label(between));
   await send(phone, revised.id("Save private draft"), { tap: true });
-  await send(phone, between);
+  await send(phone, between, label(between));
   assert.match((await send(phone, "Actually make it ₦320k.")).text, /320,000/);
   assert.deepEqual(await drafts(phone), [{ price: 32000000, state: "draft" }]);
 });
@@ -101,13 +117,13 @@ for (const between of ["Hello", "I no want again", "My listings", "Remind me in 
   test(`a photo does not answer the sale after “${between}”`, async () => {
     const phone = person();
     await send(phone, SALE);
-    await send(phone, between);
+    await send(phone, between, label(between));
     assert.match((await send(phone, "", { image: true })).text, /buy or sell/i);
   });
   test(`a bare yes does not answer the sale after “${between}”`, async () => {
     const phone = person();
     await send(phone, SALE);
-    await send(phone, between);
+    await send(phone, between, label(between));
     assert.doesNotMatch((await send(phone, "Yes")).text, /iPhone|listed|draft/i);
     assert.deepEqual(await drafts(phone), []);
   });
@@ -141,6 +157,7 @@ test("a photo after the which-one-to-cancel question is not added to the sale", 
     await send(phone, "Remind me in 2 hours to call Mum");
     const question = await send(phone, "Cancel");
     assert.match(question.text, /Which do you want to cancel/);
+    assert.doesNotMatch((await send(phone, "Yes")).text, /iPhone|listed|draft/i);
     assert.match((await send(phone, "", { image: true })).text, /buy or sell/i);
     assert.deepEqual(photos, []);
     // Both answers to the question still work.
@@ -148,11 +165,12 @@ test("a photo after the which-one-to-cancel question is not added to the sale", 
   }
 });
 
-for (const between of ["I want to speak to a human agent", "Find me a 2 bedroom flat in Tanke under 500k", "What are you doing for me?"])
+for (const between of ["I want to speak to a human agent", "Find me a 2 bedroom flat in Tanke under 500k", "What are you doing for me?",
+  "I fit get am in Tanke", "Contact the seller", "Any jobs for me?", "Show my job matches", "What is my name?"])
 test(`a loose price, area or cancel is not taken for the sale after “${between}”`, async () => {
   const phone = person();
   const preview = await send(phone, SALE);
-  await send(phone, between);
+  await send(phone, between, label(between));
   assert.doesNotMatch((await send(phone, "Around Oke Odo")).text, /iPhone/);
   assert.doesNotMatch((await send(phone, "Actually make it ₦330k.")).text, /iPhone/);
   assert.doesNotMatch((await send(phone, "Cancel")).text, /closed this prompt/);

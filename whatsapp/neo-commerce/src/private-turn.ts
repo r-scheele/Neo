@@ -83,6 +83,7 @@ export async function preparePrivateTurn(db: AppDatabase, event: WhatsAppInbound
       return async () => presentPrivateReply("property", { body });
     }
     return async (tx: AppDatabase, userId: string, focus?: TurnFocus) => {
+      if (focus) focus.answeredBy = workflow;
       const context = canonicalEntryFromVerifiedRoute(route, phone, options.inboxEvent?.id);
       if (!context || (await resolveCanonicalParticipant(tx, context))?.userId !== userId) return expired(workflow);
       if (choiceId) {

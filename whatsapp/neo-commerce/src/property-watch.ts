@@ -19,7 +19,9 @@ import {
 import { reminderReviewCancel } from "./task-conversation";
 
 /** `shows` names the search version and the open question in Neo's reply. It is saved with that message, so a quote can be matched to it. */
-export type TurnFocus = { sessionId: string; current?: ConversationFocus; next?: ConversationFocus; shows?: string[] };
+export type TurnFocus = { sessionId: string; current?: ConversationFocus; next?: ConversationFocus; shows?: string[];
+  /** The private workflow that answered this turn. */
+  answeredBy?: "property" | "reminder" };
 type Turn = {
   focus?: TurnFocus;
   inboundEventId?: string;
