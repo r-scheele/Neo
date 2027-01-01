@@ -112,8 +112,12 @@ export const mockConversationPlanner: ConversationPlanner = {
   schemaVersion: CONVERSATION_PLANNER_SCHEMA_VERSION,
   plan(input) {
     const intent = chatIntentValue(input.session?.currentIntent) ?? "unknown";
+    // Offline only: with no model to name a product, a request in so many words names itself. Live planners never use this.
+    const asksFor = intent === "buyer_discovery" && /^(?:please )?(?:find|search for|look for|show me|i (?:want|need)|i'm looking for|do you have)\b/i.test(input.body?.trim() ?? "")
+      && !isContextualBuyerProductFollowUp(input.body);
 
     return {
+      ...(asksFor ? { extractedEntities: { productQuery: input.body?.trim() } } : {}),
       intent,
       roleContext: input.session?.roleContext ?? "unknown",
       confidence: 0,
@@ -1360,7 +1364,9 @@ export async function ingestWhatsAppWebhook(
     const selectsCurrentExternalRecommendation = supplySelectionIndex !== undefined
       && supplySelectionIndex > nativeRecommendationCount
       && supplySelectionIndex <= nativeRecommendationCount + externalRecommendationCount;
-    const candidateProductReference = commerceEnabled && boundedRequest && canUseBuyerReference && !selectsCurrentExternalRecommendation
+    // With a product picked, a sentence that only mentions a position is talk about it, not a new choice.
+    const mentionsPosition = hasPickedProduct(activeMetadata.buyerDiscovery) && boundedRequest?.kind === "ordinal" && !statedPosition(event.body);
+    const candidateProductReference = commerceEnabled && boundedRequest && canUseBuyerReference && !selectsCurrentExternalRecommendation && !mentionsPosition
       ? await resolveBoundedBuyerProductReference(transaction, { chatSessionId: session.id, message: event.body, now })
       : undefined;
     const boundedProductReference = candidateProductReference?.outcomeId ? candidateProductReference : undefined;
@@ -1896,7 +1902,10 @@ export async function ingestWhatsAppWebhook(
     decisionTrace.requiredTools = mergeRequiredConversationTools(decisionTrace.requiredTools, [
       ...(isPublicGroupDealSearch ? ["search_active_group_deals" as const] : []),
     ]);
-    const buyerMessageHasCatalogueMatch = isBuyerDiscovery && await buyerMessageMatchesCatalogue(db, event.body);
+    const pickTurn = isBuyerDiscovery ? pickedProductTurn(metadata.buyerDiscovery, event.body, conversationDecisionChangesSearch(decisionTrace)) : undefined;
+    const picksAgain = Boolean(pickTurn?.position) && (!boundedProductReference || boundedProductReference.status === "resolved");
+    if (pickTurn) decisionTrace.requiredTools = decisionTrace.requiredTools.filter((tool) => tool !== "search_products");
+    const buyerMessageHasCatalogueMatch = isBuyerDiscovery && !pickTurn && await buyerMessageMatchesCatalogue(db, event.body);
     const buyerHasContextualProductMessage = isBuyerDiscovery
       && isContextualBuyerProductFollowUp(event.body)
       && (Boolean(event.referredProduct) || Boolean(metadata.buyerDiscovery?.recommendations?.length));
@@ -1905,7 +1914,7 @@ export async function ingestWhatsAppWebhook(
     const hasStructuredBuyerPayload = Boolean(event.referredProduct) || Boolean(event.catalogOrder) || flowType === "address" || flowType === "payment_method" || flowType === BUYER_CHECKOUT_FLOW_KEY || repeatsCartContext;
     const missingRequiredConfirmation = decisionTrace.requiresConfirmation && !decisionTrace.confirmationProvided && !requestedOrderRemedy;
     const routeNeedsClarification = !hasStructuredBuyerPayload
-      && (missingRequiredConfirmation || (route.needsClarification && !buyerMessageHasCatalogueMatch && !buyerHasContextualProductMessage));
+      && (missingRequiredConfirmation || (route.needsClarification && !buyerMessageHasCatalogueMatch && !buyerHasContextualProductMessage && !picksAgain));
     // "What do you have?" is answered with what is actually listed, never with a question back about what they want.
     // A typed message that carries an action, media, a pick from shown results or a narrowing of them is never an overview.
     const refinesShownResults = Boolean(plan.semanticDelta && (plan.semanticDelta.reference?.type === "last_result_set"
@@ -2028,7 +2037,7 @@ export async function ingestWhatsAppWebhook(
           now,
         })
       : undefined;
-    const discoveryQuery = isBuyerDiscovery ? commerceSearchQuery(event.body, commerceState, metadata) : undefined;
+    const discoveryQuery = isBuyerDiscovery && !pickTurn ? commerceSearchQuery(event.body, commerceState, metadata) : undefined;
     const readPlan: ConversationReadPlanResult = !commerceEnabled || isWebLookupTurn
       ? { plan: [], results: [], executed: [], missing: [] }
       : merchantSystemRead?.status === "ok"
@@ -3397,6 +3406,7 @@ export async function ingestWhatsAppWebhook(
         plannedGroupDeals: readPlan.groupDealResults,
         deliveryQuoteBlocked: readPlan.results.some((result) => result.tool === "get_delivery_options" && result.status === "blocked"),
         structuredSearchRequested: conversationDecisionChangesSearch(decisionTrace),
+        pickTurn,
         dialoguePolicyNotice,
         groundedResponseEnabled: Boolean(input.assistantGroundedResponseEnabled),
         acceptedSemanticDelta: decisionTrace.dialoguePolicyApplied ? decisionTrace.semanticDelta : undefined,
@@ -5127,6 +5137,7 @@ async function advanceBuyerDiscovery(
     plannedGroupDeals?: GroupDealPage[];
     deliveryQuoteBlocked: boolean;
     structuredSearchRequested: boolean;
+    pickTurn?: PickTurn;
     dialoguePolicyNotice?: string;
     groundedResponseEnabled: boolean;
     acceptedSemanticDelta?: SemanticTurnDelta;
@@ -6634,21 +6645,31 @@ async function advanceBuyerDiscovery(
     };
   }
 
-  if (selected && existing?.step === "selected" && isContextualBuyerProductFollowUp(answer) && !input.structuredSearchRequested) {
+  const mentioned = parseBuyerProductReference(answer);
+  const otherOption = mentioned?.kind === "ordinal" ? existing?.recommendations?.[mentioned.index - 1] : undefined;
+  const switchOffer = mentioned?.kind === "ordinal" && otherOption && otherOption.variantId !== selected?.variantId
+    ? `To switch to ${otherOption.title}, reply ${mentioned.index}.` : undefined;
+  const asksAboutPick = !switchOffer && isContextualBuyerProductFollowUp(answer);
+  if (selected && existing && input.pickTurn && !input.pickTurn.position) {
+    const body = asksAboutPick ? selectedProductContextBody(selected)
+      : switchOffer ? `${selected.title} is still your choice. ${switchOffer}`
+      : `${selected.title} is still your choice. Do you want to go on with it, or look for something else? If something else, tell me what to find.`;
     const responseComposition = input.groundedResponseEnabled
       ? composeGroundedWorkflowResponse({
           purpose: "product_context",
           groundedFacts: [selectedProductResponseFact(selected, "selected_product")],
           recovery: "none",
           nextStep: "add_to_cart",
-          surface: publicMediaUrl(selected.imageUrl, input.appUrl) ? "image" : "text",
-          body: selectedProductContextBody(selected),
+          surface: asksAboutPick && publicMediaUrl(selected.imageUrl, input.appUrl) ? "image" : "text",
+          body,
         })
       : undefined;
     return {
       buyerDiscovery: existing,
       state: "buyer_product_selected",
-      outboundMessage: await sendSelectedProductContextMessage(db, input, selected, responseComposition?.body),
+      outboundMessage: asksAboutPick
+        ? await sendSelectedProductContextMessage(db, input, selected, responseComposition?.body ?? body)
+        : await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(responseComposition?.body ?? body), input.now),
       recommendations: existing.recommendations,
       selectedRecommendation: selected,
       responseComposition,
@@ -6706,9 +6727,9 @@ async function advanceBuyerDiscovery(
     };
   }
 
-  const selectionIndex = buyerSelectionIndex(answer, input.selectionIndex);
+  const selectionIndex = input.pickTurn?.position ?? buyerSelectionIndex(answer, input.selectionIndex);
 
-  if (existing?.step === "results" && selectionIndex !== undefined) {
+  if (existing && (existing.step === "results" || input.pickTurn?.position) && selectionIndex !== undefined) {
     const nativeRecommendationCount = existing.recommendations?.length ?? 0;
     const external = existing.externalRecommendations?.[selectionIndex - nativeRecommendationCount - 1];
     if (external) {
@@ -11320,6 +11341,29 @@ export function groundPrivacyDeletionReviewPlan(plan: ConversationPlan): Convers
   };
 }
 
+/** With a position, the shopper picks again from the same list. Without one, the pick stays. */
+type PickTurn = { position?: number };
+
+function hasPickedProduct(discovery: BuyerDiscoveryMetadata | undefined): boolean {
+  return discovery?.step === "selected" && Boolean(discovery.selectedVariantId);
+}
+
+/** The position when it is the whole message, such as "2" or "the first one, please". A sentence about a position gives none. */
+function statedPosition(body: string | undefined): number | undefined {
+  return buyerSelectionIndex(body?.trim().replace(/(?:,?\s+please)?[.!]*$/i, ""), undefined);
+}
+
+/**
+ * What a message means once a product is picked. Only a message that is a position picks again, and only a plan that
+ * names a product, colour, size or price starts a new search. Anything else keeps the pick, whatever position the plan gives.
+ */
+function pickedProductTurn(discovery: BuyerDiscoveryMetadata | undefined, body: string | undefined, planChangesSearch: boolean): PickTurn | undefined {
+  if (!hasPickedProduct(discovery) || !optional(body) || isGroupDealSearch(body ?? "")) return undefined;
+  const position = statedPosition(body);
+  if (position && discovery?.recommendations?.length) return { position };
+  return planChangesSearch ? undefined : {};
+}
+
 function conversationDecisionChangesSearch(trace: ConversationDecisionTrace): boolean {
   if (trace.entities.productQuery || trace.entities.colour || trace.entities.size || trace.entities.minimumPriceNaira || trace.entities.maximumPriceNaira) return true;
   return trace.proposedStateChanges.some((change) => ["buyer.productQuery", "buyer.colour", "buyer.size", "buyer.minimumPriceNaira", "buyer.maximumPriceNaira"].includes(change.path));
@@ -15034,7 +15078,7 @@ function reviewComment(body: string | undefined): string | undefined {
 }
 
 function isGroupDealSearch(body: string): boolean {
-  return /\b(?:group\s+(?:buy|deal)|buy\b.*\btogether|famil(?:y|ies)\b.*\btogether)\b/i.test(body);
+  return /\b(?:group\s+(?:buys?|deals?)|buy\b.*\btogether|famil(?:y|ies)\b.*\btogether)\b/i.test(body);
 }
 
 function groupDealJoinRequest(body: string | undefined): string | undefined {

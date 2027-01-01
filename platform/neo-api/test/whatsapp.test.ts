@@ -5969,6 +5969,8 @@ test("buyer recommendation selection never creates an order or payment", async (
     const newSearch = await ingestMockWhatsApp(db, "wa-event-buyer-discovery-new-search", "Can I get a corporate shoe, size 45 in black?", "+2348022222222", {
       intent: "buyer_discovery",
       roleContext: "buyer",
+      // A planner names what was asked for. A plan that names nothing keeps the picked product: see selection-follow-up.test.ts.
+      extractedEntities: { productQuery: "corporate shoe", colour: "black", size: "45" },
       appUrl: "https://shop.withneo.app",
     });
     assert.equal(newSearch.session.state, "buyer_discovery_results");
@@ -9845,6 +9847,7 @@ async function ingestMockWhatsApp(
     selectionIndex?: number;
     needsClarification?: boolean;
     clarificationQuestion?: string;
+    extractedEntities?: ConversationPlan["extractedEntities"];
     mediaUrl?: string;
     media?: { id: string; kind: "image" | "audio"; mimeType?: string; fileName?: string; sha256?: string };
     provider?: WhatsAppProvider;
@@ -9950,6 +9953,7 @@ function testPlan(options: {
   selectionIndex?: number;
   needsClarification?: boolean;
   clarificationQuestion?: string;
+  extractedEntities?: ConversationPlan["extractedEntities"];
 }) {
   // The planner is told to name a shop read as its goal as well as its intent.
   const goal = ({ seller_orders: "seller_order_reads", seller_payouts: "seller_payout_reads", seller_customers: "seller_customer_reads" } as const)[options.intent as "seller_orders"];
@@ -9964,6 +9968,7 @@ function testPlan(options: {
     clarificationQuestion: options.clarificationQuestion ?? "",
     language: "en-NG",
     reason: "test plan",
+    ...(options.extractedEntities ? { extractedEntities: options.extractedEntities } : {}),
     // Setup is an action, so the planner names it as its decision and gives no goal.
     ...(options.intent === "seller_registration" ? { intents: [{ type: "seller_registration_action" as const, confidence: 1 }] } : {}),
     ...(goal ? { semanticDelta: { schemaVersion: SEMANTIC_TURN_DELTA_VERSION, dialogueActs: ["ask" as const], goal: { operation: "continue" as const, type: goal },
