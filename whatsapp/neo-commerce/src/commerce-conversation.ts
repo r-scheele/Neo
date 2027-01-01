@@ -9767,18 +9767,20 @@ async function readConversationHistory(db: AppDatabase, chatSessionId: string, p
   if (!owner) return undefined;
   // A first contact's message is stamped just before its account row is written.
   const since = new Date(Math.max(Date.parse(owner.created_at) - 60_000, Date.parse(now) - CONVERSATION_HISTORY_MAX_AGE_MS)).toISOString();
-  // History goes to a model, so a withheld message is left out rather than shown as its notice.
+  // History goes to a model, so a withheld message is left out together with Neo's reply to it, which carries the same timestamp.
   const withheld = [WITHHELD_MESSAGE, WITHHELD_IDENTITY_MESSAGE];
+  const notWithheld = `NOT EXISTS (SELECT 1 FROM message_events withheld WHERE withheld.chat_session_id = message_events.chat_session_id
+         AND withheld.created_at = message_events.created_at AND withheld.direction = 'inbound' AND withheld.body = ANY($3::text[]))`;
   const [first, latest, named] = await Promise.all([
     db.queryOne<{ body: string }>(
       `SELECT body FROM message_events
-       WHERE chat_session_id = $1 AND created_at >= $2 AND direction = 'inbound' AND body IS NOT NULL AND body <> ALL($3::text[])
+       WHERE chat_session_id = $1 AND created_at >= $2 AND direction = 'inbound' AND body IS NOT NULL AND ${notWithheld}
        ORDER BY created_at ASC, id ASC LIMIT 1`,
       [chatSessionId, since, withheld],
     ),
     db.query<{ direction: string; body: string }>(
       `SELECT direction, body FROM message_events
-       WHERE chat_session_id = $1 AND created_at >= $2 AND body IS NOT NULL AND body <> ALL($3::text[])
+       WHERE chat_session_id = $1 AND created_at >= $2 AND body IS NOT NULL AND ${notWithheld}
        ORDER BY created_at DESC, id DESC LIMIT 30`,
       [chatSessionId, since, withheld],
     ),

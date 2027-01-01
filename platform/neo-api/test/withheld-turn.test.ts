@@ -4,11 +4,15 @@ import { createHmac, randomUUID } from "node:crypto";
 import test from "node:test";
 
 import { createOpenAiConversationPlanner, ingestWhatsAppWebhook, mockConversationPlanner } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
+import { createOpenAiAssistant } from "../src/shared/assistant-turn";
 import type { ConversationPlan, ConversationPlanner } from "../src/shared/commerce-conversation-contracts";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 import { WITHHELD_IDENTITY_MESSAGE, WITHHELD_MESSAGE } from "../src/shared/secret-redaction";
-import { createChannelRouteDirectory } from "../src/shared/platform/channel-routing";
-import { receiveWhatsAppCallback } from "../src/shared/provider-runtime";
+import { getInboxEvent } from "../src/shared/durable-queue";
+import { mockPaymentProvider } from "../src/shared/payments";
+import { createChannelRouteDirectory, defineChannelRoute } from "../src/shared/platform/channel-routing";
+import { createRuntimeWorkerHandlers, receiveWhatsAppCallback } from "../src/shared/provider-runtime";
+import { mockLogisticsProvider } from "../src/shared/shipments";
 import type { WhatsAppProvider } from "../src/shared/whatsapp-contracts";
 import { alertRoute } from "./neo-demand-receipt-fixture";
 import { createMetaWhatsAppProvider, mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
@@ -115,32 +119,126 @@ test("a photo with a withheld caption is never downloaded or shown to a model, a
   }
 });
 
-test("a later model call never sees that a message was withheld", async (t) => {
+test("an order waiting for a payment receipt downloads nothing from a withheld message", async (t) => {
   const db = openTestDatabase();
   t.after(() => db.close());
   await runMigrations(db);
-  const histories: string[] = [];
-  const planner: ConversationPlanner = {
-    ...mockConversationPlanner,
-    name: "scripted",
-    plan: (input) => ({ ...(mockConversationPlanner.plan(input) as ConversationPlan), intent: "unknown", conversationalAct: "chat" }),
-    async assist(input) { histories.push(JSON.stringify(input.history ?? null)); return { reply: "Bring water.", toolsUsed: [], sourceUrls: [], latencyMs: 1 }; },
+  let downloads = 0;
+  const provider = Object.assign({}, mockWhatsAppProvider, {
+    downloadMedia: async () => { downloads += 1; return { contentType: "image/png", data: Buffer.from("89504e470d0a1a0a1122", "hex"), fileName: "photo.png" }; },
+  }) as unknown as WhatsAppProvider;
+  const uploadStorage = { get: async () => Buffer.alloc(0), put: async () => {}, remove: async () => {} };
+  const send = (phone: string, body: string) => {
+    const eventId = randomUUID();
+    return ingestWhatsAppWebhook(db, {
+      verifiedEvent: { eventId, providerMessageId: eventId, fromPhoneNumber: phone, body, messageType: "image",
+        media: { id: `media-${eventId}`, kind: "image", mimeType: "image/png" }, rawPayload: { image: { caption: body } } },
+      provider, uploadStorage, conversationPlanner: mockConversationPlanner,
+    } as unknown as Parameters<typeof ingestWhatsAppWebhook>[1]);
   };
-  const send = (body: string) => {
+  const purchase = { step: "ordered", query: "shoes", orderId: "order-1", paymentId: "payment-1" };
+  for (const [index, [caption, marker]] of WITHHELD.entries()) {
+    const phone = `+23480222771${index}0`;
+    const { session } = await send(phone, caption);
+    const wait = () => db.execute("UPDATE chat_sessions SET state = 'buyer_order_payment_pending', current_intent = 'buyer_discovery', metadata_json = $2 WHERE id = $1",
+      [session.id, JSON.stringify({ buyerDiscovery: purchase })]);
+    await wait();
+    downloads = 0;
+    const withheld = await send(phone, caption);
+    assert.equal(downloads, 0, marker);
+    assert.deepEqual((withheld.session.metadata as Record<string, unknown>).buyerDiscovery, purchase, marker);
+    if (marker === WITHHELD_MESSAGE) assert.equal(withheld.session.state, "buyer_order_payment_pending");
+    // The control: the same step does fetch an ordinary photo. The order is a stand-in, so storing that photo then fails.
+    await wait();
+    await assert.rejects(send(phone, ""), /private_uploads_order_id_fkey/);
+    assert.equal(downloads, 1, "ordinary photo");
+  }
+});
+
+test("a signed Homes photo with a withheld caption is not fetched or saved, and the listing question stays open", async (t) => {
+  const db = openTestDatabase();
+  t.after(() => db.close());
+  await runMigrations(db);
+  const route = defineChannelRoute({ ...alertRoute, routeId: "homes-test", accountId: "homes-business", addressId: "homes-number", tenantId: "neo-homes", domain: "homes",
+    eventContractVersion: "neo-homes-provider-events-v1", turnContractVersion: "neo-homes-whatsapp-turn-v1" });
+  const meta = createMetaWhatsAppProvider({ accessToken: "test", appSecret: "test-secret", phoneNumberId: route.addressId });
+  let downloads = 0, saves = 0;
+  const replies: string[] = [];
+  const handlers = createRuntimeWorkerHandlers(db, {
+    whatsappProvider: { ...mockWhatsAppProvider,
+      async sendMessage(message) { replies.push(message.interactive?.body ?? message.body ?? ""); return { providerMessageId: randomUUID(), rawPayload: {} }; },
+      async downloadMedia() { downloads += 1; return { data: Buffer.from([0xff, 0xd8, 0xff, 0xdb]), contentType: "image/jpeg", fileName: "inside.jpg" }; } },
+    uploadStorage: { async get() { return Buffer.alloc(0); }, async put() { saves += 1; }, async remove() {} },
+    paymentProvider: mockPaymentProvider, logisticsProvider: mockLogisticsProvider, conversationPlanner: mockConversationPlanner,
+    whatsappDeliveryMode: "direct", paymentDeliveryMode: "outbox", logisticsDeliveryMode: "outbox", automatedCommerceWritesEnabled: false,
+    homesEnabled: true, homesSupplyEnabled: true, homesDemandEnabled: true, homesMatchingEnabled: true, appUrl: "http://127.0.0.1:3290",
+  });
+  const send = async (message: Record<string, unknown>) => {
+    const rawBody = JSON.stringify({ object: "whatsapp_business_account", entry: [{ id: route.accountId, changes: [{ field: "messages", value: {
+      messaging_product: "whatsapp", metadata: { phone_number_id: route.addressId },
+      messages: [{ id: `wamid.${randomUUID()}`, from: "2348022277061", timestamp: String(Math.floor(Date.now() / 1000)), ...message }] } }] }] });
+    const receipt = await receiveWhatsAppCallback(db, { provider: meta, rawBody, environment: "test", channelRoutes: createChannelRouteDirectory(route),
+      signature: `sha256=${createHmac("sha256", "test-secret").update(rawBody).digest("hex")}` });
+    await handlers.inbox(await getInboxEvent(db, receipt.event.id));
+    return replies.at(-1) ?? "";
+  };
+  const text = (body: string) => send({ type: "text", text: { body } });
+  const photo = (caption: string) => send({ type: "image", image: { id: "photo-1", mime_type: "image/jpeg", caption } });
+  const listings = () => db.query<{ area_label: string | null }>("SELECT * FROM homes_listings");
+
+  await text("I'm moving out");
+  const before = await listings();
+  assert.equal(before.length, 1);
+  for (const [caption] of WITHHELD) assert.match(await photo(caption), /again without passwords, PINs or verification codes\. Nothing was saved/);
+  assert.deepEqual({ downloads, saves }, { downloads: 0, saves: 0 });
+  assert.deepEqual(await listings(), before);
+  assert.deepEqual(await storedCopies(db, CANARY), []);
+  // The controls: the same question takes the next answer, and an ordinary photo is fetched and saved.
+  await text("Wuse 2, Abuja");
+  assert.equal((await listings())[0]?.area_label, "Wuse 2, Abuja");
+  await photo("inside");
+  assert.deepEqual({ downloads, saves }, { downloads: 1, saves: 1 });
+});
+
+test("no later model request mentions a withheld message or Neo's reply to it", async (t) => {
+  const db = openTestDatabase();
+  t.after(() => db.close());
+  await runMigrations(db);
+  // The real planner, assistant and reply writer, so this reads exactly what would be sent.
+  const sent: { assistant: boolean; text: string }[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: { body: string }) => {
+    const assistant = Array.isArray(JSON.parse(init.body).tools);
+    sent.push({ assistant, text: JSON.stringify(JSON.parse(init.body).input) });
+    return Response.json(assistant
+      ? { output: [{ type: "message", content: [{ type: "output_text", text: "Bring water." }] }] }
+      : { output_text: JSON.stringify({ intent: "unknown", roleContext: "unknown", confidence: 0.9, replyMode: "text", action: "none",
+        needsClarification: false, language: "en-NG", reason: "chat", conversationalAct: "chat", reply: "Pack light.", violations: [], grounded: true }) });
+  });
+  const config = { apiKey: "test", model: "test", baseUrl: "https://model.invalid" };
+  const planner: ConversationPlanner = { ...createOpenAiConversationPlanner({ ...config, maximumAttempts: 1 }), assist: createOpenAiAssistant(config) };
+  const send = (body: string, assistantToolsEnabled = true) => {
     const eventId = randomUUID();
     return ingestWhatsAppWebhook(db, {
       verifiedEvent: { eventId, providerMessageId: eventId, fromPhoneNumber: "+2348022277041", body, messageType: "text", rawPayload: { text: { body } } },
-      conversationPlanner: planner, assistantToolsEnabled: true,
+      conversationPlanner: planner, assistantToolsEnabled,
     } as Parameters<typeof ingestWhatsAppWebhook>[1]);
   };
   // Withheld messages come first, so they would also be the chat's remembered first message.
-  for (const [body] of WITHHELD) await send(body);
+  for (const [body, marker] of WITHHELD) assert.match((await send(body)).outboundMessage?.body ?? "", NOTICE[marker]);
+  assert.equal(sent.length, 0);
   await send("Any tips for a long bus trip?");
   await send("And what about food?");
   await send("What music is good for it?");
-  assert.ok(histories.length >= 2);
-  assert.match(histories.at(-1)!, /"firstMessage":"Any tips for a long bus trip\?"/, "the control: ordinary history still reaches the assistant");
-  for (const history of histories) assert.doesNotMatch(history, /REDACTED|canaryU1|482913/);
+  const assistant = sent.filter((request) => request.assistant).at(-1)?.text ?? "";
+  sent.length = 0;
+  await send("What should I wear?", false);
+  const writer = sent.find((request) => !request.assistant && /long bus trip/.test(request.text))?.text ?? "";
+  for (const request of [assistant, writer]) {
+    // The control: both sides of the ordinary chat are still there.
+    assert.match(request, /Any tips for a long bus trip/);
+    assert.match(request, /Bring water/);
+    assert.doesNotMatch(request, /REDACTED|canaryU1|482913|I removed|password or PIN|identity number/);
+  }
 });
 
 test("a secret in a tapped title, file name or place name is not stored in the inbox", async (t) => {

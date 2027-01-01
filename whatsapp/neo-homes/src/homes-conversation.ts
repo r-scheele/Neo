@@ -1,5 +1,6 @@
 import { formatNaira } from "../../../platform/neo-api/src/homes/homes-costs";
 import { amountUncertainty, localMoneyTokens, localPeriod, negation, scanLocalValues, parseLocalDate } from "../../../platform/neo-api/src/shared/local-values";
+import { isWithheldMessage } from "../../../platform/neo-api/src/shared/secret-redaction";
 import { neoBrand } from "../../../platform/neo-api/src/shared/brand";
 import { confirmedChoices, neoIntroduction } from "../../../platform/neo-api/src/shared/confirmed-features";
 import { processHomesRenterConversation } from "./homes-renter-conversation";
@@ -63,7 +64,12 @@ export type HomesConversationFeatures = {
 
 type HomesConversationInput = Parameters<typeof processHomesSupplyConversation>[1] & { features?: HomesConversationFeatures };
 
+function withheldReply() {
+  return result("homes_message_withheld", text("Please send your message or attachment again without passwords, PINs or verification codes. Nothing was saved."), undefined, 0);
+}
+
 export async function processHomesConversation(db: AppDatabase, input: HomesConversationInput): Promise<HomesSupplyConversationResult> {
+  if (isWithheldMessage(input.event.body)) return withheldReply();
   const result = await routeHomesConversation(db, input);
   // Whichever handler sent a review, a typed refusal can now answer it.
   await recordHomesReviewShown(db, input, result.message, input.now ?? new Date().toISOString());
@@ -148,6 +154,7 @@ export async function processHomesSupplyConversation(
     canonical?: CanonicalParticipantContext;
   },
 ): Promise<HomesSupplyConversationResult> {
+  if (isWithheldMessage(input.event.body)) return withheldReply();
   const now = input.now ?? new Date().toISOString();
   const body = input.event.body?.trim() ?? "";
   const existingParticipant = await findParticipant(db, input.tenantId, input.event.fromPhoneNumber);
