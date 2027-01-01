@@ -169,7 +169,7 @@ async function fixture(t: TestContext, db: AppDatabase, tenantId = homes) {
   };
   /** The same person has a second search that fits the same home, and its alert is queued too. */
   const queueFromSecondSearch = async () => {
-    await db.execute(`INSERT INTO homes_search_subscriptions SELECT (jsonb_populate_record(s, '{"id":"second-search","conversation_identity":"homes:second","status":"active","paused_at":null}')).*
+    await db.execute(`INSERT INTO homes_search_subscriptions SELECT (jsonb_populate_record(s, '{"id":"second-search","conversation_identity":"homes:second","source_event_id":"second","status":"active","paused_at":null}')).*
       FROM homes_search_subscriptions s WHERE s.id = $1`, [subscription.id]);
     await evaluateHomesListingMatches(db, { tenantId, listingId: listing.id, routeId: route.routeId, channelAddress, sourceEventId: "second", traceId: "second" });
     assert.equal((await db.query("SELECT 1 FROM homes_match_alerts")).length, 2);
