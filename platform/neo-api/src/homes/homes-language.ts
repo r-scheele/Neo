@@ -1,5 +1,6 @@
 import { formatNaira } from "./homes-costs";
 import { localPeriod, negation, scanLocalValues, parseLocalDate } from "../shared/local-values";
+import { isKnownNigerianPlace, isNigerianState } from "./nigerian-places";
 import type { HomesPendingBudget, HomesSearchSubscription } from "./homes-searches";
 
 const monthName = "january|february|march|april|may|june|july|august|september|october|november|december";
@@ -50,8 +51,7 @@ export function extractHomesFollowUpDemandCriteria(body: string, now: string | u
   const hard=body.match(/\b(?:must(?: have| be)?|non-negotiable|require)\s+([^.;!?]{1,500})/i);
   const preference=body.match(/\b(?:(?:I )?prefer(?:ably)?|(?:(?:a|my) )?preference (?:for|is)|(?<!\b(?:budget|limit|rent)\s+(?:is|na)\s+)ideally(?!,?\s+(?:i|we|my|our|located|situated)\b))[,:]?\s+([^.;!?]{1,500})/i);
   const apartment = body.match(/\b((?:studio|duplex|bungalow|self[- ]contain(?:ed)?)|(?:(?:one|two|three|four|1|2|3|4)[- ]*bed(?:room)?)(?:\s+(?:flat|apartment|house|home|duplex|bungalow))?|(?:flat|apartment|house|home|duplex|bungalow))\b/i);
-  // “Apartment in Ilorin, two bedroom”: the number of bedrooms stands on its own after the kind of home.
-  const rooms = apartment && generalHome.test(apartment[1]) ? body.match(ownRooms)?.[1] : undefined;
+  const rooms = apartment && generalHome.test(apartment[1]) ? roomsBeside(body, apartment.index!) : undefined;
   if (apartment) result.apartmentType = rooms ? rooms + " " + apartment[1].toLowerCase() : apartment[1].trim();
 
   const requested = requestedLocation(body);
@@ -69,7 +69,7 @@ export function extractHomesFollowUpDemandCriteria(body: string, now: string | u
     const start = area.end - area.label.length;
     const amount = amounts.find(({ at }) => at > start && at < area.end);
     result.areaLabel = (amount ? body.slice(start, amount.start).replace(/,[^,]*$|\s+(?:for|at|with|of)\s*$/i, "") : area.label).replace(/,\s*(?:i|we|my|our|they|it)\b.*$/i, "")
-      .replace(homeAfterArea, "").trim();
+      .replace(homeAfterArea, "").replace(/\s+(?:that|which)$/i, "").trim();
   }
   const requirement = hard && statedWish(body, hard, limits)?.replace(/[\s,]+(?:(?:and|but|or|as|because)\s+)?(?:i(?:['’]d)?\s+)?(?:prefer(?:ably)?|ideally(?!\s+(?:located|situated)))\b.*$/is, "");
   if (requirement) result.hardRequirements = requirement;
@@ -444,46 +444,71 @@ function requestedLocation(body: string): { match: RegExpMatchArray | null; pric
   return { match: null, unread: place, ...(priced ? { priced: { ...priced, start: priced.start + request.index, end: priced.end + request.index } } : {}) };
 }
 
-const bedrooms = String.raw`(?:one|two|three|four|[1-4])[- ]*bed(?:room)?`;
+const bedrooms = String.raw`(?:one|two|three|four|[1-4])[- ]*bed(?:room)?`, kindOfHome = String.raw`(?:self[- ]?con(?:tain(?:ed)?)?|studio|duplex|bungalow|(?:mini[- ])?flat|apartment|house|home)`;
 const generalHome = /^(?:flat|apartment|house|home)$/i;
-const ownRooms = new RegExp(String.raw`(?:^|[,;\n])\s*(${bedrooms})s?\s*(?=$|[,.;!?\n])`, "i");
-const homeAfterArea = new RegExp(String.raw`,\s*(?:an?\s+)?(?:${bedrooms}s?|flat|apartment|studio|duplex|bungalow)\b.*$`, "i");
-const homeKind = /\b(?:self[- ]contain(?:ed)?|studio|duplex|bungalow|flat|apartment|house|home)s?\b/gi;
+const onlyRooms = new RegExp(String.raw`^\s*(${bedrooms})s?\s*$`, "i");
+// “Ilorin, two bedroom” is the area and then the home. “Lekki, Flat Top Estate” is all area.
+const homeAfterArea = new RegExp(String.raw`,\s*(?:an?\s+)?(?:${bedrooms}s?(?:\s+${kindOfHome})?|${kindOfHome})\s*(?:,.*)?$`, "i");
+
+/** “Apartment in Ilorin, two bedroom”: the bedrooms stand on their own beside the home asked for, with at most its place in between. */
+function roomsBeside(body: string, home: number): string | undefined {
+  const start = Math.max(...[...body.slice(0, home).matchAll(/[.!?;](?=\s)/g)].map(stop => stop.index + 1), 0);
+  const parts = body.slice(start).split(/[.!?;](?=\s|$)/)[0].split(/,\s*(?!\d{3}\b)|\n/);
+  for (let at = 0, part = 0; part < parts.length; at += parts[part++].length + 1) if (at + parts[part].length >= home - start) {
+    while (parts[part + 1] && capitalisedName.test(parts[part + 1].trim())) part += 1;
+    return onlyRooms.exec(parts[part + 1] ?? "")?.[1];
+  }
+  return undefined;
+}
+
 const yearlyAmount = /(?<![\p{L}\d])((?:₦|NGN|N)\s?\d[\d,.]*(?:\s?(?:k|m|million|thousand))?|\d[\d,.]*\s?(?:k|m|million|thousand)|\d{1,3}(?:,\d{3})+|\d{5,8})(?![\p{L}\d])(?:\s+naira)?(?:\s*(?:\/|per|an?|every)?\s*(?:year|yr|annum|yearly|annually|annual)\b)?/giu;
-const placeLead = /\b(?:in|at|around|for)\s+$/i;
+const statedPreference = /(?:^|[\s,;(]+)(?:and\s+)?(?:(?:i|we)(?:['’]d)?\s+(?:would\s+)?)?(?:prefer(?:ably)?|ideally)\b[^.;!?\n]*?(?=,\s*(?:my\s+)?(?:(?:budget|rent)\b|₦|N?\d)|[.;!?\n]|$)/gi;
+const forWhom = /\bfor\s+(?:my|our|his|her|their)\s+(?!(?:budget|rent|area)\b)\p{Ll}[\p{L}'’]*(?:\s+(?:and|of)\s+(?:my\s+)?\p{Ll}+)?/gu;
 // Words that only join the details of a home together. They never say what the message is about.
-const joining = String.raw`(?:and|with|for|at|in|around|about|like|under|below|max(?:imum)?|my|our|the|an?|annual|yearly|budget|rent|limit|price|area|location|is|it['’]?s|of|to|i|we|am|i['’]m|can|pay|spend|afford|need|want|looking|searching|find|me|please|pls|abeg|thanks|thank you|hi|hello|hey|neo|good (?:morning|afternoon|evening)|ok|okay|sir|ma)`;
+const joining = String.raw`(?:and|with|for|at|in|around|about|like|under|below|between|from|max(?:imum)?|my|our|the|an?|annual|yearly|budget|rent|limit|price|area|location|is|it(?:['’]?s)?|of|to|i|we|am|i['’]m|can|pay|spend|afford|need|want|looking|searching|find|me|please|pls|abeg|thanks|thank you|hi|hello|hey|neo|good (?:morning|afternoon|evening)|yes|no|actually|sorry|ok|okay|sir|ma)`;
 const joiningStart = new RegExp(String.raw`^(?:${joining}(?:\s+|$))+`, "i"), joiningEnd = new RegExp(String.raw`(?:(?:^|\s+)${joining})+$`, "i");
-const describesHome = /^(?:clean|cheap|affordable|nice|small|big|decent|new|newly|modern|spacious|standard|luxury|mini|urgent|urgently)\b/i;
+const asPlace = /\b(?:in|at|around|area|location)\s+(?:(?:is|to|the)\s+)*$/i;
+const notAName = /^(?:clean|cheap|affordable|nice|small|big|decent|new|newly|modern|spacious|standard|luxury|mini|urgent|urgently|not|never|any|some|every)\b/i;
+
+export type HomesDetails = Pick<HomesInitialDemandCriteria, "areaLabel" | "apartmentType" | "maxRentMinorUnits" | "preferences"> & {
+  /** A name that may be the area. Nothing shows that it is a place, so the person is asked. */
+  areaToConfirm?: string;
+  namesHome: boolean;
+};
 
 /**
  * The details in a message that only describes the home someone wants, in any order: “Apartment for Ilorin, two bedroom, 500k per annum”.
- * Undefined when anything else is left over, so the price of a phone or another subject never becomes part of a home search.
- * With `areaAsked`, Neo has just asked for the area, so a place that starts the message or stands alone is the answer.
+ * Undefined when anything else is left over, so the price of a phone or a remark never becomes part of a home search.
+ * A name is the area when it is a known place or the message says so (“in …”, “area is …”). Any other name is only offered in `areaToConfirm`:
+ * beside a home, or alone when Neo has just asked for the area (`areaAsked`).
  */
-export function readHomesDetails(body: string, now: string | undefined, areaAsked = false): Pick<HomesInitialDemandCriteria, "areaLabel" | "apartmentType" | "maxRentMinorUnits"> | undefined {
-  const amounts = [...body.matchAll(yearlyAmount)], rooms = [...body.matchAll(new RegExp(String.raw`\b(${bedrooms})s?\b`, "gi"))], kinds = [...body.matchAll(homeKind)];
+export function readHomesDetails(body: string, now: string | undefined, areaAsked = false): HomesDetails | undefined {
+  const blank = (text: string) => " ,".padEnd(text.length), said = body.replace(statedPreference, blank).replace(forWhom, blank);
+  const amounts = [...said.matchAll(yearlyAmount)], rooms = [...said.matchAll(new RegExp(String.raw`\b(${bedrooms})s?\b`, "gi"))];
+  const kinds = [...said.matchAll(new RegExp(String.raw`\b${kindOfHome}s?\b`, "gi"))], namesHome = rooms.length + kinds.length > 0;
   if (rooms.length > 1) return undefined;
-  const blank = (text: string) => " ,".padEnd(text.length);
-  const rest = body.replace(yearlyAmount, blank).replace(new RegExp(String.raw`\b${bedrooms}s?\b`, "gi"), blank).replace(homeKind, blank);
-  const places: { name: string; part: number }[] = [];
-  let at = 0;
-  for (const [part, raw] of rest.split(/[,;\n]/).entries()) {
-    const said = raw.replace(/[.!?\s]+$/, ""), start = at + said.length - said.trimStart().length;
-    at += raw.length + 1;
-    const ahead = joiningStart.exec(said.trimStart())?.[0] ?? "", name = said.trimStart().slice(ahead.length).replace(joiningEnd, "");
+  const rest = said.replace(yearlyAmount, blank).replace(new RegExp(String.raw`\b${bedrooms}s?\b`, "gi"), blank).replace(new RegExp(String.raw`\b${kindOfHome}s?\b`, "gi"), blank);
+  const names: { name: string; part: number; sure: boolean }[] = [];
+  for (const [part, raw] of rest.split(/[,;\n]|[.!?](?=\s|$)/).entries()) {
+    const text = raw.trim(), ahead = joiningStart.exec(text)?.[0] ?? "", name = text.slice(ahead.length).replace(joiningEnd, "");
     if (!/[\p{L}\d]/u.test(name)) continue;
-    const isName = capitalisedName.test(name) && !otherCapital.test(name) && (areaAsked || placeLead.test(ahead) || start > 0);
-    const alone = areaAsked && !amounts.length && !rooms.length && !kinds.length && /^\p{L}[\p{L}’'-]*(?: \p{L}[\p{L}’'-]*){0,2}(?: \d{1,2})?$/u.test(name) && !/\b(?:or|and|but|not)\b/i.test(name) && !otherCapital.test(name);
-    if (!(isName || alone) || noName.test(name) || /ed$/i.test(name) || describesHome.test(name) || readsAsDateOrHome(name, now)) return undefined;
-    places.push({ name, part });
+    const written = capitalisedName.test(name) && !otherCapital.test(name) && !notAPlace.test(name), sure = isKnownNigerianPlace(name) || (written && asPlace.test(ahead));
+    if (!sure && (!(written || (asPlace.test(ahead) && singleWord.test(name) && !notAPlace.test(name))) || noName.test(name) || /ed$/i.test(name) || notAName.test(name) || readsAsDateOrHome(name, now))) return undefined;
+    names.push({ name, part, sure });
   }
-  // “Ilorin, Kwara” is one place. Two places apart are not.
-  if (places.length > 2 || (places.length === 2 && places[1].part !== places[0].part + 1)) return undefined;
-  if (!places.length && !amounts.length && !rooms.length && !kinds.length) return undefined;
-  const kind = kinds[0]?.[0], apartmentType = [rooms[0]?.[1], rooms.length ? kind?.toLowerCase() : kind].filter(Boolean).join(" ");
+  const [first, second] = names, together = second && second.part === first.part + 1 && isKnownNigerianPlace(second.name) && (isNigerianState(second.name) || !isKnownNigerianPlace(first.name));
+  if (names.length > 2 || (second && !together && !(first.sure && second.sure))) return undefined;
+  // “Lekki, Ajah” names two places, so neither is taken.
+  const label = second && !together ? undefined : names.map(({ name }) => name).join(", ") || undefined;
+  // Beside a home, the first word of a sentence (“Increase my apartment budget”) is not a name. “…, Lafiagi” and “for Lafiagi” are.
+  const standsApart = (name: string) => body.split(/[,;\n]|\b(?:for|in|at|around|area|location)\s/i).some(part => part.trim().replace(/[.!?]+$/, "") === name);
+  if (label && !first.sure && (namesHome ? !names.every(({ name }) => standsApart(name)) : !areaAsked || amounts.length)) return undefined;
+  if (!names.length && !namesHome && (!amounts.length || (/\b(?:need|want|looking|searching|find)\b/i.test(rest) && !/\b(?:rent|budget|limit|price)\b/i.test(rest)))) return undefined;
+  const kind = kinds[0]?.[0].replace(/^self[- ]?con(?:tain)?$/i, "self contain"), apartmentType = [rooms[0]?.[1], rooms.length ? kind?.toLowerCase() : kind].filter(Boolean).join(" ");
   const rent = amounts.length === 1 ? extractHomesFollowUpDemandCriteria(`budget ${amounts[0][1]} per year`, now).criteria.maxRentMinorUnits : undefined;
-  return { ...(places.length ? { areaLabel: places.map(({ name }) => name).join(", ") } : {}), ...(apartmentType ? { apartmentType } : {}), ...(rent ? { maxRentMinorUnits: rent } : {}) };
+  const { preferences } = said === body ? {} as HomesInitialDemandCriteria : extractHomesFollowUpDemandCriteria(body, now).criteria;
+  return { namesHome, ...(label ? { [first.sure ? "areaLabel" : "areaToConfirm"]: label } : {}), ...(apartmentType ? { apartmentType } : {}),
+    ...(rent ? { maxRentMinorUnits: rent } : {}), ...(preferences ? { preferences } : {}) };
 }
 
 /** The place `directLocation` found, unless the message only describes the home or makes a remark with a price. */
