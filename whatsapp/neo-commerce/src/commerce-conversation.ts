@@ -797,13 +797,23 @@ export async function ingestWhatsAppWebhook(
   const saleControl = event.body?.startsWith("sale:");
   const currentSale = sale?.saleCancel;
   const draftTap = privateEnabled && saleAction(event, currentSale, now);
-  const saleTap = saleControl && event.messageType === "interactive" && sale?.personalSalePrompt === "private"
-    && sale.saleCancel && sale.saleCancel.id === event.body && sale.saleCancel.expiresAt > Date.parse(now);
-  const cancelSale = saleTap || (sale?.personalSalePrompt === "private" && event.messageType === "text"
-    && /^cancel(?: listing)?[.?!]*$/i.test(event.body?.trim() ?? ""));
+  const saleAsked = sale?.personalSalePrompt === "private";
+  const saleOpen = Boolean(currentSale && currentSale.expiresAt > Date.parse(now));
+  const saleTap = saleControl && event.messageType === "interactive" && saleOpen && currentSale?.id === event.body;
+  const saleDraftOpen = saleOpen && Boolean(currentSale?.draft);
+  const bareCancel = event.messageType === "text" && /^cancel[.?!]*$/i.test(event.body?.trim() ?? "");
+  // A bare “cancel” is about the sale while nothing else has been started, or when a reminder review waits too: then Neo asks which.
+  const cancelSale = saleTap || (event.messageType === "text" && (saleAsked || saleDraftOpen) && CANCEL_LISTING.test(event.body?.trim() ?? ""))
+    || (bareCancel && (saleAsked || (saleDraftOpen && (!currentSale?.paused || Boolean(privateEnabled && channel && existingSession?.userId
+      && await reminderReviewCancel(db, { tenantId: channel.tenantId, routeId: channel.routeId, userId: existingSession.userId, now }))))));
   const canRoutePrivateTurn = personalRoute && !activityTurn && !command && !interestTurn && !deliveryTurn
     && !activeShopNameChange && !requestedPostPurchaseOperation && !savedRequestControl
     && categoryResolution.kind === "none" && boundChoice.kind === "none";
+  // While another step waits for its answer, such as a checkout address, a current sale button does not act.
+  const storedSale = existingSession && readChatMetadata(existingSession).saleCancel;
+  const heldSale = existingSession && saleControl && event.messageType === "interactive" && storedSale?.draft && storedSale.expiresAt > Date.parse(now)
+    && (storedSale.id === event.body || Boolean(saleAction(event, storedSale, now)))
+    && (existingSession.state === "buyer_order_payment_pending" || awaitsTypedStepAnswer(existingSession, readChatMetadata(existingSession), now));
   const listingControl = event.body?.trim().startsWith("listing:");
   const ownListing = canRoutePrivateTurn && privateEnabled && ownListingIntent(event);
   // Retired controls must never answer the next question in another workflow.
@@ -813,6 +823,7 @@ export async function ingestWhatsAppWebhook(
       inboxEvent: input.lateEvent ? undefined : input.inboxEvent,
       respond: async (tx, session) => conversationSupportHold || input.lateEvent
         ? { supersedes: false }
+        : heldSale ? sendSaleHeldReply(tx, session, provider, now)
         : sendOutOfDateReply(tx, session, provider, STALE_CHOICE_REPLY, now),
     });
   }
@@ -879,6 +890,9 @@ export async function ingestWhatsAppWebhook(
   const itemSearch = want && !want.unsupported.length && (want.notify || want.around || want.requirements.storageGb
     || (want.requirements.priceCeiling && !await buyerMessageMatchesCatalogue(db, want.requirements.product))) ? want : undefined;
   const listingIntent = personalListingIntent(event.body, Boolean(personalRoute && input.savedRequestsEnabled));
+  const followSale = privateEnabled && !listingIntent && !navigation && !isWithheldMessage(event.body) && saleFollowUp(event, currentSale, now, saleAsked);
+  // A sale turn is never a detail of a saved request, and leaves that request waiting for its own answer.
+  const saleTurn = Boolean(followSale || cancelSale);
   const savedRequestTurn = {
     offer: priceSearch,
     alertsAvailable: Boolean(input.itemAlertsAvailable),
@@ -891,12 +905,11 @@ export async function ingestWhatsAppWebhook(
       && !listingIntent && !leavesSavedRequestPrompt(event.body) ? savedRequestPrompt : undefined,
   };
   // A saved request turn is private: it never reaches the planner or a model, even when it cannot be acted on now.
-  const savedRequestOwned = !navigation && Boolean(input.savedRequestsEnabled) && commerceEnabled && !savedIntentChoice
+  const savedRequestOwned = !navigation && !saleTurn && Boolean(input.savedRequestsEnabled) && commerceEnabled && !savedIntentChoice
     && Boolean(savedRequestIntent(savedRequestTurn));
   const savedRequest = savedRequestsOpen && savedRequestOwned;
   const photoChoice = privateEnabled && boundChoice.kind === "matched" && boundChoice.reply.startsWith("photo:")
     ? boundChoice.reply.slice("photo:".length) : undefined;
-  const followSale = privateEnabled && !listingIntent && !navigation && !isWithheldMessage(event.body) && saleFollowUp(event, currentSale, now);
   let privateReply = followSale ? { body: draftTap === "save"
     ? "I couldn’t save this draft because sign-in is unavailable. Please try again later."
     : "I couldn’t open this draft. Please try again later." }
@@ -2000,17 +2013,11 @@ export async function ingestWhatsAppWebhook(
                 : isBuyerDiscovery
                   ? "buyer_discovery_search"
                   : route.state;
-    // Listing navigation is read-only. Retire the last draft's edit and photo prompts.
-    if (ownListing && metadata.saleCancel?.draft) {
-      metadata = { ...metadata };
-      delete metadata.saleCancel;
-      delete metadata.personalSalePrompt;
-    }
-    if (!privateTurn && !activityTurn && !clarifyCancel && !isWithheldMessage(event.body) && (metadata.personalSalePrompt || metadata.savedRequestPrompt)) {
+    if (!privateTurn && !activityTurn && !clarifyCancel && !isWithheldMessage(event.body) && (metadata.personalSalePrompt || metadata.saleCancel || metadata.savedRequestPrompt)) {
       metadata = { ...metadata };
       delete metadata.personalSalePrompt;
       delete metadata.saleCancel;
-      delete metadata.savedRequestPrompt;
+      if (!saleTurn) delete metadata.savedRequestPrompt;
     }
     // The photo outlives a turn only while that turn is shopping for it. A choice, a sale, a listing, a cancel,
     // another photo or another topic forgets it.
@@ -2863,10 +2870,11 @@ export async function ingestWhatsAppWebhook(
         nextMetadata = { ...metadata, personalSalePrompt: result.control ? "private" : undefined, saleCancel: result.control };
         content = result.buttons ? interactiveButtons(result.body, result.buttons) : textInputPrompt(result.body);
       } else if (privateReply?.prompt === "private" || review) {
-        const previous = review && activeMetadata.saleCancel;
+        const previous = review ? activeMetadata.saleCancel : undefined;
         const control = previous && previous.expiresAt > Date.parse(now) ? previous
           : { id: "sale:cancel:" + randomUUID(), expiresAt: Date.parse(now) + ACTIVE_CONVERSATION_TTL_MS };
-        nextMetadata = { ...nextMetadata, personalSalePrompt: "private", saleCancel: control };
+        // The question is now the last thing said, so a photo or a bare “yes” does not answer an open sale.
+        nextMetadata = { ...nextMetadata, personalSalePrompt: previous?.draft ? undefined : "private", saleCancel: control };
         const buttons = [{ id: control.id, title: "Cancel listing" }];
         if (review) buttons.push({ id: review, title: "Cancel review" });
         const body = review ? "Which do you want to cancel, the listing prompt or the reminder review? Nothing has changed." : reply;
@@ -3772,6 +3780,19 @@ export async function ingestWhatsAppWebhook(
     }
     // Anything sent from here on would have no stored offer, so it keeps its own ids.
     turnChoices.sessionId = undefined;
+
+    // An open sale outlives an interruption. Only saving, cancelling, replacing or its expiry closes it.
+    const openSale = storedMetadata.saleCancel;
+    if (openSale?.draft && openSale.expiresAt > Date.parse(now)
+      && !cancelSale && !(followSale && draftEntry) && !startSale && privateReply?.prompt !== "private") {
+      // Small talk and reminders leave the sale as the subject. A list does not, because a loose change could be for
+      // anything in it. Nor does a home search, asking for a person, or anything else that starts another subject.
+      const pauses = ownListing || activityTurn || homesSearch || Boolean(turnFocus.next) || (!pureGreetingRequested && (route.intent !== "unknown" || Boolean(itemSearch) || savedRequestOwned
+        || supportRequested || Boolean(command || notificationControl || savedIntentChoice || requestedPostPurchaseOperation || jobTurn || sellerContact)));
+      // The sale is no longer the last thing said, so a photo or a bare “yes” is not its answer.
+      nextMetadata = { ...nextMetadata, saleCancel: { ...openSale, ...(pauses ? { paused: true } : {}) },
+        personalSalePrompt: nextMetadata.personalSalePrompt === "private" ? undefined : nextMetadata.personalSalePrompt };
+    }
 
     // No turn, whatever it was read as, leaves someone without a shop labelled as a seller.
     if (commerceEnabled && roleContext === "seller" && !ownsShop && !merchant) {
@@ -13279,6 +13300,8 @@ function formatSellerNaira(amountMinor: number): string {
 
 const CATALOGUE_OVERVIEW_CATEGORY_LIMIT = 8;
 const CATALOGUE_OVERVIEW_TITLE_LIMIT = 60;
+const CANCEL_LISTING = /^cancel listing[.?!]*$/i;
+
 /**
  * States whose next typed message is the answer to the step: an address, a detail, a confirmation, a claim, evidence or a
  * required choice. Paying happens outside the chat, so an order awaiting payment does not wait on a typed answer.
@@ -13547,6 +13570,26 @@ async function readSentReply(db: AppDatabase, messageId: string): Promise<{ pend
   return { pending: false, content: { messageType, body, mediaUrl, fileName, location, interactive } };
 }
 
+/** True while a reply from the latest turn has not been sent yet. Advancing the event would drop it. */
+async function replyQueued(db: AppDatabase, session: ChatSessionRecord): Promise<boolean> {
+  return Boolean(session.latestProcessedEventId && await db.queryOne(
+    `SELECT 1 FROM message_events m
+     JOIN outbox_commands c ON m.provider_message_id = 'outbox:' || c.id
+     WHERE m.chat_session_id = $1 AND m.direction = 'outbound'
+       AND c.status IN ('pending', 'processing', 'retry')
+       AND c.canonical_payload_json::jsonb->>'sourceEventId' = $2 LIMIT 1`,
+    [session.id, session.latestProcessedEventId],
+  ));
+}
+
+/** Says why a current sale button does not act while another step waits. That step, its question and the sale stay as they were. */
+async function sendSaleHeldReply(db: AppDatabase, session: ChatSessionRecord, provider: WhatsAppProvider, now: string): Promise<TapReply> {
+  // A question that is still being sent arrives instead. This notice would replace it.
+  if (await replyQueued(db, session)) return { supersedes: false };
+  return sendOutOfDateReply(db, session, provider,
+    "Something else here is waiting for you first. Finish or cancel it, then tap this again. Nothing changed, and your sale is still open.", now);
+}
+
 /** What the order's card shows now: status, payment, shipment, quote and next action. */
 async function orderCardDigest(db: AppDatabase, orderId: string): Promise<string> {
   const order = await getOrder(db, orderId);
@@ -13593,15 +13636,8 @@ async function repeatLastChoiceReplies(
 
 /** A later tap on a confirmed publication card. A first reply still queued is left to arrive; otherwise the product is shown as it is now. */
 async function sendPublishedProductReply(db: AppDatabase, session: ChatSessionRecord, provider: WhatsAppProvider, now: string, stale: boolean): Promise<TapReply> {
-  // A newer turn may still be waiting to show its draft. Advancing the event would drop that reply.
-  if (session.latestProcessedEventId && await db.queryOne(
-    `SELECT 1 FROM message_events m
-     JOIN outbox_commands c ON m.provider_message_id = 'outbox:' || c.id
-     WHERE m.chat_session_id = $1 AND m.direction = 'outbound'
-       AND c.status IN ('pending', 'processing', 'retry')
-       AND c.canonical_payload_json::jsonb->>'sourceEventId' = $2 LIMIT 1`,
-    [session.id, session.latestProcessedEventId],
-  )) return { supersedes: false };
+  // A newer turn may still be waiting to show its draft.
+  if (await replyQueued(db, session)) return { supersedes: false };
 
   if (stale) return sendOutOfDateReply(db, session, provider, STALE_CHOICE_REPLY, now);
   const last = readChatMetadata(session).presentation!.lastPublication!;
