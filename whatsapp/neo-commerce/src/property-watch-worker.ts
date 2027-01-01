@@ -59,6 +59,16 @@ export async function watchedRental(tx: AppDatabase, audience: Audience, phone: 
   return match;
 }
 
+/**
+ * True when this person never got a notice about the home, because each one went out of date before it was sent, and
+ * this match has not had a notice yet. Any other state counts as told: queued, sent, unknown, held, or stopped.
+ */
+const missed = (person: string, listing: string, match: string) => `EXISTS (SELECT 1 FROM neo_notification_intents i
+  LEFT JOIN neo_notification_deliveries d ON d.id=i.delivery_id
+  WHERE i.participant_id=${person} AND (i.deduplication_key='property:'||${listing} OR starts_with(i.deduplication_key,'property:'||${listing}||':'))
+  HAVING count(*)>0 AND bool_and(COALESCE(d.state='suppressed' AND d.reason_code='match_stale',FALSE)
+    AND i.intent->'data'->>'reference'<>${match}))`;
+
 // Consume durable Homes matches. Capture a reference only, never a phone, address or provider command.
 export async function simulatePropertyAlert(db: AppDatabase, audience: Audience, matchId: string, now: string) {
   const { route, userId, homesTenantId } = audience;
@@ -82,7 +92,10 @@ export async function simulatePropertyAlert(db: AppDatabase, audience: Audience,
         WHERE d.participant_id=$1 AND a.started_at >= $2::timestamptz AND a.started_at < $3::timestamptz
         AND a.state <> 'rejected') AS n`, [userId, day.start, day.end, audience.deliver === true]);
     // The unique event key already includes the subscription. Pausing or editing creates a new match for the same home.
-    const key = "property:" + match.listingId;
+    // That match gets its own key only when the earlier notice never left.
+    const again = audience.deliver && await tx.queryOne(`SELECT 1 AS yes WHERE ${missed("$1", "$2::text", "$3")}`,
+      [userId, match.listingId, match.id]);
+    const key = "property:" + match.listingId + (again ? ":" + match.id : "");
     const decision = decideNotificationDelivery({
       intents: [{ version: 1, eventType: "task_progress", data: { phase: "completed", count: 1 }, participantId: userId,
         routeId: route.routeId, purpose: "apartment_match_alerts", priority: "normal", delivery: { mode: "immediate" },
@@ -144,9 +157,10 @@ export async function simulatePropertyWatchPass(db: AppDatabase, audience: Audie
       AND e.subscription_version=m.subscription_version AND e.event_type='commerce_watch_registered'
     JOIN homes_search_subscriptions s ON s.id=m.subscription_id AND s.tenant_id=m.tenant_id AND s.version=m.subscription_version
     WHERE e.actor_id=$1 AND m.tenant_id=$2 AND s.source_route_id=$3 AND s.status='active' AND m.status='eligible'
-      AND NOT EXISTS (SELECT 1 FROM homes_search_events c WHERE c.tenant_id=m.tenant_id AND c.subscription_id=m.subscription_id
+      AND (NOT EXISTS (SELECT 1 FROM homes_search_events c WHERE c.tenant_id=m.tenant_id AND c.subscription_id=m.subscription_id
         AND c.event_type='commerce_watch_simulated' AND c.source_event_id='property:'||m.listing_id)
-    ORDER BY m.created_at,m.id`, [audience.userId, audience.homesTenantId, audience.route.routeId]);
+        OR $4::boolean AND ${missed("$1", "m.listing_id", "m.id")})
+    ORDER BY m.created_at,m.id`, [audience.userId, audience.homesTenantId, audience.route.routeId, audience.deliver === true]);
   let captures = 0;
   for (const { id } of matches) if (await simulatePropertyAlert(db, audience, id, now)) captures++;
   return captures;

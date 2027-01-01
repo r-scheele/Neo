@@ -413,6 +413,78 @@ test("a match found while coverage has lapsed is kept, then sent once when it re
   assert.deepEqual(sent.map((message) => message.toPhoneNumber).sort(), people.map((person) => person.phone).sort());
 }));
 
+/** What one watching person says, as a stored message from their number. */
+function saying(db: AppDatabase, { userId, phone }: { userId: string; phone: string }) {
+  let n = 0;
+  return async (text: string, at = now) => {
+    const eventId = `say-${phone}-${n += 1}`;
+    const { event } = await receiveInboxEvent(db, { provider: "meta", eventType: "whatsapp_message",
+      providerEventId: route.routeId + ":" + eventId, conversationKey: route.routeId + ":" + phone, now: at,
+      payload: { eventId, fromPhoneNumber: phone, channelRoute: { ...route }, body: text, messageType: "text" } });
+    const context = canonicalEntryFromVerifiedRoute(route, phone, event.id)!;
+    return (await db.transaction((tx) => propertyWatch(tx, { tenantId: "neo", routeId: route.routeId, homesBrowseTenantId: "neo-homes",
+      userId, context, now: at, text, deliveryAvailable: true, eventId, registerWatch: simulatedWatchRegistration({ ...target, userId }) })))!.body;
+  };
+}
+const setRent = async (say: (text: string) => Promise<string>, amount: string) => {
+  await say(`Change my apartment budget to ${amount}`);
+  const reply = await say("Confirm rent");
+  assert.match(reply, /updated your rent limit/i);
+  assert.doesNotMatch(reply, /paused/i);
+};
+
+test("a search edited while its alert is queued still gets one alert for a home that matches", () => withWatchers(2, async (db, [edited, unchanged]) => {
+  const { sent, property, drain } = await delivering(db);
+  const say = saying(db, edited!);
+  assert.equal((await property.sweep(now)).captures, 2);
+  await setRent(say, "₦3.5m");
+  assert.equal((await property.sweep(now)).captures, 0, "the first notice is still queued");
+  await drain();
+  assert.deepEqual(sent.map((message) => message.toPhoneNumber), [unchanged!.phone]);
+  assert.equal((await property.sweep(now)).captures, 1);
+  await drain();
+  assert.deepEqual(sent.map((message) => message.toPhoneNumber), [unchanged!.phone, edited!.phone]);
+  // Once told, neither another pass nor another edit sends it again.
+  await setRent(say, "₦4m");
+  for (let pass = 0; pass < 2; pass += 1) {
+    assert.equal((await property.sweep(now)).captures, 0);
+    await drain();
+  }
+  assert.equal(sent.length, 2);
+}));
+
+test("edits again and again before a send lead to one alert, and none when the home no longer fits", () => withWatchers(2, async (db, [kept, lowered]) => {
+  const { sent, property, drain } = await delivering(db);
+  await property.sweep(now);
+  const [say, lower] = [saying(db, kept!), saying(db, lowered!)];
+  for (const amount of ["₦3.5m", "₦4m", "₦3m"]) {
+    await setRent(say, amount);
+    await drain();
+    assert.deepEqual(sent, [], amount);
+    assert.equal((await property.sweep(now)).captures, 1, amount);
+  }
+  await setRent(lower, "₦2m");
+  await drain();
+  await property.sweep(now);
+  await drain();
+  assert.deepEqual(sent.map((message) => message.toPhoneNumber), [kept!.phone]);
+}));
+
+for (const [label, state, reason] of [["sent", "accepted", null], ["sent with an unknown result", "unknown", "provider_outcome_unknown"],
+  ["held", "held", "budget_unavailable"], ["refused by the provider", "failed", "provider_rejected"], ["stopped", "suppressed", "opted_out"],
+  ["withdrawn", "suppressed", "consent_required"]] as const)
+  test(`an edit never repeats a notice that was ${label}`, () => withWatchers(1, async (db, [person]) => {
+    const { sent, property, drain } = await delivering(db);
+    await property.sweep(now);
+    await db.execute("UPDATE neo_notification_deliveries SET state=$1, reason_code=$2", [state, reason]);
+    await db.execute("UPDATE outbox_commands SET status='completed' WHERE command_type='neo_notification'");
+    await setRent(saying(db, person!), "₦3.5m");
+    assert.equal((await property.sweep(now)).captures, 0);
+    await drain();
+    assert.deepEqual(sent, []);
+    assert.equal((await db.query("SELECT id FROM neo_notification_intents")).length, 1);
+  }));
+
 test("one person without coverage does not hold back the others", () => withWatchers(3, async (db, [first, ...others]) => {
   let covered = others.map((person) => person.phone);
   const { sent, property, drain } = await delivering(db, async (_, input) => covered.includes(input.phone));
