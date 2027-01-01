@@ -4,7 +4,8 @@ import test, { type TestContext } from "node:test";
 
 import { declineHomesMatch, evaluateHomesListingMatches, stageHomesInterest, withdrawHomesInterest } from "../src/homes/homes-matching";
 import { recordDispatch } from "../src/homes/homes-native-media";
-import { requestHomesOperation, requestHomesSelfVisit } from "../src/homes/homes-renter-journey";
+import { homesPropertyDetail, requestHomesOperation, requestHomesSelfVisit } from "../src/homes/homes-renter-journey";
+import { homesMediaPreview } from "../../../whatsapp/neo-homes/src/homes-native-media";
 import { propertyWatch } from "../../../whatsapp/neo-commerce/src/property-watch";
 import { sweepPropertyWatches } from "../../../whatsapp/neo-commerce/src/property-watch-sweep";
 import { simulatedWatchRegistration } from "../../../whatsapp/neo-commerce/src/property-watch-worker";
@@ -566,6 +567,30 @@ test("a home answered before its first alert is queued gets none, and someone el
   await drain();
   assert.deepEqual(sent.map((message) => message.toPhoneNumber), [other!.phone]);
 }); });
+
+for (const replaced of [false, true])
+  test(`opening a home whose photo fails does not hold back its ${replaced ? "replacement" : "first"} alert`, (t) => { atSendTime(t); return withWatchers(1, async (db, [person]) => {
+    let covered = replaced;
+    const { sent, property, drain } = await delivering(db, async () => covered);
+    assert.equal((await property.sweep(now)).captures, replaced ? 1 : 0);
+    const match = (await db.queryOne<{ id: string; seeker: string }>("SELECT id, seeker_participant_id AS seeker FROM homes_matches"))!;
+    const renter = { tenantId: "neo-homes", participantId: match.seeker };
+    await db.execute("UPDATE homes_listings SET matched_media_permission=TRUE");
+    await db.execute("UPDATE homes_listing_media SET status='approved'");
+    const broken: UploadStorage = { ...storage, async get() { throw new Error("photo unavailable"); } };
+    const shown = await homesMediaPreview(db, { tenantId: "neo-homes", sourceEventId: "open", routeId: route.routeId, uploadStorage: broken,
+      mediaConfig: { baseUrl: "http://127.0.0.1", secret: "synthetic-media-secret" } }, renter, await homesPropertyDetail(db, renter, match.id));
+    assert.equal(shown.outcome, "homes_property_photo_failed");
+    assert.equal((await db.query("SELECT id FROM homes_operations_tasks WHERE match_id=$1", [match.id])).length, 1, "staff were asked for a photo");
+    covered = true;
+    if (replaced) {
+      await setRent(saying(db, person!), "₦3.5m");
+      await drain();
+    }
+    assert.equal((await property.sweep(now)).captures, 1);
+    await drain();
+    assert.deepEqual(sent.map((message) => message.toPhoneNumber), [person!.phone]);
+  }); });
 
 test("a listing changed while its alert is queued still gets one alert when it matches", () => withWatchers(1, async (db) => {
   const { sent, property, drain } = await delivering(db);

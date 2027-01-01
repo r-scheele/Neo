@@ -38,6 +38,8 @@ export async function saveHomesProperty(db: AppDatabase, scope: HomesRenterScope
     await journeyEvent(tx,scope,matchId,scope.participantId,saved?'property_saved':'property_removed',sourceEventId,{digest:digest({saved,note})});
   });
 }
+/** Starts the event id of a staff task Neo made by itself while showing a home. The person asked for nothing. */
+export const HOMES_PREVIEW_TASK = 'preview:';
 export async function requestHomesOperation(db: AppDatabase, scope: HomesRenterScope, input: { kind: 'support'|'question'|'visit'|'sourcing'; question: string; matchId?: string; sourceEventId: string }): Promise<HomesOperationTask> {
   if (!input.question.trim() || input.question.length>2000) throw new Error('Describe the request in 2,000 characters or fewer.');
   return await db.transaction(async tx=>{

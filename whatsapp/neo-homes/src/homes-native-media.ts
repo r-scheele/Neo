@@ -3,7 +3,7 @@ import type { WhatsAppOutboundMessagePayload } from "../../../platform/neo-api/s
 import { homesCostDescription } from "../../../platform/neo-api/src/homes/homes-costs";
 import { homesReply, type HomesChoice } from "./homes-replies";
 import { chapterCount, preparedChapters, preparedPhoto } from "../../../platform/neo-api/src/homes/homes-media-variants";
-import { homesPropertyDetail, homesStaffOwnsConversation, requestHomesOperation, type HomesPropertyDetail, type HomesRenterScope } from "../../../platform/neo-api/src/homes/homes-renter-journey";
+import { HOMES_PREVIEW_TASK, homesPropertyDetail, homesStaffOwnsConversation, requestHomesOperation, type HomesPropertyDetail, type HomesRenterScope } from "../../../platform/neo-api/src/homes/homes-renter-journey";
 import type { HomesSupplyConversationResult } from "./homes-conversation";
 import type { MediaRow, MediaInput, Preference } from "../../../platform/neo-api/src/homes/homes-native-media";
 import { preference, permissionedMedia, settings, signedUrl, propertyRoute, uuid, recordDispatch, homesNativeMediaAllowed } from "../../../platform/neo-api/src/homes/homes-native-media";
@@ -56,7 +56,7 @@ export async function homesMediaPreview(db: AppDatabase, input: Omit<MediaInput,
     if (caption.length > 1024) return fallback('homes_property_text_preview', `${body}\nFull details are shown here.`);
     return { outcome: 'homes_property_photo_preview', writes: 0, message: mediaReply('image', caption, signedUrl(config, { ...scope, matchId: detail.id, listingId: detail.listingId, mediaId: cover.id, routeId: input.routeId ?? await propertyRoute(db, detail), expiry: Date.now() + 5 * 60_000 }), propertyButtons(detail.id)) };
   } catch {
-    await requestHomesOperation(db, scope, { kind: 'question', matchId: detail.id, question: `Approved photo for ${label} could not be prepared. Staff should obtain a usable permitted replacement.`, sourceEventId: input.sourceEventId });
+    await requestHomesOperation(db, scope, { kind: 'question', matchId: detail.id, question: `Approved photo for ${label} could not be prepared. Staff should obtain a usable permitted replacement.`, sourceEventId: HOMES_PREVIEW_TASK + input.sourceEventId });
     return text('homes_property_photo_failed', `${body}\nPhoto failed to prepare. Staff has a replacement request; the text details remain available.`, 1, propertyButtons(detail.id));
   }
 }

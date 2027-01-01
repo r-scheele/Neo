@@ -8,6 +8,7 @@ import { getNotificationPermission, getNotificationPreferences, notificationPart
 import { decideNotificationDelivery } from "../../../platform/neo-api/src/shared/notifications/policy";
 import { publishNotificationIntent } from "../../../platform/neo-api/src/shared/notifications/store";
 import { notificationDay } from "../../../platform/neo-api/src/shared/notifications/time";
+import { HOMES_PREVIEW_TASK } from "../../../platform/neo-api/src/homes/homes-renter-journey";
 import { propertyAlertsAllowed, propertyWatchIdentity } from "./property-watch";
 
 /** With `deliver`, a match also becomes a notification for the notification worker. Without it, it is only recorded. */
@@ -43,18 +44,21 @@ export function simulatedWatchRegistration(audience: Audience) {
 /**
  * For match `m`. True when this person already acted on the home, through any of their searches: showed interest, declined
  * it, asked about it or for its photos or video, asked for a visit or an inspection, or reported it. Saving it for later is not an answer. Each is
- * read from its own record, because a later change to the search can overwrite the status of the match.
+ * read from its own record, because a later change to the search can overwrite the status of the match. A staff task Neo
+ * made by itself, when a photo failed as the person opened the home, is not an answer.
  */
-const ANSWERED = `(EXISTS (SELECT 1 FROM homes_interests a WHERE a.tenant_id=m.tenant_id AND a.listing_id=m.listing_id
-    AND a.seeker_participant_id=m.seeker_participant_id)
-  OR EXISTS (SELECT 1 FROM homes_listing_reports a WHERE a.tenant_id=m.tenant_id AND a.listing_id=m.listing_id
+const ANSWERED = `(EXISTS (SELECT 1 FROM homes_listing_reports a WHERE a.tenant_id=m.tenant_id AND a.listing_id=m.listing_id
     AND a.reporter_participant_id=m.seeker_participant_id)
   OR EXISTS (SELECT 1 FROM homes_inspection_requests a WHERE a.tenant_id=m.tenant_id AND a.listing_id=m.listing_id
     AND a.requester_participant_id=m.seeker_participant_id)
   OR EXISTS (SELECT 1 FROM homes_matches o WHERE o.tenant_id=m.tenant_id AND o.listing_id=m.listing_id
     AND o.seeker_participant_id=m.seeker_participant_id
-    AND (EXISTS (SELECT 1 FROM homes_operations_tasks a WHERE a.tenant_id=o.tenant_id AND a.match_id=o.id)
-      OR EXISTS (SELECT 1 FROM homes_media_dispatches a WHERE a.tenant_id=o.tenant_id AND a.match_id=o.id)
+    AND (EXISTS (SELECT 1 FROM homes_interests a WHERE a.tenant_id=o.tenant_id AND a.match_id=o.id
+        AND a.seeker_participant_id=o.seeker_participant_id)
+      OR EXISTS (SELECT 1 FROM homes_operations_tasks a WHERE a.tenant_id=o.tenant_id AND a.match_id=o.id
+        AND NOT starts_with(a.source_event_id,'${HOMES_PREVIEW_TASK}'))
+      OR EXISTS (SELECT 1 FROM homes_media_dispatches a WHERE a.tenant_id=o.tenant_id
+        AND a.participant_id=o.seeker_participant_id AND a.match_id=o.id)
       OR EXISTS (SELECT 1 FROM homes_connection_events a WHERE a.tenant_id=o.tenant_id AND a.subject_type='match'
         AND a.subject_id=o.id AND a.event_type='match_declined'))))`;
 
