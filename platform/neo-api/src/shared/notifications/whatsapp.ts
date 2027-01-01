@@ -56,12 +56,16 @@ export function createNotificationWhatsAppAdapter(provider: WhatsAppProvider): N
         },
         ...(template && { template: { name: template.name, languageCode: template.languageCode, components } }),
       };
+      let dispatch: () => ReturnType<WhatsAppProvider["sendMessage"]> = () => provider.sendMessage(message);
       return {
         content: { body, parameters: template?.bodyParameters ?? [] },
         offer: choices.length ? { id: deliveryId, choices } : undefined,
+        async ready() {
+          dispatch = await provider.prepareMessageSend?.(message) ?? dispatch;
+        },
         async send() {
           try {
-            return { providerReference: (await provider.sendMessage(message)).providerMessageId };
+            return { providerReference: (await dispatch()).providerMessageId };
           } catch (error) {
             if (error instanceof ProviderResponseError) {
               const response = error.response as { error?: { code?: number } } | undefined;

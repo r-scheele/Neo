@@ -211,7 +211,8 @@ test("outbound sender call sites match the guarded paths and reviewed legacy inv
     // Guarded by notifications/disclosure: typed values before this enqueue, and the exact body and
     // template parameters in dispatch before the adapter's send.
     ["platform/neo-api/src/shared/notifications/store.ts", "queueNotificationDelivery enqueueOutboxCommand"],
-    ["platform/neo-api/src/shared/notifications/whatsapp.ts", "createNotificationWhatsAppAdapter.prepare.send sendMessage"],
+    ["platform/neo-api/src/shared/notifications/whatsapp.ts", "createNotificationWhatsAppAdapter.prepare.dispatch sendMessage"],
+    ["platform/neo-api/src/shared/notifications/whatsapp.ts", "createNotificationWhatsAppAdapter.prepare.ready prepareMessageSend"],
     ["whatsapp/neo-homes/src/homes-notifications.ts", "deliverIntroductionNotification sendMessage"],
     // Replies to the person who tapped, with fixed wording. A registered notificationTapHandlers reply
     // that includes personal data must pass the disclosure guard itself.
