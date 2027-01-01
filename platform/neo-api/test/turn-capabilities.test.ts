@@ -250,3 +250,70 @@ test("a search that finds nothing gives no buyer role, and a numbered order is l
   }
   assert.deepEqual(await roles(phone), []);
 });
+
+/** An owner's chat, a way to send a planned message, and a check that a message opened none of the shop's records. */
+async function ownerChat(t: { after(close: () => Promise<void>): void }, owner: string) {
+  const db = openTestDatabase();
+  t.after(() => db.close());
+  await runMigrations(db);
+  await seedExistingSeller(db, owner);
+  let task = "unknown identified";
+  const send = async (body: string, output: Partial<ConversationPlan>) => {
+    const eventId = randomUUID();
+    const rawBody = JSON.stringify({ eventId, providerMessageId: `${eventId}-message`, fromPhoneNumber: owner, messageType: "text", body });
+    const reply = await ingestWhatsAppWebhook(db, { rawBody, signature: createMockWhatsAppSignature(rawBody), conversationPlanner: { name: "scripted", plan: () => plan(output) } });
+    return { reply, before: task, task: task = `${reply.session.currentIntent} ${reply.session.state}` };
+  };
+  // Nothing is read and no shop task is opened. What was open before stays open, or is cleared when its list was empty.
+  const closed = async (body: string, output: Partial<ConversationPlan>) => {
+    const { reply, before, task: after } = await send(body, output);
+    assert.ok(reply.outboundMessage?.body, body);
+    assert.doesNotMatch(reply.outboundMessage?.body ?? "", /payout|customers|orders|your shop|verif|Demo/i, body);
+    assert.ok(after === before || !/seller|product/.test(after), `${body}: ${before} became ${after}`);
+  };
+  return { db, send, closed };
+}
+
+test("one label never opens payouts, customers or orders, not even right after the same read", async (t) => {
+  const { send, closed } = await ownerChat(t, "+2348091117021");
+  for (const [command, intent] of [["Show my payouts", "seller_payouts"], ["Show my customers", "seller_customers"], ["View orders", "seller_orders"]] as const) {
+    assert.match((await send(command, {})).task, new RegExp(intent), command);
+    await closed("Can you suggest a birthday venue?", { intent, roleContext: "seller" });
+  }
+});
+
+test("shop status and the product list need as much evidence as orders, payouts and customers", async (t) => {
+  const owner = "+2348091117022";
+  const { db, send, closed } = await ownerChat(t, owner);
+  for (const [intent, decision, tool] of [
+    ["seller_registration", "read_seller_workspace_status", "get_seller_workspace_status"],
+    ["product_creation", "read_seller_products", "list_seller_catalogue"],
+  ] as const) {
+    const label = { intent, roleContext: "seller", intents: [{ type: decision, confidence: 0.9 }] } as Partial<ConversationPlan>;
+    await closed("Can you suggest a birthday cake?", label);
+    assert.match((await send("Where do things stand now?", { ...label, requiredTools: [tool] })).task, /seller|product/, `${decision} with its tool`);
+    await db.execute("UPDATE chat_sessions SET current_intent = 'unknown', state = 'identified', metadata_json = '{}' WHERE phone_number = $1", [owner]);
+  }
+  // Setup shows an owner their shop's status, so the bare setup label opens nothing either. Naming the action still starts it.
+  const setup = { intent: "seller_registration", roleContext: "seller" } as Partial<ConversationPlan>;
+  await closed("Can you suggest a birthday cake?", setup);
+  assert.match((await send("I want to get my shop verified", { ...setup, intents: [{ type: "seller_protected_handoff_action", confidence: 0.9 }] })).task, /seller/);
+});
+
+test("an order number is looked up or refused even when the plan calls it shopping", async (t) => {
+  const db = openTestDatabase();
+  t.after(() => db.close());
+  await runMigrations(db);
+  const keeper = "+2348091117032";
+  await seedExistingSeller(db, keeper);
+  const wrong = { intent: "buyer_discovery", roleContext: "buyer", intents: [{ type: "search_products", confidence: 0.9 }], requiredTools: ["search_products"],
+    extractedEntities: { productQuery: "party decorations" } } as Partial<ConversationPlan>;
+  for (const phone of ["+2348091117031", keeper]) {
+    const eventId = randomUUID();
+    const rawBody = JSON.stringify({ eventId, providerMessageId: `${eventId}-message`, fromPhoneNumber: phone, messageType: "text", body: "Can you find order NEO-20261230-ABC for me?" });
+    const reply = await ingestWhatsAppWebhook(db, { rawBody, signature: createMockWhatsAppSignature(rawBody), conversationPlanner: { name: "scripted", plan: () => plan(wrong) } });
+    assert.match(reply.outboundMessage?.body ?? "", /order/i);
+    assert.doesNotMatch(reply.outboundMessage?.body ?? "", /party decorations|in stock/i);
+    assert.doesNotMatch(JSON.stringify(reply.session.metadata), /party decorations/);
+  }
+});

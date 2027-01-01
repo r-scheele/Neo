@@ -19,16 +19,18 @@ also fails when this table and the code differ.
   labels and safety rules (payment claims, data deletion) remain.
 - Talking to Neo or searching gives nobody a stored role. Someone becomes a buyer once they have a cart, an order, a saved
   item or a place in a group deal. Only owning a shop makes someone a seller. A search that finds nothing leaves no label.
-- Owning a shop is not asking about it. Shop orders, customers and payouts open for an exact command, an open shop task, a
-  typed order number, or a plan that names the read as its goal (or as both its decision and its tool). An intent alone is
-  not enough, and the wording is never the reason. Otherwise the owner gets an ordinary answer.
-- Shop status, verification and the product list follow the same idea: an exact command, or the planner naming that decision.
-- A typed order number such as NEO-20260710-ABCD is looked up even when the planner read the message as talk. The shop that
+- Owning a shop is not asking about it. One rule covers shop orders, customers, payouts, shop status and the product list. They
+  open for an exact command, or for a plan that names the read as its goal, or as both its decision and its tool. An intent alone
+  is not enough, even right after the same read, and the wording is never the reason. A typed order number, a saved reference such
+  as "continue my order work" and a choice from that shop's list on screen also count, and an open confirmation takes the next answer. Otherwise the owner gets an ordinary answer.
+- Setting up a shop, verifying it and adding a product are actions, and the planner is told to give no goal for those. Setup answers an
+  owner with their shop's status, so for an owner the plan must name the action as its decision. The setup intent alone is not enough.
+- A typed order number such as NEO-20260710-ABCD is looked up even when the planner read the message as talk or as shopping. The shop that
   sold it sees the order. Anyone else gets the buyer lookup, which refuses an order that is not theirs.
 - Checkout, a payment claim and the shop attention list are offered only when they can be used: checkout is available, an
   order is waiting for payment, or the attention list is switched on.
 - Exact shop commands such as "View orders" go straight to their handler without a model call. The handler refuses anyone who
-  does not own the shop.
+  does not own the shop. The pages for a used or expired courier handoff link suggest "View orders" for that reason.
 - A message withheld because it may hold a password, PIN or code reaches no model: not the planner, the reply writer, the
   checker, the assistant or offline replay. A photo sent with it is not downloaded. Test: `platform/neo-api/test/withheld-turn.test.ts`.
 - A chat that an older release left in a seller state keeps its history. The seller state is dropped on the person's next
@@ -86,14 +88,14 @@ This is the state at `9146ba973`, in `whatsapp/neo-commerce/src/commerce-convers
 | 11716, 11740 | "Show my payout" and "show orders deliver" opened shop records | Removed |
 | 11644, 11728 | Two exact phrases had their own routes | Removed |
 | 945, 1029, 1031 | Three later checks corrected some wrong seller guesses | One check on the plan itself, not the wording |
-| 1469, 1479 | "Business status" or "verify a business" opened shop work even in ordinary talk | Exact commands, or the planner naming it |
+| 1469, 1479 | "Business status" or "verify a business" opened shop work even in ordinary talk | Exact commands, or the same evidence as any other shop read |
 | 9207 | A new contact whose role was unknown, and anyone who searched, became a buyer | No role until there is a cart, order, saved item or group deal |
 | 654 | The planner was given a saved seller label as if a shop task were open | Role is sent only with an open task |
 
 ## Known limit
 
-A planner answer that is wrong but complete, naming the same shop read in every part, still shows an owner their own shop's
-records. It gives no role, changes nothing and never shows another shop's records. How often a model does this has not been
+A planner answer that is wrong but complete still shows an owner their own shop's records. That means naming the same shop read in
+every part, or naming shop setup as both intent and decision, which shows the shop's status. It gives no role, changes nothing and never shows another shop's records. How often a model does this has not been
 measured: the tests use scripted plans.
 
 ## Check it

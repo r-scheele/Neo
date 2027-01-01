@@ -9964,6 +9964,8 @@ function testPlan(options: {
     clarificationQuestion: options.clarificationQuestion ?? "",
     language: "en-NG",
     reason: "test plan",
+    // Setup is an action, so the planner names it as its decision and gives no goal.
+    ...(options.intent === "seller_registration" ? { intents: [{ type: "seller_registration_action" as const, confidence: 1 }] } : {}),
     ...(goal ? { semanticDelta: { schemaVersion: SEMANTIC_TURN_DELTA_VERSION, dialogueActs: ["ask" as const], goal: { operation: "continue" as const, type: goal },
       constraints: [], reference: { type: "active_goal" as const }, clarification: "proceed" as const } } : {}),
   };

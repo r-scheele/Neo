@@ -944,17 +944,19 @@ export async function ingestWhatsAppWebhook(
       proposedIntent = proposed.intent;
       // Owning a shop is not asking about it. A shop read the planner did not spell out is ordinary conversation too.
       const within = withinCapabilities(proposed, offered);
-      planned = shopReadExplained(within, event.body, existingSession, now) ? within
-        : withinCapabilities(proposed, offered.filter((id) => id !== "shop" && id !== "shop_attention" && id !== "creator_payouts"));
-      // An order number names a record. Talk about it is answered from that record, or with a plain refusal.
-      const numbered = commerceEnabled && !event.forwarded && event.messageType === "text" && planned.intent === "unknown"
-        && (planned.purpose ?? "answer") === "answer" && planned.conversationalAct !== "closing" && !planned.semanticDelta
+      planned = shopReadExplained(within, event.body, existingSession, ownsShop, now) ? within
+        : withinCapabilities(proposed, offered.filter((id) => id !== "shop" && id !== "shop_attention" && id !== "creator_payouts" && id !== "sell_item"));
+      // An order number names a record. Talk about it is answered from that record, or with a plain refusal, never from a product search.
+      const numbered = commerceEnabled && !event.forwarded && event.messageType === "text"
+        && (planned.intent === "buyer_discovery" || (planned.intent === "unknown"
+          && (planned.purpose ?? "answer") === "answer" && planned.conversationalAct !== "closing" && !planned.semanticDelta))
         ? orderNumberFromTrackingRequest(event.body) : undefined;
       if (numbered) {
         const shop = ownsShop && sender ? await merchantForOwner(db, sender.id) : undefined;
         const sold = shop && (await getOrderByNumber(db, numbered))?.merchantId === shop.id;
         planned = { ...planned, intent: sold ? "seller_orders" : "order_tracking", roleContext: sold ? "seller" : "buyer",
-          conversationalAct: "none", needsClarification: false, clarificationQuestion: "", intents: [{ type: sold ? "read_seller_orders" : "track_order", confidence: 1 }] };
+          conversationalAct: "none", needsClarification: false, clarificationQuestion: "", intents: [{ type: sold ? "read_seller_orders" : "track_order", confidence: 1 }],
+          action: "none", selectionIndex: 0, requiredTools: [], extractedEntities: {}, proposedStateChanges: [], semanticDelta: undefined };
       }
     } catch (error) {
       plannerRecovery = { planner: conversationPlanner.name };
@@ -10740,23 +10742,43 @@ function shopCommandIntent(body: string | undefined): "seller_customers" | "sell
 
 /** What a plan must also say, besides the intent, before it opens a shop's records. */
 const SHOP_READS = {
-  seller_orders: { goals: ["seller_order_reads", "seller_order_fulfilment_action"], decisions: ["read_seller_orders", "seller_attention_reads", "seller_order_fulfilment_action"], tools: ["list_seller_orders", "get_seller_order", "get_seller_attention_summary"] },
+  seller_orders: { goals: ["seller_order_reads", "seller_order_fulfilment_action"], decisions: ["read_seller_orders", "seller_attention_reads", "seller_order_fulfilment_action"], tools: ["list_seller_orders", "get_seller_order", "get_seller_attention_summary",
+    "seller_order_confirm_stock", "seller_order_mark_preparing", "seller_order_mark_ready", "seller_order_request_dispatch", "seller_order_confirm_dispatch", "seller_order_complete_order"] },
   seller_payouts: { goals: ["seller_payout_reads"], decisions: ["read_seller_payouts"], tools: ["get_seller_payout_summary"] },
-  seller_customers: { goals: ["seller_customer_reads", "seller_customer_follow_up_action"], decisions: ["read_seller_customers", "seller_customer_follow_up_action"], tools: ["list_seller_customers", "get_seller_customer"] },
+  seller_customers: { goals: ["seller_customer_reads", "seller_customer_follow_up_action"], decisions: ["read_seller_customers", "seller_customer_follow_up_action"], tools: ["list_seller_customers", "get_seller_customer", "queue_seller_customer_follow_up"] },
+  seller_registration: { goals: ["seller_workspace_status_reads"], decisions: ["read_seller_workspace_status"], tools: ["get_seller_workspace_status"] },
+  product_creation: { goals: ["seller_product_reads"], decisions: ["read_seller_products"], tools: ["list_seller_catalogue", "get_seller_product_draft"] },
 } satisfies Partial<Record<ChatIntent, { goals: string[]; decisions: ConversationIntentType[]; tools: ConversationToolName[] }>>;
 
 /**
  * A single wrong label must not open a shop's records. The plan has to name the read as its goal, or as both its decision and
- * its tool, unless the message carries an order number or that same shop task is the one open in the chat. Wording is never the reason.
+ * its tool, unless the message carries an order number, picks from that shop's list on screen or answers its open confirmation.
+ * Wording is never the reason.
+ * Setting up a shop and listing a product are actions, which the planner names by decision alone. Setup shows an owner their
+ * shop's status, so for an owner it needs that decision too.
  */
-function shopReadExplained(plan: ConversationPlan, body: string | undefined, session: ChatSessionRecord | undefined, now: string): boolean {
-  if (plan.intent !== "seller_customers" && plan.intent !== "seller_orders" && plan.intent !== "seller_payouts") return true;
-  const read: { goals: string[]; decisions: string[]; tools: string[] } = SHOP_READS[plan.intent];
-  if (read.goals.includes(plan.semanticDelta?.goal.type ?? "")) return true;
-  if (plan.intents?.some(({ type }) => read.decisions.includes(type)) && plan.requiredTools?.some((tool) => read.tools.includes(tool))) return true;
-  if (plan.intent === "seller_orders" && orderNumberFromTrackingRequest(body)) return true;
-  return parseSellerWorkflowReference(body)?.workflow === plan.intent
-    || Boolean(session && session.currentIntent === plan.intent && !isDeniedSellerRead(session.state) && !isInactiveConversation(session.lastMessageAt, now));
+function shopReadExplained(plan: ConversationPlan, body: string | undefined, session: ChatSessionRecord | undefined, ownsShop: boolean, now: string): boolean {
+  const { intent } = plan;
+  if (!Object.hasOwn(SHOP_READS, intent)) return true;
+  const read: { goals: string[]; decisions: string[]; tools: string[] } = SHOP_READS[intent as keyof typeof SHOP_READS];
+  const goal = plan.semanticDelta?.goal.type ?? "";
+  const decided = (types: string[]) => Boolean(plan.intents?.some(({ type }) => types.includes(type)));
+  if (read.goals.includes(goal) || (decided(read.decisions) && plan.requiredTools?.some((tool) => read.tools.includes(tool)))) return true;
+  if (parseSellerWorkflowReference(body)?.workflow === intent) return true;
+  const metadata = session && session.currentIntent === intent && !isInactiveConversation(session.lastMessageAt, now) ? readChatMetadata(session) : undefined;
+  if (intent === "product_creation") return !decided(read.decisions);
+  if (intent === "seller_registration") {
+    return !ownsShop || Boolean(metadata && isActiveSellerRegistration(metadata))
+      || (!decided(read.decisions) && decided(["seller_registration_action", "seller_protected_handoff_action", "seller_action"]));
+  }
+  if (intent === "seller_orders" && orderNumberFromTrackingRequest(body)) return true;
+  if (!metadata) return false;
+  const orders = intent === "seller_orders" ? metadata.sellerOrders : undefined;
+  const customers = intent === "seller_customers" ? metadata.sellerCustomers : undefined;
+  // Like an unfinished setup step, an open confirmation takes the next answer. Its own checks decide whether that answer confirms.
+  if (orders?.acceptanceConfirmation || orders?.dispatchConfirmation || customers?.step === "preview") return true;
+  const listed = (orders && isActiveSellerOrders(metadata)) || (customers && isActiveSellerCustomers(metadata));
+  return Boolean(listed && (/^\d+$/.test(body?.trim() ?? "") || sellerOrderActionFromReply(body ?? "") || sellerFollowUpTemplateFromText(body)));
 }
 
 function isActiveSellerCustomers(metadata: ChatMetadata): boolean {
