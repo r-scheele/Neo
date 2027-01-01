@@ -48,10 +48,10 @@ export function extractHomesFollowUpDemandCriteria(body: string, now: string | u
   const apartment = body.match(/\b((?:studio|duplex|bungalow|self[- ]contain(?:ed)?)|(?:(?:one|two|three|four|1|2|3|4)[- ]*bed(?:room)?)(?:\s+(?:flat|apartment|house|home|duplex|bungalow))?|(?:flat|apartment|house|home|duplex|bungalow))\b/i);
   if (apartment) result.apartmentType = apartment[1].trim();
 
-  const directArea = placeSpan(body, body.match(directLocation), context.areaKnown);
+  const located = body.match(directLocation), directArea = placeSpan(body, located, context.areaKnown);
   const nearby = locationSpan(body.match(proximityLocation));
   // “In a quiet area near a school” names no area, so the landmark stays a preference.
-  const landmarkOnly = !!directArea || (inDescription.test(body) && !!nearby && !/^[A-Z]/.test(nearby.label));
+  const landmarkOnly = !!directArea || ((!!located || inDescription.test(body)) && !!nearby && !/^[A-Z]/.test(nearby.label));
   const area = directArea ?? (landmarkOnly ? undefined : nearby) ?? homeAreaBeforeNaira(body, context.areaKnown);
   const proximityReference = landmarkOnly ? nearby?.label : undefined;
   const searchTermsEnd = context.pendingBudget ? directSearchTermsEnd(body, apartment, area) : undefined;
@@ -151,7 +151,9 @@ const conditionLead = String.raw`(?:if|unless|once|assuming|provided|as long as|
 const locationCondition = String.raw`(?:[ \t]*,[ \t]*|[ \t]+)${conditionLead}`;
 // Words that open a wish about the home. “In an estate” also describes the home and does not name its area.
 const wishLead = String.raw`(?:(?:(?:i|we)(?:['’]d)?\s+(?:would\s+)?)?prefer\w*|must|ideally|require)`;
-const directLocation = new RegExp(String.raw`\b(?:around|in)\s+(?!an?\s)([A-Za-z][A-Za-z0-9 ,.'-]{1,60}?)(?=${locationCondition}|\s*(?:[.!?;\r\n]|(?:\(|\s[-–—]\s)\s*(?:${wishLead}\b|in\s+an?\s)|,\s*(?:(?:and|but|with)\s+)?(?:${wishLead}\b|my\s+(?:entire\s+)?budget|entire\s+budget|annual\s+rent|monthly\s+rent|rent\b|total\b|upfront\b|it\b|nothing\s+pass|no\s+pass|under|below|max(?:imum)?|budget|up\s+to|when|by|immediately|this\s+month|next\s+month|close|near|within)|\s+(?:(?:with|and)\s+)?(?:${wishLead}\b|my\s+(?:entire\s+)?budget|entire\s+budget|annual\s+rent|monthly\s+rent|rent\b|total\b|upfront\b|nothing\s+pass|no\s+pass|under|below|max(?:imum)?|budget|up\s+to|when|by|immediately|this\s+month|next\s+month|close|near|within)\b|$))`, "i");
+// Words that open the next part of a request: the budget, the move-in date or what is nearby.
+const clauseLead = String.raw`(?:my\s+(?:entire\s+)?budget|entire\s+budget|annual\s+rent|monthly\s+rent|rent\b|total\b|upfront\b|nothing\s+pass|no\s+pass|under|below|max(?:imum)?|budget|up\s+to|when|by|immediately|this\s+month|next\s+month|close|near|within)`;
+const directLocation = new RegExp(String.raw`\b(?:around|in)\s+(?!an?\s)([A-Za-z][A-Za-z0-9 ,.'-]{1,60}?)(?=${locationCondition}|\s*(?:[.!?;\r\n]|(?:\(|\s[-–—]\s)\s*(?:${wishLead}\b|in\s+an?\s)|,\s*(?:(?:and|but|with)\s+)?(?:${wishLead}\b|it\b|${clauseLead})|\s+(?:(?:with|and)\s+)?(?:${wishLead}\b|${clauseLead})\b|$))`, "i");
 // “I need a flat in Karsana for ₦3m a year”: directLocation has no way past a ₦. This last resort reads a place only when
 // the whole message is a request for one home in one named place at one price. Otherwise the person is asked.
 // A bare “House in Kano for ₦3m” may be a remark, so it fills an empty area but never replaces a saved one.
@@ -186,12 +188,15 @@ function locationSpan(match: RegExpMatchArray | null): LocationSpan | undefined 
   return { label, start, end: start + match[0].length - (raw.length - label.length) };
 }
 
+const statesRequest = new RegExp(String.raw`\b(?:must|prefer|require|${clauseLead})\b`, "i");
+const shortLead = new RegExp(String.raw`^\W*(?:(?:actually|no|ok(?:ay)?|now|sorry|please|abeg|rather|instead|make it|let['’]?s (?:do|try)|an?|the|${dwelling.source})\b\W*)*$`, "i");
 const inDescription = /\b(?:around|in)\s+an?\s/i;
 const calendarWord = /\b(?:January|February|March|April|May|June|July|August|September|October|November|December|(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day)\b/;
 const otherCapital = new RegExp(String.raw`${calendarWord.source}|^(?:Naira|Dollars?)\b`);
-// “in an estate in gwarinpa”: a single word straight after a short description can be the area without a capital.
-const describedPlace = /\b(?:around|in)\s+an?\s+(?:(?!(?:with|that|is|has|have|must|and|or)\b)[\w-]+\s+){0,2}(?!(?:with|that|is|has|have|must|and|or)\b)[\w-]+,?\s+$/i;
-const singleWordPlace = /^(?!(?:town|front|general|advance|instal\w*|naira|cash|good|need|use)\b)[a-z]{3,}(?: \d{1,2})?$/i;
+// “in an estate in gwarinpa”: a single word straight after a short description of the home can be the area without a capital.
+const describedPlace = /\b(?:around|in)\s+an?\s+(?:(?!(?:with|that|is|has|have|must|and|or)\b)[\w-]+\s+){0,2}(?:estate|area|street|road|close|place|compound|building|block|neighbou?rhood|community|environment|location|layout|house|flat|apartment),?\s+$/i;
+const notAPlace = new RegExp(String.raw`${calendarWord.source}|^(?:town|front|general|advance|instal\w*|naira|dollars?|cash|good|need|use|full|order|demand|peace|case|time|traffic)\b`, "i");
+const singleWord = /^[a-z]{3,}(?: \d{1,2})?$/i;
 const capitalisedName = /^[A-Z][\w'’-]*(?:,? (?:[A-Z][\w'’-]*|\d{1,2}))*$/;
 
 /** The place `directLocation` found, unless the message only describes the home or makes a remark with a price. */
@@ -202,10 +207,14 @@ function placeSpan(body: string, match: RegExpMatchArray | null, areaKnown = fal
   const end = span.end - (span.label.length - label.length), rest = body.slice(end);
   const named = capitalisedName.test(label) && !otherCapital.test(label), before = body.slice(0, span.start);
   // After “in a quiet area”, a later “in …” may be “in good condition”. Only a name is the area.
-  if (inDescription.test(before) && !(named && /^[a-z]/.test(match[0])) && !(describedPlace.test(before) && singleWordPlace.test(label) && !otherCapital.test(label))) return undefined;
-  // “House in Kano (preferably new) ₦3m” may be a remark, as in `homeAreaBeforeNaira`. A stated budget or a request is not.
-  const remark = /^[\s,]*(?:(?:and|but|with)\s+)?(?:(?:(?:i|we)(?:['’]d)?\s+(?:would\s+)?)?prefer\w*|ideally)[^.!?;\n]*₦|^\s*[(–—-][^.!?;\n]*(?:₦|\d\s?(?:k|m|million)\b)/i.test(rest) && !/\b(?:budget|limit|max(?:imum)?)\b/i.test(rest);
-  if (remark && !isHomesDemandIntent(body) && !/\b(?:change|switch)\b/i.test(before) && (areaKnown || !named)) return undefined;
+  if (inDescription.test(before) && !(named && /^[a-z]/.test(match[0])) && !(describedPlace.test(before) && singleWord.test(label) && !notAPlace.test(label))) return undefined;
+  // “House in Kano (preferably new) ₦3m” may be a remark, as in `homeAreaBeforeNaira`. “…, rent ₦3m” or “…, budget ₦3m” is a request.
+  const beforePrice = /^[\s,]*(?:(?:and|but|with)\s+)?(?:(?:(?:i|we)(?:['’]d)?\s+(?:would\s+)?)?prefer\w*|ideally)[^.!?;\n₦]*(?=₦)|^\s*-[^.!?;\n₦]*(?=₦)|^\s*[(–—][^.!?;\n₦]*?(?=₦|\d\s?(?:k|m|million)\b)/i.exec(rest)?.[0];
+  const remark = beforePrice !== undefined && !statesRequest.test(beforePrice) && !/\b(?:budget|limit|max(?:imum)?)\b/i.test(rest);
+  const requested = isHomesDemandIntent(body) || /\b(?:change|switch)\b/i.test(before);
+  if (remark && !requested && (areaKnown || !named)) return undefined;
+  // “My sister has a flat in Kano (upstairs), budget ₦3m” is about someone else. Only “a flat in …” or “actually in …” replaces a saved area here.
+  if (areaKnown && !requested && /^\s*[(–—]/.test(rest) && !shortLead.test(before)) return undefined;
   return { label, start: span.start, end };
 }
 
