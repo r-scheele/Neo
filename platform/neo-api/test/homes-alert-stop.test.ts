@@ -529,6 +529,20 @@ for (const [when, settled] of [["at once", false], ["after it is known to be los
   assert.equal(f.seen.calls.length, 1);
 }));
 
+test("match alert: when the delivery cannot be saved after Meta took it, it is not sent again", (t) => withHomes(t, async (f) => {
+  await f.queue("match alert");
+  const execute = f.db.execute.bind(f.db);
+  f.db.execute = (async (sql: string, params?: unknown[]) => {
+    if (sql.includes("SET status = 'delivered'")) throw Object.assign(new Error("deadlock detected"), { code: "40P01" });
+    return await execute(sql, params);
+  }) as typeof f.db.execute;
+  const command = await f.tick();
+  assert.equal(command?.status, "reconciling");
+  assert.match(command?.providerReference ?? "", /^wamid\./, "Meta's reference is kept for whoever looks into it");
+  for (const ms of later) await f.tick(ms);
+  assert.equal(f.seen.calls.length, 1);
+}));
+
 test("match alert: a worker that dies once the delivery is saved leaves only the command to finish", (t) => withHomes(t, async (f) => {
   await f.queue("match alert");
   assert.match(await f.deliver(), /^wamid\./);
