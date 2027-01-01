@@ -297,6 +297,7 @@ test("shop status and the product list need as much evidence as orders, payouts 
   // Setup shows an owner their shop's status, so the bare setup label opens nothing either. Naming the action still starts it.
   const setup = { intent: "seller_registration", roleContext: "seller" } as Partial<ConversationPlan>;
   await closed("Can you suggest a birthday cake?", setup);
+  await closed("Can you suggest a birthday cake?", { ...setup, intents: [{ type: "seller_action", confidence: 0.9 }] });
   assert.match((await send("I want to get my shop verified", { ...setup, intents: [{ type: "seller_protected_handoff_action", confidence: 0.9 }] })).task, /seller/);
 });
 

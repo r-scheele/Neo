@@ -22,9 +22,13 @@ also fails when this table and the code differ.
 - Owning a shop is not asking about it. One rule covers shop orders, customers, payouts, shop status and the product list. They
   open for an exact command, or for a plan that names the read as its goal, or as both its decision and its tool. An intent alone
   is not enough, even right after the same read, and the wording is never the reason. A typed order number, a saved reference such
-  as "continue my order work" and a choice from that shop's list on screen also count, and an open confirmation takes the next answer. Otherwise the owner gets an ordinary answer.
+  as "continue my order work" and a choice from that shop's list on screen also count. Otherwise the owner gets an ordinary answer.
+- An open confirmation (accept an order, confirm a courier, send a customer message) takes its own buttons, by tap or typed label, and
+  the order choices above. Anything else goes by the same rule, and the confirmation stays open. A typed label never confirms by itself.
 - Setting up a shop, verifying it and adding a product are actions, and the planner is told to give no goal for those. Setup answers an
-  owner with their shop's status, so for an owner the plan must name the action as its decision. The setup intent alone is not enough.
+  owner with their shop's status, so for an owner the plan must name setup or verification as its decision. The setup intent
+  alone, or with the general "shop action" decision, is not enough. Two cases still show an owner that status on an unrelated message:
+  a plan that wrongly names setup twice, as intent and as decision, and a wrong setup plan while a setup step is unfinished.
 - A typed order number such as NEO-20260710-ABCD is looked up even when the planner read the message as talk or as shopping. The shop that
   sold it sees the order. Anyone else gets the buyer lookup, which refuses an order that is not theirs.
 - Checkout, a payment claim and the shop attention list are offered only when they can be used: checkout is available, an

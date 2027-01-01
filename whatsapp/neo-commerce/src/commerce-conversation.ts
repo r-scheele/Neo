@@ -10769,16 +10769,28 @@ function shopReadExplained(plan: ConversationPlan, body: string | undefined, ses
   if (intent === "product_creation") return !decided(read.decisions);
   if (intent === "seller_registration") {
     return !ownsShop || Boolean(metadata && isActiveSellerRegistration(metadata))
-      || (!decided(read.decisions) && decided(["seller_registration_action", "seller_protected_handoff_action", "seller_action"]));
+      || (!decided(read.decisions) && decided(["seller_registration_action", "seller_protected_handoff_action"]));
   }
   if (intent === "seller_orders" && orderNumberFromTrackingRequest(body)) return true;
   if (!metadata) return false;
   const orders = intent === "seller_orders" ? metadata.sellerOrders : undefined;
   const customers = intent === "seller_customers" ? metadata.sellerCustomers : undefined;
-  // Like an unfinished setup step, an open confirmation takes the next answer. Its own checks decide whether that answer confirms.
-  if (orders?.acceptanceConfirmation || orders?.dispatchConfirmation || customers?.step === "preview") return true;
+  if (answersOpenConfirmation(body, orders, customers)) return true;
   const listed = (orders && isActiveSellerOrders(metadata)) || (customers && isActiveSellerCustomers(metadata));
   return Boolean(listed && (/^\d+$/.test(body?.trim() ?? "") || sellerOrderActionFromReply(body ?? "") || sellerFollowUpTemplateFromText(body)));
+}
+
+/** A tap on a confirmation's button, or that button's label typed out. A tap on an older copy still reaches the reply that says so. */
+function answersOpenConfirmation(body: string | undefined, orders: SellerOrdersMetadata | undefined, customers: SellerCustomersMetadata | undefined): boolean {
+  const answer = body?.trim() ?? "";
+  const preview = customers?.step === "preview" ? customers.confirmation : undefined;
+  const buttons = [
+    ...(orders?.acceptanceConfirmation ? sellerOrderAcceptanceButtons(orders.acceptanceConfirmation.token) : []),
+    ...(orders?.dispatchConfirmation ? sellerOrderDispatchButtons(orders.dispatchConfirmation.token) : []),
+    ...(preview ? sellerFollowUpButtons(preview.token) : []),
+  ];
+  return buttons.length > 0 && (buttons.some(({ id, title }) => answer === id || answer.toLowerCase() === title.toLowerCase())
+    || isSellerOrderAcceptanceActionPayload(answer) || isSellerOrderDispatchActionPayload(answer) || isSellerFollowUpActionPayload(answer));
 }
 
 function isActiveSellerCustomers(metadata: ChatMetadata): boolean {
@@ -11026,6 +11038,23 @@ function isBoundSellerOrderDispatchConfirmation(answer: string, confirmation: No
 function isBoundSellerOrderDispatchCancellation(answer: string, confirmation: NonNullable<SellerOrdersMetadata["dispatchConfirmation"]>): boolean {
   return answer.trim() === sellerOrderDispatchCancellationId(confirmation.token);
 }
+
+const sellerOrderAcceptanceButtons = (token: string) => [
+  { id: sellerOrderAcceptanceConfirmationId(token), title: "Confirm acceptance" },
+  { id: "Update handoff", title: "Update handoff" },
+  { id: sellerOrderAcceptanceCancellationId(token), title: "Not now" },
+];
+
+const sellerOrderDispatchButtons = (token: string) => [
+  { id: sellerOrderDispatchConfirmationId(token), title: "Confirm dispatch" },
+  { id: "Get help", title: "Get help" },
+];
+
+const sellerFollowUpButtons = (token: string) => [
+  { id: sellerFollowUpConfirmationId(token), title: "Confirm send" },
+  { id: sellerFollowUpEditId(token), title: "Edit" },
+  { id: sellerFollowUpCancellationId(token), title: "Cancel" },
+];
 
 function isSellerOrderAcceptanceActionPayload(answer: string | undefined): boolean {
   return /^(?:confirm|cancel)_acceptance:/i.test(answer ?? "");
@@ -14530,11 +14559,7 @@ async function sellerOrderAcceptanceConfirmationMessage(db: AppDatabase, merchan
     `Current courier handoff: ${pickup.line1}, ${pickup.city}, ${pickup.state}.`,
     "Confirm this point or update it before accepting. Buyers will not see it as a public shop address.",
   ].filter(Boolean).join("\n\n");
-  return interactiveButtons(body, [
-    { id: sellerOrderAcceptanceConfirmationId(token), title: "Confirm acceptance" },
-    { id: "Update handoff", title: "Update handoff" },
-    { id: sellerOrderAcceptanceCancellationId(token), title: "Not now" },
-  ]);
+  return interactiveButtons(body, sellerOrderAcceptanceButtons(token));
 }
 
 async function sellerOrderDispatchConfirmationMessage(
@@ -14554,10 +14579,7 @@ async function sellerOrderDispatchConfirmationMessage(
     `Quote expires: ${formatPaymentExpiry(quote.expiresAt)}.`,
     "Nothing is handed to the courier until you confirm this exact current quote.",
   ].filter(Boolean).join("\n");
-  return interactiveButtons(body, [
-    { id: sellerOrderDispatchConfirmationId(token), title: "Confirm dispatch" },
-    { id: "Get help", title: "Get help" },
-  ]);
+  return interactiveButtons(body, sellerOrderDispatchButtons(token));
 }
 
 function sellerCustomerDetailMessage(merchant: MerchantRecord, customer: SellerCustomerRecord, prefix?: string): WhatsAppOutboundMessageContent {
@@ -14597,11 +14619,7 @@ function sellerFollowUpPreviewMessage(
     `Message: ${message}`,
     `Reason: ${reason}`,
   ].filter(Boolean).join("\n");
-  return interactiveButtons(body, [
-    { id: sellerFollowUpConfirmationId(token), title: "Confirm send" },
-    { id: sellerFollowUpEditId(token), title: "Edit" },
-    { id: sellerFollowUpCancellationId(token), title: "Cancel" },
-  ]);
+  return interactiveButtons(body, sellerFollowUpButtons(token));
 }
 
 function sellerCustomerSegmentSummary(customer: SellerCustomerRecord): string {
