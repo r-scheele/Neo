@@ -75,6 +75,18 @@ requests. The maximum verification age defaults to 24 hours and can be set with
   fixed notification copy and typed values pass. Anything else is unclassified and blocked.
 - The existing outbox takes a fenced claim. A committed attempt marker records the offer and
   nullable estimated cost before the adapter sends. No database lock is held across transport.
+- **The last check before a send.** After the marker is saved, the adapter's `ready()` runs the send
+  guard, including its certification reads. Any price or approval check follows. Then one statement
+  looks for a waiting or applied STOP, withdrawn consent, a marketing opt-out, a pause, and a notice
+  that was withdrawn. The lease, expiry and service window are compared with the clock after it.
+  Nothing else is read before `send()` starts the provider call. If something changed, nothing is
+  sent, the unused marker and any hold are released, and the notice is decided again.
+  This covers every notice sent by `dispatchNotification`: reminders, task updates, summaries, item
+  alerts and property alerts.
+  A STOP saved before that statement runs prevents the send. One saved after it finds the message
+  already on its way: it cannot be recalled, and the STOP applies to the next one. A new adapter must
+  do its slow work in `ready()`, never in `send()`.
+  `test/neo-notification-stop-before-send.test.ts` runs the whole path with only the HTTP call replaced.
   Explicit retryable rejection and transient database errors before the send use backoff. Possible acceptance
   or a lost claim after the marker enters reconciliation with `provider_outcome_unknown`. A worker
   that knows it never started transport can retire its own unused reservation. `queue:ops inspect`

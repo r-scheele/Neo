@@ -674,7 +674,7 @@ for (const [code, reason] of [[131050, "provider_opt_out"], [131049, "provider_f
     await template(f, { name: "price_drop", purpose: "price_drop_alerts", category: "marketing", status: "approved" });
     let calls = 0;
     const localProvider = {
-      ...meta, async sendMessage() {
+      ...meta, prepareMessageSend: undefined, async sendMessage() {
         calls += 1;
         throw new ProviderResponseError("Fixture rejected the send", { error: { code } }, 400);
       },
@@ -1434,7 +1434,7 @@ test("repair3: a sensitive template parameter is refused before the provider is 
     category: "utility", status: "approved", bodyVariableCount: 1, quickReplyIndices: [] }], start);
   let calls = 0;
   f.runtime.adapters = new Map([[route.routeId, createNotificationWhatsAppAdapter({
-    ...meta, async sendMessage() { calls += 1; return { providerMessageId: "wamid.leak", status: "sent" as const, rawPayload: {} }; },
+    ...meta, prepareMessageSend: undefined, async sendMessage() { calls += 1; return { providerMessageId: "wamid.leak", status: "sent" as const, rawPayload: {} }; },
   })]]);
   const { id } = await f.publish();
   await tamperPhase(f, id, otherPhone);

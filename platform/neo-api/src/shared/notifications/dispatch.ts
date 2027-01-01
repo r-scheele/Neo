@@ -40,7 +40,11 @@ export type NotificationAdapter = {
   // content is every string send() puts in front of the recipient; the disclosure guard checks it first.
   prepare(input: SendInput): {
     content: { body: string; parameters: readonly string[] };
-    offer?: unknown; send(): Promise<{ providerReference: string }>;
+    /** Everything that takes time before the provider call, such as the send guard's reads. It contacts no provider. */
+    ready?(): Promise<void>;
+    offer?: unknown;
+    /** After ready(), this starts the provider call at once. */
+    send(): Promise<{ providerReference: string }>;
   };
 };
 
@@ -221,29 +225,31 @@ export async function dispatchNotification(db: AppDatabase, command: OutboxComma
     }, { requireTopLevel: true }));
   });
   if (!prepared) return;
+  // The send guard reads the database too. It goes first, so nothing but the provider call follows the last check.
+  await prepared.ready?.();
   // Read before the lease and time checks below, so a slow read cannot carry the send past them.
   // A dropped connection is retried here, on the same attempt and the same hold.
   const covered = !prepared.fenced || await stillCovered(() => runtime.sendStillFree?.(db, prepared.fenced!, clock(), prepared.reservation));
-  // That read took time with no lock held. One last statement sees what arrived since the attempt was reserved:
-  // a waiting message, a stop, a pause, or withdrawn consent. This send then waits and is decided again.
-  const stopped = prepared.fenced !== undefined && await db.queryOne(
-    `SELECT 1 WHERE EXISTS (SELECT 1 FROM neo_notification_ingress WHERE phone = $2)
-       OR EXISTS (SELECT 1 FROM neo_notification_preferences WHERE participant_id = $1 AND (opted_out OR paused_until > $3))
+  // Those reads took time with no lock held. One last statement sees what arrived since the attempt was reserved: a
+  // waiting stop, an applied one, a pause, withdrawn consent, or a marketing opt out from the provider. A send in a
+  // person's own words also waits for any message not yet read. It is then decided again. What commits after this
+  // statement finds the message already on its way.
+  const stopped = await db.queryOne(
+    `SELECT 1 WHERE EXISTS (SELECT 1 FROM neo_notification_ingress WHERE phone = $2 AND ($7 OR command IS NOT NULL))
+       OR EXISTS (SELECT 1 FROM neo_notification_preferences WHERE participant_id = $1
+         AND (opted_out OR paused_until > $3 OR $8 AND marketing_opted_out))
        OR NOT EXISTS (SELECT 1 FROM neo_notification_permissions
          WHERE participant_id = $1 AND scope = 'purpose' AND scope_key = $6 AND granted)
        OR EXISTS (SELECT 1 FROM neo_notification_permissions WHERE participant_id = $1 AND paused_until > $3
          AND (scope = 'purpose' AND scope_key = $6 OR scope = 'task' AND scope_key = $4))
-       OR EXISTS (SELECT 1 FROM neo_tasks WHERE id = $4 AND participant_id = $1 AND state = 'paused')
+       OR NOT $9 AND EXISTS (SELECT 1 FROM neo_tasks WHERE id = $4 AND participant_id = $1 AND state = 'paused')
        OR NOT EXISTS (SELECT 1 FROM neo_notification_intents WHERE delivery_id = $5 AND suppressed_reason IS NULL)`,
-    [delivery.participant_id, participant.phone, clock(), prepared.taskId ?? null, delivery.id, prepared.fenced[0]!.purpose]).then(Boolean, () => "unread" as const);
-  // A marketing opt out can arrive from the provider while a send is prepared. It covers every marketing purpose.
-  const optedOutOfMarketing = prepared.category === "marketing" && await db.queryOne(
-    "SELECT 1 FROM neo_notification_preferences WHERE participant_id = $1 AND marketing_opted_out",
-    [delivery.participant_id]).then(Boolean, () => "unread" as const);
+    [delivery.participant_id, participant.phone, clock(), prepared.taskId ?? null, delivery.id, prepared.purpose,
+      prepared.fenced !== undefined, prepared.category === "marketing", prepared.aboutPause]).then(Boolean, () => "unread" as const);
   const dispatchAt = clock();
   const leaseExpired = dispatchAt >= (command.leaseExpiresAt ?? "");
-  const changed = leaseExpired || stopped === true || optedOutOfMarketing === true || !prepared.stillEligible(dispatchAt);
-  const unread = covered === "unread" || stopped === "unread" || optedOutOfMarketing === "unread";
+  const changed = leaseExpired || stopped === true || !prepared.stillEligible(dispatchAt);
+  const unread = covered === "unread" || stopped === "unread";
   // An unused marker left behind by a dropped connection would read as an unknown send, so these writes are retried too.
   if (changed || unread) {
     await rideOutDrops(() => db.withAdvisoryLock(participantLock, () => db.transaction(async (tx) => {
@@ -534,7 +540,8 @@ async function prepareAttempt(
   }
   await tx.execute("UPDATE neo_notification_deliveries SET offer = $2 WHERE id = $1", [delivery.id, offer]);
   return {
-    ...prepared, reservation, attemptId, taskId: first.taskId, category: notificationCategory(first.purpose), windowOpen: eligibility.mode === "in_session",
+    ...prepared, reservation, attemptId, taskId: first.taskId, purpose: first.purpose,
+    aboutPause: allowed.some((intent) => intent.aboutPause), category: notificationCategory(first.purpose), windowOpen: eligibility.mode === "in_session",
     // What may only go free, or in a person's own words, is checked once more after the attempt is reserved.
     fenced: first.eventType === "reminder" || runtime.sessionOnly?.(first) ? allowed : undefined,
     stillEligible(at: string) {
