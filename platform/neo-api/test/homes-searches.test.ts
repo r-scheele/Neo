@@ -14,6 +14,8 @@ import {
   stageHomesSearchAction,
   updateHomesSearch,
 } from "../src/homes/homes-searches";
+import { homesCanonicalSearchPlanner } from "../src/homes/mobile-search-agent/service";
+import type { HomesSearchSubscription } from "../src/homes/homes-searches";
 import { mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 import { type WhatsAppInboundWebhookEvent } from "../src/shared/whatsapp-contracts";
 
@@ -259,6 +261,37 @@ test("Homes budgets preserve meaning, reuse unresolved cash, and allow a total-o
     assert.equal((await turn(currentToken)).outcome, "homes_search_active");
     const repeatTap = await turn(currentToken);
     assert.deepEqual([repeatTap.outcome, repeatTap.writes], ["homes_search_offer_rejected", 0]);
+  } finally { await db.close(); }
+});
+
+test("an area before a naira sign fills an empty search and replaces a saved area only on an explicit request", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    let sequence = 0;
+    const say = async (phone: string, body: string) => {
+      const id = `naira-area-${++sequence}`;
+      await processHomesConversation(db, { tenantId: "neo-homes", conversationIdentity: `homes-primary:${phone}`, routeId: "homes-primary", sourceEventId: id, traceId: id,
+        now: "2027-01-01T09:00:00Z", provider: mockWhatsAppProvider,
+        event: { eventId: id, providerMessageId: id, fromPhoneNumber: phone, messageType: "text", body, rawPayload: {} } });
+      return (await db.queryOne<{ area_label: string | null }>(
+        "SELECT s.area_label FROM homes_search_subscriptions s JOIN homes_participants p ON p.id=s.participant_id WHERE p.canonical_phone=$1", [phone]))?.area_label;
+    };
+    assert.equal(await say("+2348000000070", "Find me a one-bedroom apartment in Karsana for ₦3 million per year."), "Karsana");
+    const laters = ["House in Kano for ₦3m", "the flat in Yaba for ₦2m is a scam", "I need a flat in Lagos, Abuja for ₦3m per year", "I need a flat around March 10 for ₦3m per year", "₦5m per year"];
+    for (const [index, later] of laters.entries()) {
+      const phone = `+234800000008${index}`;
+      assert.equal(await say(phone, "I need a 2 bedroom flat in Karsana."), "Karsana");
+      assert.equal(await say(phone, later), "Karsana", later);
+    }
+    assert.equal(await say("+2348000000080", "I need a flat in Lekki for ₦5m per year"), "Lekki", "an explicit request changes the area");
+    const capture = async (search: Partial<HomesSearchSubscription>, budgetReplies?: { budgetMeaning: string }) => (await homesCanonicalSearchPlanner.capture({ text: "House in Kano for ₦3m",
+      now: "2027-01-01T09:00:00Z", search: search as HomesSearchSubscription, missingFields: [], budgetReplies })).criteria.areaLabel;
+    for (const replies of [undefined, { budgetMeaning: "rent per year" }]) {
+      assert.equal(await capture({}, replies), "Kano");
+      assert.equal(await capture({ areaLabel: "Karsana" }, replies), undefined, "the app keeps a saved area too");
+      assert.equal(await capture({ referenceLatitude: 9.1, referenceLongitude: 7.3 }, replies), undefined, "a shared pin is a saved place");
+    }
   } finally { await db.close(); }
 });
 

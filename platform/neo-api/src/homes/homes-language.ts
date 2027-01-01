@@ -31,6 +31,8 @@ export type HomesDemandContext = {
   budgetKnown?: boolean;
   replacingBudget?: boolean;
   pendingBudget?: HomesPendingBudget;
+  /** An area or location pin is already saved, so the last-resort area before a ₦ amount counts only in an explicit request such as “I need…”. */
+  areaKnown?: boolean;
 };
 
 export function extractHomesInitialDemandCriteria(body: string, now: string | undefined): HomesInitialDemandCriteria {
@@ -46,7 +48,7 @@ export function extractHomesFollowUpDemandCriteria(body: string, now: string | u
 
   const directArea = body.match(directLocation);
   const proximity = body.match(proximityLocation);
-  const area = locationSpan(directArea ?? proximity);
+  const area = locationSpan(directArea ?? proximity) ?? homeAreaBeforeNaira(body, context.areaKnown);
   const proximityReference = directArea ? locationSpan(proximity)?.label : undefined;
   const searchTermsEnd = context.pendingBudget ? directSearchTermsEnd(body, apartment, area) : undefined;
   const { budget, question, amounts } = readBudget(body, context, searchTermsEnd, now);
@@ -75,8 +77,8 @@ export function extractHomesFollowUpDemandCriteria(body: string, now: string | u
 export type HomesBudgetReplies = { budgetConfirmation?: string; budgetAnswer?: string; budgetMeaning?: string };
 
 /** Replay Browse's bounded budget replies against the same original description for browsing and capture. */
-export function extractHomesBrowseBudget(text: string, now: string, { budgetConfirmation, budgetAnswer, budgetMeaning }: HomesBudgetReplies) {
-  const original = extractHomesFollowUpDemandCriteria(text, now);
+export function extractHomesBrowseBudget(text: string, now: string, { budgetConfirmation, budgetAnswer, budgetMeaning }: HomesBudgetReplies, areaKnown = false) {
+  const original = extractHomesFollowUpDemandCriteria(text, now, { areaKnown });
   const extraction = { ...original, criteria: { ...original.criteria } };
   let budgetApplied = false;
   let replacing = false;
@@ -136,6 +138,28 @@ const requirementBreak = /\b(?:no|not|without|excluding|including|direct|availab
 const conditionLead = String.raw`(?:if|unless|once|assuming|provided|as long as|subject to|depending on|pending(?=[ \t]+[a-z])|after[ \t]+(?:approval|(?:(?!(?:and|but)\b)[a-z][a-z'’-]*[ \t]+)*approved))\b`;
 const locationCondition = String.raw`(?:[ \t]*,[ \t]*|[ \t]+)${conditionLead}`;
 const directLocation = new RegExp(String.raw`\b(?:around|in)\s+([A-Za-z][A-Za-z0-9 ,.'-]{1,60}?)(?=${locationCondition}|\s*(?:[.!?;\r\n]|,\s*(?:(?:and|but|with)\s+)?(?:(?:must|prefer|require)\b|my\s+(?:entire\s+)?budget|entire\s+budget|annual\s+rent|monthly\s+rent|rent\b|total\b|upfront\b|it\b|nothing\s+pass|no\s+pass|under|below|max(?:imum)?|budget|up\s+to|when|by|immediately|this\s+month|next\s+month|close|near|within)|\s+(?:(?:with|and)\s+)?(?:(?:must|prefer|require)\b|my\s+(?:entire\s+)?budget|entire\s+budget|annual\s+rent|monthly\s+rent|rent\b|total\b|upfront\b|nothing\s+pass|no\s+pass|under|below|max(?:imum)?|budget|up\s+to|when|by|immediately|this\s+month|next\s+month|close|near|within)\b|$))`, "i");
+// “I need a flat in Karsana for ₦3m a year”: directLocation has no way past a ₦. This last resort reads a place only when
+// the whole message is a request for one home in one named place at one price. Otherwise the person is asked.
+// A bare “House in Kano for ₦3m” may be a remark, so it fills an empty area but never replaces a saved one.
+const nairaAmount = String.raw`₦[ \t]?\d[\d,.]{0,14}(?:[ \t]?(?:k|m|mil|million|thousand))?`;
+const wholeHomeRequest = new RegExp(String.raw`^(\s{0,8}(?:(?:hi|hello|hey|neo|please|pls|abeg|good[ \t](?:morning|afternoon|evening))[ \t,.!]{1,4}){0,3}`
+  + String.raw`((?:(?:i|we)[ \t])?(?:need|want|dey find)[ \t]|(?:(?:i am|i['’]?m|we are|we['’]re)[ \t])?(?:looking|searching)[ \t]for[ \t]|(?:help[ \t]me[ \t])?(?:find|get|show)[ \t](?:me[ \t])?)?`
+  + String.raw`(?:an?[ \t])?(?:(?:clean|cheap|affordable|nice|small|big|decent|new|modern|serviced|(?:un)?furnished)[ \t]){0,2}`
+  + String.raw`(?:(?:one|two|three|four|five|[1-9])[- ]?bed(?:room)?(?:[ \t](?:flat|apartment|house|home|duplex|bungalow))?|flat|apartment|house|home|duplex|bungalow|studio|self[- ]contain(?:ed)?)[ \t]`
+  + String.raw`(?:(?:for|to)[ \t](?:rent|let)[ \t])?)(in[ \t]{1,3})([^₦,;:!?\r\n]{2,40}?)(?:,?[ \t]{1,3}(?:for|at|with|about|around|like|only)){0,3},?[ \t]{0,3}\(?`
+  + String.raw`${nairaAmount}(?:[ \t]?(?:-|–|to)[ \t]?${nairaAmount})?[ \t]?(?:(?:\/|per|an?|every|each)?[ \t]?(?:year|yr|annum|month|yearly|annually|monthly))?\)?(?:[ \t,.!]{1,4}(?:please|pls|abeg|thanks|thank you))?[ \t.!]{0,4}\s{0,4}$`, "i");
+const namedPlace = /^(?!(?:January|February|March|April|May|June|July|August|September|October|November|December|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sept?|Oct|Nov|Dec|(?:Mon|Tues|Wednes|Thurs|Fri|Satur|Sun)day)\b)[A-Z][A-Za-z'’]{0,30}[a-z](?:[ -](?:Harcourt|Ekiti|Ife|Ode))?(?: (?:Island|Extension|Layout|Market|Junction|GRA|Phase (?:\d{1,2}|One|Two|Three)|\d{1,2})){0,2}$/;
+// Capitals mark a name only in ordinary writing, not in “Find Me A Flat in Most ₦3m”. Sentence starts, “I” and “Neo” are ordinary.
+const ordinaryCapitals = /^\s*[A-Z]|[.!][ \t]+[A-Z]|\b(?:I|Neo)\b/g;
+
+function homeAreaBeforeNaira(body: string, areaKnown = false): LocationSpan | undefined {
+  const request = wholeHomeRequest.exec(body);
+  if (!request) return undefined;
+  const [, lead, asks, preposition, label] = request as unknown as [string, string, string | undefined, string, string];
+  if (areaKnown && !asks) return undefined;
+  if (/[A-Z]/.test((lead + preposition).replace(ordinaryCapitals, "")) || !namedPlace.test(label)) return undefined;
+  return { label, start: lead.length, end: lead.length + preposition.length + label.length };
+}
 const proximityLocation = new RegExp(String.raw`\b(?:close|near|nearby)\s+(?:to\s+)?([A-Za-z0-9][A-Za-z0-9 &'-]{0,80}?)(?=${locationCondition}|\s*(?:[,.!?;\r\n]|\band\b|\bwithin\b|$))`, "i");
 
 type LocationSpan = { label: string; start: number; end: number };
