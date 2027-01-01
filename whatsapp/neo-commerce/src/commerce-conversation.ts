@@ -930,6 +930,8 @@ export async function ingestWhatsAppWebhook(
       : sale?.personalSalePrompt === "private" && !currentSale?.draft && saleDescription(event.body ?? ""));
   const draftEntry = channel && (startSale || followSale || (cancelSale && currentSale?.draft && privateEnabled))
     ? await input.ownerEntry?.(channel) : undefined;
+  let assistantFailure: AssistantTurnFailure | undefined;
+  const onFailure = (reason: AssistantTurnFailure) => { assistantFailure = reason; };
   if (photoChoice === "Find similar" || photoChoice === "Identify item") {
     const pending = existingSession && readChatMetadata(existingSession).pendingItemPhoto;
     const allowed = pending && channel && pending.tenantId === channel.tenantId && pending.routeId === channel.routeId
@@ -937,7 +939,7 @@ export async function ingestWhatsAppWebhook(
       && pending.expiresAt > Date.parse(now) && input.assistantToolsEnabled && conversationPlanner.assist;
     const image = allowed ? await downloadPhoto(provider, { id: pending.mediaId, kind: "image" }) : undefined;
     const answer = image && conversationPlanner.assist && await answerWithAssistant(db, conversationPlanner.assist, {
-      event: { ...event, body: photoChoice }, commerceEnabled, now, replyPreferences: await replyPreferences(), chatSessionId: existingSession?.id, image,
+      event: { ...event, body: photoChoice }, commerceEnabled, now, replyPreferences: await replyPreferences(), chatSessionId: existingSession?.id, image, onFailure,
       webLookupProvider: photoChoice === "Find similar" && webLookupLive ? input.webLookupProvider : undefined,
     });
     privateReply = { body: answer?.reply ?? "I can’t read that photo now. Send it again with your question." };
@@ -1165,8 +1167,6 @@ export async function ingestWhatsAppWebhook(
     ? referencedPhoto(event, readChatMetadata(existingSession).pendingItemPhoto,
       { userId: existingSession.userId, tenantId: channel.tenantId, routeId: channel.routeId }, now)
     : undefined;
-  let assistantFailure: AssistantTurnFailure | undefined;
-  const onFailure = (reason: AssistantTurnFailure) => { assistantFailure = reason; };
   const assistantTurn = !directReply && input.assistantToolsEnabled && conversationPlanner.assist && openTurn && !event.forwarded
     && (!existingUserIdentity || existingUserIdentity.identity_state === "active")
     && plan.action === "none" && plan.selectionIndex === 0 && !asksAboutWebAccess(event.body ?? "")
@@ -9825,14 +9825,16 @@ async function answerWithAssistant(db: AppDatabase, assist: AssistantTurnRunner,
   webLookupProvider?: WebLookupProvider;
   image?: AssistantTurnInput["image"];
   replyPreferences?: AssistantTurnInput["replyPreferences"];
-  onFailure?: AssistantTurnInput["onFailure"];
+  onFailure: (reason: AssistantTurnFailure) => void;
 }): Promise<AssistantTurnResult | undefined> {
   const message = turn.event.body?.trim() ?? "";
-  if ((!message && !turn.image) || message.length > 1_000) return undefined;
+  const failed = (reason: AssistantTurnFailure) => { turn.onFailure(reason); return undefined; };
+  if (!message && !turn.image) return failed("no_answer");
+  if (message.length > 1_000) return failed("long_message");
   // A first message may need a search. Bind every read to its owner.
   const owner = await findOrCreateWhatsAppUser(db, turn.event.fromPhoneNumber, "assistant", turn.event.channelRoute);
   const identity = await db.queryOne<{ identity_state: string }>("SELECT identity_state FROM users WHERE id = $1", [owner.id]);
-  if (identity?.identity_state !== "active") return undefined;
+  if (identity?.identity_state !== "active") return failed("account_closed");
   const history = turn.chatSessionId
     ? await readConversationHistory(db, turn.chatSessionId, turn.event.fromPhoneNumber, turn.now).catch(() => undefined)
     : undefined;
@@ -9873,8 +9875,10 @@ async function answerWithAssistant(db: AppDatabase, assist: AssistantTurnRunner,
       },
     }] : []),
   ];
-  const answer = await assist({ message, history, tools, now: turn.now, ...(turn.image ? { image: turn.image } : {}), ...(turn.replyPreferences ? { replyPreferences: turn.replyPreferences } : {}), ...(turn.onFailure ? { onFailure: turn.onFailure } : {}) });
-  return answer && claimsFollowUp(answer.reply) ? { ...answer, reply: UNSAVED_FOLLOW_UP, sourceUrls: [] } : answer;
+  let reason: AssistantTurnFailure = "no_answer";
+  const answer = await assist({ message, history, tools, now: turn.now, ...(turn.image ? { image: turn.image } : {}), ...(turn.replyPreferences ? { replyPreferences: turn.replyPreferences } : {}), onFailure: (why) => { reason = why; } });
+  if (!answer) return failed(reason);
+  return claimsFollowUp(answer.reply) ? { ...answer, reply: UNSAVED_FOLLOW_UP, sourceUrls: [] } : answer;
 }
 
 /** The person asked about a shop that is not Neo, so Neo's own catalogue is not what they want. */
@@ -9915,8 +9919,8 @@ async function readConversationHistory(db: AppDatabase, chatSessionId: string, p
        ORDER BY created_at ASC, id ASC LIMIT 1`,
       [chatSessionId, since, withheld],
     ),
-    db.query<{ direction: string; body: string; created_at: string }>(
-      `SELECT direction, body, created_at FROM message_events
+    db.query<{ id: string; direction: string; body: string; created_at: string }>(
+      `SELECT id, direction, body, created_at FROM message_events
        WHERE chat_session_id = $1 AND created_at >= $2 AND body IS NOT NULL AND ${notWithheld}
        ORDER BY created_at DESC, id DESC LIMIT 30`,
       [chatSessionId, since, withheld],
@@ -9931,19 +9935,19 @@ async function readConversationHistory(db: AppDatabase, chatSessionId: string, p
   ]);
   if (!latest.length) return undefined;
   const answered = latest.find((row) => row.direction === "outbound");
-  // A reply carries its message's timestamp, and the decision names that message.
+  // A reply carries its message's timestamp and a later id, and the decision names that message.
   const decision = answered?.body === CHAT_UNANSWERED ? await db.queryOne<{ tool_results_json: string }>(
-    `SELECT decisions.tool_results_json FROM conversation_decisions decisions JOIN message_events said ON said.id = decisions.message_event_id
-     WHERE decisions.chat_session_id = $1 AND said.created_at = $2 ORDER BY decisions.created_at DESC LIMIT 1`,
-    [chatSessionId, answered.created_at],
+    `SELECT tool_results_json FROM conversation_decisions WHERE message_event_id = (SELECT id FROM message_events
+       WHERE chat_session_id = $1 AND created_at = $2 AND direction = 'inbound' AND id <= $3 ORDER BY id DESC LIMIT 1)
+     ORDER BY created_at DESC LIMIT 1`,
+    [chatSessionId, answered.created_at, answered.id],
   ) : undefined;
-  const unanswered = unansweredReason(decision?.tool_results_json);
   const names = named.map((row) => row.body).filter((body) => NAME_STATEMENT.test(body.trim())).slice(0, 3).reverse();
   return {
     firstMessage: first?.body,
     ...(names.length ? { aboutThemselves: names } : {}),
-    ...(unanswered ? { unanswered } : {}),
-    recent: latest.reverse().map((row) => ({ from: row.direction === "inbound" ? "person" as const : "neo" as const, text: row.body })),
+    recent: latest.reverse().map((row) => ({ from: row.direction === "inbound" ? "person" as const : "neo" as const, text: row.body,
+      ...(row.direction === "outbound" && row.body === CHAT_UNANSWERED ? { noAnswer: (row === answered && unansweredReason(decision?.tool_results_json)) || "unknown" } : {}) })),
   };
 }
 

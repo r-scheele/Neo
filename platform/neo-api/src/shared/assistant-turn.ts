@@ -29,7 +29,7 @@ export type AssistantTurnInput = {
 };
 
 /** Which check refused the model's text, or what stopped the turn before it had any. */
-export type AssistantTurnFailure = "provider_error" | "timed_out" | "cut_off" | "no_answer" | AssistantReplyRefusal;
+export type AssistantTurnFailure = "provider_error" | "timed_out" | "cut_off" | "no_answer" | "long_message" | "account_closed" | AssistantReplyRefusal;
 type AssistantReplyRefusal = "refused_empty" | "refused_length" | "refused_link" | "refused_number" | "refused_claim";
 /** The same in words a person can be told. */
 const FAILURE_WORDS: Record<AssistantTurnFailure | "rejected_text" | "check_error", string> = {
@@ -37,6 +37,7 @@ const FAILURE_WORDS: Record<AssistantTurnFailure | "rejected_text" | "check_erro
   no_answer: "no reply was written", refused_empty: "no reply was written", refused_length: "the reply was too long to send",
   refused_link: "the reply had a link that could not be checked", refused_number: "the reply had a long number in it",
   refused_claim: "the reply said something about Neo that was not true",
+  long_message: "the message was too long", account_closed: "the account is not active",
   rejected_text: "the reply did not pass Neo’s checks", check_error: "the reply could not be checked",
 };
 
@@ -184,33 +185,35 @@ export function createOpenAiAssistant(config: {
 }
 
 const CODE_BLOCK = /(```[\s\S]*?```)/;
-/** Addresses that lead nowhere outside the reader's own machine or are reserved for examples. Usual in code, and safe there. */
+/** Only a known language name is dropped, so a first line of code never is. */
+const LANGUAGE_LINE = /^```(?:python3?|py|javascript|js|jsx|typescript|ts|tsx|node|java|kotlin|swift|c|cpp|c\+\+|csharp|cs|c#|objective-c|go|golang|rust|ruby|rb|php|perl|r|scala|dart|lua|bash|sh|shell|zsh|powershell|sql|html|css|scss|xml|json|ya?ml|toml|ini|te?xt|plaintext|console|diff|dockerfile|makefile|nginx|graphql|markdown|md) *\n/i;
+/** Addresses on the reader's own machine, or reserved for examples. They are usual in code and lead nowhere else. */
 const LOCAL_HOST = /^(?:(?:.+\.)?localhost|127\.0\.0\.1|0\.0\.0\.0|\[::1\]|(?:.+\.)?example\.(?:com|org|net)|.+\.(?:example|test|invalid))$/i;
 const isLocal = (url: string) => URL.canParse(url) && LOCAL_HOST.test(new URL(url).hostname);
+/** “self.app” and “message.to(” are names in code. “evil.com(” is still read as a site. */
+const isCodeName = (name: string, next: string) => /^(?:self|this|cls)\./.test(name) || (!/[/-]|\.(?:com|net|org|ng|africa|xyz|biz)$/i.test(name) && /^(?:\.[a-z_]\w*)*[([]/i.test(next));
 
 /** The last guard on model text: only links a search returned, and no claim to have acted or to be made by someone else. */
-export function acceptableAssistantReply(value: string, sourceUrls: ReadonlySet<string>): string | undefined {
-  const review = reviewAssistantReply(value, sourceUrls);
-  return "text" in review ? review.text : undefined;
-}
-
 export function reviewAssistantReply(value: string, sourceUrls: ReadonlySet<string>): { text: string } | { refusal: AssistantReplyRefusal } {
-  // Code keeps its own characters, such as “**” in Python. Only the language name goes: WhatsApp would show it as a line of code.
-  const parts = value.replace(/(?!\u200D)\p{Cf}|[\u2028\u2029]|(?!\n)\p{Cc}/gu, "").split(CODE_BLOCK)
-    .map((part, index) => index % 2 ? part.replace(/^```[\w+#.-]{1,20}[ ]*\n/, "```\n")
-      : part.replace(/\[([^\]\n]*)\]\((https?:\/\/[^\s)]+)\)/g, "$1 $2").replace(/\*\*/g, ""));
+  // Every second part is a code block, which keeps its indentation and its own characters, such as “**” in Python.
+  const parts = value.replace(/(?!\u200D)\p{Cf}|[\u2028\u2029]|(?![\n\t])\p{Cc}/gu, "").split(CODE_BLOCK)
+    .map((part, index) => index % 2 ? part.replace(LANGUAGE_LINE, "```\n")
+      : part.replace(/\t/g, "").replace(/\[([^\]\n]*)\]\((https?:\/\/[^\s)]+)\)/g, "$1 $2").replace(/\*\*/g, ""));
   const text = parts.join("").trim();
   if (!text) return { refusal: "refused_empty" };
   if (text.length > MAXIMUM_REPLY_LENGTH) return { refusal: "refused_length" };
   const searched = (url: string) => sourceUrls.has(url) || sourceUrls.has(url.replace(/[.,!?;:*_]+$/, ""));
-  if (parts.some((part, index) => (part.match(URL_PATTERN) ?? []).some((url) => !searched(url) && !(index % 2 && isLocal(url))))) return { refusal: "refused_link" };
-  const prose = text.replace(URL_PATTERN, " ");
   // A site may be named ("chowdeck.com") only when a search returned that site, and never with a path of its own.
   const hosts = new Set([...sourceUrls].flatMap((url) => URL.canParse(url) ? [new URL(url).hostname.replace(/^www\./, "")] : []));
-  const namesSite = (part: string, code: boolean) => [...part.replace(URL_PATTERN, " ").matchAll(BARE_LINK_PATTERN)].some((match) => !hosts.has(match[0].toLowerCase())
-    // In code “self.app = …” and “message.to(…)” are names, not sites.
-    && !(code && (isLocal(`http://${match[0]}`) || /^(?:[([]|\.[a-z_]|\s*=)/i.test(match.input.slice(match.index + match[0].length)))));
-  if (parts.some((part, index) => namesSite(part, index % 2 === 1))) return { refusal: "refused_link" };
+  for (const [index, part] of parts.entries()) {
+    const code = index % 2 === 1;
+    if ((part.match(URL_PATTERN) ?? []).some((url) => !searched(url) && !(code && isLocal(url)))) return { refusal: "refused_link" };
+    const words = part.replace(URL_PATTERN, " ");
+    if ([...words.matchAll(BARE_LINK_PATTERN)].some((match) => !hosts.has(match[0].toLowerCase())
+      && !(code && (isLocal(`http://${match[0]}`) || isCodeName(match[0], words.slice(match.index + match[0].length)))))) return { refusal: "refused_link" };
+  }
+  // A number inside a link a search returned belongs to that page. Inside any other address it is only a number.
+  const prose = text.replace(URL_PATTERN, (url) => searched(url) ? " " : url);
   if (LONG_NUMBER_PATTERN.test(prose.replace(ORDER_NUMBER_PATTERN, " "))) return { refusal: "refused_number" };
   return claimsNeoDidOrMadeSomething(prose) ? { refusal: "refused_claim" } : { text };
 }

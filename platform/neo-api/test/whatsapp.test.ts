@@ -9695,18 +9695,30 @@ test("after no answer could be given, the next turn is told so and why instead o
       },
     };
     const send = async (index: number, body: string) => (await ingestMockWhatsApp(db, `unanswered-${index}`, body, phone, { conversationPlanner: planner, assistantToolsEnabled: true })).outboundMessage?.body;
-    const trace = async () => JSON.parse((await db.queryOne<{ tool_results_json: string }>("SELECT tool_results_json FROM conversation_decisions ORDER BY created_at DESC, id DESC LIMIT 1"))!.tool_results_json) as { assistant?: unknown };
+    const trace = async (index: number) => (JSON.parse((await db.queryOne<{ tool_results_json: string }>(`SELECT decisions.tool_results_json FROM conversation_decisions decisions
+      JOIN whatsapp_webhook_events events ON events.message_event_id = decisions.message_event_id WHERE events.provider_event_id = $1`, [`unanswered-${index}`]))!.tool_results_json) as { assistant?: unknown }).assistant;
+    const told = () => asked.at(-1)!.history!.recent.flatMap((entry) => entry.noAnswer ?? []);
 
     assert.equal(await send(1, "Write a load balancer in python"), "Sorry, I can’t answer that one right now.");
-    assert.deepEqual((await trace()).assistant, { failure: "refused_length" });
+    assert.deepEqual(await trace(1), { failure: "refused_length" });
     await send(2, "Why can't you answer?");
-    assert.equal(asked[1]!.history?.unanswered, "the reply was too long to send, then the service that writes replies failed");
+    assert.deepEqual(told(), ["the reply was too long to send, then the service that writes replies failed"]);
+    assert.deepEqual(Object.keys(await trace(2) as object), ["tools", "latencyMs"], "an answered turn records no failure");
     await send(3, "Why is the sky blue?");
-    assert.equal(asked[2]!.history?.unanswered, undefined, "an answered turn leaves no reason behind");
+    assert.deepEqual(told(), ["unknown"], "an older failure is never given the latest reason");
+    // A runner that gives nothing and says nothing, and a message it is never asked about, are recorded too.
     failure = undefined;
     await send(4, "Write a queue in python");
-    await send(5, "Why not?");
-    assert.equal(asked[4]!.history?.unanswered, "the service that writes replies failed");
+    assert.deepEqual(await trace(4), { failure: "no_answer" });
+    const calls = asked.length;
+    await send(5, "tell me more about this ".repeat(50));
+    assert.equal(asked.length, calls);
+    assert.deepEqual(await trace(5), { failure: "long_message" });
+    // Two messages stamped in the same millisecond: each failure keeps its own reason.
+    const rows = await db.query<{ id: string; created_at: string }>("SELECT id, created_at FROM message_events ORDER BY created_at DESC, id DESC LIMIT 4");
+    await db.execute("UPDATE message_events SET created_at = $1 WHERE id = ANY($2::text[])", [rows[0]!.created_at, rows.map(({ id }) => id)]);
+    await send(6, "Why not?");
+    assert.equal(told().at(-1), "the message was too long, then the service that writes replies failed");
   });
 });
 

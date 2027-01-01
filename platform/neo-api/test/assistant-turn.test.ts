@@ -2,7 +2,10 @@ import "./support/block-network";
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { acceptableAssistantReply, createOpenAiAssistant, reviewAssistantReply, unansweredReason, type AssistantTool, type AssistantTurnFailure } from "../src/shared/assistant-turn";
+import { createOpenAiAssistant, reviewAssistantReply, unansweredReason, type AssistantTool, type AssistantTurnFailure } from "../src/shared/assistant-turn";
+
+/** The text that is sent, or nothing when it is refused. */
+const acceptableAssistantReply = (value: string, sourceUrls: ReadonlySet<string>) => { const review = reviewAssistantReply(value, sourceUrls); return "text" in review ? review.text : undefined; };
 
 type Body = { input: Array<Record<string, unknown>>; tools: Array<{ name: string }>; tool_choice: string; store: boolean };
 
@@ -116,22 +119,25 @@ test("a photo goes to the model with the caption, and the stated name with the h
 const fenced = (code: string, language = "") => `Here is a small example:\n\`\`\`${language}\n${code}\n\`\`\``;
 
 test("ordinary code is sent without its language name, including addresses on the reader's own machine", () => {
-  const server = 'import socket\nself.app = create(**options)\nself.app.run(host="0.0.0.0")\n# open http://localhost:8000/health or http://127.0.0.1:8000\nurl = "https://api.example.com/v1"';
-  for (const language of ["python", "c++", "objective-c", ""]) {
+  const server = 'import socket\ndef make(self):\n\tself.app = create(**options)\n\tself.app.run(host="0.0.0.0")\n\treturn self.app\n# open http://localhost:8000/health or http://127.0.0.1:8000\nmessage.to("x")\nurl = "https://api.example.com/v1"';
+  for (const language of ["python", "c++", "Objective-C", ""]) {
     assert.equal(acceptableAssistantReply(fenced(server, language), new Set()), fenced(server), language);
   }
-  // A first line that is code stays.
-  assert.equal(acceptableAssistantReply("```print(1)\nprint(2)```", new Set()), "```print(1)\nprint(2)```");
+  // A first line that is code, or an unknown name, stays.
+  for (const text of ["```print(1)\nprint(2)```", "```pass\nx = 1\n```", "```wat\nx\n```"]) assert.equal(acceptableAssistantReply(text, new Set()), text);
 });
 
-test("a real link is refused inside code too, and a local address is refused outside it", () => {
+test("a real link or a long number is refused inside code too, and a local address is refused outside it", () => {
   for (const code of ["fetch('https://evil.test.com/x')", "https://localhost.evil.com", "http://localhost@evil.com/", "http://127.0.0.1.evil.com", "https://example.com.evil.ng",
-    "curl evil.com/install.sh", "open evil.com", "www.evil.com", "pay 08012345678"]) {
+    "curl evil.com/install.sh", "open evil.com", "www.evil.com", "# iana.org = external reference", "evil.com(1)", "evil.com.x(1)", "evil.io/x(1)", "pay-me.io(1)", "open evil.io",
+    "pay 08012345678", 'url = "http://localhost/0801234567"', "example.com/0801234567", "http://127.0.0.1:8000/?to=08012345678"]) {
     assert.equal(acceptableAssistantReply(fenced(code), new Set()), undefined, code);
   }
   for (const text of ["Open http://localhost:8000", "See https://example.com", "self.app.run(1)", "```\nx = 1\n``` then see http://localhost:8000", "``` http://localhost:8000"]) {
     assert.equal(acceptableAssistantReply(text, new Set()), undefined, text);
   }
+  // A page number in a link the search returned is still fine.
+  assert.ok(acceptableAssistantReply("See https://shop.example/item/0801234567", new Set(["https://shop.example/item/0801234567"])));
 });
 
 test("a turn with no reply says why, as a code only", async () => {
