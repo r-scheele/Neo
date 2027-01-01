@@ -378,7 +378,7 @@ export function isSensitiveIdentityMessage(body: string | undefined): boolean {
 // digits that look like a card number. Only an id the current reply really carries is kept.
 const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
 const DIGEST = "[0-9a-f]{64}";
-const CONSENT_ID = `confirm_order:${UUID}:${DIGEST}|(?:dismiss_checkout|(?:confirm|cancel)_(?:acceptance|dispatch)):${UUID}|homes:search:alerts:${UUID}:\\d+:\\d+`;
+const CONSENT_ID = `confirm_order:${UUID}:${DIGEST}|(?:dismiss_checkout|(?:confirm|cancel)_(?:acceptance|dispatch)):${UUID}`;
 // Every shape Neo emits as a button or list id. Add a new one here; a UUID alone earns no exemption.
 const ACTION_ID = new RegExp(`^(?:${[
   CONSENT_ID,

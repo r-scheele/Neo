@@ -367,35 +367,18 @@ the tests without another network blocker in `NODE_OPTIONS`: it can hide a call 
 
 Homes alerts have their own sender and the same rule. Check it with `test/homes-alert-stop.test.ts`.
 
-#### Homes alerts and older versions
+#### Before Homes alerts are turned on
 
-Migration `220` changes one saved order on apartment permissions that are already off. It adds no column, so the version
-before it runs beside it and after it. That version does not save when someone stopped promotions, so a "stop
-promotions" it handles is missed until the statement in the migration runs again. A full STOP is never missed. Coolify
-runs the old and new containers together during a deploy, so follow these steps for every deploy of `220`, and again
-after any time on an older version. Homes alerts stay off throughout.
+Keep `HOMES_MATCHING_ENABLED=false` on every Neo application until all of these are true:
 
-1. Check `HOMES_MATCHING_ENABLED=false` on every Neo application that uses this database, in the old and the new
-   version. With it off, a worker finishes a queued Homes notice without sending it.
-2. Deploy. The new container runs `220` when it starts. The old one may still handle messages.
-3. Wait until the old version is gone: Coolify shows only the new container, and the session check in
-   [DEPLOY_COOLIFY.md](DEPLOY_COOLIFY.md) shows no session that began before the new container started.
-4. In `psql`, from `platform/neo-api`, save the newest message, run the statement again and check the result:
+- Every running application has the version that obeys a stop (#1073). Older versions send Homes alerts after a STOP.
+- A separate change lets someone who stopped agree again, and the Homes chat and app show when alerts are stopped. Until
+  then, anyone who ever sent **STOP**, **stop apartment alerts** or **stop promotions** gets no Homes alert, even after
+  START or a new agreement, and Neo does not tell them why.
+- The owner approves turning alerts on.
 
-   ```sql
-   SELECT max(receipt_order) AS cutoff FROM inbox_events \gset
-   \i db/migrations/220_apartment_alert_stop_order.sql
-   SELECT :cutoff AS cutoff, count(*) AS unreconciled FROM neo_notification_permissions
-   WHERE scope = 'purpose' AND scope_key = 'apartment_match_alerts' AND NOT granted
-     AND (stopped_receipt_order IS NULL OR stopped_receipt_order < :cutoff);
-   ```
-
-   `unreconciled` must be 0. Write the cutoff and the time in the release record.
-5. Before anyone turns Homes alerts on, run the last query again with the recorded cutoff. It must still be 0. If it is
-   not, or an older version ran since, go back to step 3. Turning alerts on is a separate decision with its own approval.
-
-To roll back, deploy the older version with Homes alerts off. No database step is needed. Each run of the statement means
-that people whose apartment alerts are off must agree to Homes alerts again.
+With the setting off, a worker finishes a queued Homes notice without sending it. The stop check needs no migration and
+no step for a deploy or rollback: it reads what older versions already save, so a stop they handled counts.
 
 To see what happened to one occurrence use `reminderDeliveryStatus`. `accepted` means the provider took the message,
 not that the phone received it. `unknown` (a timeout) is never resent.

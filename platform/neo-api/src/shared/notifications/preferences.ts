@@ -331,35 +331,21 @@ export async function applyVerifiedNotificationIngress(db: AppDatabase, phone: s
   });
 }
 
-/** When and by which message a person agreed to apartment alerts. An agreement given in the app names no stored message. */
-export type ApartmentAlertAgreement = { at?: string | null; eventId?: string | null };
-
 /**
- * Whether a stop covers the apartment alerts this person agreed to. One statement, so it can be the last read before a
- * send. It counts stops still waiting to be applied, and a stop outlives a later START: alerts need an agreement given
- * after it.
- *
- * A stop wins if it was sent after the agreement. Webhooks can arrive out of order, and WhatsApp times have whole
- * seconds, so a stop in the same second wins too. The narrower stops also win if only received after it. STOP saves
- * only when it was sent, in every version. An agreement from the app is timed by our own clock: a stop sent up to ten
- * seconds before it wins, in case the clocks differ.
+ * Whether this person ever stopped apartment alerts: STOP, "stop apartment alerts" or "stop promotions", applied or
+ * still waiting. One statement, so it can be the last read before a send. START does not undo it, and nothing does yet:
+ * Homes has no safe way to tell an agreement given after the stop from one given before it. Every version already saves
+ * what this reads.
  */
-export async function apartmentAlertsStopped(db: AppDatabase, phone: string, agreement: ApartmentAlertAgreement): Promise<boolean> {
+export async function apartmentAlertsStopped(db: AppDatabase, phone: string): Promise<boolean> {
   return Boolean(await db.queryOne(
-    `WITH agreed AS (SELECT event.receipt_order, COALESCE(date_trunc('second', LEAST(event.occurred_at::timestamptz, event.created_at::timestamptz)),
-         $2::timestamptz - interval '10 seconds', '-infinity') AS sent_at
-       FROM (SELECT 1) one LEFT JOIN inbox_events event ON event.id = $3)
-     SELECT 1 WHERE EXISTS (SELECT 1 FROM neo_notification_ingress WHERE phone = $1
+    `SELECT 1 WHERE EXISTS (SELECT 1 FROM neo_notification_ingress WHERE phone = $1
          AND (command IN ('stop_all', 'stop_marketing') OR command = 'stop_purpose' AND purpose = 'apartment_match_alerts'))
-       OR EXISTS (SELECT 1 FROM agreed, users person JOIN neo_notification_preferences choice ON choice.participant_id = person.id
-         WHERE person.phone_number = $1 AND (choice.opted_out OR choice.opted_out_at >= agreed.sent_at))
-       OR EXISTS (SELECT 1 FROM agreed, users person JOIN neo_notification_permissions permission ON permission.participant_id = person.id
-         LEFT JOIN inbox_events stop ON stop.receipt_order = permission.stopped_receipt_order
+       OR EXISTS (SELECT 1 FROM users person JOIN neo_notification_preferences choice ON choice.participant_id = person.id
+         WHERE person.phone_number = $1 AND (choice.opted_out OR choice.opted_out_at IS NOT NULL))
+       OR EXISTS (SELECT 1 FROM users person JOIN neo_notification_permissions permission ON permission.participant_id = person.id
          WHERE person.phone_number = $1 AND permission.scope = 'purpose' AND permission.scope_key = 'apartment_match_alerts'
-           AND permission.stopped_receipt_order IS NOT NULL
-           AND (COALESCE(permission.stopped_receipt_order > agreed.receipt_order, stop.id IS NULL OR $2::timestamptz IS NULL OR stop.created_at::timestamptz >= $2::timestamptz)
-             OR LEAST(stop.occurred_at::timestamptz, stop.created_at::timestamptz) >= agreed.sent_at))`,
-    [phone, agreement.at ?? null, agreement.eventId ?? null]));
+           AND (NOT permission.granted OR permission.stopped_receipt_order IS NOT NULL))`, [phone]));
 }
 
 // A late turn may report the opt-out, but must never apply a pending command itself.
@@ -405,9 +391,7 @@ export async function syncNotificationInbox(tx: AppDatabase, participantId: stri
     }
     if (command === "stop_marketing") await stopMarketing(tx, participantId);
     if (command === "stop_purpose" && purpose) await writeConsent(tx, participantId, purpose, false);
-    // Stopping promotions turns apartment alerts off too. The order tells a later agreement from an earlier one.
-    const stopped = command === "stop_all" ? "task_updates" : command === "stop_marketing" ? "apartment_match_alerts"
-      : command === "stop_purpose" ? purpose : null;
+    const stopped = command === "stop_all" ? "task_updates" : command === "stop_purpose" ? purpose : null;
     if (stopped) await tx.execute(
       `INSERT INTO neo_notification_permissions (participant_id, scope, scope_key, granted, stopped_receipt_order)
        VALUES ($1, 'purpose', $2, FALSE, $3) ON CONFLICT (participant_id, scope, scope_key)

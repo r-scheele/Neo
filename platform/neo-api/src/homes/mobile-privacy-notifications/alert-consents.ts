@@ -70,8 +70,6 @@ export async function listHomesSearchAlertConsents(
  * search without alerts, or take alerts back without deleting the search.
  * Withdrawing consent also suppresses the alerts that were already queued for
  * that search, the same way the canonical pause and delete rules do.
- *
- * Repeating a saved agreement changes nothing, so a retried request cannot count as agreeing again after a stop.
  */
 export async function setHomesSearchAlertConsent(
   db: AppDatabase,
@@ -82,7 +80,6 @@ export async function setHomesSearchAlertConsent(
     consent: boolean;
     preference?: string;
     sourceEventId: string;
-    traceId?: string;
     now?: string;
   },
 ): Promise<HomesAlertConsent> {
@@ -97,10 +94,6 @@ export async function setHomesSearchAlertConsent(
     );
     if (!current) throw new Error("Homes search is not available for this participant.");
     if (!["draft", "active", "paused"].includes(current.status)) throw new Error("This Homes search can no longer receive alerts.");
-    if (input.consent && await transaction.queryOne(
-      `SELECT 1 FROM homes_search_events WHERE tenant_id = $1 AND subscription_id = $2 AND source_event_id = $3 AND event_type = 'search_alert_consent_updated'`,
-      [input.tenantId, current.id, input.sourceEventId],
-    )) return savedConsent(current);
     const options = await readHomesAlertPreferenceOptions(transaction);
     const preference = input.preference ?? current.notification_preference ?? options[0];
     if (!preference) throw new Error("Homes alert consent needs an alert preference.");
@@ -129,7 +122,7 @@ export async function setHomesSearchAlertConsent(
        ) VALUES ($1, $2, $3, $4, $5, 'search_alert_consent_updated', $6, $7, $8, $9, $10, $11, $12)
        ON CONFLICT (tenant_id, subscription_id, source_event_id, event_type) DO NOTHING`,
       [randomUUID(), input.tenantId, current.id, input.participantId, `participant:${input.participantId}`,
-        current.status, current.status, nextVersion, input.sourceEventId, input.traceId ?? `mobile:${input.sourceEventId}`,
+        current.status, current.status, nextVersion, input.sourceEventId, `mobile:${input.sourceEventId}`,
         JSON.stringify({ notificationConsent: input.consent, notificationPreference: preference }), now],
     );
     if (!input.consent) {
@@ -151,20 +144,16 @@ export async function setHomesSearchAlertConsent(
       [current.id, input.tenantId],
     );
     if (!updated) throw new Error("Homes search could not be read after the consent update.");
-    return savedConsent(updated);
+    return {
+      searchId: updated.id,
+      status: updated.status,
+      ...(updated.area_label ? { areaLabel: updated.area_label } : {}),
+      ...(updated.apartment_type ? { apartmentType: updated.apartment_type } : {}),
+      notificationConsent: updated.notification_consent,
+      ...(updated.notification_preference ? { notificationPreference: updated.notification_preference } : {}),
+      ...(updated.notification_consent_at ? { notificationConsentAt: updated.notification_consent_at } : {}),
+      version: Number(updated.version),
+      updatedAt: updated.updated_at,
+    };
   });
-}
-
-function savedConsent(row: AlertConsentRow): HomesAlertConsent {
-  return {
-    searchId: row.id,
-    status: row.status,
-    ...(row.area_label ? { areaLabel: row.area_label } : {}),
-    ...(row.apartment_type ? { apartmentType: row.apartment_type } : {}),
-    notificationConsent: row.notification_consent,
-    ...(row.notification_preference ? { notificationPreference: row.notification_preference } : {}),
-    ...(row.notification_consent_at ? { notificationConsentAt: row.notification_consent_at } : {}),
-    version: Number(row.version),
-    updatedAt: row.updated_at,
-  };
 }
