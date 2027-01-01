@@ -382,6 +382,9 @@ test("an explicit change to a saved search is applied and named, and anything el
       ["Change my search to a flat in Lekki, preferably with a balcony, for ₦5m per year", { ...area, ...rent, preferences: "with a balcony" }, /area from Karsana to Lekki, rent limit from .* to ₦5,000,000 a year, and preference from/],
       ["Change my search to a flat in Lekki for ₦5m per year, must have a gate", { ...area, ...rent, hard_requirements: "a gate" }, /must-have from “.*borehole” to “a gate”/],
       ["Change the area to “Lekki” for ₦5m per year, must have a place close to Shoprite", { ...area, ...rent, hard_requirements: "a place close to Shoprite" }, /must-have from “.*borehole” to “a place close to Shoprite”/],
+      ["Change the area to Lekki, must have caution fee under ₦200k", { ...area, hard_requirements: "caution fee under ₦200k" }, /to “caution fee under ₦200k”/],
+      ["Change the area to Lekki, preferably in an estate for ₦5m per year, must have a gate", { ...area, ...rent, preferences: "in an estate", hard_requirements: "a gate" }, /rent limit from .* to ₦5,000,000 a year/],
+      ["Change the area to Lekki, preferably in an estate. Make it a 3 bedroom flat", { ...area, preferences: "in an estate", apartment_type: "3 bedroom flat" }, /home type from 2 bedroom flat to 3 bedroom flat/],
       ["Change the area to Lekki and I prefer a place close to Shoprite", { ...area, preferences: "a place close to Shoprite" }, /area from Karsana to Lekki and preference from/],
     ];
     for (const step of ["date", "consent", "active"] as const) {
@@ -396,7 +399,8 @@ test("an explicit change to a saved search is applied and named, and anything el
       for (const body of ["Change the area", "Change the area to somewhere cheaper", "Change the area to March 10", "Change the area to Lagos or Abuja", "Change the area to Lagos or Abuja for ₦5m per year",
         "Change my area from Yaba to Lekki", "Change the area to Lekki, my friend lives there", "Change my search to a flat in Lagos or Abuja for ₦5m per year", "Change my move-in date to whenever",
         "change area to lekki o", "Abeg change the area to Lekki abi Yaba", "Change the area to Lekki 2 bedroom flat", "Change the area to immediately", "Change the area to Lekki instead of Karsana", "Change the area to Lekki max 5m", "CHANGE THE AREA TO LEKKI NOW", "Change my search to Lekki",
-        "Change the area to Lekki, I prefer it", "Change the area to Lekki but I would prefer Gwarinpa", "Change the area to somewhere quiet, preferably in an estate", "Change my search to a flat in Lekki for ₦5m per year, preferably in an estate, budget ₦6m per year"]) {
+        "Change the area to Lekki, I prefer it", "Change the area to Lekki, we must be quick", "Change the area to Anywhere", "Change the area to Lekki, preferably in an estate. Stop alerts", "Change my search to a flat in Lekki, preferably in an estate. I want a duplex",
+        "Change the area to Lekki but I would prefer Gwarinpa", "Change the area to somewhere quiet, preferably in an estate", "Change my search to a flat in Lekki for ₦5m per year, preferably in an estate, budget ₦6m per year"]) {
         const { phone, before } = await open(step);
         const { saved, reply } = await turn(phone, body);
         assert.deepEqual(saved, before, `${step}: ${body}`);
@@ -432,6 +436,17 @@ test("an explicit change to a saved search is applied and named, and anything el
       assert.deepEqual([saved.apartment_type, saved.area_label], [kept, "Lekki"], type);
     }
     const fresh = async (...messages: string[]) => { const phone = `+23480000${String(1000 + phones++)}0`; for (const body of messages) await turn(phone, body); return phone; };
+    let first = await turn(await fresh("I need a 2 bedroom flat in Karsana, budget ₦3m per year"), "Change the area to Lekki, preferably in an estate");
+    assert.match(first.reply, /area from Karsana to Lekki\. I saved the preference “in an estate”\./);
+    first = await turn(await fresh("I need a studio in Karsana, budget ₦3m per year"), "Change my search to 3 bedroom in Lekki");
+    assert.equal(first.saved.apartment_type, "3 bedroom");
+    first = await turn(await fresh("I need a 2 bedroom flat", "change the area to lekki"), "Use this name");
+    assert.equal(first.saved.area_label, null); assert.match(first.reply, /Which area do you want\?/);
+    const long = (word: string) => `I prefer ${`${word} `.repeat(40).trim()}`;
+    const { phone: wordy } = await open("active");
+    await turn(wordy, `Change my budget to ₦4m per year. ${long("quiet")}`);
+    first = await turn(wordy, `Change my budget to ₦5m per year. ${long("green")}`);
+    assert.match(first.reply, /preference from “quiet [^”]*…” to “green [^”]*…”/); assert.ok(first.buttons.length, "the review keeps its buttons");
     // A search saved before the area and the preference were read apart is repaired by naming the area again.
     for (const step of ["date", "consent", "active"] as const) {
       const { phone, before } = await open(step);

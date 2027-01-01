@@ -233,7 +233,7 @@ export async function processHomesDemandConversation(
           now,
         });
       }
-      note = changedSearch(before, draft);
+      note = changedSearch(before, draft, !!edit);
       const clarification = clarificationPrompt(extracted);
       if (clarification) return response("homes_search_clarification_needed", withNote(note, { messageType: "text", body: clarification }), captured ? 1 : 0, draft.id);
       if (!captured) {
@@ -287,6 +287,8 @@ async function requestedResults(db: AppDatabase, input: { tenantId: string; sour
 }
 
 async function applyAnswer(db: AppDatabase, scope: HomesSearchScope, search: HomesSearchSubscription, body: string, sourceEventId: string, traceId: string, now: string, sourceTime: string | undefined): Promise<boolean> {
+  // The title of an offer's button, typed instead of tapped, is not a detail of the search.
+  if (/^use this name[.!]*$/i.test(body)) return false;
   const missing = (await homesSearchMissingFields(db, scope))[0];
   if (missing === "apartment type") {
     await updateHomesSearch(db, { ...scope, expectedVersion: search.version, apartmentType: body, sourceEventId, traceId, now }); return true;
@@ -375,10 +377,11 @@ const rentLimit = (search: HomesSearchSubscription) => search.maxRentMinorUnits 
 const packageLimit = (search: HomesSearchSubscription) => search.maxUpfrontMinorUnits ? `${formatNaira(search.maxUpfrontMinorUnits)} Total package` : undefined;
 const moveWindow = (search: HomesSearchSubscription) => search.moveInStart && `${search.moveInStart}${search.moveInEnd ? ` (until ${search.moveInEnd})` : ""}`;
 
-const quote = (text: string | undefined) => text && `“${text}”`;
+// Shortened, so a long wish does not push the buttons off the reply. The review shows all of it.
+const quote = (text: string | undefined) => text && `“${text.length > 80 ? `${text.slice(0, 79).trimEnd()}…` : text}”`;
 
 /** What a message replaced, read from the records before and after it, so a reply never claims a change that was not saved. */
-function changedSearch(before: HomesSearchSubscription, after: HomesSearchSubscription): string {
+function changedSearch(before: HomesSearchSubscription, after: HomesSearchSubscription, explicit: boolean): string {
   const switched = !!rentLimit(before) !== !!rentLimit(after) || !!packageLimit(before) !== !!packageLimit(after);
   const budget = (search: HomesSearchSubscription) => [rentLimit(search) && `${rentLimit(search)} rent`, packageLimit(search)].filter(Boolean).join(" and ") || undefined;
   const changes = ([["area", before.areaLabel, after.areaLabel], ["home type", before.apartmentType, after.apartmentType],
@@ -388,7 +391,10 @@ function changedSearch(before: HomesSearchSubscription, after: HomesSearchSubscr
   const limits = before.maxDistanceKm || before.desiredTravelMinutes ? " and the distance or travel limit measured from it" : "";
   const pin = pinned && after.referenceLatitude === undefined ? `I removed the location pin you shared${limits}, so I now search by area.` : pinned && moved ? "I still search around the location pin you shared." : "";
   const said = changes.length ? `I changed your ${new Intl.ListFormat("en").format(changes.map(([name, old, value]) => `${name} from ${old} to ${value}`))}.${before.areaLabel && before.areaLabel === after.areaLabel ? ` Your area is still ${after.areaLabel}.` : ""}` : pin && moved ? `Your area is now ${after.areaLabel}.` : "";
-  return [said, pin].filter(Boolean).join(" ");
+  // A first preference or must-have has no old value. Name it beside a change, so the reply is complete.
+  const wishes = ([["must-have", before.hardRequirements, after.hardRequirements], ["preference", before.preferences, after.preferences]] as const).flatMap(([name, old, value]) => !old && value ? [`the ${name} ${quote(value)}`] : []);
+  const added = wishes.length && (said || explicit) ? `I saved ${wishes.join(" and ")}.` : "";
+  return [said, added, pin].filter(Boolean).join(" ");
 }
 
 /** True when every detail asked for is already saved, so an active search is not paused for nothing. */

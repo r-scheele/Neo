@@ -95,7 +95,12 @@ const editMoveIn = /^move[- ]?in(?:\s+(?:date|day|month))?(?:\s+from\s+\S.{0,39}
 const editBudget = /^(.+?)(?:\s*,\s*|\s+)(?:(?:and|for|with|at)\s+)?(?:(?:change|set)\s+)?(?:(?:my|the|a)\s+)?(?:(?:budget|rent|limit)\s+)?(?:(?:to|of|is|under|up to)\s+)?((?:(?:₦|NGN|N)\s?\d[\d,.]*(?:\s?(?:k|m|million|thousand))?|\d[\d,.]*\s?(?:k|m|million|thousand))(?:\s+naira)?(?:\s*(?:\/|per|an?|every)?\s*(?:year|yr|annum|month|yearly|annually|monthly))?)$/i;
 const quotedArea = /^[“"]([^“”"]*\p{L}[^“”"]*)[”"]$/u;
 // “Lekki, preferably in an estate”: the area, then a wish that `extractHomesFollowUpDemandCriteria` reads. “I prefer it” is a remark.
-const editWish = /^([“"][^“”"]+[”"][^“”"]*?|[^“”"]+?)(?:\s*[,.;(–—]\s*|\s+-\s+|\s+)(?:(?:and|with)\s+)?((?:(?:(?:i|we)(?:['’]d)?\s+(?:would\s+)?)?prefer(?:ably)?|ideally|(?:(?:i|we|it)\s+)?must\s+(?:have|be)|(?:i|we)\s+require)\b(?!\s+(?:it|that|this|there|them)\b).*)$/is;
+const editWish = /^([“"][^“”"]+[”"][^“”"]*?|[^“”"]+?)(?:\s*[,.;(–—]\s*|\s+-\s+|\s+)(?:(?:and|with)\s+)?((?:(?:(?:i|we)(?:['’]d)?\s+(?:would\s+)?)?prefer(?:ably)?|ideally|(?:(?:i|we|it)\s+)?must\s+have|(?:it\s+)?must\s+be|(?:i|we)\s+require)\b(?!\s+(?:it|that|this|there|them)\b).*)$/is;
+// “…, for ₦5m per year” beside a wish is the new budget. “Caution fee, ₦200k” is not, and “fee under ₦200k” stays in the wish.
+const editWishPrice = /(?:^(?:(?:for|at)\s+)?|\s*,\s*(?:(?:for|at|with)\s+)?|\s+(?:for|at)\s+)((?:₦|NGN|N)\s?\d[\d,.]*(?:\s?(?:k|m|million|thousand))?(?:(?:\s*(?:\/|per|an?|every)?\s*(?:year|yr|annum|month|yearly|annually|monthly))(?=\s*(?:,|$))|$))/i;
+const editWishHome = /^(?:(?:and|also|please)[\s,]+)*(?:make\s+it|change\s+it\s+to|it\s+should\s+be|(?:i|we)\s+(?:want|need))\s+(?:an?\s+)?(.+)$/i;
+// Whole answers that are ordinary words, not names.
+const noName = /^(?:(?:any|some|no|every)(?:where|thing)|yes|no|ok|okay|sure|maybe|cheaper|closer|nearer|better)$/i;
 const nameWord = /^(?:\p{Lu}[\p{L}'’.-]*|\d[\p{L}\d]*),?$/u;
 
 /** A change Neo could not read safely. `area` and `request` are what to offer when one name may have been meant. */
@@ -126,7 +131,7 @@ export function readHomesSearchEdit(body: string, now: string | undefined, saved
   const label = (budget ? budget[1] : stated).trim();
   const quoted = quotedArea.exec(label)?.[1].trim();
   const ordinary = !/[A-Z]/.test((lead[0] + request.slice(0, request.length - named.length)).replace(place?.[1] ?? "", "").replace(ordinaryCapitals, ""));
-  const isName = (value: string) => ordinary && namedPlace.test(value) && !readsAsDateOrHome(value, now);
+  const isName = (value: string) => ordinary && namedPlace.test(value) && !noName.test(value) && !readsAsDateOrHome(value, now);
   const type = search ? extractHomesFollowUpDemandCriteria(search[1], now).criteria.apartmentType : undefined;
   const typeRead = !search || type?.toLowerCase() === search[1].toLowerCase();
   const unclear = (area: string | undefined): HomesUnclearEdit => area && typeRead
@@ -138,14 +143,32 @@ export function readHomesSearchEdit(body: string, now: string | undefined, saved
   const wrongStart = place?.[1] && saved.areaLabel && !saved.areaLabel.toLowerCase().includes(place[1].toLowerCase());
   if (wrongStart || !(quoted || areaLabel === saved.areaLabel || isName(label))) return unclear(likelyAreaName(areaLabel, saved.areaLabel, isName, now));
   const rent = budget ? extractHomesFollowUpDemandCriteria(`budget ${budget[2]}`, now) : undefined;
-  // “Close to Shoprite” is saved as the preference. Asking for that location here would hold back the review of an active search.
-  const { criteria: { apartmentType: _wishedType, ...wished }, proximityReference: landmark, ...questions }: HomesDemandCriteriaExtraction = wish ? extractHomesFollowUpDemandCriteria(`Change it to a home in ${areaLabel}, ${wish[2]}`, now) : { criteria: {} };
-  // “Must have a place close to Shoprite” is a must-have only, so it does not also replace the saved preference.
-  if (landmark && wished.hardRequirements?.includes(landmark) && wished.preferences === `Close to ${landmark}`) delete wished.preferences;
-  // The wish names another area, a second price, or nothing Neo can save.
-  if (wish && (wished.areaLabel !== areaLabel || !(wished.preferences || wished.hardRequirements)
-    || rent && (questions.budgetQuestion || wished.maxRentMinorUnits || wished.maxUpfrontMinorUnits))) return unclear(areaLabel);
-  return { ...questions, ...rent, criteria: { ...wished, ...rent?.criteria, ...(type ? { apartmentType: changedHomeType(saved.apartmentType, type) } : {}), areaLabel } };
+  const wished = wish ? readEditWish(wish[2], areaLabel, now) : { criteria: {} };
+  // The wish has a part Neo cannot save, a second price or a second home type.
+  if (!wished || (rent && (wished.budgetQuestion || wished.criteria.maxRentMinorUnits || wished.criteria.maxUpfrontMinorUnits)) || (type && wished.criteria.apartmentType)) return unclear(areaLabel);
+  const home = type ?? wished.criteria.apartmentType;
+  return { ...wished, ...rent, criteria: { ...wished.criteria, ...rent?.criteria, ...(home ? { apartmentType: changedHomeType(saved.apartmentType, home) } : {}), areaLabel } };
+}
+
+/** What follows the area: a wish, then any further sentences. Undefined when a sentence holds nothing Neo can save, so no part is dropped in silence. */
+function readEditWish(text: string, area: string, now: string | undefined): HomesDemandCriteriaExtraction | undefined {
+  const all: HomesDemandCriteriaExtraction = { criteria: {} };
+  for (const [index, sentence] of text.split(/[.;!?](?=\s|$)|\n|(?<!\b(?:i|we|it)),?\s+(?:and\s+)?(?=(?:(?:i|we|it)\s+)?must\s+have\b)/i).map(part => part.trim()).filter(part => /[\p{L}\d]/u.test(part)).entries()) {
+    const said = sentence.replace(editWishPrice, (all, price: string, at: number) => feeBefore.test(sentence.slice(0, at)) ? all : `${at ? ", " : ""}budget ${price}`);
+    // Other money stays in the wish: “caution fee under ₦200k” is not a budget to ask about.
+    const { criteria: { apartmentType: _mentioned, ...criteria }, proximityReference: landmark, ...questions } = extractHomesFollowUpDemandCriteria(index ? said : `Change it to a home in ${area}, ${said}`, now, { budgetKnown: true, areaKnown: true });
+    const home = index ? editWishHome.exec(said)?.[1] : undefined;
+    const apartmentType = home && extractHomesFollowUpDemandCriteria(home, now).criteria.apartmentType;
+    if (home && apartmentType?.toLowerCase() === home.toLowerCase()) Object.assign(criteria, { apartmentType });
+    if (index ? criteria.areaLabel : criteria.areaLabel !== area || !(criteria.preferences || criteria.hardRequirements)) return undefined;
+    // “Must have a place close to Shoprite” is a must-have only, so it does not also replace the saved preference.
+    if (landmark && criteria.hardRequirements?.includes(landmark) && criteria.preferences === `Close to ${landmark}`) delete criteria.preferences;
+    if (!Object.keys(criteria).length && !Object.keys(questions).length) return undefined;
+    for (const key of ["preferences", "hardRequirements"] as const) if (criteria[key] && all.criteria[key]) criteria[key] = `${all.criteria[key]}, ${criteria[key]}`;
+    if (Object.keys(criteria).some(key => key !== "preferences" && key !== "hardRequirements" && key in all.criteria)) return undefined;
+    Object.assign(all, questions, { criteria: { ...all.criteria, ...criteria } });
+  }
+  return all;
 }
 
 function readsAsDateOrHome(value: string, now: string | undefined): boolean {
@@ -156,6 +179,7 @@ function readsAsDateOrHome(value: string, now: string | undefined): boolean {
 /** The name to offer: all of it when it could be one name, else a clear name at the start when no second name follows. */
 function likelyAreaName(label: string, savedArea: string | undefined, isName: (value: string) => boolean, now: string | undefined): string | undefined {
   label = label.replace(/\s+/g, " ");
+  if (noName.test(label)) return undefined;
   // “An estate in Lekki” describes the home. Lekki may be the area.
   const described = /^(an?\s.+?\s)(?:in|around)\s+(\S.*)$/i.exec(label);
   if (described && describedPlace.test(`in ${described[1]}`) && isName(described[2])) return described[2];
@@ -172,7 +196,7 @@ function changedHomeType(saved: string | undefined, asked: string): string {
   const [savedRooms, savedKind] = parts(saved ?? ""), [rooms, kind] = parts(asked);
   if (rooms && kind || /^(?:studio|self)/i.test(kind)) return asked;
   const general = /^(?:flat|apartment|home)$/i;
-  const keepKind = savedKind && (!kind || (general.test(kind) && (general.test(savedKind) || savedKind.toLowerCase().split(/\s+/).includes(kind.toLowerCase()))));
+  const keepKind = savedKind && (!kind && !/^(?:studio|self)/i.test(savedKind) || (general.test(kind) && (general.test(savedKind) || savedKind.toLowerCase().split(/\s+/).includes(kind.toLowerCase()))));
   return [rooms ?? savedRooms, keepKind ? savedKind : kind].filter(Boolean).join(" ");
 }
 
