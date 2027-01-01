@@ -403,7 +403,7 @@ const livesOrWorks = new RegExp(String.raw`^\s*(?:(?:hi|hello|hey|neo|good\s+\w+
 const notWanted = new RegExp(String.raw`(?:(?:\b(?:not|no|no\s+longer)|n['’]?t)\s+(?:(?:really|ever)\s+)?(?:want|need|looking\s+for)\s+(?:(?:to\s+(?:live|stay|be|rent)|(?:(?:an?|any|another)\s+)?(?:${dwelling.source}|accommodation|property|place|anything))\s+)|^\s*(?:please\s+)?(?:not|no\s+(?:flat|house|apartment|place))\s+)$`, "i");
 const requestWord = /\b(?:need|want|find|looking|searching|like|prefer|you)\b/i;
 const homeInPlace = new RegExp(String.raw`${dwelling.source}\s+(?:in|around)\s`, "i");
-const homeNearPlace = new RegExp(String.raw`${dwelling.source}[^.!?;\n]*\b(?:close|near|nearby)\b`, "i");
+const homeNearPlace = new RegExp(String.raw`(?:${dwelling.source}|\b(?:accommodation|property|flats|rooms|houses|apartments)\b)[^.!?;\n]*\b(?:close|near|nearby)\b`, "i");
 // “Around here”, “around me”, “in two weeks”, “in quiet environment”, “around 3m” and “in First Avenue” name no other area, so the first place stays.
 const noNewPlace = new RegExp(String.raw`^(?:here|there|th(?:is|at|ese|ose|e)|same|such|next|me|us|it|work|his|her|their|very|quiet|calm|safe|secure|peaceful|nice|clean|gated|tarred|estates?|hurry|Christmas|Easter|early|mid|late|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sept?|Oct|Nov|Dec|(?:(?:one|two|three|four|five|six|a\s+few|few)\s+)?(?:days?|weeks?|months?|years?)`
   + String.raw`|[₦n#]?\d[\d,.]*\s?(?:k|m|million|thousand|st|nd|rd|th|days?|weeks?|months?|years?)|\d{1,3}|(?:phase|zone|block|sector|cluster|gate)\s+\w{1,5}$|(?:first|second|third|fourth|fifth|sixth|seventh)\s+(?:avenue|gate|street|road))\b`, "i");
@@ -432,7 +432,7 @@ function requestedLocation(body: string): { match: RegExpMatchArray | null; pric
   const found = body.slice(at).match(directLocation), match = found?.index === 0 ? Object.assign(found, { index: at }) : null;
   const label = locationSpan(match)?.label.replace(descriptionTail, "").replace(/[\s,-]+$/, "");
   // “Gwarinpa please” and “Gwarinpa for my family” name Gwarinpa. In a message all in capitals, capitals mark no name.
-  const name = label?.replace(afterName, ""), isName = !!name && writtenAsName.test(name) && /[a-z]/.test(body.replace(/\d\w*/g, ""));
+  const name = label?.replace(afterName, ""), isName = !!name && writtenAsName.test(name) && /[a-z]/.test(body.replace(/\d\w*(?:\s+(?:thousand|million))?/g, ""));
   // A lowercase place that the ordinary reading also finds is read as before.
   if (label && !isName && body.match(directLocation)?.index === at) return undefined;
   if (label && isName && name !== label) { const span = locationSpan(match)!; return { match: null, priced: { label: name!, start: span.start, end: span.end - (span.label.length - name!.length) } }; }

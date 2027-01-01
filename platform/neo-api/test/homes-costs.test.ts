@@ -227,6 +227,8 @@ test("the area is the place of the home asked for, without a date or a descripti
     ["I live in Lekki. I need a flat in Early February", "Lekki"],
     ["I LIVE IN LEKKI. I NEED A FLAT IN SERVICED ESTATE", undefined],
     ["I LIVE IN LEKKI. I NEED A FLAT IN SERVICED ESTATE, BUDGET 3m PER YEAR", undefined],
+    ["I LIVE IN LEKKI. I NEED A FLAT IN SERVICED ESTATE, BUDGET 3 million PER YEAR", undefined],
+    ["I live in Lekki. I need accommodation near my office. I want to find a place in Ajah for my mum", undefined],
     ["I live in Kubwa close to my office. I need a flat in Gwarinpa", "Gwarinpa"],
     ["I stay in Kubwa near the market and I need a 2 bedroom flat in Gwarinpa", "Gwarinpa"],
     ["I stay in Kubwa. I need a flat in Gwarinpa sir", "Gwarinpa"],

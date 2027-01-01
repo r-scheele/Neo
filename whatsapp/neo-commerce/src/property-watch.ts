@@ -339,7 +339,7 @@ async function rentalContext(db: AppDatabase, input: Intent, row: Awaited<Return
   if (/^nearby areas$/i.test(body) || updates.test(body) || pause.test(body) || resume.test(body)
       || (row.step === "watching" && /^(?:confirm watch|allow alerts)$/i.test(body))
       || (row.step === "move" && /^notify me[.!?]?$/i.test(body))
-      || (row.step === "details" && /^edit search$/i.test(body))
+      || (row.step === "details" && (/^edit search$/i.test(body) || (isHousing(body) && !supply(body))))
       || (row.step === "review" && follows("move", body))) return true;
   if (begins(body) && !supply(body)) return true;
   // Recheck the preceding answer against its own Nearby prompt, including the original time and route.

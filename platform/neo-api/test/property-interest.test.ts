@@ -402,7 +402,10 @@ test("a saved area changes only after an explicit answer, and alerts stay as the
   // A budget for something else is not the rent, even while “Edit search” waits for details.
   await tap(reviewed, "Edit search"); await send(reviewed, "I want to buy an iPhone 13");
   assert.doesNotMatch(await send(reviewed, "Change my budget to ₦200k"), /₦200,000|Confirm rent/i);
-  await send(reviewed, "Change my apartment area to Lekki"); await send(reviewed, "Keep old search");
+  // Words about the home keep the subject.
+  await send(reviewed, "2 bedroom flat");
+  assert.match(await send(reviewed, "Change my budget to ₦4.5m per year"), /₦4,500,000.*Confirm rent/is);
+  await send(reviewed, "Keep old rent");
   assert.match(await send(reviewed, "Notify me"), /when would you like to move in/i);
   // The move-in question stays open after a rent change, with a button that works.
   await send(reviewed, "Change my budget to ₦5m per year");
