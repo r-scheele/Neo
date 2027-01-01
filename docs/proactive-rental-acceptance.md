@@ -12,3 +12,17 @@ the same rental again must not send a second alert. The alert omits the area. As
 should return the matching apartment reference, area and annual rent without private coordinates or a phone number.
 
 A pass verifies the local mock route only. It does not certify live delivery, prices or account permissions.
+
+## Check matching without sending
+
+With the same local database, run
+`node --import tsx --test --test-name-pattern='estate preference|overlapping watches|concurrent and restarted sweeps' test/property-watch-sweep.test.ts`.
+
+The first search starts with an empty catalogue. The test publishes homes and runs matching explicitly.
+It keeps “in an estate” as a preference without verifying estate membership. A withdrawn home and a home
+edited above budget are skipped. A new eligible home is recorded once across fresh database connections.
+
+The overlap test uses a second saved search fixture for the same person. Each pass must check one person
+with zero failures. The first pass records two matches for one home but prepares just one notice.
+Repeating the pass and lowering the second search’s budget after another match each add zero matches
+to the captured set and zero notices. This checks matching only, without registering the second search through chat or sending messages.

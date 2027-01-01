@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test, { type TestContext } from "node:test";
 
+import { evaluateHomesListingMatches } from "../src/homes/homes-matching";
 import { propertyWatch } from "../../../whatsapp/neo-commerce/src/property-watch";
 import { sweepPropertyWatches } from "../../../whatsapp/neo-commerce/src/property-watch-sweep";
 import { simulatedWatchRegistration } from "../../../whatsapp/neo-commerce/src/property-watch-worker";
@@ -58,7 +59,7 @@ const now = "2026-08-04T09:00:00.000Z";
 /** Registers `count` watching people with an open window, then publishes one home that fits them all. */
 async function withWatchers(count: number,
   check: (db: AppDatabase, people: { userId: string; phone: string }[], reopen: () => AppDatabase) => Promise<void>,
-  { firstOnOlderAccount = false } = {}) {
+  { firstOnOlderAccount = false, empty = false, registeredAt = asked, question = "I’m looking for a one-bedroom apartment in Karsana. My budget is like 3m per year." } = {}) {
   const db = openTestDatabase();
   const others: AppDatabase[] = [];
   try {
@@ -72,24 +73,24 @@ async function withWatchers(count: number,
     for (const [i, { userId, phone }] of people.entries()) {
       const registeredOn = firstOnOlderAccount && i === 0 ? { ...route, accountId: "older-business" } : route;
       const register = simulatedWatchRegistration({ ...target, route: registeredOn, userId });
-      for (const [step, text] of ["I’m looking for a one-bedroom apartment in Karsana. My budget is like 3m per year.",
+      for (const [step, text] of [question,
         "Notify me", "Flexible", "Allow alerts"].entries()) {
         // Allow alerts is honoured only for a stored inbound message from a verified sender.
         const eventId = `sweep-${i}-${step}`;
         const { event } = await receiveInboxEvent(db, { provider: "meta", eventType: "whatsapp_message",
-          providerEventId: route.routeId + ":" + eventId, conversationKey: route.routeId + ":" + phone, now: asked,
+          providerEventId: route.routeId + ":" + eventId, conversationKey: route.routeId + ":" + phone, now: registeredAt,
           payload: { eventId, fromPhoneNumber: phone, channelRoute: { ...route }, body: text, messageType: "text" } });
         const context = canonicalEntryFromVerifiedRoute(route, phone, event.id)!;
         await db.transaction((tx) => propertyWatch(tx, { tenantId: "neo", routeId: route.routeId,
-          homesBrowseTenantId: "neo-homes", userId, context, now: asked, text, deliveryAvailable: true,
+          homesBrowseTenantId: "neo-homes", userId, context, now: registeredAt, text, deliveryAvailable: true,
           eventId, registerWatch: register }));
       }
       await db.execute(
         "INSERT INTO neo_notification_windows(participant_id,route_id,route_binding,last_inbound_at) VALUES ($1,$2,$3,$4)",
-        [userId, route.routeId, notificationRouteBinding(route), asked]);
+        [userId, route.routeId, notificationRouteBinding(route), registeredAt]);
     }
     assert.equal((await db.query("SELECT id FROM homes_search_events WHERE event_type='commerce_watch_registered'")).length, count);
-    await seedListing(db, "+2348100599799", "Karsana, Abuja", 9.1, 7.3,
+    if (!empty) await seedListing(db, "+2348100599799", "Karsana, Abuja", 9.1, 7.3,
       { apartmentType: "One-bedroom flat", rentMinorUnits: 300000000 });
     const schema = (await db.queryOne<{ schema: string }>("SELECT current_schema() AS schema"))!.schema;
     await check(db, people, () => {
@@ -420,4 +421,69 @@ test("one person without coverage does not hold back the others", () => withWatc
   assert.equal((await property.sweep(now)).captures, 1);
   await drain();
   assert.equal(sent.length, 3);
+}));
+
+test("estate preference survives restart and later publications respect edits and availability", () => withWatchers(1, async (db, [person], reopen) => {
+  const sweep = async (at = now) => {
+    const pass = await sweepPropertyWatches(reopen(), target, at);
+    assert.equal(pass.failed, 0);
+    return pass.captures;
+  };
+  const publish = async (suffix: string) => {
+    const home = await seedListing(db, "+23481005997" + suffix, "Karsana, Abuja", 9.1, 7.3,
+      { apartmentType: "One-bedroom flat", rentMinorUnits: 300000000 });
+    return home.id;
+  };
+  const match = async (listingId: string) => {
+    const result = await evaluateHomesListingMatches(db, { tenantId: "neo-homes", listingId, now, routeId: "homes-primary",
+      channelAddress: { businessAccountId: "homes", phoneNumberId: "homes" }, sourceEventId: listingId, traceId: listingId });
+    assert.equal(result.queuedAlerts, 0);
+    return result.eligible.length;
+  };
+  assert.equal(await sweep("2026-08-03T09:50:00.000Z"), 0);
+  assert.equal((await db.query("SELECT id FROM homes_listings")).length, 0);
+  assert.deepEqual(await db.query("SELECT preferences FROM homes_search_subscriptions"), [{ preferences: "in an estate" }]);
+  const gone = await publish("91");
+  assert.equal(await match(gone), 1);
+  await db.execute("UPDATE homes_listings SET status='withdrawn' WHERE id=$1", [gone]);
+  assert.equal(await match(gone), 0);
+  assert.equal(await sweep(), 0);
+  const edited = await publish("92");
+  assert.equal(await match(edited), 1);
+  await db.execute("UPDATE homes_listings SET rent_minor_units=400000000, version=version+1 WHERE id=$1", [edited]);
+  assert.equal(await match(edited), 0);
+  assert.equal(await sweep(), 0);
+  const fresh = await publish("93");
+  assert.equal(await match(fresh), 1);
+  await match(fresh);
+  assert.equal(await sweep(), 1);
+  assert.equal(await sweep(), 0);
+  assert.deepEqual(await captured(db), [person!.userId]);
+  await nothingSendable(db);
+}, { empty: true, registeredAt: "2026-08-03T09:45:00.000Z", question: "I’m looking for a one-bedroom apartment in Karsana, preferably in an estate. My budget is ₦3 million per year." }));
+
+test("overlapping watches keep both matches but prepare only one notice per person and home", () => withWatchers(1, async (db, [person], reopen) => {
+  // A second active search from the same owner with a higher ceiling, on the same verified route.
+  await db.execute(`INSERT INTO homes_search_subscriptions SELECT (jsonb_populate_record(s,
+    '{"id":"second","source_event_id":"second","max_rent_minor_units":350000000}'::jsonb)).*
+    FROM homes_search_subscriptions s`);
+  await db.execute(`INSERT INTO homes_search_events SELECT (jsonb_populate_record(e,
+    '{"id":"second-registration","subscription_id":"second"}'::jsonb)).*
+    FROM homes_search_events e WHERE event_type='commerce_watch_registered'`);
+  const capture = async (expectedMatches: number) => {
+    const pass = await sweepPropertyWatches(reopen(), { ...target, deliver: true, covered: async () => true }, now);
+    assert.deepEqual(pass, { people: 1, failed: 0, captures: expectedMatches, after: "" });
+    assert.deepEqual(await db.query("SELECT participant_id FROM neo_notification_intents"), [{ participant_id: person!.userId }]);
+  };
+  // Each matching search records a capture. The person gets only one notification intent for this home.
+  await capture(2);
+  await capture(0);
+  assert.equal((await db.query("SELECT DISTINCT subscription_id FROM homes_matches WHERE status='eligible'")).length, 2);
+  const home = await seedListing(db, "+2348100599794", "Karsana, Abuja", 9.1, 7.3,
+    { apartmentType: "One-bedroom flat", rentMinorUnits: 320000000 });
+  const result = await evaluateHomesListingMatches(db, { tenantId: "neo-homes", listingId: home.id, now, routeId: "homes-primary",
+    channelAddress: { businessAccountId: "homes", phoneNumberId: "homes" }, sourceEventId: home.id, traceId: home.id });
+  assert.deepEqual(result.eligible.map(m => m.subscriptionId), ["second"]);
+  await db.execute("UPDATE homes_search_subscriptions SET max_rent_minor_units=290000000,version=version+1 WHERE id='second'");
+  await capture(0);
 }));
