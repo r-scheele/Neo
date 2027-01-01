@@ -284,6 +284,8 @@ export type ConversationReviewCase = {
   createdAt: string;
 };
 
+export const COMMERCE_PLANNER_SCHEMA_VERSION = "neo-whatsapp-conversation-plan-v5" as const;
+
 export const COMMERCE_CONVERSATION_STATE_CONTRACT = defineDomainConversationContract<
   "commerce",
   CommerceSessionState,
@@ -293,7 +295,7 @@ export const COMMERCE_CONVERSATION_STATE_CONTRACT = defineDomainConversationCont
   schemaVersion: "neo-domain-conversation-contract-v1",
   domain: "commerce",
   adapterVersion: COMMERCE_CONVERSATION_DOMAIN_ADAPTER_VERSION,
-  plannerContractVersion: "neo-whatsapp-conversation-plan-v4",
+  plannerContractVersion: COMMERCE_PLANNER_SCHEMA_VERSION,
   stateSchemaVersion: COMMERCE_SESSION_STATE_SCHEMA_VERSION,
   createState: createCommerceSessionState,
   reduceDecision: reduceCommerceConversationDecision,

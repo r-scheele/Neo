@@ -305,6 +305,39 @@ export function propertyActivityChoices(search: { id: string; version: number; s
   return titles.map(title => ({ title, id: "pw:activity:" + hash(search.id, String(search.version), search.status, search.step!, title).slice(0, 32) }));
 }
 
+// A planner hint can display the existing versioned control, never press it or advance a step.
+export async function reviewHomeFocus(db: AppDatabase, input: Intent & { userId: string; now: string },
+  purpose: "resume_home" | "request_home_alert", available: boolean): Promise<Reply> {
+  const { focus, homesBrowseTenantId: tenantId, userId, now } = input;
+  const clarify = { body: "Which home search do you mean? Nothing changed." };
+  if (!focus || !tenantId) return clarify;
+  const row = await current(db, input);
+  if (!row || row.ambiguous || await otherHomeSearch(db, userId, now)) return clarify;
+  const scope = { actorUserId: userId, chatSessionId: focus.sessionId, tenantId, routeId: input.routeId };
+  const reference = { kind: "home", id: row.id, version: row.version };
+  if (purpose === "request_home_alert" && resolveFocus({ scope, now, focus: focus.current,
+    references: [reference] }).status !== "current") return clarify;
+  const search = await getHomesSearchOwned(db, { tenantId, actorId: userId, participantId: row.participant_id,
+    subscriptionId: row.id, conversationIdentity: propertyWatchIdentity(input, userId) });
+  if (search.version !== row.version || search.status !== row.status || !search.areaLabel
+      || !search.apartmentType || !search.maxRentMinorUnits) return clarify;
+  const body = "Your home search is for a " + summary(search);
+  if (purpose === "resume_home") {
+    const expiry = Date.parse(now) + 24 * 60 * 60000;
+    focus.next = recordFocus(scope, reference, new Date(search.expiresAt ? Math.min(expiry, Date.parse(search.expiresAt)) : expiry).toISOString());
+    return { body, choices: propertyActivityChoices(row) };
+  }
+  focus.next = focus.current;
+  if (row.status !== "draft" || row.step !== "results") return { body: body + " Nothing changed." };
+  const prefs = await getNotificationPreferences(db, userId);
+  const permission = await getNotificationPermission(db, userId, "purpose", "apartment_match_alerts");
+  if (!available || prefs.optedOut || prefs.marketingOptedOut || permission?.granted === false
+      || [prefs.pausedUntil, permission?.pausedUntil].some(until => until && Date.parse(until) > Date.parse(now)))
+    return { body: body + " WhatsApp alerts are unavailable right now. Nothing changed." };
+  return { body: body + " Choose Notify me to review alerts. Alerts are still off.",
+    choices: buttons(search, "results").filter(b => b.title === "Notify me") };
+}
+
 function summary(search: Partial<HomesSearchSubscription>) {
   return `${search.apartmentType} in ${search.areaLabel}, up to ${formatNaira(search.maxRentMinorUnits!)} a year`
     + (search.preferences ? `, preferably ${search.preferences}` : "") + ". Extra fees aren’t included.";
