@@ -346,7 +346,7 @@ const AGGREGATE = "command.aggregate_type || ':' || command.aggregate_id";
  * have arrived, so only proof of success settles it. It is never sent again, and so it holds nothing back.
  */
 const REPLACEMENT_KEY = ":(flow_failure_fallback|text_fallback)$";
-const isReplacementReply = (command: { commandType: string; idempotencyKey: string }) =>
+export const isReplacementReply = (command: { commandType: string; idempotencyKey: string }) =>
   command.commandType === "whatsapp_send" && new RegExp(REPLACEMENT_KEY).test(command.idempotencyKey);
 const UNKNOWN_REPLACEMENT = "This WhatsApp fallback may have arrived. It cannot be replayed or marked unsent without verified provider evidence.";
 /** What any process is sending at the moment, by aggregate and person. */
@@ -438,6 +438,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
            attempts = command.attempts + CASE WHEN candidate.lease_exhausted THEN 0 ELSE 1 END,
            lease_owner = CASE WHEN command.command_type IN ('neo_scheduled_action', 'neo_task_wake', 'neo_application_message', 'neo_browser_step', 'neo_procedure_step', 'neo_notification')
              OR command.command_type = ANY($4::text[])
+             OR (command.command_type = 'whatsapp_send' AND command.idempotency_key ~ '${REPLACEMENT_KEY}')
              OR ((command.domain = 'neo-registration' OR command.aggregate_type = 'retention_notification') AND command.command_type = 'whatsapp_send') THEN $10 ELSE $8 END,
            lease_expires_at = $9, error_type = NULL, error_message = NULL, updated_at = $1
          FROM candidate WHERE command.id = candidate.id AND ${lapsedOrDue}
@@ -509,7 +510,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
       `UPDATE outbox_commands SET status = 'processing', attempts = attempts + $7, lease_owner = $1, lease_expires_at = $2,
        error_type = NULL, error_message = NULL, updated_at = $3
        WHERE id = $4 AND ((status IN ('pending', 'retry') AND next_attempt_at <= $5) OR (status = 'processing' AND lease_expires_at <= $6))`,
-      [scheduled || usesFencedOutboxClaim({ domain: row.domain, commandType: row.command_type }) ? fencedLeaseOwner : workerId,
+      [scheduled || usesFencedOutboxClaim({ domain: row.domain, commandType: row.command_type, idempotencyKey: row.idempotency_key }) ? fencedLeaseOwner : workerId,
         leaseExpiresAt, now, row.id, now, now, expiredFinalClaim ? 0 : 1],
     );
     if (Number(result.changes) !== 1) return undefined;
@@ -847,6 +848,12 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
             "WhatsApp registration was accepted but local completion failed.", result.providerReference, result.response,
           );
         }
+        // The provider has the fallback, so a completion that failed here must never look like a send that did not happen.
+        if (isReplacementReply(outbox) && result?.providerReference) {
+          throw new AmbiguousProviderError(
+            "WhatsApp accepted the fallback but local completion failed.", result.providerReference, result.response,
+          );
+        }
         throw error;
       }
     } catch (error) {
@@ -878,8 +885,8 @@ function isRegistrationDelivery(command: { domain: string; commandType: string }
   return command.domain === "neo-registration" && command.commandType === "whatsapp_send";
 }
 
-function usesFencedOutboxClaim(command: { domain: string; commandType: string; aggregateType?: string }): boolean {
-  return command.commandType === NEO_NOTIFICATION || (command.commandType === "whatsapp_send" && command.aggregateType === "retention_notification")
+function usesFencedOutboxClaim(command: { domain: string; commandType: string; aggregateType?: string; idempotencyKey: string }): boolean {
+  return isReplacementReply(command) || command.commandType === NEO_NOTIFICATION || (command.commandType === "whatsapp_send" && command.aggregateType === "retention_notification")
     || command.commandType === NEO_APPLICATION_MESSAGE || command.commandType === NEO_BROWSER_STEP
     || command.commandType === NEO_PROCEDURE_STEP || usesDurableOutboxDispatch(command) || isRegistrationDelivery(command);
 }
@@ -1046,7 +1053,7 @@ async function settleOutboxFailure(db: AppDatabase, command: OutboxCommand, erro
           await tx.execute("UPDATE outbox_commands SET response_json = NULL WHERE id = $1", [command.id]);
         }
         return await failOutboxCommand(tx, await getOutboxCommand(tx, command.id), error, time);
-      });
+      }, { error });
     } catch (failure) {
       if (usesDurableOutboxDispatch(command)) {
         if (attempt >= 2 || !isRetryableDurablePreDispatchDatabaseError(failure)) throw failure;
@@ -1061,9 +1068,41 @@ async function settleOutboxFailure(db: AppDatabase, command: OutboxCommand, erro
   }
 }
 
+/**
+ * Settles a Flow fallback or text copy for the claim that ran it. A claim that has since been taken over changes
+ * nothing, unless its own mark is still there: it is then the only one that sent, so its answer is the evidence.
+ */
+async function settleReplacementClaim<T>(
+  db: AppDatabase, command: OutboxCommand, settle: (db: AppDatabase) => Promise<T>, failure: { error: unknown } | undefined,
+): Promise<T | undefined> {
+  return await db.transaction(async (transaction) => {
+    const row = await transaction.queryOne<OutboxRow>("SELECT * FROM outbox_commands WHERE id = $1 FOR UPDATE", [command.id]);
+    if (!row) return;
+    if (row.privacy_erased_at) return await settle(transaction);
+    if (row.status !== "processing" && row.status !== "reconciling") return;
+    const owned = row.status === "processing" && row.lease_owner === command.leaseOwner;
+    const sent = (mapOutbox(row).response as { claim?: string } | undefined)?.claim === command.leaseOwner;
+    // No answer from the provider settles nothing once another claim has the command.
+    if (!owned && (!sent || (failure && isAmbiguousProviderFailure(failure.error)))) return;
+    if (!owned) {
+      await transaction.execute(
+        `UPDATE outbox_commands SET status = 'processing', reconciliation_status = 'none', lease_owner = $1, lease_expires_at = $2 WHERE id = $3`,
+        [command.leaseOwner, command.leaseExpiresAt, command.id],
+      );
+    }
+    // A definite failure proves nothing was taken, so the mark goes with it and the usual retry still sends.
+    if (sent && failure && !isAmbiguousProviderFailure(failure.error)) {
+      await transaction.execute("UPDATE outbox_commands SET response_json = NULL WHERE id = $1", [command.id]);
+    }
+    return await settle(transaction);
+  });
+}
+
 async function settleOutboxClaim<T>(
   db: AppDatabase, command: OutboxCommand, time: string | undefined, settle: (db: AppDatabase) => Promise<T>,
+  failure?: { error: unknown },
 ): Promise<T | undefined> {
+  if (isReplacementReply(command)) return await settleReplacementClaim(db, command, settle, failure);
   if (!usesFencedOutboxClaim(command)) return await settle(db);
   return await db.transaction(async (transaction) => {
     const leaseExpiresAt = await lockMessageClaim(transaction, command);
