@@ -23,6 +23,7 @@ import { issueScopedWebHandoff } from "../src/shared/presentation/web-handoff";
 import type { WhatsAppOutboundMessage } from "../src/shared/whatsapp-contracts";
 import { mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 import { approvePersonalItem } from "./personal-approval-fixture";
+import "./support/block-network";
 
 /** #633: “track the price” through to a real alert for a Neo listing, on the existing matching and alert services. */
 

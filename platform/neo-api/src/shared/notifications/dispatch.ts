@@ -105,7 +105,7 @@ export function notificationQueue(runtime: NotificationRuntime) {
 
 /** Nothing has reached the provider yet, so a dropped or busy database is retried. */
 function retryBeforeSend(error: unknown): never {
-  if (isRetryableDurablePreDispatchDatabaseError(error) || isLostConnection(error)) {
+  if (isDroppedOrBusy(error)) {
     throw new TransientProviderError("Notification preparation requires a retry.");
   }
   throw error;
@@ -117,6 +117,10 @@ function isLostConnection(error: unknown) {
     || error instanceof Error && /connection terminated|not queryable|Postgres transaction is not active|connection is not active/i.test(error.message);
 }
 
+function isDroppedOrBusy(error: unknown) {
+  return isRetryableDurablePreDispatchDatabaseError(error) || isLostConnection(error);
+}
+
 /** About 20 seconds of tries: an unsent notice is put back unless the database stays away for most of the lease. */
 const PUT_BACK_TRIES = 20;
 
@@ -126,7 +130,7 @@ async function rideOutDrops<T>(step: () => Promise<T>, most = 3): Promise<T> {
     try {
       return await step();
     } catch (error) {
-      if (tries === most || !isRetryableDurablePreDispatchDatabaseError(error) && !isLostConnection(error)) throw error;
+      if (tries === most || !isDroppedOrBusy(error)) throw error;
       await new Promise((resolve) => setTimeout(resolve, tries * 100));
     }
   }
@@ -135,7 +139,7 @@ async function rideOutDrops<T>(step: () => Promise<T>, most = 3): Promise<T> {
 /** Whether the send is still covered. "unread" means the database could not answer, which is not a refusal. */
 async function stillCovered(read: () => Promise<boolean> | undefined) {
   return await rideOutDrops(async () => await read() === true).catch((error: unknown) =>
-    isRetryableDurablePreDispatchDatabaseError(error) || isLostConnection(error) ? "unread" as const : false);
+    isDroppedOrBusy(error) ? "unread" as const : false);
 }
 
 function canUseClaim(db: AppDatabase, command: OutboxCommand<unknown, string>, now: string) {
@@ -225,15 +229,17 @@ export async function dispatchNotification(db: AppDatabase, command: OutboxComma
     }, { requireTopLevel: true }));
   });
   if (!prepared) return;
-  // The send guard reads the database too. It goes first, so nothing but the provider call follows the last check.
-  await prepared.ready?.();
+  // The send guard reads the database too, so it goes before the last check. Nothing has reached the provider yet: a
+  // failure here is a send that did not happen, never an unknown one.
+  const unready = await rideOutDrops(async () => { await prepared.ready?.(); })
+    .then(() => undefined, (error: unknown) => ({ dropped: isDroppedOrBusy(error) }));
   // Read before the lease and time checks below, so a slow read cannot carry the send past them.
   // A dropped connection is retried here, on the same attempt and the same hold.
   const covered = !prepared.fenced || await stillCovered(() => runtime.sendStillFree?.(db, prepared.fenced!, clock(), prepared.reservation));
   // Those reads took time with no lock held. One last statement sees what arrived since the attempt was reserved: a
-  // waiting stop, an applied one, a pause, withdrawn consent, or a marketing opt out from the provider. A send in a
-  // person's own words also waits for any message not yet read. It is then decided again. What commits after this
-  // statement finds the message already on its way.
+  // waiting stop, an applied one, a pause, a cancelled task, withdrawn consent, or a marketing opt out from the provider. A send in a
+  // person's own words also waits for any message not yet read. It is then decided again. No database read,
+  // network call or timer follows this statement before the provider call. What commits after it is too late.
   const stopped = await db.queryOne(
     `SELECT 1 WHERE EXISTS (SELECT 1 FROM neo_notification_ingress WHERE phone = $2 AND ($7 OR command IS NOT NULL))
        OR EXISTS (SELECT 1 FROM neo_notification_preferences WHERE participant_id = $1
@@ -242,14 +248,15 @@ export async function dispatchNotification(db: AppDatabase, command: OutboxComma
          WHERE participant_id = $1 AND scope = 'purpose' AND scope_key = $6 AND granted)
        OR EXISTS (SELECT 1 FROM neo_notification_permissions WHERE participant_id = $1 AND paused_until > $3
          AND (scope = 'purpose' AND scope_key = $6 OR scope = 'task' AND scope_key = $4))
-       OR NOT $9 AND EXISTS (SELECT 1 FROM neo_tasks WHERE id = $4 AND participant_id = $1 AND state = 'paused')
+       OR $4::text IS NOT NULL AND NOT EXISTS (SELECT 1 FROM neo_tasks WHERE id = $4 AND participant_id = $1
+         AND state NOT IN ('cancelled', 'expired') AND ($9 OR state <> 'paused'))
        OR NOT EXISTS (SELECT 1 FROM neo_notification_intents WHERE delivery_id = $5 AND suppressed_reason IS NULL)`,
     [delivery.participant_id, participant.phone, clock(), prepared.taskId ?? null, delivery.id, prepared.purpose,
       prepared.fenced !== undefined, prepared.category === "marketing", prepared.aboutPause]).then(Boolean, () => "unread" as const);
   const dispatchAt = clock();
   const leaseExpired = dispatchAt >= (command.leaseExpiresAt ?? "");
   const changed = leaseExpired || stopped === true || !prepared.stillEligible(dispatchAt);
-  const unread = covered === "unread" || stopped === "unread";
+  const unread = covered === "unread" || stopped === "unread" || unready?.dropped;
   // An unused marker left behind by a dropped connection would read as an unknown send, so these writes are retried too.
   if (changed || unread) {
     await rideOutDrops(() => db.withAdvisoryLock(participantLock, () => db.transaction(async (tx) => {
@@ -266,14 +273,14 @@ export async function dispatchNotification(db: AppDatabase, command: OutboxComma
     })), PUT_BACK_TRIES);
     return;
   }
-  if (!covered) {
+  if (!covered || unready) {
     await rideOutDrops(() => db.withAdvisoryLock(participantLock, () => db.transaction(async (tx) => {
       if (!await lockMessageClaim(tx, command)) return;
       await tx.execute("UPDATE neo_notification_attempts SET state = 'rejected', updated_at = $2 WHERE id = $1",
         [prepared.attemptId, dispatchAt]);
       await releaseUnsentCostReservation(tx, delivery.id, prepared.attemptId);
       // Held rather than retried: the next preparation may read the same stale publisher estimate.
-      await finishWithoutSend(tx, command, delivery.id, "held", "budget_unavailable", dispatchAt);
+      await finishWithoutSend(tx, command, delivery.id, "held", unready ? "send_refused" : "budget_unavailable", dispatchAt);
     })), PUT_BACK_TRIES);
     return;
   }

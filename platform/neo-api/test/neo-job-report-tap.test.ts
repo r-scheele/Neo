@@ -13,6 +13,7 @@ import { createChannelRouteDirectory } from "../src/shared/platform/channel-rout
 import { createRuntimeWorkerHandlers, receiveWhatsAppCallback } from "../src/shared/provider-runtime";
 import type { WhatsAppOutboundMessage } from "../src/shared/whatsapp-contracts";
 import { createMetaWhatsAppProvider, mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
+import "./support/block-network";
 
 const secret = "local-job-report-tap-fixture";
 const meta = createMetaWhatsAppProvider({ appSecret: secret, accessToken: "fake", phoneNumberId: journeyRoute.addressId });

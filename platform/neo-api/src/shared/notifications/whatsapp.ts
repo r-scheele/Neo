@@ -61,8 +61,7 @@ export function createNotificationWhatsAppAdapter(provider: WhatsAppProvider): N
         content: { body, parameters: template?.bodyParameters ?? [] },
         offer: choices.length ? { id: deliveryId, choices } : undefined,
         async ready() {
-          // A refusal is raised by send(), where its outcome is recorded.
-          dispatch = await provider.prepareMessageSend?.(message).catch((error: unknown) => () => { throw error; }) ?? dispatch;
+          dispatch = await provider.prepareMessageSend?.(message) ?? dispatch;
         },
         async send() {
           try {

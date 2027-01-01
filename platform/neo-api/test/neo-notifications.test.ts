@@ -32,6 +32,7 @@ import {
 } from "../src/shared/notifications/store";
 import { proposeNotificationTemplate, saveNotificationTemplateSnapshot } from "../src/shared/notifications/templates";
 import { createNotificationWhatsAppAdapter, receiveVerifiedNotificationStatuses } from "../src/shared/notifications/whatsapp";
+import "./support/block-network";
 
 const start = "2026-12-22T11:30:00.000Z";
 const minute = 60_000;

@@ -18,6 +18,7 @@ import { mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 import type { WhatsAppOutboundMessage } from "../src/shared/whatsapp-contracts";
 import type { NotificationIntent } from "../src/shared/notifications/contract";
 import { approvePersonalItem } from "./personal-approval-fixture";
+import "./support/block-network";
 
 const route = defineChannelRoute({
   schemaVersion: "neo-channel-route-v1", routeId: "commerce-test", channel: "whatsapp", provider: "meta",

@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { AsyncResource } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
 import test, { type TestContext } from "node:test";
+import { createNeoTask, transitionNeoTask } from "../src/neo-core/tasks";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import { receiveInboxEvent, runDurableWorkerOnce } from "../src/shared/durable-queue";
 import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant } from "../src/shared/identity";
@@ -18,6 +19,7 @@ import { defineChannelRoute } from "../src/shared/platform/channel-routing";
 import { createCertifiedWhatsAppProvider, recordProviderCertification, requiredCertificationChecks } from "../src/shared/provider-certification";
 import { observeWhatsAppProvider } from "../src/shared/provider-operations";
 import { createMetaWhatsAppProvider } from "../src/shared/whatsapp-provider";
+import "./support/block-network";
 
 // The whole ordinary path runs: queue, dispatcher, WhatsApp adapter, send guard and Meta provider. Only the HTTP call is replaced.
 const hour = 3_600_000;
@@ -52,7 +54,8 @@ async function withDb(t: TestContext, action: (f: Fixture) => Promise<void>) {
 }
 
 async function fixture(t: TestContext, db: AppDatabase) {
-  const participantId = (await resolveCanonicalParticipant(db, canonicalEntryFromVerifiedRoute(route, phone)!))!.userId;
+  const actor = { kind: "participant" as const, context: canonicalEntryFromVerifiedRoute(route, phone)! };
+  const participantId = (await resolveCanonicalParticipant(db, actor.context))!.userId;
   const at = new Date().toISOString();
   const target = { environment: "test", provider: "meta" as const, capability: "whatsapp" as const, adapterVersion: "test",
     callbackUrl: "https://example.invalid/webhooks/whatsapp", credentialVersion: "v1" };
@@ -140,7 +143,7 @@ async function fixture(t: TestContext, db: AppDatabase) {
   };
   const timing = () => `guard read at 0 ms, STOP committed at ${(seen.changed - seen.guard).toFixed(1)} ms, ${seen.calls.length} provider call(s)`
     + (seen.calls.length ? ` at ${seen.calls.map((call) => (call - seen.guard).toFixed(1)).join(", ")} ms` : "");
-  return { db, participantId, now, seen, publish, tick, receive, settle, timing, setLate(ms: number) { late = ms; } };
+  return { db, actor, runtime, participantId, now, seen, publish, tick, receive, settle, timing, setLate(ms: number) { late = ms; } };
 }
 
 for (const kind of Object.keys(kinds) as Kind[]) {
@@ -249,11 +252,42 @@ test("a waiting message that is not a stop holds a reminder but not a task updat
   }
 }));
 
-test("a send the guard refuses never reaches the provider and is not sent later", (t) => withDb(t, async (f) => {
-  const status = await f.publish("task update");
-  f.now.guard = () => f.db.execute("UPDATE provider_certification_runs SET status = 'failed'");
+test("a task cancelled while the send guard reads is not reported on", (t) => withDb(t, async (f) => {
+  const task = await createNeoTask(f.db, f.actor, {
+    requestId: randomUUID(), purpose: "Find a phone", definition: { version: 1, completion: { kind: "verified_fact" } },
+  });
+  const status = await f.publish("task update", { taskId: task.id });
+  f.now.guard = AsyncResource.bind(() => transitionNeoTask(f.db, f.actor, {
+    taskId: task.id, expectedVersion: task.version, requestId: randomUUID(), action: { operation: "cancel" },
+  }));
   await f.tick();
   await f.settle();
+  assert.ok(f.seen.changed);
   assert.equal(f.seen.calls.length, 0);
-  assert.deepEqual(await status(), ["unknown", "provider_outcome_unknown"]);
+  assert.equal((await status())[0], "suppressed");
 }));
+
+const dropped = () => { throw Object.assign(new Error("connection terminated"), { code: "08006" }); };
+for (const [name, fail, outcome, calls] of [
+  ["the guard refuses", (f: Fixture) => f.db.execute("UPDATE provider_certification_runs SET status = 'failed'"), ["held", "send_refused"], 0],
+  ["the guard cannot read", () => { throw new Error("Fixture guard failure"); }, ["held", "send_refused"], 0],
+  ["the connection drops for good", dropped, ["deferred", "check_unavailable"], 1],
+] as const) {
+  test(`a send ${name} before is known not to have left, and its money is released`, (t) => withDb(t, async (f) => {
+    f.runtime.reserve = async (tx, send) => (await tx.execute(`INSERT INTO neo_cost_reservations (id, participant_id, environment, capability, provider,
+        source_operation_id, attempt_id, category, budget_category, occurred_at, reserved_ngn_minor, policy_ids, soft_limit_ids)
+      VALUES ($1, $2, 'test', 'notifications', 'meta', $3, $4, 'utility', 'utility', $5, 100, '{}', '{}')`,
+    [randomUUID(), f.participantId, send.deliveryId, send.attemptId, send.at])).changes === 1;
+    const status = await f.publish("task update");
+    const again = async () => { f.now.guard = again; return await fail(f); };
+    f.now.guard = AsyncResource.bind(again);
+    await f.tick();
+    assert.equal(f.seen.calls.length, 0);
+    assert.deepEqual(await status(), outcome);
+    assert.deepEqual(await f.db.query("SELECT release_reason, settled_at IS NULL AS open FROM neo_cost_reservations"),
+      [{ release_reason: "not_sent", open: false }]);
+    f.now.guard = undefined;
+    await f.settle();
+    assert.equal(f.seen.calls.length, calls, "only a dropped connection is tried again");
+  }));
+}

@@ -77,14 +77,19 @@ requests. The maximum verification age defaults to 24 hours and can be set with
   nullable estimated cost before the adapter sends. No database lock is held across transport.
 - **The last check before a send.** After the marker is saved, the adapter's `ready()` runs the send
   guard, including its certification reads. Any price or approval check follows. Then one statement
-  looks for a waiting or applied STOP, withdrawn consent, a marketing opt-out, a pause, and a notice
-  that was withdrawn. The lease, expiry and service window are compared with the clock after it.
-  Nothing else is read before `send()` starts the provider call. If something changed, nothing is
+  looks for a waiting or applied STOP, withdrawn consent, a marketing opt-out, a pause, a cancelled or
+  expired task, and a notice that was withdrawn. The lease, expiry and service window are compared with the clock after it.
+  No database read, network call or timer follows before `send()` starts the provider call; only local
+  steps do, such as the staging recipient check and preparing the body. If something changed, nothing is
   sent, the unused marker and any hold are released, and the notice is decided again.
   This covers every notice sent by `dispatchNotification`: reminders, task updates, summaries, item
   alerts and property alerts.
-  A STOP saved before that statement runs prevents the send. One saved after it finds the message
-  already on its way: it cannot be recalled, and the STOP applies to the next one. A new adapter must
+  A STOP saved before that statement runs prevents the send. One saved after it is too late, even in the
+  moment before the HTTP call opens: that message is not recalled, and the STOP applies to the next one.
+  If `ready()` fails, nothing was sent. A refusal holds the notice as `send_refused`. A dropped or busy
+  database puts it back as `check_unavailable`. Both release the hold.
+  Whether the notice was seen, was replaced by a newer one, or lost its workspace access or entitlement
+  is decided when the attempt is prepared and is not read again here. A new adapter must
   do its slow work in `ready()`, never in `send()`.
   `test/neo-notification-stop-before-send.test.ts` runs the whole path with only the HTTP call replaced.
   Explicit retryable rejection and transient database errors before the send use backoff. Possible acceptance
