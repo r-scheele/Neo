@@ -1,12 +1,15 @@
 import { readFileSync } from "node:fs";
 import { parseArgs, parseEnv } from "node:util";
-import { readEnv } from "../src/shared/env";
+import { openDatabase, type AppDatabase } from "../src/shared/db";
+import { privateHomesRoute, readEnv, stagingCertificationEnvironment, stagingPropertyAlertEvidence, type RuntimeEnv } from "../src/shared/env";
+import { estimateNotificationCost } from "../src/shared/notifications/cost";
+import { providerCertificationTargetsFromEnv, validProviderCertification } from "../src/shared/provider-certification";
+import { configuredStagingWhatsAppRoute, whatsappNumberRouteCertificationTarget } from "../src/shared/whatsapp-routing";
 
-// Read-only public staging checks for the reminder test and the buying and selling test. See docs/STAGING_READINESS.md.
+// Read-only public staging checks for reminders, rental alerts and personal buying and selling. See docs/STAGING_READINESS.md.
 export interface Check { id: string; ok: boolean; detail: string }
 type Source = Record<string, string | undefined>;
-/** "journey" is personal buying and selling; "reminder" is the reminder-only deployment. */
-export type Profile = "journey" | "reminder";
+export type Profile = "journey" | "reminder" | "rental";
 
 function validate(source: Source): string[] {
   try {
@@ -40,6 +43,8 @@ export function checkStagingConfig(source: Source, issues: (source: Source) => s
   const start = Date.parse(String(proof.verifiedAt));
   const end = Date.parse(String(proof.expiresAt));
   const now = Date.now();
+  const rental = profile === "rental" && !invalid.length ? readEnv(source) : undefined;
+  const evidence = rental && stagingPropertyAlertEvidence(rental);
   const check = (id: string, ok: boolean, detail: string): Check => ({ id, ok, detail });
   return [
     check("app-env", source.APP_ENV === "staging", "APP_ENV must be staging."),
@@ -65,13 +70,21 @@ export function checkStagingConfig(source: Source, issues: (source: Source) => s
           "PUBLIC_WHATSAPP_PHONE_NUMBER must be the Neo Test number in international format with a leading +."),
       ]
       : [
-        check("reminder-charge", start <= now && now + 120_000 < end && end - start <= 7 * 86_400_000,
-          "STAGING_REMINDER_ZERO_CHARGE must cover the two-minute test and last at most seven days."),
+        ...(profile === "rental" ? [
+          check("rental-route", !!rental && !!privateHomesRoute(rental), "STAGING_PRIVATE_HOMES_ROUTE must bind the staging sender to its Homes catalogue."),
+          check("rental-charge", !!evidence && Date.parse(evidence.verifiedAt) <= now && now < Date.parse(evidence.expiresAt),
+            "STAGING_PROPERTY_ALERT_ZERO_CHARGE must be current for that route and Homes tenant, for at most seven days."),
+        ] : [
+          check("task-wakes", is("NEO_TASK_WAKE_PRODUCTION_ENABLED"), "NEO_TASK_WAKE_PRODUCTION_ENABLED must be true, or no wake is swept."),
+          check("reminder-charge", start <= now && now + 120_000 < end && end - start <= 7 * 86_400_000,
+            "STAGING_REMINDER_ZERO_CHARGE must cover the two-minute test and last at most seven days."),
+        ]),
+        check("commerce-whatsapp", !source.COMMERCE_WHATSAPP_ENABLED?.trim() || is("COMMERCE_WHATSAPP_ENABLED"),
+          "COMMERCE_WHATSAPP_ENABLED must be on (default) for private conversations."),
         check("private-turns", is("STAGING_PRIVATE_TURNS_ENABLED"),
           "STAGING_PRIVATE_TURNS_ENABLED must be true, or nobody gets conversation controls."),
         check("worker-role", ["all", "worker"].includes(processRole(source.PROCESS_ROLE) ?? ""),
-          "PROCESS_ROLE must be all or worker (unset means all), so a due reminder is picked up."),
-        check("task-wakes", is("NEO_TASK_WAKE_PRODUCTION_ENABLED"), "NEO_TASK_WAKE_PRODUCTION_ENABLED must be true, or no wake is swept."),
+          "PROCESS_ROLE must be all or worker (unset means all), so the delivery sweep runs."),
         check("dispatch-flag", !is("NEO_NOTIFICATION_DISPATCH_ENABLED"),
           "NEO_NOTIFICATION_DISPATCH_ENABLED must stay false on staging: startup refuses it."),
       ]),
@@ -138,26 +151,69 @@ export async function smokeStaging(base: string, allowedHost?: string,
   return checks;
 }
 
+/** Only the Nigerian zero-charge path. No recipient lookup, allowance assumption or budget reservation. */
+export async function checkDeliveryRecords(db: AppDatabase, env: RuntimeEnv, profile: "reminder" | "rental"): Promise<Check[]> {
+  if (env.APP_ENV !== "staging" || env.MOCK_WHATSAPP_PROVIDER) throw new Error("Expected staging Meta settings.");
+  const route = configuredStagingWhatsAppRoute(env);
+  const base = providerCertificationTargetsFromEnv(env, { whatsapp: "meta", payment: "mock", logistics: "mock", payout: "mock" });
+  const target = whatsappNumberRouteCertificationTarget(route, base.whatsapp);
+  const now = Date.now();
+  const times = profile === "reminder" ? [now, now + 120_000] : [now];
+  return db.transaction(async tx => {
+    await tx.execute("SET TRANSACTION READ ONLY");
+    const certified = target.environment === stagingCertificationEnvironment(env)
+      && await validProviderCertification(tx, target, new Date(times.at(-1)!).toISOString());
+    const rates = [];
+    for (const time of times) {
+      // The cost service uses only the country prefix to select a market.
+      rates.push(await estimateNotificationCost(tx, { provider: route.provider, phone: "+234", category: "service", occurredAt: new Date(time) }));
+    }
+    return [
+      { id: profile + "-certification", ok: !!certified, detail: "Require current WhatsApp certification for the exact route, callback and credential version through the check time." },
+      { id: profile + "-cost", ok: rates.every(rate => rate === 0),
+        detail: rates.includes(null) ? "The Nigerian service rate or conversion is unavailable."
+          : "The Nigerian service estimate must be zero, regardless of free units." },
+    ];
+  });
+}
+
+async function databaseChecks(source: Source, profile: "reminder" | "rental"): Promise<Check[]> {
+  try {
+    const env = readEnv(source);
+    if (env.APP_ENV !== "staging" || env.MOCK_WHATSAPP_PROVIDER || !env.DATABASE_URL || process.env.NEO_TEST_POSTGRES_SCHEMA) throw new Error();
+    const db = openDatabase(env.DATABASE_URL);
+    try { return await checkDeliveryRecords(db, env, profile); }
+    finally { await db.close(); }
+  } catch {
+    // Connection and parser errors may include credentials or private target details.
+    return ["certification", "cost"].map(gate => ({ id: profile + "-" + gate, ok: false,
+      detail: "Could not verify. Check staging configuration, route and read-only database access." }));
+  }
+}
+
 async function main(args: string[]) {
   const { values, tokens } = parseArgs({ args, tokens: true, options: {
-    profile: { type: "string" }, "env-file": { type: "string" }, "base-url": { type: "string" },
+    "check-database": { type: "boolean" }, profile: { type: "string" }, "env-file": { type: "string" }, "base-url": { type: "string" },
     "allow-host": { type: "string" }, "expect-commit": { type: "string" },
   } });
   for (const token of tokens) {
-    if (token.kind === "option" && !token.value?.trim()) throw new Error(`--${token.name} needs a non-empty value.`);
+    if (token.kind === "option" && token.name !== "check-database" && !token.value?.trim()) throw new Error(`--${token.name} needs a non-empty value.`);
   }
   const profile = values.profile ?? "journey";
-  if (profile !== "journey" && profile !== "reminder") throw new Error("--profile must be journey or reminder.");
+  if (profile !== "journey" && profile !== "reminder" && profile !== "rental") throw new Error("--profile must be journey, reminder or rental.");
   const file = values["env-file"];
   const base = values["base-url"];
   if (values["expect-commit"] !== undefined && !base) throw new Error("--expect-commit requires --base-url.");
   if (!file && !base) throw new Error("Pass --env-file <path>, --base-url <url> or both.");
+  if (values["check-database"] && (!file || profile === "journey")) throw new Error("--check-database requires --env-file and a reminder or rental profile.");
+  const source = file ? parseEnv(readFileSync(file, "utf8")) : undefined;
   const checks = [
-    ...(file ? checkStagingConfig(parseEnv(readFileSync(file, "utf8")) as Source, undefined, profile) : []),
+    ...(source ? checkStagingConfig(source, undefined, profile) : []),
+    ...(source && profile !== "journey" && values["check-database"] ? await databaseChecks(source, profile) : []),
     ...(base ? await smokeStaging(base, values["allow-host"], { profile, expectCommit: values["expect-commit"] }) : []),
   ];
   for (const check of checks) console.log(`${check.ok ? "PASS" : "FAIL"} ${check.id}: ${check.detail}`);
-  if (profile === "reminder") console.log("NOT VERIFIED: this check cannot read service rates. Missing or positive rates block reminders even with free units left. See docs/STAGING_READINESS.md.");
+  if (profile !== "journey" && !values["check-database"]) console.log("NOT VERIFIED: certification and service cost. See docs/STAGING_READINESS.md.");
   if (checks.some((check) => !check.ok)) process.exitCode = 1;
 }
 
