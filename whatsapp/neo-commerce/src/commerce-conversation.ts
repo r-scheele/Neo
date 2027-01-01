@@ -1,4 +1,4 @@
-import { WITHHELD_MESSAGE } from "../../../platform/neo-api/src/shared/secret-redaction";
+import { isWithheldMessage, WITHHELD_MESSAGE } from "../../../platform/neo-api/src/shared/secret-redaction";
 import { jobMatchesReply, jobRequest, latestJobReportReply } from "./job-report-presentation";
 import { createOpenAiAssistant, type AssistantTool, type AssistantTurnInput, type AssistantTurnResult, type AssistantTurnRunner }from "../../../platform/neo-api/src/shared/assistant-turn";
 import { assertStagingCommerceWrite, stagingCommerceWriteRefusal } from "../../../platform/neo-api/src/commerce/staging-writes";
@@ -125,6 +125,12 @@ export const mockConversationPlanner: ConversationPlanner = {
       reason: "mock planner keeps the active session route only",
     };
   },
+};
+
+const withheldTurnPlanner: ConversationPlanner = {
+  ...mockConversationPlanner,
+  name: "withheld",
+  plan: () => ({ ...groundGreetingPlan(undefined), reason: "The message was withheld before planning" }),
 };
 
 function pausedSupportPlan(session: ConversationPlannerInput["session"]): ConversationPlan {
@@ -498,14 +504,15 @@ export async function ingestWhatsAppWebhook(
   supportCase?: SupportCaseRecord;
 }> {
   const provider = input.provider ?? mockWhatsAppProvider;
-  const aiProvider = input.aiProvider ?? mockCatalogueAiProvider;
-  const conversationPlanner = input.conversationPlanner ?? mockConversationPlanner;
   const privacyChannelAdapter = input.privacyChannelAdapter ?? privacyDeletionChannelAdapter;
   const selectedSupportChannelAdapter = input.supportChannelAdapter ?? supportChannelAdapter;
   const selectedOrderRemedyChannelAdapter = input.orderRemedyChannelAdapter ?? orderRemedyChannelAdapter;
 
   const parsedEvent = input.verifiedEvent ?? verifyAndParseWhatsAppWebhook(provider, required(input.rawBody, "WhatsApp webhook body"), input.signature);
   let event = redactSensitiveIdentityEvent(parsedEvent);
+  // A withheld message reaches no model: this planner has no way to call one, for the plan, the reply, its check or a photo.
+  const conversationPlanner = isWithheldMessage(event.body) ? withheldTurnPlanner : input.conversationPlanner ?? mockConversationPlanner;
+  const aiProvider = isWithheldMessage(event.body) ? mockCatalogueAiProvider : input.aiProvider ?? mockCatalogueAiProvider;
   const duplicateBeforePlanning = await db.queryOne<WebhookEventRow>(
     "SELECT message_event_id FROM whatsapp_webhook_events WHERE provider = $1 AND provider_event_id = $2",
     [provider.name, event.eventId],

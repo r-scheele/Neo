@@ -1,4 +1,4 @@
-import { redactSecrets, redactSecretsDeep, WITHHELD_IDENTITY_MESSAGE, WITHHELD_MESSAGE } from "./secret-redaction";
+import { isWithheldMessage, redactSecrets, redactSecretsDeep, WITHHELD_IDENTITY_MESSAGE, WITHHELD_MESSAGE } from "./secret-redaction";
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { ProviderResponseError } from "./durable-queue";
 import type { RuntimeEnv } from "./env";
@@ -334,6 +334,12 @@ export function createOpenAiJsonPlannerTransport(config: OpenAiConversationPlann
 export function createOpenAiConversationPlannerProvider(config: OpenAiConversationPlannerConfig, bindings: { payload: (model: string, input: ConversationPlannerInput) => unknown; interpret: (output: Record<string, unknown>, input: ConversationPlannerInput) => ConversationPlan; promptVersion: string; schemaVersion: string }): ConversationPlanner {
   const { model, maximumAttempts, generate } = createOpenAiJsonPlannerTransport(config);
   const capturePlan = async (input: ConversationPlannerInput): Promise<ConversationPlannerCapture> => {
+    // Replay capture comes straight here with the stored body, so the webhook's own guard does not cover it.
+    if (isWithheldMessage(input.body)) {
+      const proposedOutput = { intent: "unknown", roleContext: "unknown", confidence: 1, replyMode: "text", action: "none", selectionIndex: 0,
+        needsClarification: false, clarificationQuestion: "", language: "en-NG", reason: "The message was withheld before planning" };
+      return { proposedOutput, effectiveOutput: bindings.interpret(proposedOutput, input) };
+    }
     const { proposedOutput, providerResponseId, providerUsage } = await generate((model) => bindings.payload(model, input));
     return {
       proposedOutput,
