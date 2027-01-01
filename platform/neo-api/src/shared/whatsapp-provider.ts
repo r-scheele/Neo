@@ -368,7 +368,12 @@ export function isSensitiveIdentityMessage(body: string | undefined): boolean {
   return /\b(?:nin|bvn|account\s*(?:number|no\.?|#)|otp|one[- ]time\s+(?:password|code)|provider\s+token|verification\s+token)\b/i.test(body ?? "");
 }
 
+// Neo's own property-watch button ids. “pw:” would otherwise read as “password”; only the id actually tapped is kept,
+// in the body and in the raw button or list reply field it came from.
+const PROPERTY_WATCH_CHOICE = /^pw:(?:(?:rent|replace|activity|allow):)?[0-9a-f]{32}$/;
+
 export function redactSensitiveIdentityEvent(event: WhatsAppInboundWebhookEvent): WhatsAppInboundWebhookEvent {
+  const tappedId = event.messageType === "interactive" && event.body && PROPERTY_WATCH_CHOICE.test(event.body) ? event.body : undefined;
   const redact = (value: string) => redactSecrets(value)
     .replace(/(\b(?:provider\s+|verification\s+)?token\s*(?:is|:|=)?\s*)[A-Za-z0-9._-]{4,}/gi, "$1[REDACTED SECRET]")
     .replace(/\b(?:Bearer\s+)?(?:tok|sk|pk|access|refresh|provider|verification)[_-](?:live|test)?[_-]?[A-Za-z0-9._-]{4,}\b/gi, "[REDACTED SECRET]")
@@ -391,13 +396,26 @@ export function redactSensitiveIdentityEvent(event: WhatsAppInboundWebhookEvent)
 
   return {
     ...event,
-    body: event.body && (isSensitiveIdentityMessage(event.body)
+    body: event.body && (tappedId ?? (isSensitiveIdentityMessage(event.body)
       ? redactSecrets(event.body) === WITHHELD_MESSAGE ? WITHHELD_IDENTITY_MESSAGE : redact(event.body)
-      : redactSecrets(event.body)),
+      : redactSecrets(event.body))),
     flowResponse: redactedFlowResponse,
     // The original nfm_reply also carries an encoded copy of the address.
-    rawPayload: blocked.length ? {} : redactSensitivePayload(event.rawPayload, redact),
+    rawPayload: blocked.length ? {} : keepTappedId(event.rawPayload, redactSensitivePayload(event.rawPayload, redact), tappedId),
   };
+}
+
+// Puts the tapped id back where the provider carried it, and nowhere else.
+function keepTappedId(original: unknown, redacted: unknown, tappedId: string | undefined, parent?: string, key?: string): unknown {
+  if (!tappedId) return redacted;
+  if (typeof original === "string") {
+    const replyId = (key === "id" && (parent === "button_reply" || parent === "list_reply")) || (key === "payload" && parent === "button");
+    return replyId && original === tappedId ? original : redacted;
+  }
+  if (Array.isArray(original) && Array.isArray(redacted)) return original.map((item, index) => keepTappedId(item, redacted[index], tappedId, parent, key));
+  const from = recordValue(original), to = recordValue(redacted);
+  if (!from || !to) return redacted;
+  return Object.fromEntries(Object.entries(to).map(([childKey, item]) => [childKey, keepTappedId(from[childKey], item, tappedId, key, childKey)]));
 }
 
 function redactSensitivePayload(value: unknown, redact: (value: string) => string, key?: string): unknown {
