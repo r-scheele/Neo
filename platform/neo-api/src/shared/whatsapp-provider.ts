@@ -1,9 +1,11 @@
+import { redactSecrets, redactSecretsDeep, WITHHELD_IDENTITY_MESSAGE, WITHHELD_MESSAGE } from "./secret-redaction";
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { ProviderResponseError } from "./durable-queue";
 import type { RuntimeEnv } from "./env";
 import { isBuyerCheckoutFlowKey } from "./whatsapp-flow-contracts";
 import type { MessageType, WhatsAppProvider, WhatsAppInboundWebhookEvent, MetaWhatsAppProviderConfig, WhatsAppOutboundMessage, WhatsAppInteractiveMessage } from "./whatsapp-contracts";
 import type { OpenAiConversationPlannerConfig, ConversationPlannerInput, ConversationPlan, ConversationPlanner, ConversationPlannerCapture } from "./commerce-conversation-contracts";
+import { sensitiveCheckoutFields } from "./checkout-address-privacy";
 import { sendOnce } from "./send-once";
 
 export function isMetaWhatsAppNonMessageWebhook(rawBody: string): boolean {
@@ -261,6 +263,22 @@ export function createNeoJsonPlannerTransportFromEnv(env: RuntimeEnv, requestTim
   });
 }
 
+// Every hosted planner, reply and check request passes here. Only what came from people is rewritten, not Neo's prompts.
+function redactUserInput(payload: unknown): unknown {
+  const root = recordValue(payload);
+  if (!root || !Array.isArray(root.input)) return payload;
+  return { ...root, input: root.input.map((entry) => {
+    const item = recordValue(entry);
+    if (item?.role !== "user") return entry;
+    if (typeof item.content !== "string") return { ...item, content: redactSecretsDeep(item.content) };
+    try {
+      return { ...item, content: JSON.stringify(redactSecretsDeep(JSON.parse(item.content))) };
+    } catch {
+      return { ...item, content: redactSecrets(item.content) };
+    }
+  }) };
+}
+
 export function createOpenAiJsonPlannerTransport(config: OpenAiConversationPlannerConfig) {
   const apiKey = required(config.apiKey, "OpenAI API key");
   const model = optional(config.model) ?? DEFAULT_OPENAI_CONVERSATION_MODEL;
@@ -281,7 +299,7 @@ export function createOpenAiJsonPlannerTransport(config: OpenAiConversationPlann
             authorization: `Bearer ${apiKey}`,
             "content-type": "application/json",
           },
-          body: JSON.stringify(buildPayload(model)),
+          body: JSON.stringify(redactUserInput(buildPayload(model))),
           signal,
         },
         requestTimeoutMs,
@@ -350,19 +368,29 @@ export function isSensitiveIdentityMessage(body: string | undefined): boolean {
   return /\b(?:nin|bvn|account\s*(?:number|no\.?|#)|otp|one[- ]time\s+(?:password|code)|provider\s+token|verification\s+token)\b/i.test(body ?? "");
 }
 
+// Neo's own property-watch button ids. “pw:” would otherwise read as “password”; only the id actually tapped is kept,
+// in the body and in the raw button or list reply field it came from.
+const PROPERTY_WATCH_CHOICE = /^pw:(?:(?:rent|replace|activity|allow):)?[0-9a-f]{32}$/;
+
+// A generated checkout UUID can contain four groups of digits that look like a card number.
+const ACTION_UUID = "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}";
+const CHECKOUT_CHOICE = new RegExp(`^(?:confirm_order:${ACTION_UUID}:[0-9a-f]{64}|dismiss_checkout:${ACTION_UUID})$`);
+
 export function redactSensitiveIdentityEvent(event: WhatsAppInboundWebhookEvent): WhatsAppInboundWebhookEvent {
-  const redact = (value: string) => value
+  const tappedId = event.messageType === "interactive" && event.body && (PROPERTY_WATCH_CHOICE.test(event.body) || CHECKOUT_CHOICE.test(event.body)) ? event.body : undefined;
+  const redact = (value: string) => redactSecrets(value)
     .replace(/(\b(?:provider\s+|verification\s+)?token\s*(?:is|:|=)?\s*)[A-Za-z0-9._-]{4,}/gi, "$1[REDACTED SECRET]")
     .replace(/\b(?:Bearer\s+)?(?:tok|sk|pk|access|refresh|provider|verification)[_-](?:live|test)?[_-]?[A-Za-z0-9._-]{4,}\b/gi, "[REDACTED SECRET]")
     .replace(/\b\d{4,12}\b/g, "[REDACTED SECRET]");
 
   const buyerCheckoutFlowResponse = isBuyerCheckoutFlowKey(event.flowResponse?.flow_type)
     || isBuyerCheckoutFlowKey(event.flowResponse?.flow_key);
+  const blocked = buyerCheckoutFlowResponse && event.flowResponse ? sensitiveCheckoutFields(event.flowResponse) : [];
   const redactedFlowResponse = event.flowResponse
     ? buyerCheckoutFlowResponse
       ? Object.fromEntries(Object.entries(event.flowResponse).map(([key, value]) => [
         key,
-        isSensitiveStructuredKey(key) ? "[REDACTED SECRET]" : value,
+        isSensitiveStructuredKey(key) || blocked.includes(key) ? "[REDACTED SECRET]" : value,
       ])) as Record<string, string>
       : redactSensitivePayload(event.flowResponse, redact) as Record<string, string>
     : undefined;
@@ -372,10 +400,26 @@ export function redactSensitiveIdentityEvent(event: WhatsAppInboundWebhookEvent)
 
   return {
     ...event,
-    body: isSensitiveIdentityMessage(event.body) && event.body ? redact(event.body) : event.body,
+    body: event.body && (tappedId ?? (isSensitiveIdentityMessage(event.body)
+      ? redactSecrets(event.body) === WITHHELD_MESSAGE ? WITHHELD_IDENTITY_MESSAGE : redact(event.body)
+      : redactSecrets(event.body))),
     flowResponse: redactedFlowResponse,
-    rawPayload: redactSensitivePayload(event.rawPayload, redact),
+    // The original nfm_reply also carries an encoded copy of the address.
+    rawPayload: blocked.length ? {} : keepTappedId(event.rawPayload, redactSensitivePayload(event.rawPayload, redact), tappedId),
   };
+}
+
+// Puts the tapped id back where the provider carried it, and nowhere else.
+function keepTappedId(original: unknown, redacted: unknown, tappedId: string | undefined, parent?: string, key?: string): unknown {
+  if (!tappedId) return redacted;
+  if (typeof original === "string") {
+    const replyId = (key === "id" && (parent === "button_reply" || parent === "list_reply")) || (key === "payload" && parent === "button");
+    return replyId && original === tappedId ? original : redacted;
+  }
+  if (Array.isArray(original) && Array.isArray(redacted)) return original.map((item, index) => keepTappedId(item, redacted[index], tappedId, parent, key));
+  const from = recordValue(original), to = recordValue(redacted);
+  if (!from || !to) return redacted;
+  return Object.fromEntries(Object.entries(to).map(([childKey, item]) => [childKey, keepTappedId(from[childKey], item, tappedId, key, childKey)]));
 }
 
 function redactSensitivePayload(value: unknown, redact: (value: string) => string, key?: string): unknown {
@@ -389,7 +433,7 @@ function redactSensitivePayload(value: unknown, redact: (value: string) => strin
 
 export function isSensitiveStructuredKey(key: string | undefined): boolean {
   const normalized = (key ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
-  return /^(?:nin|bvn|accountnumber|accountno|otp|onetimepassword|onetimecode|flowtoken|providertoken|verificationtoken|accesstoken|refreshtoken|authorization|secret|secretkey)$/.test(normalized);
+  return /^(?:nin|bvn|accountnumber|accountno|otp|onetimepassword|onetimecode|flowtoken|providertoken|verificationtoken|accesstoken|refreshtoken|authorization|secret|secretkey|pin|cardpin|password|passcode|cvv|cvc|securitycode)$/.test(normalized);
 }
 
 function openAiOutputText(payload: unknown): string {

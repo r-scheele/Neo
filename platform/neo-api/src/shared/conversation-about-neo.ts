@@ -1,3 +1,4 @@
+import { redactSecrets } from "./secret-redaction";
 import type { OpenAiConversationPlannerConfig } from "./commerce-conversation-contracts";
 import { createOpenAiJsonPlannerTransport } from "./whatsapp-provider";
 
@@ -94,7 +95,7 @@ export type ConversationHistory = {
 
 /** Links and long numbers (phones, accounts, codes) never travel back to the model with old messages. */
 function promptHistory(history: ConversationHistory) {
-  const clean = (text: string) => Array.from(text
+  const clean = (text: string) => Array.from(redactSecrets(text)
     .replace(/(?:https?:\/\/|www\.)\S+|\b[\w-]+(?:\.[\w-]+)+[\/?]\S+/giu, "[link]")
     .replace(/\p{Nd}(?:[\s.,:•*()+_\/\p{Pd}-]*\p{Nd}){5,}/gu, "[number]"))
     .slice(0, 300).join("");

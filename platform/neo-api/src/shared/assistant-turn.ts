@@ -1,5 +1,6 @@
 // One assistant turn: the model reads the recent chat, calls read-only tools as it sees fit, then writes the reply.
 // Nothing here changes a record. Buying, paying and other consequential steps stay with their own confirmed handlers.
+import { redactSecrets } from "./secret-redaction";
 import { claimsNeoDidOrMadeSomething, redactedConversationHistory, type ConversationHistory } from "./conversation-about-neo";
 
 export type AssistantTool = {
@@ -82,7 +83,7 @@ export function createOpenAiAssistant(config: {
       // Judged on the unredacted text, where an order number is still whole. Redaction keeps the entries in place.
       recent: history.recent.map((entry, index) => canSearch && entry.from === "neo" && ORDER_REPLY_PATTERN.test(turn.history!.recent[index]!.text) ? { ...entry, text: "[an earlier reply about their orders]" } : entry),
     };
-    const text = JSON.stringify({ today: turn.now.slice(0, 10), earlierConversation: earlierConversation ?? null, message: turn.message });
+    const text = JSON.stringify({ today: turn.now.slice(0, 10), earlierConversation: earlierConversation ?? null, message: redactSecrets(turn.message) });
     const input: unknown[] = [{
       role: "user",
       content: turn.image ? [

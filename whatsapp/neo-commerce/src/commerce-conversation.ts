@@ -1,3 +1,4 @@
+import { WITHHELD_MESSAGE } from "../../../platform/neo-api/src/shared/secret-redaction";
 import { jobMatchesReply, jobRequest, latestJobReportReply } from "./job-report-presentation";
 import { createOpenAiAssistant, type AssistantTool, type AssistantTurnInput, type AssistantTurnResult, type AssistantTurnRunner }from "../../../platform/neo-api/src/shared/assistant-turn";
 import { assertStagingCommerceWrite, stagingCommerceWriteRefusal } from "../../../platform/neo-api/src/commerce/staging-writes";
@@ -615,13 +616,22 @@ export async function ingestWhatsAppWebhook(
       };
     } else if (isBuyerCheckoutFlowKey(suppliedFlowKey)) {
       if (!existingSession?.userId || !input.identityHashSecret) throw new WhatsAppFlowContractError("invalid_response_field", "buyer_checkout WhatsApp Flow is not bound to an active buyer session.");
-      const validated = await validateBuyerCheckoutFlowCompletion(db, {
-        response: parsedEvent.flowResponse,
-        tokenSecret: input.identityHashSecret,
-        actorUserId: existingSession.userId,
-        chatSessionId: existingSession.id,
-        now,
-      });
+      let validated;
+      try {
+        validated = await validateBuyerCheckoutFlowCompletion(db, {
+          response: parsedEvent.flowResponse,
+          tokenSecret: input.identityHashSecret,
+          actorUserId: existingSession.userId,
+          chatSessionId: existingSession.id,
+          now,
+        });
+      } catch (error) {
+        if (!(error instanceof BuyerCheckoutFlowError) || error.code !== "sensitive_address") throw error;
+        return answerTapWithoutTurn(db, {
+          event, provider, now, routeConversationIdentity, inboxEvent: input.lateEvent ? undefined : input.inboxEvent,
+          respond: (tx, session) => sendOutOfDateReply(tx, session, provider, `Checkout stopped. Open checkout again. ${error.message}`, now),
+        });
+      }
       event = {
         ...event,
         flowResponse: parsedEvent.flowResponse,
@@ -1069,7 +1079,9 @@ export async function ingestWhatsAppWebhook(
   });
 
   const noShopReply = "I haven’t opened a shop. Personal listings aren’t available here yet.";
-  const directReply = clarifySellerRead || Boolean(navigation || itemSearch) || jobTurn || sellerContact || savedRequestOwned || Boolean(privateReply);
+  // A withheld message is answered with a fixed notice and nothing else: Neo never acts on altered text.
+  const withheld = event.body === WITHHELD_MESSAGE;
+  const directReply = withheld || clarifySellerRead || Boolean(navigation || itemSearch) || jobTurn || sellerContact || savedRequestOwned || Boolean(privateReply);
   // “Shoes like this on Jumia” means the photo this person sent on this number a little earlier.
   const shownPhoto = privateEnabled && existingSession?.userId && existingSession.userId === existingUserIdentity?.id && channel
     ? referencedPhoto(event, readChatMetadata(existingSession).pendingItemPhoto,
@@ -1201,6 +1213,7 @@ export async function ingestWhatsAppWebhook(
   const preparedConversationalReply: PreparedConversationalReply | undefined = directReply
     ? { kind: "chat", knownHelpPhrase: false, source: "fallback",
         body: privateTurn ? "That option is no longer available. Please ask again."
+          : withheld ? "I removed that message because it may have had a password or PIN in it. Please don’t send those here. Send your request again without it."
           : clarifySellerRead ? "Which activity do you mean? You can also ask to see your activities."
           : stop ? notificationCommandReply(stop)
           : clarifyCancel ? "Which would you like to cancel? For a saved request, type My requests. For a listing, type My listings. Nothing has changed."

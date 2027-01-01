@@ -198,7 +198,8 @@ export async function taskConversation(db: AppDatabase, input: Input): Promise<R
     }
     const target = due ? { reminderId: due[2], expectedVersion: Number(due[3]) } : selected?.target ?? d?.target;
     const r = target && (await listReminders(db, actor)).find(x => x.id === target.reminderId && x.version === target.expectedVersion);
-    if (target && !r) return stale;
+    // Closing a question changes no reminder, so it still works when the reminder it was about has moved on.
+    if (target && !r && action !== "discard") return stale;
     if (due && r?.nextDueAt && r.repeat !== "once" && Date.parse(r.nextDueAt) <= Date.parse(now)) return stale;
     if (action === "next") return await list((d?.page ?? 0) + 1, d?.activeOnly);
     if (action === "select" && r) {
