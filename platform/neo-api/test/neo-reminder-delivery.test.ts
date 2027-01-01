@@ -968,9 +968,9 @@ test("an attempt from a version that did not record the handover stays unknown",
   await staysUnknown(f, staged, occurrenceId, 0);
 }));
 
-for (const [change, apply, state] of [
-  ["STOP", (f: Fixture) => f.receive("STOP"), "suppressed"],
-  ["withdrawn consent", (f: Fixture) => setNotificationPurposeConsent(f.db, f.participantId, "task_updates", false), "suppressed"],
+for (const [change, apply, reasonCode] of [
+  ["STOP", (f: Fixture) => f.receive("STOP"), "opted_out"],
+  ["withdrawn consent", (f: Fixture) => setNotificationPurposeConsent(f.db, f.participantId, "task_updates", false), "consent_required"],
   ["expiry", async (_f: Fixture, staged: Paid) => { staged.delivery.runtime.clock = () => ahead(13 * hour); }, "expired"],
 ] as const) {
   test(`a notice taken back is not sent after ${change}`, () => withDb(async (f) => {
@@ -982,7 +982,7 @@ for (const [change, apply, state] of [
     await apply(f, staged);
     for (const ms of [0, 1000, 2000]) await staged.tick(ahead(14 * hour + ms));
     assert.equal(staged.sends.length, 0);
-    assert.equal((await f.status(occurrenceId))?.state, state);
+    assert.deepEqual(await f.status(occurrenceId), { state: "suppressed", reasonCode });
     assert.deepEqual(await staged.holds(), [{ amount: 7, released: "not_sent", open: false }]);
   }));
 }
