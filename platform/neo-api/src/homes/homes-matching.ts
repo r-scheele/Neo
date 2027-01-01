@@ -388,7 +388,7 @@ const duplicate = current && await db.queryOne(`SELECT a.id FROM homes_match_ale
   LEFT JOIN outbox_commands o ON o.id=a.outbox_command_id
   WHERE a.tenant_id=$1 AND a.recipient_participant_id=$2 AND m.listing_id=$3 AND m.listing_version=$4 AND a.id<>$5
     AND (a.status IN ('delivered','reconciling') OR o.status='reconciling'
-      OR (o.status='processing' AND o.response_json::jsonb ->> 'dispatchState' = 'started')) LIMIT 1`, [command.tenantId, alert.recipient_participant_id, current.listingId, current.listingVersion, command.payload.alertId]);
+      OR o.response_json::jsonb ->> 'dispatchState' = 'started') LIMIT 1`, [command.tenantId, alert.recipient_participant_id, current.listingId, current.listingVersion, command.payload.alertId]);
 const recipientPhone = await db.queryOne<{ canonical_phone: string }>("SELECT canonical_phone FROM homes_participants WHERE id=$1 AND tenant_id=$2", [alert.recipient_participant_id, command.tenantId]);
 const preference = await db.queryOne<{ enabled: boolean }>("SELECT enabled FROM homes_mobile_notification_preferences WHERE tenant_id=$1 AND participant_id=$2 AND kind='match_alert'", [command.tenantId, alert.recipient_participant_id]);
 now = new Date().toISOString();

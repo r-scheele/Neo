@@ -358,11 +358,12 @@ const UNKNOWN_SINGLE_SEND = "This WhatsApp message may have arrived. It cannot b
 export const singleSendStarted = (command: OutboxCommand): boolean =>
   isSentOnce(command) && Boolean(command.response) && typeof command.response === "object" && "dispatchState" in (command.response as object);
 
+// The mark is kept, so the worker that made it can still settle this with the provider's answer.
+const unprovedSend = (command: OutboxCommand) =>
+  new AmbiguousProviderError("An earlier send of this message has no proved outcome.", undefined, command.response);
+
 export function refuseSecondSend(command: OutboxCommand): void {
-  if (singleSendStarted(command)) {
-    // The mark is kept, so the worker that made it can still settle this with the provider's answer.
-    throw new AmbiguousProviderError("An earlier send of this message has no proved outcome.", undefined, command.response);
-  }
+  if (singleSendStarted(command)) throw unprovedSend(command);
 }
 
 /** Saved before the send, so a crash after the provider takes the message cannot lead to a second one. */
@@ -1078,7 +1079,10 @@ async function settleOutboxFailure(db: AppDatabase, command: OutboxCommand, erro
           // The claim is locked. Release the marker and schedule the retry in one transaction.
           await tx.execute("UPDATE outbox_commands SET response_json = NULL WHERE id = $1", [command.id]);
         }
-        return await failOutboxCommand(tx, await getOutboxCommand(tx, command.id), error, time);
+        const current = await getOutboxCommand(tx, command.id);
+        // The mark of a worker that never settled outlives any other error, such as a failed read. Its send stays unknown.
+        const unknown = singleSendStarted(current) && !(error instanceof AmbiguousProviderError);
+        return await failOutboxCommand(tx, current, unknown ? unprovedSend(current) : error, time);
       }, { error });
     } catch (failure) {
       if (usesDurableOutboxDispatch(command)) {

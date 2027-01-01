@@ -421,7 +421,8 @@ function bindHomesAllowance(command: OutboxCommand, wait: HomesAllowanceWait, ch
  * transaction, so it stays when that transaction is lost. `failure` says what an error of the delivery means for the send.
  */
 function sendHomesNoticeOnce(db: AppDatabase, command: OutboxCommand, provider: WhatsAppProvider, requireAllowance: () => Promise<void>) {
-  const mark = bindReservedConnection(() => startSingleSend(db, command));
+  // In a transaction, because only that is ended on the reserved connection when its time is up.
+  const mark = bindReservedConnection(() => db.transaction((tx) => startSingleSend(tx, command)));
   let step: "before" | "marked" | "sending" | "refused" = "before";
   let reference: string | undefined;
   let refusal: unknown;
