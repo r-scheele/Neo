@@ -158,10 +158,15 @@ test("asked to confirm a payment that was not made, Neo says no in the person's 
 });
 
 test("an order number is looked up even when the planner took the message for an unmade payment", async () => {
-  for (const plan of [hint("answer"), hint("unproven_payment")]) {
+  const plans: Partial<ConversationPlan>[] = [hint("answer"), ...(["chat", "about_neo", "none", "closing"] as const).map((conversationalAct) => ({ ...hint("unproven_payment"), conversationalAct }))];
+  for (const plan of plans) {
     const turn = await send(customer(), "I paid for order NEO-20260710-ABCD. Can you check it?", { plan });
-    assert.match(turn.body, /could not open that order/, String(plan.purpose));
+    assert.match(turn.body, /could not open that order/, `${plan.purpose} ${plan.conversationalAct}`);
+    assert.doesNotMatch(turn.body, /send me the order number/);
   }
+  // A goodbye that mentions an order is still a goodbye.
+  const bye = await send(customer(), "Thanks, NEO-20260710-ABCD arrived. Bye", { plan: { ...hint("answer"), conversationalAct: "closing" } });
+  assert.doesNotMatch(bye.body, /could not open that order/);
 });
 
 test("while an order waits for payment the no says how to get a real payment checked", async () => {

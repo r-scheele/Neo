@@ -39,8 +39,9 @@ also fails when this table and the code differ.
 - Asked to confirm a payment or order that did not happen, or whether it would, Neo answers "No" in fixed words, in the reply
   language the person saved or else the one they wrote in (English or Nigerian Pidgin). The planner names this with the purpose
   `unproven_payment`, so it does not depend on the wording. No other model writes the answer and nothing is changed. Someone who says they
-  paid and wants it checked goes to their order or pending payment as before, and a message with an order number is always looked up.
-  A forwarded message is not read as the person's own question.
+  paid and wants it checked goes to their order or pending payment as before. If they typed an order number, that order is looked up instead of saying "No",
+  even when the planner also read the message as a goodbye. This holds while shopping is available and no order is waiting for
+  payment or for a typed step, such as the delivery address; those come first. A forwarded message is not read as the person's own question.
 - Checkout, a payment claim and the shop attention list are offered only when they can be used: checkout is available, an
   order is waiting for payment, or the attention list is switched on.
 - Exact shop commands such as "View orders" go straight to their handler without a model call. The handler refuses anyone who

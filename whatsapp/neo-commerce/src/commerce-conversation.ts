@@ -977,7 +977,7 @@ export async function ingestWhatsAppWebhook(
       // An order number names a record. Talk about it is answered from that record, or with a plain refusal, never from a product search.
       const numbered = commerceEnabled && !event.forwarded && event.messageType === "text"
         && (planned.intent === "buyer_discovery" || (planned.intent === "unknown"
-          && ["answer", "unproven_payment"].includes(planned.purpose ?? "answer") && planned.conversationalAct !== "closing" && !planned.semanticDelta))
+          && (planned.purpose === "unproven_payment" || ((planned.purpose ?? "answer") === "answer" && planned.conversationalAct !== "closing")) && !planned.semanticDelta))
         ? orderNumberFromTrackingRequest(event.body) : undefined;
       if (numbered) {
         const shop = ownsShop && sender ? await merchantForOwner(db, sender.id) : undefined;
