@@ -9442,7 +9442,7 @@ test("small talk and general questions get a real answer, keep the task as it wa
       async checkReply(input) { checked.push(input.reply); return { grounded: false, violations: ["neo_fact"] }; },
     };
     const trust = await ingestMockWhatsApp(db, "wa-event-chat-trust", "are your sellers legit?", phone, { conversationPlanner: grounded });
-    assert.equal(trust.outboundMessage?.body, "Sorry, I can’t answer that one right now.");
+    assert.match(trust.outboundMessage?.body ?? "", /^I can’t confirm or approve anything about payments, orders, prices, stock or sellers/);
     // The refusal earns one redraft, which is checked and refused too.
     assert.deepEqual(checked, ["Yes, everyone here has been properly checked, so you're in safe hands.", "Yes, everyone here has been properly checked, so you're in safe hands."]);
     const trustDecision = await db.queryOne<{ tool_results_json: string }>("SELECT tool_results_json FROM conversation_decisions WHERE message_event_id = $1", [trust.message.id]);
