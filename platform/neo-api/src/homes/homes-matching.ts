@@ -21,7 +21,8 @@ import {
   defineDomainConfirmationRegistration,
   findOpenDomainConfirmation,
 } from "../shared/platform/domain-confirmation";
-import type { WhatsAppProvider, WhatsAppOutboundMessagePayload } from "../shared/whatsapp-contracts";
+import type { MaybePromise, WhatsAppOutboundDelivery, WhatsAppProvider, WhatsAppOutboundMessagePayload } from "../shared/whatsapp-contracts";
+import { apartmentAlertsStopped } from "../shared/notifications/preferences";
 import { guardOutboundDisclosure, type DisclosureSubjectKey } from "../shared/platform/outbound-disclosure";
 import { recordExternalContentDecision, refuseExternalContentAction, type DisclosureDenialReason } from "../shared/platform/security-refusal";
 import { homesContactVisible, readHomesPrivacySettings } from "./mobile-privacy-notifications/privacy";
@@ -88,7 +89,7 @@ type SearchRow = {
   max_rent_minor_units: string | number | null; max_rent_period: "monthly" | "annual" | null; fee_treatment: "rent_only" | "rent_plus_disclosed_fees" | null;
   move_in_start: string | null; move_in_end: string | null; max_distance_km: string | number | null; desired_travel_minutes: number | null;
   travel_mode: "driving" | "walking" | "transit" | null; notification_preference: "standard" | "instant" | null;
-  notification_consent: boolean; version: number; expires_at: string | null; created_at: string; updated_at: string;
+  notification_consent: boolean; notification_consent_at?: string | null; version: number; expires_at: string | null; created_at: string; updated_at: string;
 };
 type MatchRow = {
   id: string; tenant_id: string; listing_id: string; listing_version: number; subscription_id: string; subscription_version: number;
@@ -327,10 +328,11 @@ export async function evaluateHomesSearchMatches(db: AppDatabase, input: Matchin
 
 export async function homesRentalCostNotificationAllowed(db: AppDatabase, command: OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "rental_cost_change" }>>): Promise<boolean> {
  const payload = command.payload;
- const allowed = await db.queryOne(`SELECT p.canonical_phone FROM homes_participants p JOIN homes_interests i ON i.tenant_id=p.tenant_id AND i.seeker_participant_id=p.id
+ const allowed = await db.queryOne<{ canonical_phone: string; notification_consent_at: string | null }>(`SELECT p.canonical_phone, s.notification_consent_at FROM homes_participants p JOIN homes_interests i ON i.tenant_id=p.tenant_id AND i.seeker_participant_id=p.id
       JOIN homes_search_subscriptions s ON s.id=i.subscription_id AND s.tenant_id=i.tenant_id JOIN homes_listings l ON l.id=i.listing_id AND l.tenant_id=i.tenant_id
-      WHERE p.tenant_id=$1 AND p.id=$2 AND l.id=$3 AND l.status='published' AND l.version >= $4 AND i.status='expressed' AND s.notification_consent=TRUE AND s.status='active' AND (s.expires_at IS NULL OR s.expires_at > $5) AND (l.expires_at IS NULL OR l.expires_at > $5) LIMIT 1`, [command.tenantId, payload.recipientParticipantId, payload.listingId, payload.listingVersion, new Date().toISOString()]);
- return Boolean(allowed && allowed.canonical_phone === payload.toPhoneNumber);
+      WHERE p.tenant_id=$1 AND p.id=$2 AND l.id=$3 AND l.status='published' AND l.version >= $4 AND i.status='expressed' AND s.notification_consent=TRUE AND s.status='active' AND (s.expires_at IS NULL OR s.expires_at > $5) AND (l.expires_at IS NULL OR l.expires_at > $5) ORDER BY s.notification_consent_at DESC NULLS LAST LIMIT 1`, [command.tenantId, payload.recipientParticipantId, payload.listingId, payload.listingVersion, new Date().toISOString()]);
+ return Boolean(allowed && allowed.canonical_phone === payload.toPhoneNumber
+  && !await apartmentAlertsStopped(db, payload.toPhoneNumber, allowed.notification_consent_at));
 }
 
 export async function queueHomesMatchMediaNotifications(db: AppDatabase, input: {
@@ -362,7 +364,10 @@ export async function queueHomesMatchMediaNotifications(db: AppDatabase, input: 
   return commands;
 }
 
-export async function dispatchHomesMatchAlert(db: AppDatabase, command: OutboxCommand<HomesMatchAlertCommandPayload>, send: (match: HomesMatch, listing: MatchAlertListing, fees: HomesCostFee[]) => ReturnType<WhatsAppProvider["sendMessage"]>, options?: { urgencyAccessEnabled?: boolean }): Promise<{ providerReference: string; response?: unknown }> {
+/** Everything slow is done. Calling it starts the provider call at once. */
+export type PreparedHomesSend = () => MaybePromise<WhatsAppOutboundDelivery>;
+
+export async function dispatchHomesMatchAlert(db: AppDatabase, command: OutboxCommand<HomesMatchAlertCommandPayload>, prepare: (match: HomesMatch, listing: MatchAlertListing, fees: HomesCostFee[]) => Promise<PreparedHomesSend>, options?: { urgencyAccessEnabled?: boolean }): Promise<{ providerReference: string; response?: unknown }> {
 const recipient = await db.queryOne<{ recipient_participant_id: string }>("SELECT recipient_participant_id FROM homes_match_alerts WHERE id=$1 AND tenant_id=$2", [command.payload.alertId, command.tenantId]);
 if (!recipient) throw new Error("Homes match alert is not available in this tenant.");
 return db.withAdvisoryLock(`homes-mobile-preference:${command.tenantId}:${recipient.recipient_participant_id}:match_alert`, () => db.transaction(async db => {
@@ -406,7 +411,18 @@ const listing = await db.queryOne<MatchAlertListing>(
     [current.listingId, command.tenantId],
   );
 if (!listing) throw new Error("Homes match listing is unavailable before delivery.");
-const delivery = await send(current, listing, await matchCostFees(db, current.tenantId, current.listingId));
+const stopped = async () => {
+  if (!await apartmentAlertsStopped(db, command.payload.toPhoneNumber, searchState.notification_consent_at ?? null)) return;
+  await db.execute("UPDATE homes_match_alerts SET status='suppressed',error_code='stopped',updated_at=$1 WHERE id=$2", [new Date().toISOString(), command.payload.alertId]);
+  return { providerReference: `homes-alert:${command.payload.alertId}:suppressed` };
+};
+// Before preparing, so a stopped alert uses no allowance. Again after it, as the last read before the provider call.
+const before = await stopped();
+if (before) return before;
+const send = await prepare(current, listing, await matchCostFees(db, current.tenantId, current.listingId));
+const meanwhile = await stopped();
+if (meanwhile) return meanwhile;
+const delivery = await send();
 const deliveredAt = new Date().toISOString();
 await db.execute("UPDATE homes_match_alerts SET status = 'delivered', provider_reference_hash = $1, delivered_at = $2, updated_at = $3 WHERE id = $4 AND status = 'pending'", [sha256(delivery.providerMessageId), deliveredAt, deliveredAt, command.payload.alertId]);
 await connectionEvent(db, { tenantId: command.tenantId ?? current.tenantId, subjectType: "alert", subjectId: command.payload.alertId, actorId: "homes-worker", eventType: "match_alert_delivered", sourceEventId: command.id, traceId: command.traceId, metadata: { delivered: true }, now: deliveredAt });

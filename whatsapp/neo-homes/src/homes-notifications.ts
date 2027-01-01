@@ -4,7 +4,7 @@ import type { UploadStorage } from '../../../platform/neo-api/src/shared/uploads
 import type { WhatsAppProvider, WhatsAppOutboundMessage } from '../../../platform/neo-api/src/shared/whatsapp-contracts';
 import { publicHomesAreaLabel } from '../../../platform/neo-api/src/homes/homes-listings';
 import { formatNaira, homesCostBreakdown, type HomesCostFee } from '../../../platform/neo-api/src/homes/homes-costs';
-import { dispatchHomesMatchAlert, dispatchHomesListerConsentNotification, dispatchHomesIntroductionNotification, dispatchHomesMatchMedia, homesRentalCostNotificationAllowed, costListing, type HomesMatch, type MatchAlertListing, type HomesMatchAlertCommandPayload, type HomesDomainNotificationCommandPayload } from '../../../platform/neo-api/src/homes/homes-matching';
+import { dispatchHomesMatchAlert, dispatchHomesListerConsentNotification, dispatchHomesIntroductionNotification, dispatchHomesMatchMedia, homesRentalCostNotificationAllowed, costListing, type HomesMatch, type PreparedHomesSend, type MatchAlertListing, type HomesMatchAlertCommandPayload, type HomesDomainNotificationCommandPayload } from '../../../platform/neo-api/src/homes/homes-matching';
 import { homesMediaPreview } from './homes-native-media';
 import { retireShownHomesOffer } from './homes-offers';
 
@@ -17,8 +17,11 @@ export async function deliverHomesDomainNotification(db: AppDatabase, command: O
     const payload = command.payload;
 
     if (!await homesRentalCostNotificationAllowed(db, command as OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "rental_cost_change" }>>)) return { providerReference: `rental-cost-change:${command.id}:suppressed` };
-    const result = await provider.sendMessage({ toPhoneNumber: payload.toPhoneNumber, messageType: "text", body: "An apartment you expressed interest in has changed its rental costs. Review its current itemised Total package and charges paid separately before confirming anything further.", channelAddress: payload.channelAddress,
+    const send = await prepareHomesSend(provider, { toPhoneNumber: payload.toPhoneNumber, messageType: "text", body: "An apartment you expressed interest in has changed its rental costs. Review its current itemised Total package and charges paid separately before confirming anything further.", channelAddress: payload.channelAddress,
       commandContext: { commandId: command.id, idempotencyKey: command.idempotencyKey, attempt: command.attempts, timeoutMs: 10000, traceId: command.traceId } });
+    // Asked again after the send guard's reads, so a STOP that arrived meanwhile still counts.
+    if (!await homesRentalCostNotificationAllowed(db, command as OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "rental_cost_change" }>>)) return { providerReference: `rental-cost-change:${command.id}:suppressed` };
+    const result = await send();
     return { providerReference: result.providerMessageId, response: result.rawPayload };
   }
   if (command.payload.kind === "match_media") return await deliverHomesMatchMedia(db, command as OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "match_media" }>>, provider, storage, mediaConfig);
@@ -27,10 +30,15 @@ export async function deliverHomesDomainNotification(db: AppDatabase, command: O
   return await deliverHomesMatchAlert(db, command as OutboxCommand<HomesMatchAlertCommandPayload>, provider, options);
 }
 
+/** Runs the send guard and allowance now, and leaves only the provider call for later. */
+async function prepareHomesSend(provider: WhatsAppProvider, message: WhatsAppOutboundMessage): Promise<PreparedHomesSend> {
+  return await provider.prepareMessageSend?.(message) ?? (() => provider.sendMessage(message));
+}
+
 export async function deliverHomesMatchAlert(db: AppDatabase, command: OutboxCommand<HomesMatchAlertCommandPayload>, provider: WhatsAppProvider, options?: { urgencyAccessEnabled?: boolean }): Promise<{ providerReference: string; response?: unknown }> {
 return await dispatchHomesMatchAlert(db, command, async (current, listing, fees) => {
 const message = matchAlertMessage(current, listing, fees);
-return await provider.sendMessage({
+return await prepareHomesSend(provider, {
     toPhoneNumber: command.payload.toPhoneNumber,
     ...message,
     channelAddress: command.payload.channelAddress,
