@@ -2,9 +2,10 @@ import { propertyWatch } from "../../../whatsapp/neo-commerce/src/property-watch
 import assert from "node:assert/strict";
 import test from "node:test";
 import { randomUUID } from "node:crypto";
-import { activityIntent, activityReply } from "../../../whatsapp/neo-commerce/src/activity-turn";
+import { activityIntent, activityReply, reminderActivityStatus } from "../../../whatsapp/neo-commerce/src/activity-turn";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl } from "../src/shared/db";
 import { changeDemandRequest, createDemandRequest } from "../src/neo-core/demand-requests";
+import { setNotificationPreferences } from "../src/shared/notifications/preferences";
 import type { WhatsAppInboundWebhookEvent } from "../src/shared/whatsapp-contracts";
 import { insertFixtureHomesParticipant, insertFixtureUser } from "./canonical-participant-fixture";
 import { approvePersonalItem } from "./personal-approval-fixture";
@@ -25,6 +26,14 @@ test("only whole activity questions are claimed", () => {
     "my requests", "stop", "Show me everything I’m tracking and stop it"]) assert.equal(activityIntent({ ...event, body }), false, body);
   assert.equal(activityIntent({ ...event, forwarded: true }), false);
   assert.equal(activityIntent({ ...event, messageType: "image" }), false);
+});
+
+test("the overview distinguishes scheduled, accepted and delivered reminders", () => {
+  assert.equal(reminderActivityStatus({ state: "scheduled" }), "scheduled");
+  assert.equal(reminderActivityStatus({ state: "sent", lastSend: "sent" }), "delivery unconfirmed");
+  assert.equal(reminderActivityStatus({ state: "scheduled", lastSend: "sent" }), "scheduled, last delivery unconfirmed");
+  assert.equal(reminderActivityStatus({ state: "scheduled", lastSend: "delivered" }), "scheduled, last reminder delivered");
+  assert.equal(reminderActivityStatus({ state: "delivered", lastSend: "delivered" }), "delivered");
 });
 
 test("the summary holds only what the sender owns or takes part in, and writes nothing", async t => {
@@ -93,12 +102,19 @@ test("the summary holds only what the sender owns or takes part in, and writes n
   const reply = await ask();
   for (const line of ["Saved requests (2):", "• Generator: saved, alerts off", "• Blender: waiting for your confirmation",
     "Your personal listings (3):", "• Ada phone: live", "• Held laptop: published, but not currently visible", "• Draft chair: draft, not public",
-    "Home searches (1):", "• Self-contain, Tanke: active", "Your home listings (1):", "• Flat, Tanke: in review",
+    "Home searches (1):", "• Self-contain, Tanke: saved search, no active alerts", "Your home listings (1):", "• Flat, Tanke: in review",
     "Offer conversations: 1 waiting for your reply, 1 waiting for the other person.", "This doesn’t cover orders"]) {
     assert.ok(reply.includes(line), line + "\n" + reply);
   }
   assert.doesNotMatch(reply, /Secret|Bola|Sold table|Cancelled|234800|350,?000|310,?000|to-ada/);
   assert.deepEqual(await state(), before);
+
+  await db.execute(`UPDATE homes_search_subscriptions SET notification_consent=TRUE,
+    notification_consent_at=$1, notification_consent_event_id='consent' WHERE id='s-ada'`, [now]);
+  assert.match(await ask(), /Self-contain, Tanke: monitoring active/);
+  await setNotificationPreferences(db, "ada", { optedOut: true });
+  assert.match(await ask(), /Self-contain, Tanke: monitoring active/);
+  await setNotificationPreferences(db, "ada", { optedOut: false });
 
   // Activity must respect the deadline before the expiry worker updates either status.
   const past = new Date(Date.parse(now) - 1000).toISOString();
@@ -108,7 +124,7 @@ test("the summary holds only what the sender owns or takes part in, and writes n
     await db.execute("UPDATE homes_listings SET status='published', expires_at=$1 WHERE id='l-s-ada'", [expiry]);
     const summary = await db.transaction(tx => activityReply(tx, event, "ada", now));
     const visible = expiry === null || expiry === future;
-    assert.equal(summary.includes("Self-contain, Tanke: active"), visible, `search expiry ${expiry}`);
+    assert.equal(summary.includes("Self-contain, Tanke: monitoring active"), visible, `search expiry ${expiry}`);
     assert.equal(summary.includes("Flat, Tanke: published"), visible, `listing expiry ${expiry}`);
   }
 
@@ -150,6 +166,15 @@ test("activity shows a mapped saved rental once, only for the verified conversat
   const summary = await ask(tenant);
   assert.doesNotMatch(summary, /Private Estate/);
   assert.match(summary, /Home searches \(1\):\n• .*Karsana: saved search, no active alerts/);
+  await db.execute(`UPDATE homes_search_subscriptions SET status='active', commerce_watch_step='watching', notification_consent=TRUE,
+    notification_consent_at=$2, notification_consent_event_id='consent' WHERE participant_id=$1 AND commerce_watch_step IS NOT NULL`, [owner!.id, now]);
+  assert.match(await ask(tenant), /Karsana: monitoring active/);
+  await setNotificationPreferences(db, "ada", { optedOut: true });
+  assert.match(await ask(tenant), /Karsana: saved search, no active alerts/);
+  await setNotificationPreferences(db, "ada", { optedOut: false });
+  await db.execute(`INSERT INTO homes_mobile_notification_preferences(tenant_id,participant_id,kind,enabled,updated_at)
+    VALUES ($1,$2,'match_alert',FALSE,$3)`, [tenant, owner!.id, now]);
+  assert.match(await ask(tenant), /Karsana: saved search, no active alerts/);
   assert.doesNotMatch(await ask(), /Karsana/);
   assert.doesNotMatch(await ask("other"), /Karsana/);
   assert.doesNotMatch(await ask(tenant, "bola", BOLA), /Karsana/);
