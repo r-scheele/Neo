@@ -7,6 +7,8 @@ import { redactedConversationHistory } from "../src/shared/conversation-about-ne
 import { openTestDatabase, runMigrations } from "../src/shared/db";
 import type { ChannelRoute } from "../src/shared/platform/channel-routing";
 import { redactSecrets, redactSecretsDeep } from "../src/shared/secret-redaction";
+import type { WhatsAppProvider } from "../src/shared/whatsapp-contracts";
+import { mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 
 const SECRETS: Array<[string, string]> = [
   ["PIN na 4821", "4821"], ["my password is mango", "mango"], ["my CVV is 913", "913"], ["PIN: 1/2/3/4", "1/2/3/4"],
@@ -182,11 +184,22 @@ test("no hosted request or stored row carries a typed secret, on the turn or lat
   const planner = createOpenAiConversationPlanner({ apiKey: "test", baseUrl: "https://model.invalid", maximumAttempts: 1 });
   const phone = "+2348022277001";
   const secrets = SECRETS.map(([, secret]) => secret);
+  // Random segments in mock delivery IDs can collide with the short PIN fixtures.
+  let deliveryCount = 0;
+  const provider: WhatsAppProvider = {
+    ...mockWhatsAppProvider,
+    async sendMessage(message) {
+      const delivery = await mockWhatsAppProvider.sendMessage(message);
+      const suffix = String(++deliveryCount).padStart(12, "0");
+      return { ...delivery, providerMessageId: `mock_whatsapp_00000000-0000-4000-8000-${suffix}` };
+    },
+  };
   for (const body of [...SECRETS.map(([words]) => words), "What did I just say?"]) {
     const eventId = randomUUID();
     await ingestWhatsAppWebhook(db, {
       verifiedEvent: { eventId, providerMessageId: eventId, fromPhoneNumber: phone, channelRoute, body, messageType: "text", rawPayload: { text: { body } } },
       conversationPlanner: planner,
+      provider,
     });
   }
   assert.ok(requests.length > 0, "no hosted request was captured");
