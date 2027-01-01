@@ -369,6 +369,7 @@ With a saved search, send “Change the area to Lekki”. “Change my search to
 Neo shows the new search and asks for “Confirm change” or “Keep old search”. Check that nothing changes before the answer, and that the
 home type, rent limit and preference stay unless the message changed them. Neo names any part it did not use.
 A draft stays without alerts, an active search keeps its alerts only while permission and delivery still hold, and a paused one stays paused.
+A confirmed change ends an open alert question about the old search; choose “Notify me” again. The change also works after “Edit search”.
 The answer expires after 15 minutes. After another topic, name the home (“Change my apartment area to Lekki”).
 Must-haves and move-in dates cannot be changed this way on the Commerce number yet.
 

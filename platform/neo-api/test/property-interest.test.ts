@@ -353,7 +353,9 @@ test("a saved area changes only after an explicit answer, and alerts stay as the
   assert.match(await send(draft, first.id, "interactive"), /no longer current/i);
   // Nothing is guessed, dropped in silence or saved when the request cannot be read.
   for (const [message, reply] of [["Change the area", /which area.*nothing changed/is], ["Change the area to 12 Allen Avenue Ikeja", /which area.*nothing changed/is],
-    ["Change the area to Lekki, must have a borehole", /must-haves.*nothing changed/is], ["Change the area to Lekki and stop alerts", /did not use the rest of your message/i],
+    ["Change the area to Lekki, must have a borehole", /must-haves.*nothing changed/is], ["Change the area to Lekki and stop alerts", /did not use “stop alerts”/i],
+    ["Change the area to Lekki and make it a 2 bedroom flat", /one-bedroom apartment in Lekki.*did not use “make it a 2 bedroom flat”/is], ["change the area to garki area for ₦5m per year", /in garki area, up to ₦5,000,000 a year(?!.*did not use)/is],
+    ["Change the area to Lekki, preferably in an estate. Move in next month", /did not use your move-in date/i],
     ["Change the area to Lekki, preferably with a balcony. Stop alerts", /preferably with a balcony.*did not use “Stop alerts”/is], ["Change the area to Karsana", /already set to that/i]] as const) {
     assert.match(await send(draft, message), reply, message);
     assert.deepEqual(await saved(draft), karsana);
@@ -383,6 +385,22 @@ test("a saved area changes only after an explicit answer, and alerts stay as the
   assert.match(await send(draft, allow.id, "interactive"), /no longer current/i);
   assert.deepEqual(await saved(draft), { ...karsana, rent: 4_000_000 });
   assert.deepEqual(await db.query("SELECT participant_id FROM neo_notification_permissions WHERE scope_key='apartment_match_alerts' AND granted"), []);
+  // Changing the rent during an alert review also ends that review, and a typed answer works. So does a change after “Edit search”.
+  const reviewed = "+2348019700604";
+  for (const message of [question, "Notify me", "Flexible", "Change my budget to ₦4m per year"]) await send(reviewed, message);
+  assert.match(await send(reviewed, "Confirm rent"), /updated your rent limit.*₦4,000,000.*no alerts are active/is);
+  assert.deepEqual(buttons.map(b => b.title), ["Notify me", "Edit search", "Nearby areas"]);
+  await send(reviewed, "Notify me"); assert.match(await send(reviewed, "Flexible"), /₦4,000,000.*allow alerts/is);
+  for (const answer of ["Keep old search", "Confirm change"]) for (const edit of ["Change the area to Lekki", "Change my apartment area to Wuse 2"]) {
+    const before = await saved(reviewed);
+    await tap(reviewed, "Edit search");
+    assert.match(await send(reviewed, edit), /Confirm change/i, edit);
+    assert.deepEqual(await saved(reviewed), before);
+    assert.match(await send(reviewed, answer), answer === "Confirm change" ? /updated your search/i : /kept your search/i);
+    assert.deepEqual(await saved(reviewed), { ...before, ...(answer === "Confirm change" ? { area: edit.split(" to ")[1] } : {}) });
+  }
+  assert.match(await tap(reviewed, "Notify me"), /when would you like to move in/i);
+  assert.doesNotMatch(await send(reviewed, "Change my move-in date to soon"), /which area/i);
   // An active search keeps its consent and alerts. A paused one stays paused.
   const active = "+2348019700603";
   for (const message of [question, "Notify me", "Flexible", "Allow alerts"]) await send(active, message);

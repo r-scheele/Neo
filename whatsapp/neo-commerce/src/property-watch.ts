@@ -107,7 +107,8 @@ function corrected(text: string) {
 /** A request to change the area. Nothing else is claimed here, so a move-in date or a product search keeps its own route. */
 function areaEdit(text: string, now: string | undefined, saved: { areaLabel?: string; apartmentType?: string } = {}) {
   const correction = corrected(text), edit = readHomesSearchEdit(correction ?? text, now, saved);
-  if (!edit || ("unclear" in edit ? correction : !edit.criteria.areaLabel)) return;
+  // “Change my move-in date to soon” is not a question about the area.
+  if (!edit || ("unclear" in edit ? correction || !(edit.area || /\b(?:area|location|neighbou?rhood|search)\b/i.test(text)) : !edit.criteria.areaLabel)) return;
   // “Change my search to a phone in Lekki” is not about a home.
   return /\bsearch\s+to\b/i.test(text) && !namesHome.test(text) ? undefined : edit;
 }
@@ -116,8 +117,14 @@ function homeBudget(text: string) {
   const named = text.replace(/^((?:please )?(?:change|update|set|raise|lower|reduce) (?:my |the )?)(?=(?:budget|limit) to\b)/i, "$1apartment ");
   return named !== text && editRent.test(named) ? named : undefined;
 }
-/** The words of a request without its closing punctuation or courtesy. */
-const editText = (text: string) => text.toLowerCase().replace(/(?:[\s,.!?”"]|\b(?:please|pls|abeg|thanks|thank you))+$/, "");
+/** What follows the area in a request where only the area, and perhaps a rent limit, could be used. */
+function unusedWords(text: string, area: string, request = "") {
+  const at = text.toLowerCase().lastIndexOf(area.toLowerCase());
+  if (at < 0) return "the rest of your message";
+  const rest = text.slice(at + area.length).replace(request.split("” for ")[1] ?? "", "")
+    .replace(/^(?:[\s,.!?”"]|\b(?:and|for)\b)+|(?:[\s,.!?”"]|\b(?:for|please|pls|abeg|thanks|thank you))+$/gi, "");
+  return rest && "“" + rest.slice(0, 80) + "”";
+}
 /** An edit that names the home needs no earlier message to say what it is about. */
 const editsHome = (text: string) => editRent.test(text.trim()) || (namesHome.test(text) && !homeBudget(text.trim()) && !!areaEdit(text.trim(), undefined));
 const editsSearch = (text: string, now: string | undefined) => !!homeBudget(text) || !!areaEdit(text, now);
@@ -206,8 +213,8 @@ async function afterRental(db: AppDatabase, input: Intent) {
 type HomeTarget = { id: string; version: number };
 
 async function current(db: AppDatabase, input: Intent, target?: HomeTarget) {
-  const rows = await db.query<{ id: string; participant_id: string; step: Step; status: string; user_id: string; version: number; updated_at: string }>(
-    `SELECT s.id,s.version,s.status,s.updated_at,s.participant_id,s.commerce_watch_step AS step,u.id AS user_id
+  const rows = await db.query<{ id: string; participant_id: string; step: Step; status: string; user_id: string; version: number; updated_at: string; complete: boolean }>(
+    `SELECT s.area_label IS NOT NULL AND s.apartment_type IS NOT NULL AND s.max_rent_minor_units IS NOT NULL AS complete,s.id,s.version,s.status,s.updated_at,s.participant_id,s.commerce_watch_step AS step,u.id AS user_id
      FROM users u JOIN homes_participants p ON p.canonical_phone=u.phone_number
      JOIN homes_search_subscriptions s ON s.participant_id=p.id AND s.tenant_id=p.tenant_id
      WHERE u.identity_state='active' AND u.phone_number=$1 AND s.tenant_id=$2 AND (p.user_id IS NULL OR p.user_id=u.id) AND s.source_route_id=$3
@@ -283,8 +290,10 @@ export function otherHomeSearch(db: AppDatabase, userId: string, now: string) {
 
 // A later status question may refer to the last rental conversation. It cannot revive an old button or consent.
 async function rentalContext(db: AppDatabase, input: Intent, row: Awaited<ReturnType<typeof current>>) {
-  if (!row || !input.homesBrowseTenantId || !input.userId || row.step === "details" || row.step === "kind") return false;
+  if (!row || !input.homesBrowseTenantId || !input.userId || row.step === "kind") return false;
   const intent = interestIntent(input.text ?? "");
+  // After “Edit search” a complete search can still take a change, but no other question.
+  if (row.step === "details" && (intent || !row.complete)) return false;
   if (input.focus?.current && input.now && (intent === "check" || intent === "request")) {
     if (intent === "request" && await otherHomeSearch(db, input.userId, input.now)) return false;
     return !row.ambiguous && resolveFocus({
@@ -323,12 +332,14 @@ async function rentalContext(db: AppDatabase, input: Intent, row: Awaited<Return
       || (row.step === "move" && buttons(row, "results").some(b => b.title === "Notify me" && b.id === body))
       // Saving the move-in choice advances the search by one version.
       || (row.step === "review" && buttons({ id: row.id, version: row.version - 1 }, "move").some(b => b.id === body))
+      || (row.step === "details" && [...buttons(row, "results"), ...buttons(row, "review")].some(b => b.title === "Edit search" && b.id === body))
       || (row.step === "watching" && body.startsWith("pw:allow:"));
   if (prior.message_type !== "text") return false;
   if (editAnswer.test(body) || rentAnswer.test(body) || editsHome(body)) return true;
   if (/^nearby areas$/i.test(body) || updates.test(body) || pause.test(body) || resume.test(body)
       || (row.step === "watching" && /^(?:confirm watch|allow alerts)$/i.test(body))
       || (row.step === "move" && /^notify me[.!?]?$/i.test(body))
+      || (row.step === "details" && /^edit search$/i.test(body))
       || (row.step === "review" && follows("move", body))) return true;
   if (begins(body) && !supply(body)) return true;
   // Recheck the preceding answer against its own Nearby prompt, including the original time and route.
@@ -339,7 +350,7 @@ async function rentalContext(db: AppDatabase, input: Intent, row: Awaited<Return
 /** “Change the area to…” belongs to the saved search when it names a home or the chat is still about that search. */
 async function editsSaved(db: AppDatabase, input: Intent, row: Awaited<ReturnType<typeof current>>) {
   const text = input.text?.trim() ?? "";
-  if (input.choiceId || !row || row.step === "kind" || row.step === "details" || !editsSearch(text, input.now)) return false;
+  if (input.choiceId || !row || row.step === "kind" || (row.step === "details" && !row.complete) || !editsSearch(text, input.now)) return false;
   return editsHome(text) || await rentalContext(db, input, row);
 }
 
@@ -347,9 +358,9 @@ function follows(step: Step, text: string) {
   if (cancel.test(text) || updates.test(text)) return true;
   if (pause.test(text) && step === "review") return true;
   if (step === "results" || step === "watching" || step === "move") {
-    if (pause.test(text) || editRent.test(text) || rentAnswer.test(text)) return true;
+    if (pause.test(text) || editRent.test(text)) return true;
   }
-  if (step !== "kind" && step !== "details" && editAnswer.test(text)) return true;
+  if (step !== "kind" && (editAnswer.test(text) || rentAnswer.test(text))) return true;
   if (step === "watching") return resumeWatch(text);
   if (step === "kind") return false;
   if (step === "results") return /^(?:notify me|(?:okay,? )?(?:can you )?(?:please )?watch out\b.*|let me know when it.s available)[.!?]?$/i.test(text) || /^(edit search|nearby areas)$/i.test(text);
@@ -646,6 +657,16 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
       await delivery(db, search);
     }
   };
+  // A confirmed change ends an alert question about the old search, and “Edit search”. The next step is the results.
+  const backToResults = async (steps: Step[]) => {
+    if (search.status !== "draft" || !row || !steps.includes(row.step)) return false;
+    const watchScope = { ...rentScope, actionType: "property_watch" as const };
+    const review = await findOpenDomainConfirmation(db, prompts, watchScope);
+    if (review) await cancelDomainConfirmation(db, prompts, { ...watchScope, token: review.token });
+    await db.execute("UPDATE homes_search_subscriptions SET commerce_watch_step='results' WHERE id=$1", [search.id]);
+    return true;
+  };
+  const resultChoices = () => buttons(search, "results").filter(choice => delivery || choice.title !== "Notify me");
   const remember = () => {
     if (!input.focus) return;
     const expiry = Date.parse(input.now) + 24 * 60 * 60_000;
@@ -662,13 +683,17 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
     const bound = { ...rentScope, token: pending.token };
     if (choice.title === "Keep old rent") {
       await cancelDomainConfirmation(db, rentChange, bound);
-      return { body: "I kept the original rent limit. " + summary(search) };
+      const back = await backToResults(["details"]);
+      return { body: "I kept the original rent limit. " + summary(search), choices: back ? resultChoices() : undefined };
     }
     const claimed = await claimDomainConfirmation(db, rentChange, { ...bound, confirmationEventId: input.eventId });
+    const wasActive = search.status === "active";
     await applyEdit(claimed.payload.version, { maxRentMinorUnits: claimed.payload.amount });
     await completeDomainConfirmation(db, rentChange, { tenantId, id: claimed.id, now: input.now, result: { version: search.version } });
     remember();
-    return { body: "I updated your rent limit. " + summary(search) + (search.status === "paused" ? " Alerts remain paused." : "") };
+    const back = await backToResults(["review", "details"]);
+    return { body: "I updated your rent limit. " + summary(search) + (search.status === "paused" ? wasActive ? " Alerts are now paused." : " Alerts remain paused." : back ? " No alerts are active." : ""),
+      choices: back ? resultChoices() : undefined };
   }
   if (input.choiceId?.startsWith("pw:edit:") || (!input.choiceId && editAnswer.test(text))) {
     const pending = await findOpenDomainConfirmation(db, searchChange, { ...rentScope, actionType: "change_search" });
@@ -679,7 +704,8 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
     const bound = { ...rentScope, token: pending.token };
     if (choice.title === "Keep old search") {
       await cancelDomainConfirmation(db, searchChange, bound);
-      return { body: "I kept your search as it was. " + summary(search) };
+      const back = await backToResults(["details"]);
+      return { body: "I kept your search as it was. " + summary(search), choices: back ? resultChoices() : undefined };
     }
     if (await otherHomeSearch(db, input.userId, input.now)) return { body: "Which home search do you mean? Nothing changed." };
     const claimed = await claimDomainConfirmation(db, searchChange, { ...bound, confirmationEventId: input.eventId });
@@ -687,18 +713,11 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
     await applyEdit(claimed.payload.version, claimed.payload.edit);
     await completeDomainConfirmation(db, searchChange, { tenantId, id: claimed.id, now: input.now, result: { version: search.version } });
     remember();
-    // An alert question asked about the old search no longer applies.
-    const reviewing = row?.step === "move" || row?.step === "review";
-    if (reviewing) {
-      const watchScope = { ...rentScope, actionType: "property_watch" as const };
-      const review = await findOpenDomainConfirmation(db, prompts, watchScope);
-      if (review) await cancelDomainConfirmation(db, prompts, { ...watchScope, token: review.token });
-      await db.execute("UPDATE homes_search_subscriptions SET commerce_watch_step='results' WHERE id=$1", [search.id]);
-    }
+    await backToResults(["move", "review", "details"]);
     return { body: "I updated your search. " + await browse(db, search, input.now)
       + (search.status === "paused" ? wasActive ? " Alerts are now paused." : " Alerts remain paused."
         : search.status === "active" ? " Your alerts now follow this search." : " No alerts are active."),
-      choices: search.status === "draft" ? buttons(search, "results").filter(choice => delivery || choice.title !== "Notify me") : undefined };
+      choices: search.status === "draft" ? resultChoices() : undefined };
   }
   if (input.choiceId?.startsWith("pw:activity:") && row) {
     const action = propertyActivityChoices({ ...search, step: row.step }).find(c => c.id === input.choiceId);
@@ -822,10 +841,11 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
     remember();
     const change: SearchEdit = { areaLabel: area, ...(apartmentType ? { apartmentType } : {}), ...(amount ? { maxRentMinorUnits: amount } : {}), ...(preferences ? { preferences } : {}) };
     const left = [...(found.unread ?? []).map(part => "“" + part.slice(0, 80) + "”"),
-      ...("unclear" in edit && !editText(text).endsWith(area.toLowerCase()) ? ["the rest of your message"] : [])];
+      ...(found.criteria.moveInStart || found.criteria.moveInEnd || found.moveDateNeedsClarification ? ["your move-in date"] : []),
+      ...("unclear" in edit ? [unusedWords(text, area, edit.request)] : [])].filter(Boolean);
     const leftOut = left.length ? " I did not use " + left.join(" or ") + "." : "";
     if (Object.entries(change).every(([key, value]) => search[key as keyof SearchEdit] === value))
-      return { body: "Your search is already set to that: " + summary(search) + leftOut };
+      return { body: "Your search is already set to that: " + summary(search) + leftOut, choices: await backToResults(["details"]) ? resultChoices() : undefined };
     const body = await browse(db, { ...search, ...change, maxRentPeriod: "annual" }, input.now)
       + leftOut + " Change your search from " + search.areaLabel + " to this one? Reply “Confirm change” or “Keep old search”. Nothing has changed yet.";
     const pending = await createDomainConfirmation(db, searchChange, { ...rentScope, actionType: "change_search", subjectType: "homes_search",
