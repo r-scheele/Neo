@@ -2413,7 +2413,17 @@ test("Commerce property watch keeps the rental criteria, verifies consent and ne
     const offering = "I'm looking for a 2 bedroom flat in Yaba, offering 2m per year";
     assert.equal(await propertyWatchIntent(db, { ...scope, text: offering }), true);
     assert.match((await turn(offering))!.body, /2 bedroom flat in Yaba, up to ₦2,000,000/i);
-    const disabled = await turn(question, undefined, true, false);
+    const completePrevious = () => db.execute("UPDATE inbox_events SET status='completed', completed_at=$1 WHERE provider_event_id=$2",
+      [scope.now, route.routeId + ":property-" + count]);
+    const replaceDraft = async (request: string, delivery = true, worker = true, tap = false) => {
+      const before = await searches();
+      const preview = await turn(request, undefined, delivery, worker);
+      assert.deepEqual(preview!.choices!.map(c => c.title), ["Replace search", "Keep search"]);
+      assert.deepEqual(await searches(), before);
+      await completePrevious();
+      return tap ? turn("", preview!.choices![0].id, delivery, worker) : turn("Replace search", undefined, delivery, worker);
+    };
+    const disabled = await replaceDraft(question, true, false);
     assert.deepEqual(disabled!.choices!.map(c => c.title), ["Edit search", "Nearby areas"]);
     assert.match(disabled!.body, /alerts aren’t available/i);
     const findOne = "Let me know when you find one.";
@@ -2444,8 +2454,6 @@ test("Commerce property watch keeps the rental criteria, verifies consent and ne
     const nearbyButton = disabled!.choices![1];
     const nearbyPrompt = await turn("", nearbyButton.id, false);
     assert.match(nearbyPrompt!.body, /which nearby area or city.*Karsana.*no alerts/is);
-    const completePrevious = () => db.execute("UPDATE inbox_events SET status='completed', completed_at=$1 WHERE provider_event_id=$2",
-      [scope.now, route.routeId + ":property-" + count]);
     await completePrevious();
     const cityText = "Is there any area listed in abuja?";
     const cityReceipt = await inbound(cityText);
@@ -2489,9 +2497,18 @@ test("Commerce property watch keeps the rental criteria, verifies consent and ne
     await turn("I need an apartment.");
     assert.doesNotMatch(await followLast(), /Karsana/);
     await turn("Rent");
-    assert.match((await turn("2 bedroom in Karsana, 3m a year", undefined, false))!.body, /Karsana/);
+    const twoBed = "2 bedroom in Karsana, 3m a year";
+    assert.match((await replaceDraft(twoBed, false, true, true))!.body, /2 bedroom.*Karsana/i);
     assert.match(await followLast(), /Karsana.*alerts aren’t available/is);
-    await turn("Notify me");
+    await turn("I need an apartment.");
+    await turn("Rent");
+    const repeated = await searches();
+    assert.deepEqual((await turn(twoBed, undefined, false))!.choices!.map(c => c.title), ["Edit search", "Nearby areas"]);
+    assert.deepEqual(await searches(), repeated);
+    await replaceDraft(question);
+    await completePrevious();
+    assert.equal(await propertyWatchIntent(db, { ...scope, text: "Notify me" }), true);
+    assert.match((await turn("Notify me"))!.body, /move/i);
     const obsolete = await turn("Flexible");
     assert.equal(obsolete!.choices![0].title, "Allow alerts");
     await turn(stopMonitoring);

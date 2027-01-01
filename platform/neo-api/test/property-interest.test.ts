@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
-import test from "node:test";
+import test, { type TestContext } from "node:test";
 import { mockConversationPlanner } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
 import { openTestDatabase, runMigrations } from "../src/shared/db";
 import { getInboxEvent } from "../src/shared/durable-queue";
@@ -10,7 +10,7 @@ import { createRuntimeWorkerHandlers, receiveWhatsAppCallback } from "../src/sha
 import { mockLogisticsProvider } from "../src/shared/shipments";
 import { mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 
-test("signed interest follow-up describes the owned search and still requires explicit permission", async t => {
+async function setup(t: TestContext) {
   const db = openTestDatabase();
   t.after(() => db.close());
   await runMigrations(db);
@@ -23,16 +23,17 @@ test("signed interest follow-up describes the owned search and still requires ex
       featureProfileId: "test", templateProfileId: "test", flowProfileId: "test", evidenceProfileId: "test" },
   });
   const replies: string[] = [];
-  let buttons: {id: string; title: string}[] = [];
+  const buttons: {id: string; title: string}[] = [];
   const handlers = createRuntimeWorkerHandlers(db, {
     whatsappProvider: { ...mockWhatsAppProvider, async sendMessage(message) {
       replies.push(message.body ?? "");
-      buttons = message.interactive?.type === "button" ? message.interactive.buttons : [];
+      buttons.splice(0, buttons.length, ...(message.interactive?.type === "button" ? message.interactive.buttons : []));
       return { providerMessageId: randomUUID() };
     } },
     paymentProvider: mockPaymentProvider, logisticsProvider: mockLogisticsProvider, conversationPlanner: mockConversationPlanner,
     whatsappDeliveryMode: "direct", paymentDeliveryMode: "outbox", logisticsDeliveryMode: "outbox",
     automatedCommerceWritesEnabled: false, commerceEnabled: true, privateTurnsEnabled: true,
+    reminderDeliveryAvailable: async () => true,
     homesBrowseTenantId: "neo-homes", propertyDeliveryAvailable: async (_, phone) => phone !== "+2348019700033",
   });
   async function send(phone: string, body: string, messageType = "text") {
@@ -54,6 +55,11 @@ test("signed interest follow-up describes the owned search and still requires ex
     return replies.join(" ");
   }
   const question = "I’m looking for a one-bedroom apartment in Karsana, preferably an estate. My budget is like 3m per year.";
+  return { db, send, question, buttons };
+}
+
+test("signed interest follow-up describes the owned search and still requires explicit permission", async t => {
+  const { db, send, question, buttons } = await setup(t);
   const interest = "Okay, do you have my interest registered? And you message me when it becomes available";
   const informal = "+2348019700081";
   const checks = ["Any update?", "Did you find anything?", "Abeg check am", "Pls check it again for me"];
@@ -165,13 +171,13 @@ test("signed interest follow-up describes the owned search and still requires ex
   }
   const taps = "+2348019700050";
   await send(taps, question);
-  let options = buttons;
+  let options = buttons.slice();
   for (const title of ["Notify me", "Flexible"]) {
     const button = options.find(b => b.title === title);
     assert.ok(button);
     const prompt = await send(taps, button.id, "interactive");
     assert.match(prompt, title === "Notify me" ? /move in/i : /Allow alerts/i);
-    options = buttons;
+    options = buttons.slice();
     const before = await searches();
     for (let i = 0; i < 2; i++) assert.match(await send(taps, "Is my interest registered?"), /draft.*Karsana.*alerts are off/is);
     assert.deepEqual(await searches(), before);
@@ -270,4 +276,174 @@ test("signed interest follow-up describes the owned search and still requires ex
   assert.match(await send(controls, fresh.id, "interactive"), /more than one/i);
   await db.execute("UPDATE homes_search_subscriptions SET expires_at=$1 WHERE id=$2", [new Date().toISOString(), subscription.id]);
   assert.match(await send(controls, fresh.id, "interactive"), /no longer current/i);
+});
+
+test("typed rentals respect refusals, rent periods and explicit draft replacement", async t => {
+  const { db, send, question, buttons } = await setup(t);
+  const renter = "+2348019700511";
+  const request = "I need a 2 bedroom apartment in Jabi, budget ₦3,000,000 per year";
+  const savedRows = () => db.query("SELECT * FROM homes_search_subscriptions ORDER BY id");
+  for (const suffix of ["Do not save it.", "Don’t save this search.", "Without saving it.", "I don’t want you to save it.", "Do not ever save it.", "I don’t want this saved."]) {
+    assert.match(await send(renter, request + ". " + suffix), /nothing was saved/i);
+    assert.deepEqual(await savedRows(), []);
+  }
+  for (const period of ["per week", "a week", "for 6 months", "for six months", "per month", "/6 months", "per wk", "for half a year", "(6 months)"]) {
+    assert.match(await send(renter, request.replace("per year", period)), /yearly rent limit/i);
+    assert.deepEqual(await savedRows(), []);
+  }
+  await send(renter, question + " I can wait for 6 months.");
+  const oldDraft = await savedRows();
+  assert.equal(oldDraft.length, 1);
+  assert.match(await send(renter, request + ". Do not save it."), /nothing was saved/i);
+  assert.match(await send(renter, request.replace("per year", "for 6 months")), /yearly rent limit/i);
+  assert.match(await send(renter, request), /Jabi.*replace.*Karsana/is);
+  const oldChoice = buttons.find(b => b.title === "Replace search")!;
+  assert.ok(oldChoice);
+  assert.match(await send(renter, "Keep search"), /kept.*Karsana/i);
+  assert.match(await send(renter, request), /replace/i);
+  assert.match(await send(renter, oldChoice.id, "interactive"), /no longer current/i);
+  await send(renter, request);
+  t.mock.timers.tick(16 * 60_000);
+  assert.match(await send(renter, "Replace search"), /no longer current/i);
+  await send(renter, request);
+  assert.match(await send(renter, "Please create an alert for this."), /which home search/i);
+  await send(renter, request);
+  await send(renter, "Maybe");
+  assert.match(await send(renter, "Replace search"), /no longer current/i);
+  assert.deepEqual(await savedRows(), oldDraft);
+  await send(renter, request);
+  await db.execute("UPDATE homes_search_subscriptions SET version=version+1");
+  assert.match(await send(renter, "Replace search"), /no longer current/i);
+  assert.deepEqual(await db.query("SELECT area_label FROM homes_search_subscriptions"), [{ area_label: "Karsana" }]);
+  await send(renter, request);
+  const replace = buttons.find(b => b.title === "Replace search")!;
+  assert.match(await send(renter, replace.id, "interactive"), /Jabi/i);
+  assert.deepEqual(await db.query(`SELECT area_label, status, notification_consent FROM homes_search_subscriptions
+    WHERE participant_id IN (SELECT id FROM homes_participants WHERE canonical_phone=$1)`, [renter]),
+    [{ area_label: "Jabi", status: "draft", notification_consent: false }]);
+  const jabi = await savedRows();
+  await send(renter, question);
+  const refused = buttons.find(b => b.title === "Replace search")!;
+  await send(renter, "Do not save this.");
+  assert.match(await send(renter, refused.id, "interactive"), /no longer current/i);
+  assert.deepEqual(await savedRows(), jabi);
+  await send(renter, question);
+  assert.match(await send(renter, "Replace search"), /Karsana/i);
+  assert.notDeepEqual(await savedRows(), jabi);
+  assert.deepEqual(await db.query("SELECT id FROM homes_search_subscriptions WHERE notification_consent OR status='active'"), []);
+});
+
+test("an independent reminder can interrupt a rental preview without confirming either one", async t => {
+  const { db, send, question, buttons } = await setup(t);
+  const phone = "+2348019700512";
+  await send(phone, question);
+  await send(phone, "I need a 2 bedroom apartment in Jabi, budget ₦3,000,000 per year");
+  const home = buttons.find(b => b.title === "Replace search")!;
+  assert.ok(home);
+  await send(phone, "Remind me to call mum at 5pm");
+  const reminder = buttons.find(b => b.title === "Confirm reminder")!;
+  assert.ok(reminder);
+  const reviews = () => db.query("SELECT domain FROM platform_pending_confirmations WHERE status='awaiting_confirmation' ORDER BY domain");
+  await send(phone, "Maybe");
+  for (const reply of ["Yes", "ok", "confirm", "go ahead", "no"]) await send(phone, reply);
+  assert.deepEqual(await reviews(), [{ domain: "homes" }, { domain: "reminder-chat" }]);
+  assert.deepEqual(await db.query("SELECT area_label FROM homes_search_subscriptions"), [{ area_label: "Karsana" }]);
+  assert.deepEqual(await db.query("SELECT task_id FROM neo_reminders"), []);
+  await send(phone, reminder.id, "interactive");
+  assert.deepEqual(await reviews(), [{ domain: "homes" }]);
+  assert.match(await send(phone, home.id, "interactive"), /Jabi/i);
+  assert.equal((await db.query("SELECT task_id FROM neo_reminders")).length, 1);
+  assert.deepEqual(await db.query("SELECT area_label, notification_consent FROM homes_search_subscriptions"),
+    [{ area_label: "Jabi", notification_consent: false }]);
+});
+
+test("reminder menus allow explicit rent reviews without approving ambiguous or stale replies", async t => {
+  const { db, send, question, buttons } = await setup(t);
+  const phone = "+2348019700513";
+  const ask = "Change my apartment budget to ₦3.5m";
+  const rent = async () => Number((await db.queryOne<{ amount: string }>(
+    "SELECT max_rent_minor_units AS amount FROM homes_search_subscriptions"))!.amount);
+  await send(phone, question);
+  await send(phone, "Remind me tomorrow at 4pm to pay rent");
+  const reminder = buttons.find(b => b.title === "Confirm reminder")!;
+  assert.ok(reminder);
+  assert.match(await send(phone, ask), /apartment rent or your reminder/i);
+  await send(phone, reminder.id, "interactive");
+  assert.match(await send(phone, "Show my reminders"), /pay rent/i);
+  const saved = await db.query("SELECT * FROM neo_reminders");
+  assert.equal(saved.length, 1);
+  assert.doesNotMatch(await send(phone, "Actually make it ₦3.5m"), /Confirm rent/i);
+  assert.match(await send(phone, ask), /Confirm rent/i);
+  const old = buttons.find(b => b.title === "Confirm rent")!;
+  assert.ok(old);
+  await send(phone, "Keep old rent");
+  assert.match(await send(phone, "Reminder 1"), /pay rent/i);
+  assert.match(await send(phone, ask), /Confirm rent/i);
+  const current = buttons.find(b => b.title === "Confirm rent")!;
+  await send(phone, "Yes");
+  await send(phone, old.id, "interactive");
+  assert.equal(await rent(), 300000000);
+  await send(phone, current.id, "interactive");
+  assert.equal(await rent(), 350000000);
+  assert.deepEqual(await db.query("SELECT * FROM neo_reminders"), saved);
+});
+
+for (const approve of ["Allow alerts", "Confirm watch"]) {
+  test("replacement invalidates an earlier watch review for " + approve, async t => {
+    const { db, send, question, buttons } = await setup(t);
+    const phone = "+2348019700514";
+    await send(phone, question);
+    if (approve === "Confirm watch") {
+      await db.execute(`INSERT INTO neo_notification_permissions (participant_id, scope, scope_key, granted)
+        SELECT id, 'purpose', 'apartment_match_alerts', TRUE FROM users WHERE phone_number=$1`, [phone]);
+    }
+    await send(phone, "Notify me");
+    assert.match(await send(phone, "Flexible"), new RegExp(approve));
+    const old = buttons.find(b => b.title === approve)!;
+    assert.ok(old);
+    const state = async () => ({
+      permissions: await db.query("SELECT * FROM neo_notification_permissions WHERE scope_key='apartment_match_alerts'"),
+      searches: await db.query("SELECT area_label, status, notification_consent, version FROM homes_search_subscriptions"),
+      registrations: await db.query("SELECT id FROM homes_search_events WHERE event_type='commerce_watch_registered'"),
+    });
+    const before = await state();
+    assert.equal(before.permissions.length, approve === "Confirm watch" ? 1 : 0);
+    assert.deepEqual(before.registrations, []);
+    assert.equal(before.searches[0].notification_consent, false);
+    assert.match(await send(phone, "I need a 2 bedroom apartment in Jabi, budget ₦4m per year"), /Jabi.*replace.*Karsana/is);
+    const keep = buttons.find(b => b.title === "Keep search")!;
+    await send(phone, approve);
+    assert.deepEqual(await state(), before);
+    await send(phone, old.id, "interactive");
+    assert.deepEqual(await state(), before);
+    assert.match(await send(phone, keep.id, "interactive"), /kept.*Karsana/i);
+    await send(phone, approve);
+    assert.deepEqual(await state(), before);
+    t.mock.timers.tick(16 * 60_000);
+    await send(phone, old.id, "interactive");
+    assert.deepEqual(await state(), before);
+    await send(phone, "Notify me");
+    assert.match(await send(phone, "Flexible"), new RegExp(approve));
+    const fresh = buttons.find(b => b.title === approve)!;
+    assert.notEqual(fresh.id, old.id);
+    await send(phone, old.id, "interactive");
+    assert.deepEqual((await state()).registrations, []);
+    assert.match(await send(phone, fresh.id, "interactive"), /watching.*Karsana/is);
+    assert.equal((await state()).registrations.length, 1);
+  });
+}
+
+test("a refused replacement stays cancelled and a completed one identifies the new draft", async t => {
+  const { db, send, question, buttons } = await setup(t);
+  const phone = "+2348019700515";
+  const request = "I need a 2 bedroom apartment in Jabi, budget ₦4m per year";
+  await send(phone, question);
+  await send(phone, request);
+  const old = buttons.find(b => b.title === "Replace search")!;
+  assert.match(await send(phone, "Don't replace my search"), /kept/i);
+  assert.match(await send(phone, old.id, "interactive"), /no longer current/i);
+  assert.deepEqual(await db.query("SELECT area_label FROM homes_search_subscriptions"), [{ area_label: "Karsana" }]);
+  await send(phone, request);
+  await send(phone, "Replace search");
+  assert.match(await send(phone, "Are you watching for me?"), /draft.*Jabi.*off/is);
 });

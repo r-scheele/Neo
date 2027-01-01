@@ -26,3 +26,22 @@ The overlap test uses a second saved search fixture for the same person. Each pa
 with zero failures. The first pass records two matches for one home but prepares just one notice.
 Repeating the pass and lowering the second search’s budget after another match each add zero matches
 to the captured set and zero notices. This checks matching only, without registering the second search through chat or sending messages.
+
+## Typed rental requests
+
+Run `node --import tsx --test test/property-interest.test.ts` with the private test database.
+A refusal to save leaves searches alone. Weekly and six-month budgets prompt for a yearly limit.
+With a saved draft, another complete request previews the new search. Choose **Replace search**
+or **Keep search** within 15 minutes. A typed answer must immediately follow the preview.
+After starting a reminder, use the original search button to return. A bare “yes” approves
+neither task. A stale choice or changed draft leaves the original in place. Replacing a draft does not enable alerts.
+
+Previewing another rental ends the earlier move-in or alert question. Neither its buttons
+nor a typed approval can activate the old search. To start alerts after keeping the original,
+say “Notify me” and complete a fresh review. “Don't replace my search” cancels the offer.
+After replacing, “Are you watching for me?” describes the new draft with alerts off.
+
+After a typed or tapped replacement, “Let me know when you find one” refers to the newly
+confirmed search. The confirmation must match the person, conversation, event and current
+search version. “Notify me” starts the move-in question and still requires separate consent.
+Repeating identical criteria, including an omitted preference, needs no replacement.
