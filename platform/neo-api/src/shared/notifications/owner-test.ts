@@ -4,7 +4,7 @@
 
 import { isDeepStrictEqual } from "node:util";
 import { insertAuditLogAsync } from "../audit";
-import { findCostFx } from "../costs/pricing";
+import { findCostFx, findCostRate } from "../costs/pricing";
 import type { AppDatabase } from "../db";
 import { canonicalParticipantPhoneKeyOf } from "../identity";
 import type { WhatsAppInboundWebhookEvent, WhatsAppOutboundMessage } from "../whatsapp-contracts";
@@ -43,8 +43,8 @@ type Sent = { id: string; step: Step; reference: string | null };
 type Test = {
   /** The reminder question, and the reminder it saved. Random ids. */
   question: string; task?: string;
-  /** The message that asked for the reminder. `phone` is gone once its person is erased. */
-  request: string; askedAt: number; phone?: string; route: string;
+  /** The message that asked for the reminder. Once its person is erased `phone` is gone and `erasedAt` says when. */
+  request: string; askedAt: number; phone?: string; erasedAt?: string;
   sent: Sent[]; end: number; closed: boolean;
 };
 
@@ -57,22 +57,32 @@ async function readTest(tx: AppDatabase): Promise<Test | undefined> {
   const first = lines.find(({ kept }) => kept.step === "question");
   if (!first?.kept.question || !first.kept.request) return;
   const { question, request } = first.kept;
-  const row = await tx.queryOne<{ created_at: string; occurred_at: string; event: string; conversation: string | null }>(
-    `SELECT created_at, occurred_at, provider_event_id AS event, CASE WHEN payload_json <> '{}' THEN conversation_key END AS conversation
+  const row = await tx.queryOne<{ created_at: string; occurred_at: string; erased: string | null; conversation: string | null }>(
+    `SELECT created_at, occurred_at, privacy_erased_at AS erased, CASE WHEN payload_json <> '{}' THEN conversation_key END AS conversation
      FROM inbox_events WHERE id = $1`, [request]);
   if (!row) return;
   const over = lines.find(({ action }) => action === OVER);
   const saved = await tx.queryOne<{ id: string }>("SELECT task_id AS id FROM neo_task_events WHERE event_key = 'request:reminder:' || $1 AND operation = 'create'", [question]);
   const split = row.conversation?.lastIndexOf(":") ?? -1;
   return {
-    question, request, askedAt: earliest(row), route: row.event.slice(0, row.event.indexOf(":")),
+    question, request, askedAt: earliest(row),
     task: saved?.id ?? lines.find(({ kept }) => kept.task)?.kept.task,
-    phone: row.conversation ? row.conversation.slice(split + 1) : undefined,
+    ...(row.conversation ? { phone: row.conversation.slice(split + 1) } : { erasedAt: row.erased ?? row.created_at }),
     sent: lines.flatMap(({ id, kept, reference }) => kept.step ? [{ id, step: kept.step, reference }] : []),
     end: Math.min(Date.parse(first.at) + TEST_MS, over ? Date.parse(over.at) : Infinity), closed: !!over,
   };
 }
 const isOver = (test: Test, at = Date.now()) => test.closed || at >= test.end;
+/**
+ * Whose test it is. Only once they are erased does the setting say, and only if the person it names can be them: erasing
+ * somebody empties what they wrote, so a number with older messages still on record belongs to somebody else.
+ */
+async function ownerOf(tx: AppDatabase, test: Test, named: string | null) {
+  if (test.phone || !named) return test.phone;
+  return await tx.queryOne(
+    `SELECT 1 FROM inbox_events WHERE event_type = 'whatsapp_message' AND conversation_key LIKE '%:' || $1 AND privacy_erased_at IS NULL
+       AND payload_json <> '{}' AND created_at::timestamptz < $2::timestamptz LIMIT 1`, [named, test.erasedAt]) ? undefined : named;
+}
 const has = (test: Test, step: Step) => test.sent.some((line) => line.step === step);
 
 /** Whether the one attempt is still there: a test is running, and it was not taken. */
@@ -118,12 +128,13 @@ export async function takeOwnerTest(tx: AppDatabase, attemptId: string, after: {
 
 /**
  * The recorded price of one service message as if charged: in kobo, and in US cents with the tax reserve added. Null
- * without a price or exchange rate, or when this many more would take the test past its cap.
+ * without a verified price and exchange rate, or when this many more would take the test past its cap.
  */
 export async function ownerTestPrice(tx: AppDatabase, phone: string, at: Date, messages: number) {
   const minor = await estimateNotificationCost(tx, { provider: "meta", phone, category: "service", occurredAt: at });
   const usd = await findCostFx(tx, "USD", at);
-  if (minor === null || !usd) return null;
+  const rate = await findCostRate(tx, { provider: "meta", product: "whatsapp", operation: "send", market: "NG", category: "service", unit: "message" }, at);
+  if (minor === null || usd?.confidence !== "verified" || rate?.confidence !== "verified") return null;
   const cents = minor / Number(usd.ngn_minor_per_minor) * (1 + TAX_RESERVE);
   const spent = await tx.queryOne<{ cents: string }>(
     "SELECT coalesce(sum((after_snapshot::jsonb ->> 'cents')::numeric), 0) AS cents FROM audit_logs WHERE entity_type = $1 AND action = $2", [REMINDER_TEST, SPENT]);
@@ -150,10 +161,13 @@ export async function ownerReminderPrice(tx: AppDatabase, owner: OwnerTest, inte
   return price && await proved(tx, owner, test, intents, at) ? price.minor : null;
 }
 
-/** Given the attempt about to leave, its state, waiting messages and pauses are read in the same statement. */
+/**
+ * When the proof runs out, or undefined without one: too late for the reminder, or 24 hours after either message. Given
+ * the attempt about to leave, its state, waiting messages and pauses are read in the same statement.
+ */
 async function proved(tx: AppDatabase, test: OwnerTest, { question, request }: Test, intents: readonly NotificationIntent[], now: Date, leaving?: string) {
   const [intent] = intents;
-  if (intents.length !== 1 || intent?.eventType !== "reminder" || !intent.taskId || intent.routeId !== test.routeId) return false;
+  if (intents.length !== 1 || intent?.eventType !== "reminder" || !intent.taskId || intent.routeId !== test.routeId) return;
   // The time is the provider's own: a message stored without one is not proof of the 24 hours.
   const signed = (event: string) => `${event}.provider = 'meta' AND ${event}.event_type = 'whatsapp_message' AND ${event}.domain = 'commerce'
     AND ${event}.tenant_id = t.origin_tenant_id AND ${event}.conversation_key = r.route_id || ':' || u.phone_number
@@ -161,8 +175,10 @@ async function proved(tx: AppDatabase, test: OwnerTest, { question, request }: T
     AND ${event}.payload_json::jsonb #>> '{channelAddress,phoneNumberId}' = $6 AND ${event}.privacy_erased_at IS NULL
     AND ${event}.payload_json::jsonb ->> 'occurredAt' = ${event}.occurred_at
     AND ${event}.occurred_at::timestamptz > $7::timestamptz - interval '24 hours' AND ${event}.occurred_at::timestamptz <= $7::timestamptz`;
-  return !!await tx.queryOne(
-    `SELECT 1 FROM neo_reminders r
+  const proof = await tx.queryOne<{ until: Date }>(
+    `SELECT least(o.due_at + $15 * interval '1 millisecond', asked.occurred_at::timestamptz + interval '24 hours',
+       confirmed.occurred_at::timestamptz + interval '24 hours') AS until
+     FROM neo_reminders r
      JOIN neo_tasks t ON t.id = r.task_id AND t.participant_id = r.participant_id AND t.state NOT IN ('paused', 'cancelled', 'expired', 'failed')
      JOIN users u ON u.id = r.participant_id AND u.identity_state = 'active' AND u.phone_number = $3
      JOIN neo_task_wake_rules w ON w.task_id = t.id
@@ -193,7 +209,8 @@ async function proved(tx: AppDatabase, test: OwnerTest, { question, request }: T
            AND (scope = 'purpose' AND scope_key = 'task_updates' OR scope = 'task' AND scope_key = t.id))))`,
     [intent.taskId, intent.participantId, test.recipient, test.routeId, test.accountId, test.addressId, now.toISOString(),
       intent.deduplicationKey, new Date(now.getTime() - LATEST_MS).toISOString(), intent.data.text, intent.data.version, leaving ?? null,
-      question, request]);
+      question, request, LATEST_MS]);
+  return proof && new Date(proof.until).getTime();
 }
 
 /** The one reserved attempt, in progress, still proved, never let out before, and exactly the message built for it. */
@@ -218,8 +235,9 @@ async function payForReminder(tx: AppDatabase, message: WhatsAppOutboundMessage,
   if (!price || price.minor > item.minor) return false;
   await record(tx, SPENT, REMINDER_TEST, context.commandId, { step: "reminder" satisfies Step, cents: price.cents, task: test.task });
   // Last, so nothing slow stands between reading the person's permission, then the clock, and the send.
-  return await proved(tx, { recipient, routeId: address.routeId, accountId: address.businessAccountId, addressId: address.phoneNumberId },
-    test, [item.intent], new Date(), context.commandId) && Date.now() < test.end - SPARE_MS;
+  const until = await proved(tx, { recipient, routeId: address.routeId, accountId: address.businessAccountId, addressId: address.phoneNumberId },
+    test, [item.intent], new Date(), context.commandId);
+  return until !== undefined && Date.now() < Math.min(until, test.end - SPARE_MS);
 }
 
 /**
@@ -237,42 +255,41 @@ const ANSWERS = `CASE WHEN o.domain = 'neo-registration' THEN o.canonical_payloa
 
 type Said = Pick<Partial<WhatsAppInboundWebhookEvent>, "eventId" | "body" | "messageType" | "quotedMessageId" | "occurredAt">;
 /** An incoming message. `at` is when WhatsApp received it, which can be long before it was stored here. */
-type Asked = { id?: string; at: number; said: Said; route: string; erased?: boolean };
-type Answer = { queued?: number; /** Its person was erased after it was queued. */ erased?: boolean; asked?: Asked };
+type Asked = { id?: string; at: number; said: Said; route?: string; erased?: boolean };
+type Answer = { queued?: number; /** Its person was erased after it was queued. */ erased?: boolean; registration?: boolean; asked?: Asked };
 const earliest = (row: { created_at: string; occurred_at: string }) => Math.min(Date.parse(row.created_at), Date.parse(row.occurred_at));
 
 /** The message being answered. A sign-in reply is not queued, so its sender says what it answers. */
 async function answered(tx: AppDatabase, message: WhatsAppOutboundMessage): Promise<Answer> {
   const context = message.commandContext;
-  const route = message.channelAddress?.routeId ?? "";
-  const command = context && await tx.queryOne<{ answers: string | null; created_at: string; erased: boolean }>(
-    `SELECT ${ANSWERS} AS answers, o.created_at, o.canonical_payload_json = '{}' AS erased FROM outbox_commands o WHERE o.id = $1`, [context.commandId]);
+  const route = message.channelAddress?.routeId;
+  const command = context && await tx.queryOne<{ answers: string | null; created_at: string; erased: boolean; registration: boolean }>(
+    `SELECT ${ANSWERS} AS answers, o.created_at, o.domain = 'neo-registration' AS registration, o.canonical_payload_json = '{}' AS erased FROM outbox_commands o WHERE o.id = $1`, [context.commandId]);
   if (!command) {
     const said = context?.inReplyTo;
     return said ? { asked: { at: said.occurredAt ? Date.parse(said.occurredAt) : Date.now(), said, route } } : {};
   }
-  const { erased } = command;
+  const { erased, registration } = command;
   const queued = Date.parse(command.created_at);
   const row = await tx.queryOne<{ id: string; created_at: string; occurred_at: string; erased: boolean; payload: string; event: string }>(
     `SELECT id, created_at, occurred_at, payload_json = '{}' AS erased, payload_json AS payload, provider_event_id AS event
      FROM inbox_events WHERE id = $1`, [command.answers]);
-  if (!row) return { queued, erased };
+  if (!row) return { queued, erased, registration };
   // Read here and not in SQL: the database refuses some text that people can send.
   const said = JSON.parse(row.payload) as Said;
-  return { queued, erased, asked: { id: row.id, at: earliest(row), said, route: routeOf(row.event, said) ?? route, erased: row.erased } };
+  return { queued, erased, registration, asked: { id: row.id, at: earliest(row), said, route: routeOf(row.event, said) ?? route, erased: row.erased } };
 }
 const routeOf = (event: string, { eventId }: Said) => eventId && event.endsWith(":" + eventId) ? event.slice(0, -eventId.length - 1) : undefined;
 
 /**
- * Whether an incoming message taps a button of the test, or quotes a message of it, on the same number. Each is an exact
- * id. A quote that fits nothing on record counts too while the id of a test message is unknown, when `known` says whose
+ * Whether an incoming message taps a button of the test, or quotes a message of it, on any number. Each is an exact id.
+ * A quote that fits nothing on record counts too while the id of a test message is unknown, when `known` says whose
  * test it is. Without that, nobody can be told apart by it.
  *
  * WhatsApp also names the message a tapped button sits on. The test's own messages carry only reminder buttons, so any
  * other button belongs to its last reply, such as the one that confirms a deletion request. That tap is a new request.
  */
 async function pointsAtTest(tx: AppDatabase, test: Test, { said, route }: Asked, known: boolean) {
-  if (route !== test.route) return false;
   const subject = subjectOf(said.body);
   if (subject && (subject === test.question || subject === test.task)) return true;
   const quoted = said.quotedMessageId;
@@ -318,14 +335,16 @@ async function startsTest(tx: AppDatabase, message: WhatsAppOutboundMessage, { a
  * A message to the person in the test, or to the one it may start with. Until the question leaves and once the test is
  * over the usual rules decide, except for what is left of it, which is refused. In between, a tap on the question gets one
  * plain reply. So does the next thing the person does, whatever it is, and that ends the test: nobody is kept waiting for
- * it. No reply carries reminder buttons, so nothing new can grow out of the test.
+ * it. No reply carries reminder buttons, so nothing new can grow out of the test. A reply from a registration number never
+ * leaves during it: that number keeps nothing about what a message quotes, so a quote of it could not be known later.
  */
 async function decide(tx: AppDatabase, test: Test | undefined, message: WhatsAppOutboundMessage, phone: string): Promise<"refused" | "other"> {
   const id = message.commandContext?.commandId;
   const answer = await answered(tx, message);
   const { asked } = answer;
-  const pay = async (step: Step, kept?: object) => {
-    const price = await ownerTestPrice(tx, phone, new Date(), MESSAGES - (test?.sent.length ?? 0));
+  // Room is kept for what each step still needs: all four to begin, the last reply after "saved", and then nothing.
+  const pay = async (step: Exclude<Step, "reminder">, kept?: object) => {
+    const price = await ownerTestPrice(tx, phone, new Date(), { question: MESSAGES, saved: 2, last: 1 }[step]);
     if (price) await record(tx, SPENT, REMINDER_TEST, id!, { step, cents: price.cents, ...kept });
     return !!price;
   };
@@ -342,11 +361,11 @@ async function decide(tx: AppDatabase, test: Test | undefined, message: WhatsApp
   if (asked.at < test.askedAt) return "other";
   if (asked.id === test.request || test.sent.some((line) => line.id === id)) return "refused";
   const plain = message.messageType !== "template" && !message.template && !buttonsOf(message).some((button) => button.startsWith("rt:"));
-  const tapped = asked.route === test.route && subjectOf(asked.said.body) === test.question;
+  const tapped = subjectOf(asked.said.body) === test.question;
   if (tapped && plain && !has(test, "saved")) return await pay("saved") ? "other" : "refused";
   // "Confirm reminder" again changes nothing. "Cancel" after it is a wish to stop, so it ends the test like anything else.
   if (tapped && has(test, "saved") && asked.said.body!.trim().endsWith(":0")) return "refused";
-  const paid = plain && await pay("last");
+  const paid = plain && !answer.registration && await pay("last");
   await close(tx, test);
   return paid ? "other" : "refused";
 }
@@ -356,31 +375,36 @@ const close = async (tx: AppDatabase, test: Test) => {
 };
 
 /**
- * A message that reached a staging number, before anything acts on it. True when it is left over from a test that ended:
- * it taps or quotes it, so nothing acts on it and nothing is answered. STOP was already applied when it arrived. Questions
- * about reminders still open from the test are closed first, so later words cannot settle on one.
+ * A message that reached a staging number, before anything acts on it. "drop" when it is left over from a test that ended:
+ * sent during it, or a tap or quote of it. Nothing acts on it and nothing is answered. STOP was already applied when it
+ * arrived. Questions about reminders still open from the test are closed first, so later words cannot settle on one.
+ * `cancel` is the test's reminder, when this message means it will never be sent.
  */
-export async function ownerTestLeftover(db: AppDatabase, event: { id: string; eventType: string; providerEventId: string; occurredAt: string; createdAt: string; payload: unknown },
-  named: string | null) {
-  if (event.eventType !== "whatsapp_message") return false;
+export async function ownerTestIntake(db: AppDatabase, event: { id: string; eventType: string; providerEventId: string; occurredAt: string; createdAt: string; payload: unknown },
+  named: string | null): Promise<{ drop?: boolean; cancel?: string }> {
+  if (event.eventType !== "whatsapp_message") return {};
   const seen = await readTest(db);
-  if (!seen || !isOver(seen)) return false;
+  if (!seen) return {};
   const said = event.payload as Said & { fromPhoneNumber?: string };
-  const phone = said.fromPhoneNumber && canonicalParticipantPhoneKeyOf(said.fromPhoneNumber);
-  const owner = seen.phone ?? named;
-  if (owner && phone !== owner) return false;
+  const owner = await ownerOf(db, seen, named);
+  const theirs = !!owner && !!said.fromPhoneNumber && canonicalParticipantPhoneKeyOf(said.fromPhoneNumber) === owner;
+  if (seen.phone && !theirs) return {};
+  // "Confirm reminder" and the request itself are how a reminder gets sent. Anything else before it went ends the test.
+  const going = event.id === seen.request || subjectOf(said.body) === seen.question && said.body!.trim().endsWith(":0");
+  const cancel = seen.phone && seen.task && !has(seen, "reminder") && (isOver(seen) || !going) ? seen.task : undefined;
+  if (!isOver(seen)) return { cancel };
   return await db.transaction(async (tx) => {
     await lockTest(tx);
     const test = (await readTest(tx))!;
     await close(tx, test);
-    if (owner) await tx.execute(
+    if (test.phone) await tx.execute(
       `UPDATE platform_pending_confirmations c SET status = 'cancelled', updated_at = $2 FROM users u, inbox_events i
        WHERE c.domain = 'reminder-chat' AND c.status = 'awaiting_confirmation' AND u.id = c.actor_id AND u.phone_number = $1
          AND i.provider_event_id = c.subject_id || ':' || substr(c.idempotency_key, length(c.session_id) + 2)
          AND i.occurred_at::timestamptz >= $3::timestamptz AND i.occurred_at::timestamptz <= $4::timestamptz`,
-      [owner, new Date().toISOString(), new Date(test.askedAt).toISOString(), new Date(test.end).toISOString()]);
-    return await pointsAtTest(tx, test, { at: earliest({ created_at: event.createdAt, occurred_at: event.occurredAt }), said,
-      route: routeOf(event.providerEventId, said) ?? "" }, !!owner);
+      [test.phone, new Date().toISOString(), new Date(test.askedAt).toISOString(), new Date(test.end).toISOString()]);
+    return { cancel, drop: await leftOver(tx, test, { at: earliest({ created_at: event.createdAt, occurred_at: event.occurredAt }), said,
+      route: routeOf(event.providerEventId, said) }, theirs) };
   });
 }
 
@@ -388,22 +412,23 @@ export async function ownerTestLeftover(db: AppDatabase, event: { id: string; ev
  * The send guard's question, asked once for each try at sending. "reminder": the one reminder, allowed in place of
  * certification. "refused": it must not leave, whatever else would allow it. "other": the usual rules decide. `named` is
  * the number the setting names, or null when it is empty. Every staging number asks. The test's person is the one who
- * asked for its reminder. Only once they are erased does the setting say who that was, and with neither only an exact id
- * does, for that one message. `apart` runs the payment outside any transaction the sender holds, because it must be on
- * record before the message leaves.
+ * asked for its reminder. When nobody can say who that was, only an exact id does, for that one message. `ahead` is set when
+ * the message would be sent later than this: the reminder is refused then, because permission can change in between. `apart`
+ * runs the payment outside any transaction the sender holds, because it must be on record before the message leaves.
  */
 export async function ownerTestDecision(db: AppDatabase, message: WhatsAppOutboundMessage, named: string | null,
-  apart = <T>(work: () => Promise<T>) => work()): Promise<"reminder" | "refused" | "other"> {
+  { apart = (work) => work(), ahead = false }: { apart?: <T>(work: () => Promise<T>) => Promise<T>; ahead?: boolean } = {}): Promise<"reminder" | "refused" | "other"> {
   const phone = canonicalParticipantPhoneKeyOf(message.toPhoneNumber);
   const id = message.commandContext?.commandId;
   const reminder = id && await db.queryOne(
     `SELECT 1 FROM audit_logs WHERE action = $2 AND entity_id = $1 UNION ALL
      SELECT 1 FROM neo_notification_attempts a JOIN neo_notification_intents i ON i.delivery_id = a.delivery_id
      WHERE a.id = $1 AND i.intent ->> 'eventType' = 'reminder' LIMIT 1`, [id, RESERVED]);
+  if (reminder && ahead) return "refused";
   if (!reminder) {
     const test = await readTest(db);
-    const owner = test?.phone ?? named;
-    if (test && !owner) {
+    const owner = test ? await ownerOf(db, test, named) : named;
+    if (test && !test.phone && phone !== owner) {
       const { queued, erased, asked } = await answered(db, message);
       return erased && queued !== undefined && during(test, queued) || asked && await leftOver(db, test, asked, false) ? "refused" : "other";
     }

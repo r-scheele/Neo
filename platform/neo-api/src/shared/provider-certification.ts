@@ -464,10 +464,10 @@ export function createCertifiedWhatsAppProvider(db: AppDatabase, provider: Whats
   // Homes sends some notices from inside a transaction. What the reminder test pays is committed outside it.
   const outside = AsyncLocalStorage.snapshot();
   const apart = <T>(work: () => Promise<T>) => outside(() => bindReservedConnection(work)());
-  const prepareMessageSend = async (message: WhatsAppOutboundMessage) => {
+  const prepareMessageSend = async (message: WhatsAppOutboundMessage, ahead = true) => {
     const authorized = await isClosedBetaPhoneAuthorized(db, closedBeta, message.toPhoneNumber);
     const open = closedBeta?.openStaging;
-    const test = open && await ownerTestDecision(db, message, open.reminderTo, apart);
+    const test = open && await ownerTestDecision(db, message, open.reminderTo, { apart, ahead });
     // Not even a certification sends it: the one reminder's own check failed, or the test has no message left for it.
     if (test === "refused") throw new ProviderCertificationRequiredError("This message is outside the one staging reminder test.");
     if (!authorized || (open && test !== "reminder" && !await isPublicStagingReply(db, message)
@@ -475,7 +475,13 @@ export function createCertifiedWhatsAppProvider(db: AppDatabase, provider: Whats
         && !(open.signIn && await isSignInDelivery(db, message, open.signIn)))) {
       await assertProviderCertification(db, gate);
     }
-    return provider.prepareMessageSend ? await provider.prepareMessageSend(message) : () => provider.sendMessage(message);
+    const send = provider.prepareMessageSend ? await provider.prepareMessageSend(message) : () => provider.sendMessage(message);
+    let used = false;
+    return () => {
+      if (used) throw new Error("This WhatsApp message was already sent once.");
+      used = true;
+      return send();
+    };
   };
   return {
     name: provider.name,
@@ -487,9 +493,9 @@ export function createCertifiedWhatsAppProvider(db: AppDatabase, provider: Whats
       if (closedBeta?.openStaging || !file.toPhoneNumber || !await isClosedBetaPhoneAuthorized(db, closedBeta, file.toPhoneNumber)) await assertProviderCertification(db, gate);
       return await provider.uploadMedia!(file);
     } : undefined,
-    prepareMessageSend,
+    prepareMessageSend: (message) => prepareMessageSend(message),
     async sendMessage(message) {
-      return await (await prepareMessageSend(message))();
+      return await (await prepareMessageSend(message, false))();
     },
   };
 }

@@ -3,7 +3,7 @@
  * A due wake publishes one notification in the same transaction, so a restart or a second worker cannot send twice.
  */
 import type { AppDatabase } from "../shared/db";
-import { resolveCanonicalParticipant, withCanonicalParticipantLock, type CanonicalParticipantContext } from "../shared/identity";
+import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant, withCanonicalParticipantLock, type CanonicalParticipantContext } from "../shared/identity";
 import { REMINDER_TEST } from "../shared/notifications/owner-test";
 import { publishNotificationIntent } from "../shared/notifications/store";
 import {
@@ -229,6 +229,20 @@ export function cancelReminder(db: AppDatabase, actor: ReminderActor, input: Act
   });
 }
 
+/** Cancels a reminder that nothing will send any more, whatever its version, for the person whose message it is. */
+export async function cancelUnsentReminder(db: AppDatabase, id: string, requestId: string, now: string): Promise<void> {
+  const saved = await db.queryOne<{ phone: string; routeId: string; tenantId: string }>(
+    `SELECT u.phone_number AS phone, r.route_id AS "routeId", t.origin_tenant_id AS "tenantId"
+     FROM neo_reminders r JOIN neo_tasks t ON t.id = r.task_id JOIN users u ON u.id = r.participant_id WHERE r.task_id = $1`, [id]);
+  const context = saved && canonicalEntryFromVerifiedRoute({ ...saved, domain: "commerce" }, saved.phone);
+  if (!context) return;
+  const actor = { context, routeId: saved.routeId, now };
+  await asOwner(db, actor, async (tx, me) => {
+    const row = await read(tx, me, id);
+    if (!ended(row)) await stop(tx, actor, me, row, requestId);
+  });
+}
+
 /** Done ends a one-time reminder. For a repeating one it only clears this round: the next still comes. */
 export function completeReminder(db: AppDatabase, actor: ReminderActor, input: Action): Promise<Reminder> {
   return asOwner(db, actor, async (tx, me) => {
@@ -300,8 +314,9 @@ export function listReminders(db: AppDatabase, actor: ReminderActor): Promise<Re
     `${SELECT} AND (t.state NOT IN ${TERMINAL} AND (w.status = 'active' OR t.state = 'paused')
        OR t.changed_at > $4::timestamptz - interval '1 day' OR r.created_at > $4::timestamptz - interval '1 day'
        OR EXISTS (SELECT 1 FROM neo_notification_intents i WHERE i.task_id = t.id AND i.created_at > $4::timestamptz - interval '1 day'))
-       -- The staging reminder test ends with its reminder (notifications/owner-test.ts).
-       AND NOT EXISTS (SELECT 1 FROM neo_task_events e JOIN audit_logs l ON l.entity_type = '${REMINDER_TEST}' AND l.entity_id = substr(e.event_key, 18)
+       -- The staging reminder test ends with its reminder, sent or cancelled (notifications/owner-test.ts).
+       AND NOT EXISTS (SELECT 1 FROM neo_task_events e JOIN audit_logs l ON l.entity_type = '${REMINDER_TEST}'
+           AND (l.entity_id = substr(e.event_key, 18) OR t.state = 'cancelled' AND l.after_snapshot::jsonb ->> 'question' = substr(e.event_key, 18))
          WHERE e.task_id = t.id AND e.operation = 'create')
      ORDER BY w.next_due_at NULLS LAST, r.created_at DESC LIMIT 100`, [...me.scope, actor.now])).map(reminder));
 }

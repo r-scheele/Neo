@@ -81,7 +81,7 @@ async function registrationTurn(t: TestContext, open: boolean, reminderTo?: stri
 
 test("open staging answers a signed message on the registration number", async t => {
   const { sends, command, quoted } = await registrationTurn(t, true);
-  assert.equal(quoted, "wamid.quoted", "what it quotes is kept, and its words are not");
+  assert.equal(quoted, null, "what it quotes is not kept");
   assert.match(command?.key ?? "", /^neo-registration-reply:/);
   assert.equal(command?.status, "completed", command?.error_message ?? "");
   assert.deepEqual(sends.map(send => [send.url.includes("/20003/"), send.to]), [[true, PHONE.slice(1)]]);
@@ -95,6 +95,7 @@ test("closed staging keeps the registration number behind certification, even fo
 
 // What a reminder test does to these replies once it runs is in neo-reminder-four-messages.test.ts.
 test("naming a person for the reminder test holds none of their registration replies", async t => {
-  const { sends, command } = await registrationTurn(t, true, PHONE);
+  const { sends, command, quoted } = await registrationTurn(t, true, PHONE);
+  assert.equal(quoted, null, "what it quotes is not kept with the setting on either");
   assert.deepEqual([sends.length, command?.status], [1, "completed"]);
 });

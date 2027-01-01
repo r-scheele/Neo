@@ -6,8 +6,14 @@ import test, { mock } from "node:test";
 import { setTimeout as delay } from "node:timers/promises";
 
 import { mockConversationPlanner } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
+import { NEO_REGISTRATION_DOMAIN, NEO_REGISTRATION_EVENTS, NEO_REGISTRATION_TURN } from "../../../whatsapp/neo-registration/src/registration";
+import { checkDeliveryRecords } from "../scripts/staging-readiness";
+import { signInPhoneProof } from "../src/commerce/owner-session";
+import { createUser } from "../src/commerce/commerce";
+import { signInRequest } from "../src/commerce/whatsapp-sign-in";
 import { createAppServer } from "../src/entry/dev-server";
 import { stagingReminderDelivery } from "../src/entry/reminder-delivery";
+import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 import { enqueueOutboxCommand, ProviderResponseError, receiveInboxEvent, replayOutboxCommand } from "../src/shared/durable-queue";
 import { readEnv } from "../src/shared/env";
@@ -25,7 +31,7 @@ const ask = "Remind me in two minutes to call my mum.";
 const CAP = 5;
 const source = {
   ...Object.fromEntries(["PAYMENT", "LOGISTICS", "AI", "IDENTITY", "NIN", "UPLOAD"].map((name) => [`MOCK_${name}_PROVIDER`, "true"])),
-  APP_ENV: "staging", STAGING_OPEN_ACCESS_ENABLED: "true", STAGING_PRIVATE_TURNS_ENABLED: "true",
+  APP_ENV: "staging", STAGING_PERSONAL_ITEMS_ENABLED: "true", STAGING_OPEN_ACCESS_ENABLED: "true", STAGING_PRIVATE_TURNS_ENABLED: "true",
   NEO_TASK_WAKE_PRODUCTION_ENABLED: "true", NEO_WHATSAPP_ACCOUNT_TIMEZONE: "Africa/Lagos",
   APP_URL: "https://stage.example.test", DATABASE_URL: "postgresql://localhost:5549/staging_fixture",
   AUTH_SESSION_SECRET: "synthetic-session-secret-for-testing", PROVIDER_CERTIFICATION_ENVIRONMENT: "staging-test",
@@ -46,17 +52,23 @@ const route = configuredStagingWhatsAppRoute(settings());
 
 /** A tap names the message its button is on, as WhatsApp does. */
 type Input = string | { id: string; title: string; on: string };
-type Extra = { quoted?: string; at?: number; id?: string };
+/** Every staging number Neo has: shopping, Homes and a registration programme. */
+const addresses = { commerce: source.META_WHATSAPP_PHONE_NUMBER_ID, homes: "30003", registration: "30002" };
+type Extra = { quoted?: string; at?: number; id?: string; to?: keyof typeof addresses };
 type Out = WhatsAppOutboundMessage & { wamid: string };
 
-async function open(db: AppDatabase, { cents = "0.67" }: { cents?: string | null } = {}) {
+async function open(db: AppDatabase, { cents = "0.67", confidence = "verified" }: { cents?: string | null; confidence?: string; behind?: number } = {}) {
   const today = new Date().toISOString().slice(0, 10);
-  if (cents) await db.execute(`INSERT INTO neo_cost_rates (id, provider, product, model, operation, market, category, unit, currency, effective_at,
+  /** A newer price, in US cents. */
+  const priced = (minor: string, daysAgo: number) => db.execute(`INSERT INTO neo_cost_rates (id, provider, product, model, operation, market, category, unit, currency, effective_at,
       tiers, monthly_free_units, source_url, verified_on, confidence)
-    VALUES ($1,'meta','whatsapp','','send','NG','service','message','USD',now() - interval '2 days',$2::jsonb,1000,'https://pricing.example.test/rates',$3,'verified')`,
-  [randomUUID(), JSON.stringify([{ from: "0", minorPerUnit: cents }]), today]);
+    VALUES ($1,'meta','whatsapp','','send','NG','service','message','USD',now() - $5 * interval '1 day',$2::jsonb,1000,'https://pricing.example.test/rates',$3,$4)`,
+  [randomUUID(), JSON.stringify([{ from: "0", minorPerUnit: minor }]), today, confidence, daysAgo]);
+  if (cents) await priced(cents, 2);
   await db.execute(`INSERT INTO neo_cost_fx_rates (id,currency,effective_on,ngn_minor_per_minor,source_url,verified_on,confidence)
-    VALUES ($1,'USD',current_date - 1,'1500','https://pricing.example.test/fx',$2,'verified')`, [randomUUID(), today]);
+    VALUES ($1,'USD',current_date - 1,'1500','https://pricing.example.test/fx',$2,$3)`, [randomUUID(), today, confidence]);
+  const manager = await createUser(db, { phoneNumber: "+2348014700020", roles: ["merchant_owner"] });
+  const academy = await createNeoWorkspace(db, { actorUserId: manager.id, name: "Test Academy", environment: "staging" });
   const sent: Out[] = [];
   /** What Meta does with the next message: nothing special, or this. */
   let fail: ((message: WhatsAppOutboundMessage) => Error | undefined) | undefined;
@@ -64,7 +76,16 @@ async function open(db: AppDatabase, { cents = "0.67" }: { cents?: string | null
   let reminding = true;
   async function start(named: string | null = owner) {
     reminding = named !== null;
-    const env = settings(named);
+    const { schemaVersion: _, operationalProfile: { displayAddress, ...profile }, accountId, addressId, channel: _c, provider: _p, ...commerce } = route;
+    const number = { ...commerce, ...profile, businessAccountId: accountId };
+    const env = { ...settings(named), HOMES_ENABLED: true, WHATSAPP_ROUTE_ACCESS_TOKENS: JSON.stringify({ [profile.credentialProfileId]: "synthetic-route-token" }),
+      WHATSAPP_NUMBER_ROUTES: JSON.stringify([
+        { ...number, phoneNumberId: addressId, displayPhoneNumber: displayAddress },
+        { ...number, routeId: "homes-number", phoneNumberId: addresses.homes, displayPhoneNumber: "+2348019000023", tenantId: "neo-homes", domain: "homes",
+          eventContractVersion: "neo-homes-provider-events-v1", turnContractVersion: "neo-homes-whatsapp-turn-v1" },
+        { ...number, routeId: "academy-registration", phoneNumberId: addresses.registration, displayPhoneNumber: "+2348019000022", tenantId: academy.id,
+          domain: NEO_REGISTRATION_DOMAIN, eventContractVersion: NEO_REGISTRATION_EVENTS, turnContractVersion: NEO_REGISTRATION_TURN },
+      ]) };
     const { verifyWebhookSignature, parseInboundWebhook, parseInboundWebhookBatch } = createMetaWhatsAppProviderFromEnv(env);
     const server = createAppServer({ db, env, conversationPlanner: planner, reminderDeliveryPermission: stagingReminderDelivery(env), whatsappProvider: {
       name: "meta", verifyWebhookSignature, parseInboundWebhook, parseInboundWebhookBatch,
@@ -93,11 +114,11 @@ async function open(db: AppDatabase, { cents = "0.67" }: { cents?: string | null
     }
   }
   /** A signed WhatsApp message, and everything Neo sent anyone because of it. */
-  async function says(phone: string, input: Input, { quoted, at = Date.now(), id = `wamid.${randomUUID()}`, wait = true }: Extra & { wait?: boolean } = {}) {
+  async function says(phone: string, input: Input, { quoted, at = Date.now(), id = `wamid.${randomUUID()}`, to = "commerce", wait = true }: Extra & { wait?: boolean } = {}) {
     const payload = typeof input === "string" ? { type: "text", text: { body: input } } : { type: "interactive", interactive: { type: "button_reply", button_reply: { id: input.id, title: input.title } } };
     quoted ??= typeof input === "string" ? undefined : input.on;
     const body = JSON.stringify({ object: "whatsapp_business_account", entry: [{ id: source.META_WHATSAPP_BUSINESS_ACCOUNT_ID,
-      changes: [{ field: "messages", value: { messaging_product: "whatsapp", metadata: { phone_number_id: source.META_WHATSAPP_PHONE_NUMBER_ID },
+      changes: [{ field: "messages", value: { messaging_product: "whatsapp", metadata: { phone_number_id: addresses[to] },
         messages: [{ id, timestamp: String(Math.floor(at / 1000)), from: phone.slice(1), ...(quoted && { context: { id: quoted } }), ...payload }] } }] }] });
     const before = sent.length;
     const response = await fetch(`http://127.0.0.1:${app!.port}/webhooks/whatsapp`, { method: "POST", body,
@@ -147,17 +168,17 @@ async function open(db: AppDatabase, { cents = "0.67" }: { cents?: string | null
   }
   const restart = async (named: string | null = owner) => { await app?.close(); await start(named); };
   await start();
-  return { db, sent, says, later, settle, button, confirm, remind, steps, lines, to, erase, restart, close: async () => await app?.close(), failing: (next: typeof fail) => { fail = next; } };
+  return { db, sent, priced, says, later, settle, button, confirm, remind, steps, lines, to, erase, restart, close: async () => await app?.close(), failing: (next: typeof fail) => { fail = next; } };
 }
 type Staging = Awaited<ReturnType<typeof open>>;
 
-/** One test on its own database, with the clock an hour behind so there is room to move it. */
+/** One test on its own database, with the clock an hour behind, or this many minutes, so there is room to move it. */
 const journey = (name: string, run: (s: Staging) => Promise<void>, options?: Parameters<typeof open>[1]) => test(name, async () => {
   const db = openTestDatabase();
   let staging: Staging | undefined;
   try {
     await runMigrations(db);
-    mock.timers.enable({ apis: ["Date"], now: Date.now() - 60 * 60_000 });
+    mock.timers.enable({ apis: ["Date"], now: Date.now() - (options?.behind ?? 60) * 60_000 });
     staging = await open(db, options);
     await run(staging);
     const spent = (await staging.lines()).reduce((sum, { cents }) => sum + cents, 0);
@@ -276,10 +297,12 @@ journey("a second \"Confirm reminder\" gets nothing, and \"Cancel\" after it sto
   assert.deepEqual(await s.steps(), ["question", "saved", "last"]);
 });
 
-journey("no reply with a reminder button leaves during the test", async (s) => {
+journey("asking for the reminders during the test ends it with a plain answer, because its reminder is no longer going anywhere", async (s) => {
   await s.confirm();
-  assert.deepEqual((await s.says(owner, "Show my reminders")).out, []);
-  assert.deepEqual(await s.steps(), ["question", "saved"]);
+  const { out } = await s.says(owner, "Show my reminders");
+  assert.match(out[0]!.body!, /^No reminders here/);
+  assert.ok(!out[0]!.interactive);
+  assert.deepEqual(await s.steps(), ["question", "saved", "last"]);
   assert.equal((await s.says(owner, "Show my reminders")).out.length, 1, "the test is over, so this is ordinary");
 });
 
@@ -435,7 +458,7 @@ journey("nobody else is part of it, before, during or after", async (s) => {
   for (const quoted of [undefined, question.wamid, reminder.wamid]) assert.equal((await s.says(other, "Hello", { quoted })).out.length, 1, "after");
   // Erased, with the setting still there: it is still known whose test it was.
   await s.erase();
-  assert.equal((await s.says(other, "Hello", { quoted: question.wamid })).out.length, 1, "after the erasure");
+  assert.equal((await s.says(other, "Hello", { quoted: "wamid.unknown" })).out.length, 1, "after the erasure");
   assert.equal(await hello(s, other), 1);
   assert.deepEqual((await s.says(owner, "OK", { quoted: reminder.wamid })).out, [], "the person's own quote is still known");
 });
@@ -459,9 +482,9 @@ async function claimed(s: Staging, domain: "commerce" | "homes" | "neo-registrat
 }
 const numbers = ["commerce", "homes", "neo-registration"] as const;
 
-journey("Homes and registration answers count as the one last message too, and leave together as one", async (s) => {
+journey("a Homes answer counts as the one last message too, and answers from both numbers leave together as one", async (s) => {
   await s.confirm();
-  const replies = await Promise.all(numbers.map((domain) => claimed(s, domain)));
+  const replies = await Promise.all((["commerce", "homes"] as const).map((domain) => claimed(s, domain)));
   const decided = await Promise.all([...replies, ...replies].map((message) => ownerTestDecision(s.db, message, owner)));
   assert.equal(decided.filter((decision) => decision === "other").length, 1);
   assert.deepEqual(await s.steps(), ["question", "saved", "last"]);
@@ -515,4 +538,104 @@ journey("KNOWN LIMIT: after an erasure and an emptied setting, words quoting the
   await s.restart(null);
   assert.equal((await s.says(owner, "OK", { quoted: reminder.wamid })).out.length, 1);
   assert.equal((await s.steps()).length, 4, "at its own cost, outside the test's");
+});
+
+/** What left for the person from each number, and what the test paid for. */
+async function account(s: Staging) {
+  const from = (address: string) => s.to(owner).filter((message) => message.channelAddress!.phoneNumberId === address).length;
+  return { commerce: from(addresses.commerce), homes: from(addresses.homes), registration: from(addresses.registration),
+    cents: Number((await s.lines()).reduce((sum, { cents }) => sum + cents, 0).toFixed(3)) };
+}
+const everywhere = ["commerce", "homes", "registration"] as const;
+
+journey("review finding 1: a registration answer never leaves during the test, and no number answers a quote of it", async (s) => {
+  const { question, saved, reminder } = await s.remind();
+  assert.deepEqual((await s.says(owner, "academy", { to: "registration" })).out, []);
+  assert.deepEqual(await account(s), { commerce: 3, homes: 0, registration: 0, cents: 2.613 });
+  for (const to of everywhere) for (const quoted of [question.wamid, saved.wamid, reminder.wamid])
+    if (to !== "registration") assert.deepEqual((await s.says(owner, "OK", { to, quoted })).out, [], `on ${to}`);
+  assert.deepEqual(await account(s), { commerce: 3, homes: 0, registration: 0, cents: 2.613 });
+  // The test is over, so every number serves the person as usual again.
+  assert.equal((await s.says(owner, "academy", { to: "registration" })).out.length, 1);
+  assert.equal(await hello(s), 1);
+  assert.deepEqual(await account(s), { commerce: 4, homes: 0, registration: 1, cents: 2.613 });
+});
+
+journey("review finding 1: a last answer from the Homes number is the fourth and final message, however often it is quoted", async (s) => {
+  await s.remind();
+  const { out: [last] } = await s.says(owner, "Hello", { to: "homes" });
+  assert.deepEqual(await account(s), { commerce: 3, homes: 1, registration: 0, cents: 3.484 });
+  for (let i = 0; i < 4; i++) await s.says(owner, "Hello", { to: i % 2 ? "commerce" : "homes", quoted: last!.wamid });
+  assert.deepEqual(await account(s), { commerce: 3, homes: 1, registration: 0, cents: 3.484 });
+});
+
+journey("review finding 2: naming somebody else after an erasure touches nothing of theirs, and frees nothing of the test", async (s) => {
+  const { request, question, saved, reminder } = await s.remind();
+  const at = Date.now();
+  const theirs = (await s.says(other, "Remind me in 30 minutes to buy milk.")).out[0];
+  const [waiting, theirReply] = [await claimed(s, "commerce"), await claimed(s, "commerce", other)];
+  await s.says(owner, s.button(reminder, "Done"));
+  await s.erase();
+  await s.restart(other);
+  assert.equal(await ownerTestDecision(s.db, waiting, other), "refused", "a reply still waiting from the test");
+  assert.equal(await ownerTestDecision(s.db, theirReply, other), "other");
+  const before = await account(s);
+  for (const quoted of [question.wamid, saved.wamid, request.id]) assert.deepEqual((await s.says(owner, "OK", { quoted })).out, []);
+  assert.deepEqual(await account(s), before);
+  assert.equal((await s.says(other, "OK", { quoted: "wamid.unknown" })).out.length, 1);
+  assert.equal((await s.says(other, "What is the weather?", { at })).out.length, 1, "late, and answered");
+  const pending = () => s.db.query("SELECT status FROM platform_pending_confirmations WHERE domain = 'reminder-chat' AND displayed_summary LIKE '%milk%'");
+  assert.deepEqual(await pending(), [{ status: "awaiting_confirmation" }]);
+  assert.match((await s.says(other, s.button(theirs, "Confirm reminder"))).out[0]!.body!, /^Reminder saved/);
+  assert.deepEqual(await pending(), [{ status: "completed" }]);
+});
+
+journey("review finding 5: a price rise during the test does not hold back a sign-in link", async (s) => {
+  await s.confirm();
+  await s.priced("2", 1);
+  const { out } = await s.says(owner, "Sign in to Neo: " + signInRequest(source.AUTH_SESSION_SECRET, route, "personal_item_owner",
+    signInPhoneProof(source.AUTH_SESSION_SECRET, owner), randomUUID(), Date.now()));
+  assert.equal(out.length, 1);
+  assert.equal((await s.db.query("SELECT 1 FROM commerce_web_challenges")).length, 1);
+  assert.deepEqual(await s.steps(), ["question", "saved", "last"]);
+  assert.deepEqual(await account(s), { commerce: 3, homes: 0, registration: 0, cents: 4.342 });
+}, { behind: 1 });
+
+for (const said of ["Cancel my reminder", "Hello"]) journey(`review finding 7: "${said}" before the reminder is due is answered, and the reminder is really cancelled`, async (s) => {
+  await s.confirm();
+  const { out } = await s.says(owner, said);
+  assert.equal(out.length, 1);
+  const state = () => s.db.query(`SELECT t.state, w.status FROM neo_reminders r JOIN neo_tasks t ON t.id = r.task_id JOIN neo_task_wake_rules w ON w.task_id = t.id`);
+  const [now] = await state() as { state: string; status: string }[];
+  assert.equal(now!.state, "cancelled");
+  assert.notEqual(now!.status, "active");
+  await s.later(3);
+  assert.deepEqual(await state(), [now]);
+  assert.deepEqual(await account(s), { commerce: 3, homes: 0, registration: 0, cents: 2.613 });
+});
+
+journey("review finding 8: an estimated price is no price: readiness fails and no test begins", async (s) => {
+  assert.deepEqual((await checkDeliveryRecords(s.db, settings(), "reminder")).filter(({ ok }) => !ok).map(({ id }) => id), ["reminder-cost"]);
+  const question = (await s.says(owner, ask)).out[0]!;
+  assert.match(question.interactive!.body!, /delivery is unavailable/);
+  await s.says(owner, s.button(question, "Confirm reminder"));
+  await s.later(3);
+  assert.deepEqual(await s.steps(), []);
+  assert.ok(!s.sent.some(({ body }) => body?.startsWith("Reminder: ")));
+}, { confidence: "estimated" });
+
+// Words alone can settle on a reminder once replies keep what a conversation is about (docs/conversation-focus.md).
+for (const sent of [true, false]) journey(`words that only point at the test's reminder open nothing about it, ${sent ? "after it was sent" : "before it is due"}`, async (s) => {
+  if (sent) await s.remind(); else await s.confirm();
+  const questions = async () => (await s.db.query("SELECT 1 FROM platform_pending_confirmations WHERE domain = 'reminder-chat'")).length;
+  const before = await questions();
+  for (const words of ["Pause that one", "pause it", "What about that one?", "cancel that one", "Show that one", "the first one", "Pause call my mum"]) {
+    const { out } = await s.says(owner, words);
+    for (const reply of out) assert.doesNotMatch(JSON.stringify(reply), /rt:|call my mum/, words);
+  }
+  assert.equal(await questions(), before);
+  assert.deepEqual(await s.steps(), sent ? ["question", "saved", "reminder", "last"] : ["question", "saved", "last"]);
+  const reminders = s.sent.filter(({ body }) => body?.startsWith("Reminder: ")).length;
+  await s.later(3);
+  assert.equal(s.sent.filter(({ body }) => body?.startsWith("Reminder: ")).length, reminders);
 });

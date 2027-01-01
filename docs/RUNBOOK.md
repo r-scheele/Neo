@@ -367,6 +367,11 @@ start it. Once it is over, replies follow the usual rules at once: nobody waits 
 No reply in the test carries reminder buttons, so nothing new can grow out of it. A retry, a copy or a text version of a
 message that was already paid for is refused.
 
+Anything else the person says before the reminder has gone also cancels it, so their list and the saved reminder agree
+that it is not coming. The last reply can come from the shopping number or the Homes number. A message to a registration
+number ends the test too, but gets no answer that one time, because that number keeps nothing about what a message quotes
+and a later quote of its answer could not be recognised. Sending it again works.
+
 **What the reminder needs.** It does not need the 12-check provider certification and does not create one. Every other
 proactive send still does. The worker (before it takes the attempt, and again before it sends) and the send guard (last)
 each require all of this:
@@ -377,7 +382,8 @@ each require all of this:
   "Confirm reminder" is not enough, because words can be typed before the question arrives.
 - Task updates are allowed and there is no STOP. The send is never a template. The send guard also requires no pause, no
   message waiting to be read, and exactly the reminder's text and three buttons.
-- At least 30 seconds of the test are left. The send guard reads permission last, then the clock.
+- At least 30 seconds of the test are left. The send guard reads permission last, then the clock, against the end of the
+  test, the three minutes and the 24 hours together. The reminder can only be sent at once, never prepared for later.
 - The attempt has not been used. It is used up as soon as it is taken, whatever follows: delivered, refused, rate
   limited, timed out, or stopped by a later check. Nothing gives it back, including a restart, an erasure or a new setting.
 
@@ -386,7 +392,9 @@ plus 30%: US$0.0067 becomes US$0.00871, so four set aside US$0.03484. They count
 allowance covers them. There are no certification messages. The 30% is a reserve, not a tax rate: Meta's pricing page does
 not say whether tax is added, and nobody has read it from an invoice. Nigerian VAT is 7.5%, and the highest standard VAT
 anywhere is 27% (Hungary). Sources are in [`neo-core/0517-provider-pricing.md`](neo-core/0517-provider-pricing.md).
-Without a price or exchange rate no test starts, and the question says the reminder will not be delivered.
+Without a verified price and a verified exchange rate no test starts, and the question says the reminder will not be
+delivered. An estimate does not count. If the price rises during the test, the reminder needs room for itself and the last
+reply, and the last reply, such as a sign-in link, only for itself.
 
 Each message is paid for on its own line in `audit_logs`, committed before it leaves, so one that fails stays paid for.
 Lines are only added, under a lock, and hold random ids, never a name or number. To read the test:
@@ -403,7 +411,10 @@ and its reminder leaves the person's list. A button on the last reply still work
 asked last, such as confirming a deletion request. STOP is applied as soon as it arrives, whatever it quotes.
 
 The test belongs to the person who asked, not to the setting. Emptying the setting, or naming someone else, only stops a
-reminder that has not gone yet. Nobody else is ever held, whatever they tap or quote.
+reminder that has not gone yet. Once the person is erased, the setting says whose test it was, but not if the number it
+names has older messages still on record, because erasing somebody empties theirs. Nobody else's messages, reminders or
+questions are touched. After an erasure, one message that taps or quotes the exact id of a test message gets no answer,
+whoever sends it. Only the erased person has those messages.
 
 Limits to know:
 
@@ -414,7 +425,11 @@ Limits to know:
   `test/neo-reminder-four-messages.test.ts` shows it. While the setting is still there, Neo suppresses all of these, for
   that person only: late messages by the time WhatsApp signed on them, and any quote it cannot place. So keep the setting
   unchanged until the test is over and its messages have been answered. Do not name someone else after an erasure either:
-  their own messages from those ten minutes would be taken for the test's.
+  the three kinds above then get out as if it were empty.
+- If the last reply was a sign-in link, its WhatsApp id is never kept. From then on a quote of any message Neo cannot place
+  gets no answer for that person. The same words unquoted do.
+- If the price rises so far that the last reply no longer fits, or the price or exchange rate expires during the test,
+  that one reply does not leave, even a sign-in link. The test is over, and the next message is answered as usual.
 - **Do not run the real test until the button fix (#1063) is on staging.** Since #1049, about 1 in 280 button taps is
   damaged by redaction before Neo reads it. If that is the tap on "Confirm reminder", no reminder is saved and the test
   is used up. If a reminder does not appear after a tap, look for the damage before anything else:

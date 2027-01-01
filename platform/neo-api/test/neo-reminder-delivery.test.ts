@@ -612,7 +612,7 @@ test("a price that rises, or a check that cannot be read, after the attempt is t
 test("without certification the send guard passes this one reminder and nothing like it", () => withDb(async (f) => {
   const staged = await openStaging(f);
   await staged.ask();
-  const check = staged.guarded.prepareMessageSend!;
+  const check = staged.guarded.sendMessage.bind(staged.guarded);
   const refused = (message: WhatsAppOutboundMessage, why: string) => assert.rejects(async () => { await check(message); }, /certification|staging reminder test/, why);
   const undone = new Error("undo");
   /** What the guard decides after this change, which is then undone with anything it wrote. */
@@ -661,23 +661,38 @@ test("without certification the send guard passes this one reminder and nothing 
       } });
       assert.equal(await decide(real, undefined, slow), "refused", "a STOP during the cost check");
       assert.ok(stops > 0);
-      // The clock is read after everything else, so a slow check cannot carry the send past the end of the test.
+      // The clock is read after everything else, so a slow check cannot carry the send past the end of the test, the three
+      // minutes a reminder may be late, or the 24 hours after the person's messages.
       const now = Date.now();
+      let then = now;
       let clock: { mock: { restore: () => void } } | undefined;
       const late = (tx: AppDatabase) => new Proxy(tx, { get(target, key) {
         const value = Reflect.get(target, key) as unknown;
         return typeof value !== "function" ? value : async (...args: unknown[]) => {
           const read = await (value as (...all: unknown[]) => unknown).apply(target, args);
-          if (String(args[0]).includes("FROM neo_reminders r")) clock = mock.method(Date, "now", () => now + 10 * 60_000);
+          if (String(args[0]).includes("FROM neo_reminders r")) clock = mock.method(Date, "now", () => then);
           return read;
         };
       } });
-      try {
-        assert.equal(await decide(real, undefined, late), "refused", "the test ended during the last check");
-        assert.ok(clock);
-      } finally {
-        clock?.mock.restore();
+      const due = new Date((await f.db.queryOne<{ due_at: Date }>("SELECT max(due_at) AS due_at FROM neo_task_wake_occurrences"))!.due_at).getTime();
+      const day = (order: "min" | "max") => `UPDATE inbox_events SET occurred_at = '${new Date(now - 24 * hour + 5000).toISOString()}',
+        payload_json = jsonb_set(payload_json::jsonb, '{occurredAt}', '"${new Date(now - 24 * hour + 5000).toISOString()}"')::text
+        WHERE receipt_order = (SELECT ${order}(receipt_order) FROM inbox_events)`;
+      for (const [why, at, decision, change] of [["in time", now + 1000, "reminder"], ["the test ended", now + 10 * 60_000, "refused"],
+        ["just in time", due + 3 * 60_000 - 1, "reminder"], ["three minutes late", due + 3 * 60_000, "refused"],
+        ["the request is just recent enough", now + 4999, "reminder", day("min")], ["24 hours after the request", now + 5000, "refused", day("min")],
+      ] as const) {
+        then = at;
+        try {
+          assert.equal(await decide(real, change, late), decision, why);
+          assert.ok(clock);
+        } finally {
+          clock?.mock.restore();
+          clock = undefined;
+        }
       }
+      // A send that is only prepared could leave after permission is withdrawn, so the reminder is never prepared ahead.
+      await assert.rejects(async () => { await staged.guarded.prepareMessageSend!(real); }, /staging reminder test/);
       await refused({ ...real, messageType: "template", template: { name: "reminder", languageCode: "en", components: [] } }, "a template");
       for (const [why, change] of [
         ["finished attempt", "UPDATE neo_notification_attempts SET state = 'accepted'"],
