@@ -67,7 +67,7 @@ export const TURN_CAPABILITIES: Record<TurnCapabilityId, Capability> = {
     available: () => true,
     permission: "Anyone.", confirmation: "None. It changes nothing.",
     returns: "A reply.", recovery: "Say plainly that it could not answer.", cost: noCost, controls: "Text.",
-    intents: ["unknown"], decisions: ["general_conversation", "unknown"], purposes: ["answer", "unclear_action"],
+    intents: ["unknown"], decisions: ["general_conversation", "unknown"], purposes: ["answer", "unclear_action", "unproven_payment"],
   },
   human_support: {
     does: "Hand over to a person on the Neo team.",

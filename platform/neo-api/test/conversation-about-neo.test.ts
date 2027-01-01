@@ -26,9 +26,7 @@ import { commerceChatCapabilities, type CommerceCapabilitySwitches } from "../..
 
 const allOff: CommerceCapabilitySwitches = {
   ownsShop: true,
-  automatedCommerceWritesEnabled: false,
-  inWhatsAppPaymentAvailable: false,
-  checkoutRefusedForSender: false,
+  canPayInWhatsApp: false,
   appUrlConfigured: false,
   sellerVerificationConfigured: false,
   sellerCatalogImportEnabled: false,
@@ -60,9 +58,7 @@ test("the commerce chat describes only the abilities its switches leave reachabl
   assert.deepEqual(ids({ ...allOff, ownsShop: false }), ["catalogue_discovery", "order_tracking", "order_remedies", "human_support", "privacy_request"]);
   const everything = ids({
     ownsShop: true,
-    automatedCommerceWritesEnabled: true,
-    inWhatsAppPaymentAvailable: true,
-    checkoutRefusedForSender: false,
+    canPayInWhatsApp: true,
     appUrlConfigured: true,
     sellerVerificationConfigured: true,
     sellerCatalogImportEnabled: true,
@@ -75,12 +71,8 @@ test("the commerce chat describes only the abilities its switches leave reachabl
     assert.ok(everything.includes(id), id);
     assert.ok(!ids(allOff).includes(id), id);
   }
-  // Checkout needs the write switch, a provider that takes payment inside WhatsApp, and a sender staging would not refuse.
-  // An unset write switch keeps the conversation's own default (on).
-  assert.ok(!ids({ ...allOff, automatedCommerceWritesEnabled: true }).includes("buyer_checkout"));
-  assert.ok(!ids({ ...allOff, inWhatsAppPaymentAvailable: true }).includes("buyer_checkout"));
-  assert.ok(ids({ ...allOff, automatedCommerceWritesEnabled: undefined, inWhatsAppPaymentAvailable: true }).includes("buyer_checkout"));
-  assert.ok(!ids({ ...allOff, automatedCommerceWritesEnabled: true, inWhatsAppPaymentAvailable: true, checkoutRefusedForSender: true }).includes("buyer_checkout"));
+  // Paying is promised only when the turn found that a payment would be let through.
+  assert.ok(ids({ ...allOff, canPayInWhatsApp: true }).includes("buyer_checkout"));
   // Catalogue import hands off to the web page, so it needs the app URL too.
   assert.ok(!ids({ ...allOff, sellerCatalogImportEnabled: true }).includes("seller_catalog_import"));
   // Verification is mentioned only when its signed Flow is configured.
@@ -90,7 +82,7 @@ test("the commerce chat describes only the abilities its switches leave reachabl
 });
 
 test("no capability summary carries a number, price, link or an ability that is not wired at runtime", () => {
-  for (const capability of commerceChatCapabilities({ ...allOff, automatedCommerceWritesEnabled: true, inWhatsAppPaymentAvailable: true, appUrlConfigured: true, sellerVerificationConfigured: true, sellerCatalogImportEnabled: true, retentionSellerAttentionEnabled: true, retentionPostPurchaseEnabled: true, retentionReorderEnabled: true, externalSupplyConfigured: true })) {
+  for (const capability of commerceChatCapabilities({ ...allOff, canPayInWhatsApp: true, appUrlConfigured: true, sellerVerificationConfigured: true, sellerCatalogImportEnabled: true, retentionSellerAttentionEnabled: true, retentionPostPurchaseEnabled: true, retentionReorderEnabled: true, externalSupplyConfigured: true })) {
     assert.doesNotMatch(capability.summary, /\p{Nd}|[₦$%]|https?:/u, capability.id);
     // Availability alerts are never sent, chat cannot start a payout transfer and no path creates a group deal.
     assert.doesNotMatch(capability.summary, /\b(?:alert|notify|bank|transfer|create a group deal|start a group deal)\b/i, capability.id);
@@ -185,7 +177,7 @@ test("an about-Neo answer may say plainly what Neo cannot do, but never claims a
 });
 
 test("a faithful full capability list is never rejected for its length", () => {
-  const many = commerceChatCapabilities({ ...allOff, automatedCommerceWritesEnabled: true, inWhatsAppPaymentAvailable: true, appUrlConfigured: true, sellerVerificationConfigured: true, sellerCatalogImportEnabled: true, retentionSellerAttentionEnabled: true, retentionPostPurchaseEnabled: true, retentionReorderEnabled: true, externalSupplyConfigured: true });
+  const many = commerceChatCapabilities({ ...allOff, canPayInWhatsApp: true, appUrlConfigured: true, sellerVerificationConfigured: true, sellerCatalogImportEnabled: true, retentionSellerAttentionEnabled: true, retentionPostPurchaseEnabled: true, retentionReorderEnabled: true, externalSupplyConfigured: true });
   assert.ok(many.length >= 14);
   const context = { kind: "about_neo" as const, body: "what can you do", capabilities: many };
   const full = fallbackConversationalReply(context);
@@ -494,8 +486,7 @@ test("disabling Commerce strips all shopping, cart, order, seller, and payout ca
   const assistantOnly = commerceChatCapabilities({
     ...allOff,
     commerceEnabled: false,
-    automatedCommerceWritesEnabled: true,
-    inWhatsAppPaymentAvailable: true,
+    canPayInWhatsApp: true,
     appUrlConfigured: true,
     sellerVerificationConfigured: true,
     sellerCatalogImportEnabled: true,

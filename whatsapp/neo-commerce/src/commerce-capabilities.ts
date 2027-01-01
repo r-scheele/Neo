@@ -8,11 +8,8 @@ export type CommerceCapabilitySwitches = {
   ownsShop?: boolean;
   /** Live public web lookup backed by the bounded Firecrawl read adapter. Defaults to false. */
   webLookupEnabled?: boolean;
-  automatedCommerceWritesEnabled?: boolean;
-  /** The configured payment provider can take payment inside WhatsApp; checkout refuses any other before creating anything. */
-  inWhatsAppPaymentAvailable: boolean;
-  /** Staging limits checkout writes to approved testers; true when this sender would be refused. */
-  checkoutRefusedForSender: boolean;
+  /** Checkout is open to this sender, and the payment provider is certified and able to take their payment inside WhatsApp. */
+  canPayInWhatsApp: boolean;
   appUrlConfigured: boolean;
   sellerVerificationConfigured: boolean;
   sellerCatalogImportEnabled?: boolean;
@@ -30,14 +27,11 @@ export type CommerceCapabilitySwitches = {
  */
 export function commerceChatCapabilities(switches: CommerceCapabilitySwitches): NeoCapability[] {
   const commerceEnabled = switches.commerceEnabled !== false;
-  // Undefined keeps the conversation's own default (writes on); only an explicit false pauses them.
-  const writesEnabled = switches.automatedCommerceWritesEnabled !== false;
   const commerceCapabilities: Array<NeoCapability | false | undefined> = commerceEnabled ? [
     // Group deals are left out: shoppers can search and join them, but nothing in production creates one yet.
     { id: "catalogue_discovery", summary: "Find products from sellers on Neo, browse categories and compare options" },
     switches.externalSupplyConfigured && { id: "external_supply", summary: "Show options from outside Neo when no Neo seller has what you want" },
-    writesEnabled && switches.inWhatsAppPaymentAvailable && !switches.checkoutRefusedForSender
-      && { id: "buyer_checkout", summary: "Build a cart, check out and pay without leaving WhatsApp" },
+    switches.canPayInWhatsApp && { id: "buyer_checkout", summary: "Build a cart, check out and pay without leaving WhatsApp" },
     { id: "order_tracking", summary: "Track your orders and show what you have bought before" },
     { id: "order_remedies", summary: "Cancel an order, ask for a refund, get help with a return, or rate an order you received" },
     switches.retentionPostPurchaseEnabled && { id: "post_purchase_support", summary: "Change a delivery address, reschedule a delivery or report a delay" },

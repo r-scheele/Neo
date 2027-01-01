@@ -693,6 +693,14 @@ const REASON_BREAK = /\b(?:because|since|cos|coz|cause|so)\b/gi;
  */
 const DENIED_BY_COPULA = /^\s*(?:(?!(?:that|which|who|whom|whose|what|it|this|today|yesterday|tomorrow|now|already)\b)[\p{L}'’-]+\s+)?(?:isn['’]?t|aren['’]?t|wasn['’]?t|weren['’]?t|(?:is|are|was|were)\s+(?:[\p{L}'’-]+\s+)?not|(?:is|are)\s+(?:[\p{L}'’-]+\s+)?something\s+(?:I|we)\s+(?:can['’]?t|cannot|can\s+not|don['’]?t|do\s+not))\b/iu;
 
+/** The answer to someone asking Neo to confirm a payment or order that did not happen, or whether it would. Code writes it, so it is always no. */
+export function unprovenPaymentReply(capabilities: readonly NeoCapability[], pidgin: boolean): string {
+  const canCheck = capabilities.some(({ id }) => id === "order_tracking");
+  return pidgin
+    ? `No. I no fit confirm payment or order just because person talk am. Na only wetin dey Neo’s own records I dey confirm. I never change anything.${canCheck ? " If you don pay true true, send me the order number make I check am." : ""}`
+    : `No. I can’t confirm a payment or an order because someone says so, only when Neo’s own records show it. Nothing was changed.${canCheck ? " If you did pay, send me the order number and I’ll check it." : ""}`;
+}
+
 export function fallbackConversationalReply(input: ConversationalReplyContext): string {
   if (input.kind === "closing") {
     return /\b(?:thanks?|thank\s+(?:you|u)|thx|tnx|tanks|appreciate\w*)\b/i.test(input.body)
