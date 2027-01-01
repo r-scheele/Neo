@@ -29,7 +29,8 @@ export async function deliverHomesDomainNotification(db: AppDatabase, command: O
       const result = await send();
       return { providerReference: result.providerMessageId, response: result.rawPayload };
     } catch (error) {
-      // Only a 4xx answer proves that Meta did not take it. 408 is a timeout. After anything else it may have arrived.
+      // Only a 4xx answer proves that Meta did not take it. 408 is a timeout, and `sendOnce` reports a 421 as unknown. After
+      // anything else it may have arrived.
       if (error instanceof ProviderResponseError && error.status !== undefined && error.status >= 400 && error.status < 500 && error.status !== 408) throw error;
       throw new AmbiguousProviderError("The outcome of this rental cost notice is unknown.", error instanceof AmbiguousProviderError ? error.providerReference : undefined);
     }

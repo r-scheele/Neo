@@ -65,10 +65,11 @@ A published change queues one WhatsApp notice for each person who expressed inte
 - The worker saves a mark in the command before it calls Meta, then reads STOP and permission a last time.
 - A later worker that finds the mark does not send. The command becomes `reconciling`, also when Homes
   matching is switched off meanwhile.
-- After a timeout, a 5xx answer or an answer that cannot be read, the notice may have arrived. It stays
+- After a timeout, a 408, 421 or 5xx answer, or an answer that cannot be read, the notice may have arrived. It stays
   `reconciling` and is never sent again. So a few people may miss a notice, for example when a worker dies
   between the mark and the call.
-- A 4xx answer other than 408 proves that Meta did not take it. The usual retry rules apply.
+- A 4xx answer other than 408 or 421 proves that Meta did not take it. The usual retry rules apply.
+- A refused notice can be replayed. If two operators replay it at the same time, only one replay counts.
 - `queue:ops` refuses `replay` and `reconcile-failed` for an unknown notice. It does not hold back later
   notices for the same home.
 - Workers from before this change ignore the mark and can still send twice. Turn on `HOMES_MATCHING_ENABLED`

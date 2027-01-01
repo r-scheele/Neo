@@ -1198,6 +1198,8 @@ export async function replayInboxEvent(db: AppDatabase, id: string, actor: Audit
 
 export async function replayOutboxCommand(db: AppDatabase, id: string, actor: AuditActor, now: string = new Date().toISOString()): Promise<OutboxCommand> {
   return await db.transaction(async (transaction) => {
+    // Locked, so the checks below see what a replay or a send that ran meanwhile made of it.
+    if (transaction.dialect === "postgres") await transaction.queryOne("SELECT id FROM outbox_commands WHERE id = $1 FOR UPDATE", [id]);
     const before = await getOutboxCommand(transaction, id);
     if (before.commandType === "payout_transfer") throw new Error("Payout transfers require a fresh provider not-found check before replay.");
     if (before.commandType === "payment_refund") throw new Error("Payment refunds require signed provider evidence before replay.");
