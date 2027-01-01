@@ -43,8 +43,17 @@ async function current(db: AppDatabase, t: Turn) {
   const open = await findOpenDomainConfirmation(db, registration, scope(t));
   if (open && open.confirmation.expiresAt > t.now && verifyDomainConfirmationDigests(open.confirmation)) return open;
 }
+const reviewChoiceId = (id: string, index: number) => "rt:" + id + ":" + index;
+
+export async function reminderReviewCancel(db: AppDatabase, actor: Turn): Promise<string | undefined> {
+  const review = (await current(db, actor))?.confirmation;
+  if (!review) return;
+  const index = review.payload.options.findIndex(option => option.action === "discard");
+  return index < 0 ? undefined : reviewChoiceId(review.id, index);
+}
+
 function typed(d: Draft, s: string) {
-  return d.options.find(o => normal(o.title) === s || (s === "cancel" && o.action === "discard"));
+  return d.options.find(o => normal(o.title) === s || ((s === "cancel" || s === "cancel review") && o.action === "discard"));
 }
 const timeReply = /^(?:in |at |tomorrow|today|daily|every |on the |(?:on )?(?:mon|tues|wednes|thurs|fri|satur|sun)day\b|\d{1,2}(?::\d\d|\s*[ap]m)|\d{4}-)/i;
 export async function taskConversationIntent(db: AppDatabase, input: Partial<Turn> & Pick<Turn,"tenantId"|"routeId">): Promise<boolean> {
@@ -99,7 +108,7 @@ export async function taskConversation(db: AppDatabase, input: Input): Promise<R
   }
   const requestKey = bound.sessionId + ":" + eventId;
   const render = (body: string, draft: Draft, id: string): Reply => ({
-    body, choices: draft.options.map(({ title, description }, i) => ({ id: "rt:" + id + ":" + i, title, description })),
+    body, choices: draft.options.map(({ title, description }, i) => ({ id: reviewChoiceId(id, i), title, description })),
   });
   async function show(body: string, draft: Draft): Promise<Reply> {
     const { confirmation } = await createDomainConfirmation(db, registration, {
@@ -166,7 +175,7 @@ export async function taskConversation(db: AppDatabase, input: Input): Promise<R
       const review = c && d?.text ? " One reminder review is open. Type Forget this to discard it." : "";
       return { body: summary + review + " Type My activity for searches and other tasks. This excludes long-term profile preferences." };
     }
-    const selected = choiceId ? d?.options.find((_, i) => choiceId === "rt:" + c?.id + ":" + i) : d && typed(d, s);
+    const selected = choiceId ? d?.options.find((_, i) => choiceId === reviewChoiceId(c!.id, i)) : d && typed(d, s);
     const action = due ? (due[1] === "reschedule" ? "change" : due[1]) : !choiceId && s === "forget this" ? "discard" : selected?.action;
     if (!action && !choiceId && d) {
       if (!d.text && /^to /i.test(text)) return await review({ ...d, text: text.slice(3).trim() });

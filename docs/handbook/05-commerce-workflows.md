@@ -4,6 +4,11 @@ Conversation helps a person move through a workflow. Domain services decide whet
 
 This chapter explains the main commerce lifecycles and why their boundaries exist.
 
+On a local, test or staging Commerce chat with no pending step, send “abeg check am” or “any update?”.
+If no other reply is ready, Neo asks once what to check. After a customer list access refusal,
+“ok thanks” gets a simple acknowledgment. A confused follow-up still gets help clarifying the request.
+Run `node --import tsx --test test/unknown-text.test.ts` from `platform/neo-api` with isolated PostgreSQL.
+
 ## Private reminder reviews
 
 On an enabled private test route, send “Remind me in 2 minutes to drink water.”
@@ -11,6 +16,9 @@ Check the time in the saved notification time zone (Africa/Lagos by default).
 Choose **Confirm reminder**, **Change time** or **Cancel**. The current review accepts
 the same words in text. Changing the time replaces the previous buttons. Reviews
 expire after 15 minutes and belong to one participant, tenant and route.
+After switching topics, type **Show pending reminders** to return to the open review.
+**Cancel review** discards only that review. Buttons from a discarded review cannot
+change a newer reminder or cancel a listing.
 
 Confirmation saves the task and its schedule together and allows WhatsApp task updates.
 A prior STOP remains in effect. A delivery warning means the reminder can be saved
@@ -66,7 +74,7 @@ See [turning alerts on](../neo-core/PRIVATE-DEMAND-REQUESTS.md#turning-alerts-on
 
 ## Personal items
 
-In WhatsApp, send “I want to start selling” for private guidance. An uncaptioned photo outside an active task prompts Buy or Sell. For voice notes, type the request instead. Receipts, returns and existing merchant uploads stay in their own workflows. Cancel closes the personal prompt and leaves shopping choices available. The session keeps only the prompt type for this step. Ordinary chat history still applies. No listing or photo transfer is created. A configured owner site can supply a plain sign-in link. Check this in WhatsApp Lab by sending Publish and Cancel, then selecting a result from the earlier search.
+In WhatsApp, send “I want to start selling” for private guidance. An uncaptioned photo outside an active task prompts Buy or Sell. When Sell opens the owner sign-in link, upload photos separately on the site. The original chat photo stays out of the listing. For voice notes, type the request instead. Receipts, returns and existing merchant uploads stay in their own workflows. Cancel closes the personal prompt and leaves shopping choices available. The session keeps only the prompt type for this step. Ordinary chat history still applies. No listing or photo transfer is created. A configured owner site can supply a plain sign-in link. Check this in WhatsApp Lab by sending Publish and Cancel, then selecting a result from the earlier search.
 
 For an existing shop owner, “abeg i wan sell product now now” starts a product draft and asks for the name. Without a shop, the same message offers a private listing and opens no shop.
 
@@ -179,7 +187,7 @@ A person without a shop can sign in on the web, prepare an item and send it for 
 - the composition supplies an owner-session delivery adapter and channel routes, with exactly one enabled Commerce WhatsApp route for that environment;
 - that route's tenant belongs to the canonical participant set.
 
-After “I want to sell my phone”, send “iPhone 12, used, 250000, Tanke”. Neo links back to owner sign-in for review. The chat leaves any existing web draft unchanged. Type “Cancel” to close the chat prompt without deleting that draft.
+After “I want to sell my phone”, send “iPhone 12, used, 250000, Tanke”. Neo links back to owner sign-in for review. The chat leaves any existing web draft unchanged. Tap **Cancel listing** or type “Cancel listing” to close only the chat prompt. Each button belongs to that chat and prompt for up to 30 minutes. To check the overlap, start a reminder review before selling and type “Cancel”. Neo asks which to close. **Cancel review** discards the pending reminder review, while **Cancel listing** leaves it available through “Show pending reminders”. Neither deletes a web draft.
 Try “iPhone 12, tokunbo, 250k” or “used 3 bedroom furniture set, 80k” during the prompt. Both lead to private review. A year in a greeting or spending on data or airtime, like “I used 5000 naira for data yesterday”, should not trigger the seller reply. If Neo has no other answer to that change of subject, it asks what you need help with now. It does not repeat your item details.
 
 In a loopback WhatsApp Lab test, pass a mock delivery adapter through `startWhatsAppLab({ ownerSession: { delivery } })`. Send “I want to sell my iPhone 13 for ₦350k.” The matching Commerce route offers only the ordinary `/sell` address. Sign in separately and enter the public details again. No chat text, photos, codes or account identifiers travel in the link. Without the adapter the Lab keeps the private preparation prompt. Verify with `test/owner-handoff.test.ts`.

@@ -96,3 +96,16 @@ The current acceptance matrix, native screenshots, check logs and independent re
 `/Users/Abdul/Desktop/code/task-evidence/neo-homes-resume-20261026/execution/`. The pre-move
 worktrees are preserved at `/Users/Abdul/.t3/worktrees/airbnb-clone/feat-neo-homes-mobile` and
 `/Users/Abdul/Desktop/code/worktrees/neo-homes-mobile` as history, not as the working tree.
+
+## One conversation across capabilities (#94, #509, #953)
+
+Neo owns the conversation. A capability cannot assign a general identity or take over ambiguous
+messages. Ask for clarification when several activities fit. Keep stored facts separate from current
+focus. Reuse authorised information and support interruption and resumption for every capability.
+A refused or failed operation must leave unrelated work intact and must never grant a role.
+
+Resolve buttons and typed replies through the same owner, record, version and expiry checks.
+Render only executable actions and require confirmation before consequential changes. Turn every
+confirmed incident into a regression test that checks the customer outcome and final provider payload.
+Compare maintained open-source alternatives before building new infrastructure. Keep public staging
+open and record real journey evidence separately from merges and simulated results.

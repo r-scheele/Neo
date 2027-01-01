@@ -231,6 +231,7 @@ export function withoutBoundChoiceState<T extends ChatMetadata | undefined>(meta
 
 export type ChatMetadata = {
   personalSalePrompt?: "intent" | "private";
+  saleCancel?: { id: string; expiresAt: number };
   pendingItemPhoto?: { mediaId: string; userId: string; tenantId: string; routeId: string; expiresAt: number };
   /** The next typed message may add details to a saved request under review. */
   savedRequestPrompt?: string;

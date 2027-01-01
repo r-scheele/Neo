@@ -681,3 +681,53 @@ test("signed rental interest after Nearby areas uses the saved search without tu
     [{ status: "draft", notification_consent: false }]);
   assert.deepEqual(await db.query("SELECT id FROM homes_search_events WHERE event_type='commerce_watch_registered'"), []);
 });
+
+test("signed sale cancellation keeps a reminder review independent", async t => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const app = await customerServer(readEnv({ ...source, STAGING_PRIVATE_TURNS_ENABLED: "true" }))(db);
+  t.after(async () => { await app.close(); await db.close(); });
+  const phone = "+2348100101281";
+  const send = (input: string | { id: string; title: string }) => app.send(phone, input);
+  const button = (reply: Awaited<ReturnType<typeof send>>, title: string) => {
+    assert.ok(reply.controls?.type === "button", reply.text);
+    const choice = reply.controls.buttons.find(b => b.title === title);
+    assert.ok(choice, title);
+    return choice;
+  };
+  const sale = "I want to sell my iPhone 13, 128GB, fairly used, for ₦350,000 around Tanke, Ilorin.";
+  const reminder = await send("Remind me in ten minutes to drink water.");
+  const discard = button(reminder, "Cancel");
+  const first = await send(sale);
+  const cancel = button(first, "Cancel listing");
+  assert.doesNotMatch(first.text, /shop|merchant|Type Cancel|iPhone|350|Tanke/i);
+  assert.ok(first.text.includes(source.APP_URL + "/sell"));
+  const question = await send("Cancel");
+  assert.match(question.text, /which.*cancel/i);
+  assert.equal(button(question, "Cancel review").id, discard.id);
+  assert.equal(button(question, "Cancel listing").id, cancel.id);
+  assert.match((await send(cancel)).text, /closed this prompt/i);
+  assert.equal(button(await send("Show pending reminders"), "Cancel").id, discard.id);
+  const next = button(await send(sale), "Cancel listing");
+  assert.notEqual(next.id, cancel.id);
+  for (const stale of [await send(cancel), await app.send(phone, next, true), await app.send("+2348100101282", next), await send(next.id)]) {
+    assert.doesNotMatch(stale.text, /closed this prompt|drink water|iPhone/i);
+  }
+  assert.equal(button(await send("Cancel"), "Cancel listing").id, next.id);
+  await send(discard);
+  assert.match((await send("Cancel")).text, /closed this prompt/i);
+  assert.match((await send("Show pending reminders")).text, /No reminder/i);
+  await send("Remind me in ten minutes to stretch.");
+  await send(sale);
+  assert.match((await send("Cancel listing")).text, /closed this prompt/i);
+  const stretch = await send("Show pending reminders");
+  assert.match(stretch.text, /stretch/i);
+  const final = button(await send(sale), "Cancel listing");
+  assert.match((await send(button(stretch, "Confirm reminder"))).text, /reminder saved/i);
+  assert.match((await send(final)).text, /closed this prompt/i);
+  const expired = button(await send(sale), "Cancel listing");
+  await db.execute("UPDATE chat_sessions SET last_message_at=$1 WHERE phone_number=$2", [new Date(Date.now() - 3600000).toISOString(), phone]);
+  assert.doesNotMatch((await send(expired)).text, /closed this prompt/i);
+  assert.deepEqual(await db.query("SELECT reference FROM neo_personal_items"), []);
+  assert.deepEqual(await db.query("SELECT reference FROM personal_web_submissions"), []);
+});

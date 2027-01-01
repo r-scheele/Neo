@@ -55,6 +55,18 @@ test("signed interest follow-up describes the owned search and still requires ex
   }
   const question = "I’m looking for a one-bedroom apartment in Karsana, preferably an estate. My budget is like 3m per year.";
   const interest = "Okay, do you have my interest registered? And you message me when it becomes available";
+  const informal = "+2348019700081";
+  const checks = ["Any update?", "Did you find anything?", "Abeg check am", "Pls check it again for me"];
+  await send(informal, question);
+  const before = await db.query("SELECT * FROM homes_search_subscriptions");
+  for (const prompt of checks) {
+    assert.match(await send(informal, prompt), /no published rentals.*Karsana/is, prompt);
+  }
+  assert.deepEqual(await db.query("SELECT * FROM homes_search_subscriptions"), before);
+  assert.match(await send(informal, "Notify me about this one"), /draft.*Karsana.*off.*move in/is);
+  for (const prompt of ["Any update on my order?", "Notify me about this phone", ...checks, "Alert me about it"]) {
+    assert.doesNotMatch(await send(informal, prompt), /Karsana|move in/i, prompt);
+  }
   const phone = "+2348019700031";
   const disabled = "+2348019700033";
   const noConsent = async () => {
@@ -63,6 +75,23 @@ test("signed interest follow-up describes the owned search and still requires ex
   };
   assert.doesNotMatch(await send(phone, interest), /Karsana|move in|draft/i);
   await send(disabled, question);
+  t.mock.timers.tick(52 * 60000);
+  const original = await db.query("SELECT * FROM homes_search_subscriptions");
+  for (const prompt of ["Can you check?", "Which customer pleaden"]) {
+    const reply = await send(disabled, prompt);
+    assert.match(reply, /no published rentals.*Karsana.*3,000,000/is);
+    assert.doesNotMatch(reply, /shop|merchant|buyer chat/i);
+    if (prompt.startsWith("Which")) assert.match(reply, /sorry/i);
+  }
+  assert.match(await send(disabled, "My activity"), /Karsana/i);
+  const details = buttons.find(b => b.title === "Home search details");
+  assert.ok(details);
+  assert.match(await send(disabled, details.id, "interactive"), /Karsana.*3,000,000/is);
+  t.mock.timers.tick(60000);
+  assert.match(await send(disabled, "Please create an alert for this"), /Karsana.*unavailable.*check/is);
+  assert.deepEqual(buttons.map(b => b.title), ["Edit search", "Nearby areas"]);
+  assert.deepEqual(await db.query("SELECT * FROM homes_search_subscriptions"), original);
+  await noConsent();
   await send(disabled, "Nearby areas");
   assert.match(await send(disabled, interest), /draft.*Karsana.*alerts.*unavailable/is);
   await send(phone, question);
@@ -183,4 +212,23 @@ test("signed interest follow-up describes the owned search and still requires ex
     assert.match(await send(repeated, "Are you watching for me?"), /draft.*Karsana/is);
   }
   assert.doesNotMatch(await send(repeated, "Are you watching for me?"), /Karsana|draft|move in/i);
+  const activityOwner = "+2348019700071";
+  await send(activityOwner, question);
+  await send(activityOwner, "Home search details");
+  assert.match(await send(activityOwner, "Set up alerts for this please"), /Karsana.*move in/is);
+  assert.match(await send(activityOwner, "Flexible"), /Allow alerts/i);
+  assert.match(await send(activityOwner, "Is my interest registered?"), /draft.*off/is);
+  await send(activityOwner, "Find a phone");
+  for (const prompt of ["Can you check?", "Which customer please?", "Please create an alert for this"]) {
+    assert.doesNotMatch(await send(activityOwner, prompt), /Karsana|move in|3,000,000/i);
+  }
+  assert.doesNotMatch(await send("+2348019700072", details.id, "interactive"), /Karsana/i);
+  assert.doesNotMatch(await send("+2348019700072", "Please create an alert for this"), /Karsana|move in/i);
+  const changed = "+2348019700073";
+  await send(changed, question);
+  await send(changed, details.id, "interactive");
+  t.mock.timers.tick(1000);
+  await db.execute(`UPDATE homes_search_subscriptions SET updated_at=$1, area_label='Wuse'
+    WHERE participant_id IN (SELECT id FROM homes_participants WHERE canonical_phone=$2)`, [new Date().toISOString(), changed]);
+  assert.doesNotMatch(await send(changed, "Please create an alert for this"), /Wuse|Karsana|move in/i);
 });
