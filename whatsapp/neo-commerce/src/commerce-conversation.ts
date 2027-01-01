@@ -82,7 +82,7 @@ import { publicHousingSearch } from "../../../platform/neo-api/src/homes/public-
 import { browsePersonalItem } from "../../../platform/neo-api/src/commerce/item-matching";
 import { buyerWant, handleSavedRequestTurn, priceTrackOffer, savedRequestIntent, savedRequestProduct } from "./saved-requests";
 import { applyNotificationCommand, hasAppliedNotificationStop, notificationCommandReply, parseNotificationCommand } from "../../../platform/neo-api/src/shared/notifications/preferences";
-import { bindChoices, choiceSubjectVersion, isBoundControlId, resolveBoundChoice, tappedLabel } from "./commerce-bound-choices";
+import { bindChoices, choiceSubjectVersion, isBoundControlId, resolveBoundChoice, tappedLabel, TAP_ONLY_REPLY } from "./commerce-bound-choices";
 import { AsyncLocalStorage } from "node:async_hooks";
 
 const CONVERSATION_HISTORY_MAX_AGE_MS = 90 * 86_400_000;
@@ -13428,7 +13428,7 @@ async function resolveTurnChoice(
       && (event.forwarded || (choice.tapped && event.messageType !== "interactive"))) return { kind: "stale_tap", label };
   // Delivery and saved request controls act on the chat's own tap only: typed titles stay ordinary words and commands, and a
   // forwarded tap changes nothing.
-  if (choice?.status === "resolved" && /^(?:saved-request|delivery):/.test(choice.reply)) {
+  if (choice?.status === "resolved" && TAP_ONLY_REPLY.test(choice.reply)) {
     if (!choice.tapped) return { kind: "none" };
     if (event.forwarded) return { kind: "stale_tap", label };
   }

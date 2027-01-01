@@ -136,7 +136,7 @@
       "createRuntimeWorkerHandlers.domain_notification.sendMessage sendMessage",
       "createRuntimeWorkerHandlers.whatsapp_message sendMessage",
       "deliverWhatsAppOutboxCommand sendMessage",
-      "enqueueWhatsAppFlowFailureFallback enqueueOutboxCommand"
+      "enqueueWhatsAppFailureFallback enqueueOutboxCommand"
     ]
   },
   "platform/neo-api/src/shared/retention-notifications.ts": {

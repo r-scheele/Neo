@@ -358,7 +358,8 @@ async function isPublicStagingReply(db: AppDatabase, message: WhatsAppOutboundMe
   if (message.messageType === "template") return false;
   const context = message.commandContext;
   if (!context) return false;
-  if (!/^[^:]+:whatsapp_response:\d+(:flow_failure_fallback)?$/.test(context.idempotencyKey)) return await isQueuedAnswer(db, message);
+  // The suffixes name the queue's own copies of one reply: a Flow's fallback, then a plain text copy of a rejected one.
+  if (!/^[^:]+:whatsapp_response:\d+(:flow_failure_fallback)?(:text_fallback)?$/.test(context.idempotencyKey)) return await isQueuedAnswer(db, message);
   const route = message.channelAddress?.routeId;
   const conversation = route ? `${route}:${message.toPhoneNumber}` : message.toPhoneNumber;
   return !!await db.queryOne(

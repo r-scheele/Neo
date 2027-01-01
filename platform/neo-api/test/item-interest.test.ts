@@ -29,10 +29,13 @@ const mock = { verify: async (_contact: string, code: string) => code === "12345
 async function setup(t: test.TestContext) {
   const schema = "neo_test_" + randomUUID().replaceAll("-", "");
   const db = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: true });
-  t.after(() => db.close());
+  let peer: typeof db | undefined;
+  t.after(async () => {
+    // The owner drops the test database. Even an unused peer may still be connecting.
+    try { await peer?.close(); } finally { await db.close(); }
+  });
   await runMigrations(db);
-  const peer = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: false });
-  t.after(() => peer.close());
+  peer = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: false });
   async function login(id: string, phoneNumber: string) {
     await insertFixtureUser(db, id, phoneNumber);
     let code = "";
