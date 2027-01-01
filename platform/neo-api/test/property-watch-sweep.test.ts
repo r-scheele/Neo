@@ -3,6 +3,8 @@ import { readFileSync } from "node:fs";
 import test, { type TestContext } from "node:test";
 
 import { declineHomesMatch, evaluateHomesListingMatches, stageHomesInterest, withdrawHomesInterest } from "../src/homes/homes-matching";
+import { recordDispatch } from "../src/homes/homes-native-media";
+import { requestHomesOperation, requestHomesSelfVisit } from "../src/homes/homes-renter-journey";
 import { propertyWatch } from "../../../whatsapp/neo-commerce/src/property-watch";
 import { sweepPropertyWatches } from "../../../whatsapp/neo-commerce/src/property-watch-sweep";
 import { simulatedWatchRegistration } from "../../../whatsapp/neo-commerce/src/property-watch-worker";
@@ -23,7 +25,7 @@ import type { UploadStorage } from "../src/shared/uploads";
 import type { WhatsAppOutboundMessage, WhatsAppProvider } from "../src/shared/whatsapp-contracts";
 import {
   addHomesListingMedia, createOrResumeHomesListingDraft, publishHomesListing, setHomesListingLocation,
-  stageHomesListingPublication, updateHomesListingDetails, replaceHomesListingFee, type HomesListing, type HomesListingFee,
+  reportHomesListing, stageHomesListingPublication, updateHomesListingDetails, replaceHomesListingFee, type HomesListing, type HomesListingFee,
 } from "../src/homes/homes-listings";
 import { certifyPropertyRoute, propertyCertificationTarget } from "./property-certification-fixture";
 import { confirmFixtureRentalCosts } from "./homes-rental-cost-fixture";
@@ -468,18 +470,39 @@ test("edits again and again before a send lead to one alert, and none when the h
   assert.deepEqual(sent.map((message) => message.toPhoneNumber), [kept!.phone]);
 }));
 
-for (const answer of ["declined", "asked about", "asked about and withdrew from"] as const)
-  test(`an edit never brings back a home the person ${answer}`, () => withWatchers(1, async (db, [person]) => {
+const ANSWERS = ["declined", "showed interest in", "showed interest in and withdrew from", "asked a question about", "asked for photos of", "asked to visit",
+  "asked to have inspected", "reported"] as const;
+/** The person acts on the home through the given search's current match, or their only one. */
+async function answerHome(db: AppDatabase, answer: typeof ANSWERS[number], person: { phone: string }, subscriptionId?: string) {
+  const match = (await db.queryOne<{ id: string; seeker: string; listing: string }>(`SELECT id, seeker_participant_id AS seeker, listing_id AS listing
+    FROM homes_matches WHERE status='eligible' AND ($1::text IS NULL OR subscription_id=$1)`, [subscriptionId ?? null]))!;
+  const from = { tenantId: "neo-homes", matchId: match.id, seekerParticipantId: match.seeker, traceId: "answer", now };
+  const renter = { tenantId: "neo-homes", participantId: match.seeker };
+  if (answer === "declined") await declineHomesMatch(db, { ...from, sourceEventId: "decline" });
+  else if (answer === "asked a question about") await requestHomesOperation(db, renter,
+    { kind: "question", question: "Is there a borehole?", matchId: match.id, sourceEventId: "question" });
+  else if (answer === "asked for photos of") await recordDispatch(db, renter, match.id, "interior", "photo", "photos");
+  else if (answer === "asked to visit") await requestHomesSelfVisit(db, renter, match.id, "visit");
+  else if (answer === "asked to have inspected") await db.execute(`INSERT INTO homes_inspection_requests
+    (id,listing_version,tenant_id,listing_id,requester_participant_id,status,scope,source_event_id,created_at,updated_at)
+    VALUES ('inspection',1,'neo-homes',$1,$2,'pending_assignment','Check the home','inspection',$3,$3)`, [match.listing, match.seeker, now]);
+  else if (answer === "reported") await reportHomesListing(db, { tenantId: "neo-homes", listingId: match.listing, reporterParticipantId: match.seeker,
+    reason: "Not available", sourceEventId: "report", now });
+  else {
+    const { interestId } = await stageHomesInterest(db, { ...from, actorId: person.phone, conversationIdentity: "answer", sourceEventId: "interest",
+      expiresAt: "2026-08-04T10:00:00.000Z" });
+    if (answer !== "showed interest in") await withdrawHomesInterest(db, { ...from, interestId, sourceEventId: "withdraw" });
+  }
+  return match;
+}
+const queued = async (db: AppDatabase) => Number((await db.queryOne<{ n: number }>(
+  "SELECT count(*)::int AS n FROM neo_notification_deliveries WHERE state='queued'"))!.n);
+
+for (const answer of ANSWERS)
+  test(`an edit never brings back a home the person ${answer}`, (t) => { atSendTime(t); return withWatchers(1, async (db, [person]) => {
     const { sent, property, drain } = await delivering(db);
     await property.sweep(now);
-    const match = (await db.queryOne<{ id: string; seeker: string }>("SELECT id, seeker_participant_id AS seeker FROM homes_matches"))!;
-    const from = { tenantId: "neo-homes", matchId: match.id, seekerParticipantId: match.seeker, traceId: "answer", now };
-    if (answer === "declined") await declineHomesMatch(db, { ...from, sourceEventId: "decline" });
-    else {
-      const { interestId } = await stageHomesInterest(db, { ...from, actorId: person!.phone, conversationIdentity: "answer", sourceEventId: "interest",
-        expiresAt: "2026-08-04T10:00:00.000Z" });
-      if (answer !== "asked about") await withdrawHomesInterest(db, { ...from, interestId, sourceEventId: "withdraw" });
-    }
+    const match = await answerHome(db, answer, person!);
     await setRent(saying(db, person!), "₦3.5m");
     // A later change to the search may replace the saved status of the old match.
     await db.execute("UPDATE homes_matches SET status='stale' WHERE id=$1", [match.id]);
@@ -489,7 +512,60 @@ for (const answer of ["declined", "asked about", "asked about and withdrew from"
     }
     assert.equal((await db.query("SELECT id FROM homes_matches WHERE status='eligible'")).length, 1, "the home still matches");
     assert.deepEqual(sent, []);
-  }));
+  }); });
+
+for (const answer of ANSWERS)
+  test(`a queued alert is dropped once the person ${answer} the home through another search`, (t) => { atSendTime(t); return withWatchers(1, async (db, [person]) => {
+    const { sent, property, drain } = await delivering(db);
+    await property.sweep(now);
+    await setRent(saying(db, person!), "₦3.5m");
+    await drain();
+    assert.equal((await property.sweep(now)).captures, 1);
+    assert.equal(await queued(db), 1, "the second alert waits");
+    await secondSearch(db);
+    await property.sweep(now);
+    await answerHome(db, answer, person!, "second");
+    assert.equal((await db.query("SELECT id FROM homes_matches WHERE status='eligible' AND subscription_id<>'second'")).length, 1,
+      "the search that queued it still matches");
+    for (let pass = 0; pass < 2; pass += 1) {
+      await drain();
+      assert.equal((await property.sweep(now)).captures, 0);
+    }
+    assert.equal(await queued(db), 0);
+    assert.deepEqual(sent, []);
+  }); });
+
+test("an answer given as the alert is about to go still stops it", () => withWatchers(1, async (db, [person]) => {
+  const { sent, property, drain } = await delivering(db);
+  await secondSearch(db);
+  await property.sweep(now);
+  // The answer comes through the search that did not queue the alert.
+  const other = (await db.queryOne<{ id: string }>(`SELECT subscription_id AS id FROM homes_matches m WHERE NOT EXISTS
+    (SELECT 1 FROM neo_notification_intents i WHERE i.intent->'data'->>'reference'=m.id)`))!.id;
+  const last = property.runtime.sendStillFree!;
+  let answered = 0;
+  property.runtime.sendStillFree = async (...args) => {
+    if (!answered++) await answerHome(db, "declined", person!, other);
+    return await last(...args);
+  };
+  await drain();
+  await property.sweep(now);
+  await drain();
+  assert.equal(answered, 1);
+  assert.deepEqual(sent, []);
+}));
+
+test("a home answered before its first alert is queued gets none, and someone else still hears about it", (t) => { atSendTime(t); return withWatchers(2, async (db, [person, other]) => {
+  let covered = false;
+  const { sent, property, drain } = await delivering(db, async () => covered);
+  assert.equal((await property.sweep(now)).captures, 0, "the home is matched, and no alert is queued yet");
+  covered = true;
+  const search = (await db.queryOne<{ id: string }>("SELECT subscription_id AS id FROM homes_search_events WHERE actor_id=$1", [person!.userId]))!.id;
+  await answerHome(db, "asked a question about", person!, search);
+  assert.equal((await property.sweep(now)).captures, 1);
+  await drain();
+  assert.deepEqual(sent.map((message) => message.toPhoneNumber), [other!.phone]);
+}); });
 
 test("a listing changed while its alert is queued still gets one alert when it matches", () => withWatchers(1, async (db) => {
   const { sent, property, drain } = await delivering(db);
@@ -577,7 +653,8 @@ async function secondSearch(db: AppDatabase) {
     FROM homes_search_subscriptions s`);
   await db.execute(`INSERT INTO homes_search_events SELECT (jsonb_populate_record(e,
     '{"id":"second-registration","subscription_id":"second"}'::jsonb)).*
-    FROM homes_search_events e WHERE event_type='commerce_watch_registered'`);
+    FROM homes_search_events e WHERE event_type='commerce_watch_registered'
+      AND subscription_version=(SELECT version FROM homes_search_subscriptions s WHERE s.id=e.subscription_id)`);
 }
 
 for (const declined of [false, true]) test(`with two searches, editing the one whose alert is queued ${declined ? "after declining the home sends nothing" : "still leads to one alert"}`, () => withWatchers(1, async (db, [person]) => {

@@ -40,7 +40,28 @@ export function simulatedWatchRegistration(audience: Audience) {
   };
 }
 
-/** The match, only while the home is still available and this person's watch of it still stands on this route. */
+/**
+ * For match `m`. True when this person already acted on the home, through any of their searches: showed interest, declined
+ * it, asked about it or for its photos or video, asked for a visit or an inspection, or reported it. Saving it for later is not an answer. Each is
+ * read from its own record, because a later change to the search can overwrite the status of the match.
+ */
+const ANSWERED = `(EXISTS (SELECT 1 FROM homes_interests a WHERE a.tenant_id=m.tenant_id AND a.listing_id=m.listing_id
+    AND a.seeker_participant_id=m.seeker_participant_id)
+  OR EXISTS (SELECT 1 FROM homes_listing_reports a WHERE a.tenant_id=m.tenant_id AND a.listing_id=m.listing_id
+    AND a.reporter_participant_id=m.seeker_participant_id)
+  OR EXISTS (SELECT 1 FROM homes_inspection_requests a WHERE a.tenant_id=m.tenant_id AND a.listing_id=m.listing_id
+    AND a.requester_participant_id=m.seeker_participant_id)
+  OR EXISTS (SELECT 1 FROM homes_matches o WHERE o.tenant_id=m.tenant_id AND o.listing_id=m.listing_id
+    AND o.seeker_participant_id=m.seeker_participant_id
+    AND (EXISTS (SELECT 1 FROM homes_operations_tasks a WHERE a.tenant_id=o.tenant_id AND a.match_id=o.id)
+      OR EXISTS (SELECT 1 FROM homes_media_dispatches a WHERE a.tenant_id=o.tenant_id AND a.match_id=o.id)
+      OR EXISTS (SELECT 1 FROM homes_connection_events a WHERE a.tenant_id=o.tenant_id AND a.subject_type='match'
+        AND a.subject_id=o.id AND a.event_type='match_declined'))))`;
+
+/**
+ * The match, only while the home is still available, this person's watch of it still stands on this route, and they have
+ * not answered about the home. Delivery reads this again when it prepares a notice and just before it sends one.
+ */
 export async function watchedRental(tx: AppDatabase, audience: Audience, phone: string, matchId: string, now: string) {
   const { route, userId, homesTenantId } = audience;
   const match = await currentCommerceRentalMatch(tx, homesTenantId, matchId, now);
@@ -55,24 +76,18 @@ export async function watchedRental(tx: AppDatabase, audience: Audience, phone: 
         AND kind='match_alert' AND enabled=FALSE) FOR SHARE OF p`,
     [homesTenantId, match.subscriptionId, userId, binding(audience, match.subscriptionVersion), route.routeId,
       propertyWatchIdentity(route, userId), phone]);
-  if (!registered) return;
+  if (!registered || await tx.queryOne(`SELECT 1 FROM homes_matches m WHERE m.id=$1 AND ${ANSWERED}`, [match.id])) return;
   return match;
 }
 
 /**
  * For match `m` and the person in $1. True when they never got a notice about this home because each one went out of
- * date before it was sent, they have not answered about the home, and this match has had no notice yet. Any other
- * state counts as told: queued, sent, unknown, held, or stopped. An answer is read from its own record, because a
- * later change to the search can overwrite the status of the match.
+ * date before it was sent, and this match has had no notice yet. Any other state counts as told: queued, sent,
+ * unknown, held, or stopped.
  */
-const MISSED = `(EXISTS (SELECT 1 FROM neo_notification_intents i LEFT JOIN neo_notification_deliveries d ON d.id=i.delivery_id
+const MISSED = `EXISTS (SELECT 1 FROM neo_notification_intents i LEFT JOIN neo_notification_deliveries d ON d.id=i.delivery_id
     WHERE i.participant_id=$1 AND (i.deduplication_key='property:'||m.listing_id OR starts_with(i.deduplication_key,'property:'||m.listing_id||':'))
-    HAVING count(*)>0 AND bool_and(COALESCE(d.state='suppressed' AND d.reason_code='match_stale',FALSE) AND i.intent->'data'->>'reference'<>m.id))
-  AND NOT EXISTS (SELECT 1 FROM homes_interests a WHERE a.tenant_id=m.tenant_id AND a.listing_id=m.listing_id
-    AND a.seeker_participant_id=m.seeker_participant_id)
-  AND NOT EXISTS (SELECT 1 FROM homes_matches o JOIN homes_connection_events a ON a.tenant_id=o.tenant_id AND a.subject_type='match'
-      AND a.subject_id=o.id AND a.event_type='match_declined'
-    WHERE o.tenant_id=m.tenant_id AND o.listing_id=m.listing_id AND o.seeker_participant_id=m.seeker_participant_id))`;
+    HAVING count(*)>0 AND bool_and(COALESCE(d.state='suppressed' AND d.reason_code='match_stale',FALSE) AND i.intent->'data'->>'reference'<>m.id))`;
 
 // Consume durable Homes matches. Capture a reference only, never a phone, address or provider command.
 export async function simulatePropertyAlert(db: AppDatabase, audience: Audience, matchId: string, now: string) {
@@ -97,7 +112,7 @@ export async function simulatePropertyAlert(db: AppDatabase, audience: Audience,
         WHERE d.participant_id=$1 AND a.started_at >= $2::timestamptz AND a.started_at < $3::timestamptz
         AND a.state <> 'rejected') AS n`, [userId, day.start, day.end, audience.deliver === true]);
     // The unique event key already includes the subscription. Pausing or editing creates a new match for the same home.
-    // That match gets its own key only when the earlier notice never left and the person has not answered about the home.
+    // That match gets its own key only when the earlier notice never left.
     const again = audience.deliver && await tx.queryOne(`SELECT m.id FROM homes_matches m WHERE m.id=$2 AND ${MISSED}`, [userId, match.id]);
     const key = "property:" + match.listingId + (again ? ":" + match.id : "");
     const decision = decideNotificationDelivery({
@@ -160,7 +175,7 @@ export async function simulatePropertyWatchPass(db: AppDatabase, audience: Audie
     JOIN homes_search_events e ON e.tenant_id=m.tenant_id AND e.subscription_id=m.subscription_id
       AND e.subscription_version=m.subscription_version AND e.event_type='commerce_watch_registered'
     JOIN homes_search_subscriptions s ON s.id=m.subscription_id AND s.tenant_id=m.tenant_id AND s.version=m.subscription_version
-    WHERE e.actor_id=$1 AND m.tenant_id=$2 AND s.source_route_id=$3 AND s.status='active' AND m.status='eligible'
+    WHERE e.actor_id=$1 AND m.tenant_id=$2 AND s.source_route_id=$3 AND s.status='active' AND m.status='eligible' AND NOT ${ANSWERED}
       AND (NOT EXISTS (SELECT 1 FROM homes_search_events c WHERE c.tenant_id=m.tenant_id AND c.subscription_id=m.subscription_id
         AND c.event_type='commerce_watch_simulated' AND c.source_event_id='property:'||m.listing_id)
         OR $4::boolean AND ${MISSED})
