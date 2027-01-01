@@ -364,6 +364,27 @@ Straight after the cart reply, “x2”, “two please” or “make it 2” set
 “43 please” answers the size question. Model names such as “Poco X6” and phrases such as “black one please” are not
 counts. An item price asked together with its delivery fee is still answered.
 
+While the cart reply is Neo's last message, naming the item again (“The black sneakers?”, “those ones”) gets the same
+reply with the search, photo, quantity and size choices kept. The words must already be in that search or Neo's answer
+to it; a colour or fit Neo never saw is repeated back for the person to check. Delivery and order words are left alone.
+
+When the search answer held two to ten Jumia item pages and none is chosen, the reply numbers them and offers them as
+choices. A tap, or “the second one” when all the pages came in one message, returns that one page with the quantity
+kept, and then the size list for footwear. Nothing is added to a cart.
+
+A new search, another item or a new photo retires the earlier item and size choices and follow-ups. A button ID counts
+only when tapped, never when typed. A photo sent before a search counts for it only if the search points at it.
+
+`shopping-photo-reference.ts` holds the rule for when a typed request such as “shoes like this on Jumia” points at the
+person's own recent photo (same person, business and number, not expired or forwarded). The whole message has to be one short request to shop for what is shown, such as
+“shoes like this on Jumia”, “how much is this” or “find similar ones”. A refusal, a link, another named thing or a second
+sentence gets no photo. The router calls it, only while private turns are
+on, for a typed
+request that goes to the assistant, and sends the photo with that request. Neo keeps the photo only across turns that
+use it, or that the cart reply answers for a search that itself points at the photo. A cart or price request
+about another item forgets it. A photo button, a sale, “my listings”, a cancel or any other message forgets it.
+To check this, run `test/shopping-photo-reference.test.ts` and `test/shopping-photo-route.test.ts`.
+
 The router registers it through `outsideShopIntent` and `outsideShopTurn`. To check it, send “Find black shoes on
 Jumia” and then “Please add two to my cart” on a test number, or run `test/outside-shop-turn.test.ts`.
 

@@ -73,6 +73,7 @@ import { listingIntent as ownListingIntent, listingView } from "./listing-view";
 import { privateSale, saleAction, saleFollowUp, saleFields, saleDescription, type SalePhoto } from "./private-sale";
 import { reminderReviewCancel } from "./task-conversation";
 import { presentPrivateReply } from "./private-presentation";
+import { referencedPhoto } from "./shopping-photo-reference";
 import { expired as expiredPrivateReply, preparePrivateTurn, privateRouteAllowed, verifiedPrivateHomesRoute, type PrivateTurnOptions } from "./private-turn";
 import { activityIntent, activityView } from "./activity-turn";
 import { itemDeliveryIntent, itemDeliveryTurn } from "./item-delivery-turn";
@@ -760,7 +761,7 @@ export async function ingestWhatsAppWebhook(
     });
   }
   // A size tap cannot answer another workflow or supersede its pending reply.
-  if (commerceEnabled && existingSession && event.messageType === "interactive" && event.body?.startsWith("shop:size:")
+  if (commerceEnabled && existingSession && event.messageType === "interactive" && /^shop:(?:size|item):/.test(event.body ?? "")
       && (!canRoutePrivateTurn || savedRequestPrompt || !leavesWorkflowsAlone(existingSession, undefined, now))) {
     return answerTapWithoutTurn(db, {
       event: { ...event, body: "An earlier size option" }, provider, now, routeConversationIdentity,
@@ -784,11 +785,13 @@ export async function ingestWhatsAppWebhook(
   const priceSearch = canStartPrivateTurn && !privateTurn && savedRequestsOpen && !savedRequestPrompt
     && event.messageType === "text" && isWatchRequest(event.body ?? "") && existingSession && routeConversationIdentity
     ? await previousPriceSearch(db, existingSession, event, now) : undefined;
+  let shopKeepsPhoto = false;
   if (!priceSearch && canStartPrivateTurn && !privateTurn && existingSession?.userId && !savedRequestPrompt && outsideShopIntent(event)
       && leavesWorkflowsAlone(existingSession, undefined, now)
       && !parseBuyerProductReference(event.body) && !parseBuyerGoalTerminalRequest(event.body)
       && !parseBuyerWorkflowReference(event.body) && !parseSellerWorkflowReference(event.body)) {
     const shop = await outsideShopTurn(db, event, { userId: existingSession.userId, chatSessionId: existingSession.id }, now);
+    shopKeepsPhoto = Boolean(shop?.photoLinked);
     if (shop) privateTurn = async (_tx, userId) => userId === existingSession.userId
       ? presentPrivateReply("shopping", shop) : expiredPrivateReply("shopping");
   }
@@ -1046,6 +1049,11 @@ export async function ingestWhatsAppWebhook(
     && /^(?:(?:please|can you|could you|abeg|help me) )*(?:contact|message|ask|call) (?:the |this |that )?(?:seller|vendor)\b/i.test(event.body?.trim().replace(/\s+/g, " ") ?? "");
   const noShopReply = "I haven’t opened a shop. Personal listings aren’t available here yet.";
   const directReply = clarifySellerRead || Boolean(navigation || itemSearch) || jobTurn || sellerContact || savedRequestOwned || Boolean(privateReply);
+  // “Shoes like this on Jumia” means the photo this person sent on this number a little earlier.
+  const shownPhoto = privateEnabled && existingSession?.userId && existingSession.userId === existingUserIdentity?.id && channel
+    ? referencedPhoto(event, readChatMetadata(existingSession).pendingItemPhoto,
+      { userId: existingSession.userId, tenantId: channel.tenantId, routeId: channel.routeId }, now)
+    : undefined;
   const assistantTurn = !directReply && input.assistantToolsEnabled && conversationPlanner.assist && openTurn && !event.forwarded
     && (!existingUserIdentity || existingUserIdentity.identity_state === "active")
     && plan.action === "none" && plan.selectionIndex === 0 && !asksAboutWebAccess(event.body ?? "")
@@ -1054,6 +1062,7 @@ export async function ingestWhatsAppWebhook(
       || (plan.intent === "unknown" && plan.conversationalAct === "chat")
       || (commerceEnabled && plan.intent === "buyer_discovery" && !plan.catalogueOverview
         && (OUTSIDE_SHOP_PATTERN.test(event.body ?? "")
+          || Boolean(shownPhoto)
           || !plan.extractedEntities?.productQuery?.trim()
           // With supply comparison on, a named product with nothing listed is its to search for.
           || (!input.supplyComparisonEnabled
@@ -1062,6 +1071,7 @@ export async function ingestWhatsAppWebhook(
         event, commerceEnabled, now,
         chatSessionId: existingSession?.id,
         webLookupProvider: webLookupLive ? input.webLookupProvider : undefined,
+        image: shownPhoto ? await downloadPhoto(provider, { id: shownPhoto, kind: "image" }) : undefined,
       })
     : undefined;
   // A photo no step is waiting for is something to talk about. Receipts, return evidence and product photos are not.
@@ -1901,8 +1911,13 @@ export async function ingestWhatsAppWebhook(
       metadata = { ...metadata };
       delete metadata.personalSalePrompt;
       delete metadata.saleCancel;
-      delete metadata.pendingItemPhoto;
       delete metadata.savedRequestPrompt;
+    }
+    // The photo outlives a turn only while that turn is shopping for it. A choice, a sale, a listing, a cancel,
+    // another photo or another topic forgets it.
+    if (metadata.pendingItemPhoto && !shownPhoto && !shopKeepsPhoto) {
+      metadata = { ...metadata };
+      delete metadata.pendingItemPhoto;
     }
     let nextMetadata = metadata;
     let outboundMessage: MessageEventRecord | undefined;

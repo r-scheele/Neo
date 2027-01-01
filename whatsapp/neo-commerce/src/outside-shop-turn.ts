@@ -1,6 +1,7 @@
 import { createHash } from "node:crypto";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
 import type { WhatsAppInboundWebhookEvent } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
+import { pointsAtPhoto } from "./shopping-photo-reference";
 
 /**
  * "Add it to my cart" about another shop's item. Neo has no cart at any other shop, so the reply says
@@ -8,7 +9,11 @@ import type { WhatsAppInboundWebhookEvent } from "../../../platform/neo-api/src/
  * a price there: Neo cannot, and says nothing is tracked. Read-only.
  */
 
-export type OutsideShopReply = { body: string; choices?: { id: string; title: string; description?: string }[] };
+export type OutsideShopReply = {
+  body: string; choices?: { id: string; title: string; description?: string }[]; button?: string;
+  /** The search being continued points at the person's photo. A reply about anything else leaves this unset. */
+  photoLinked?: boolean;
+};
 
 const SHOPS: Record<string, string> = { jumia: "Jumia", konga: "Konga", jiji: "Jiji", temu: "Temu", aliexpress: "AliExpress", amazon: "Amazon", shein: "SHEIN" };
 const SHOP = new RegExp(`\\b(${Object.keys(SHOPS).join("|")})\\b`, "i");
@@ -44,7 +49,11 @@ const FEW = `(10|[1-9]|${QUANTITIES.join("|")})`;
 const QUANTITY = new RegExp(`\\b(?:(?:add|put)\\s+(?:the\\s+)?${NUMBER}|(?:quantity|qty)(?:\\s+of)?[\\s:]*${NUMBER}|${NUMBER}\\s+pairs?|(?:add|put)\\s+(?:it|them|this|that)\\s+x\\s*${NUMBER}|(?:cart|basket)[\\s,]+(?:x\\s*${NUMBER}|${FEW}[\\s,]+please))\\b`, "i");
 // A message that is only a quantity, answering Neo's cart reply.
 const QUANTITY_ONLY = new RegExp(`^\\s*(?:x\\s*${NUMBER}|${NUMBER}\\s*x|${FEW}(?:\\s+(?:pairs?|of (?:them|it|those)))?[\\s,]+(?:please|pls|plz|abeg)|make (?:it|that) ${NUMBER})\\s*[.!]?\\s*$`, "i");
-const CART_REPLY = /^(?:Size [\d.]+ noted\. )?I can’t add items to /;
+const CART_REPLY = /^(?:(?:Size [\d.]+|Item \d+) noted\. )?I can’t add items to /;
+// “The black sneakers?”, “those ones”: naming again what is being talked about, after Neo's cart reply.
+const REFERENCE = /^\s*(?:(?:i mean|no|yes|sorry)[\s,]+)?(?:the|that|those|these)(?:\s+[\p{L}\d-]+){1,5}\s*[?.!]*\s*$/iu;
+const ORDINALS = ["first", "second", "third", "fourth", "fifth", "sixth", "seventh", "eighth", "ninth", "tenth"];
+const ORDINAL = new RegExp(`^\\s*(?:(?:i (?:mean|want)|no|yes)[\\s,]+)?(?:the\\s+)?(${ORDINALS.join("|")}|last)(?:\\s+one)?(?:[\\s,]+(?:please|pls|plz|abeg))?\\s*[?.!]*\\s*$`, "i");
 const FOOTWEAR = /\b(?:shoes?|sneakers?|trainers?|boots?|sandals?|loafers?|slippers?|heels?)\b/i;
 const PRICE_LIMIT = /\b(?:under|below|less than|not more than|at most|max(?:imum)?|budget(?: is| of)?)\s*(?:₦|ngn\s*|n)?\d[\d,.]*\s*k?\b/i;
 const SIZE_GIVEN = /\bsize\s*(\d{2}(?:\.5)?)\b/i;
@@ -53,6 +62,7 @@ const TYPED_SIZE = /^\s*(?:size\s*(\d{2}(?:\.5)?)(?:[\s,]+(?:please|pls|plz|abeg
 const typedSize = (text: string) => { const match = TYPED_SIZE.exec(text); return match?.[1] ?? match?.[2]; };
 const SIZES = ["38", "39", "40", "41", "42", "43", "44", "45"];
 const ID = "shop:size:";
+const ITEM_ID = "shop:item:";
 const SIZE_PROMPT = /Which size do you wear\? Choose below|^Size [\d.]+ noted\. I can’t add items/;
 const HISTORY_MS = 24 * 60 * 60 * 1000;
 
@@ -77,12 +87,15 @@ export const isWatchRequest = (text: string) => WATCH_REQUEST.test(text.replace(
 export function outsideShopIntent(event: WhatsAppInboundWebhookEvent): boolean {
   if (event.forwarded) return false;
   const body = event.body ?? "";
-  if (event.messageType === "interactive") return body.startsWith(ID);
-  return isCartRequest(body) || isWatchRequest(body) || TYPED_SIZE.test(body) || QUANTITY_ONLY.test(body);
+  if (event.messageType === "interactive") return body.startsWith(ID) || body.startsWith(ITEM_ID);
+  return isCartRequest(body) || isWatchRequest(body) || TYPED_SIZE.test(body) || QUANTITY_ONLY.test(body)
+    || ORDINAL.test(body) || (REFERENCE.test(body) && !OWN_ORDER.test(body));
 }
 
-const choiceId = (sender: string, requestId: string, size: string) =>
-  `${ID}${createHash("sha256").update(JSON.stringify([sender, requestId, size])).digest("hex").slice(0, 32)}`;
+const choiceId = (sender: string, requestId: string, size: string, kind = ID) =>
+  `${kind}${createHash("sha256").update(JSON.stringify([sender, requestId, size])).digest("hex").slice(0, 32)}`;
+
+const pageName = (url: string) => url.slice(url.lastIndexOf("/") + 1).replace(/\.html$/i, "").replace(/-\d+$/, "").replaceAll("-", " ");
 
 const words = (text: string) => (text.toLowerCase().match(/\p{L}{2,}/gu) ?? []).map(word => word.replace(/(?<=..)s$/, ""));
 const itemWords = (text: string) => words(text.replace(/https?:\/\/\S+/g, " ")).filter(word => !FILLER.has(word) && !FILLER.has(`${word}s`));
@@ -102,11 +115,11 @@ const watchedOtherWords = (text: string, topic: string[]) => otherWords(text, to
  * little, and quoting the wrong item costs a lot.
  */
 function movedOn(text: string, topic: string[]): boolean {
-  if (text.startsWith(ID)) return false;
+  if (text.startsWith(ID) || text.startsWith(ITEM_ID) || ORDINAL.test(text)) return false;
   if (CART_REQUEST.test(text)) return otherWords(CART_OBJECT.exec(text)?.[1] ?? "", topic).length > 0;
   const other = isWatchRequest(text) ? watchedOtherWords(text, topic) : otherWords(text, topic);
   if (!other.length) return false;
-  return !(REFERS_BACK.test(text) && other.every(word => DESCRIBES.has(word)));
+  return !((REFERS_BACK.test(text) || REFERENCE.test(text)) && other.every(word => DESCRIBES.has(word)));
 }
 
 /**
@@ -128,10 +141,10 @@ function currentSearch(request: string, before: Row[]): { search: string; rows: 
     if (shop && shop !== SHOP.exec(search)![1].toLowerCase()) return undefined;
   }
   const since = before.slice(0, at + 1);
-  // A photo sent just before the search belongs to it, with Neo's answer to that photo.
+  // A photo sent just before belongs to the search only when the search points at it.
   const earlier = before.slice(at + 1);
   const previous = earlier.findIndex(row => row.direction === "inbound");
-  const rows = [...since, ...(previous >= 0 && earlier[previous].message_type === "image" ? earlier.slice(0, previous + 1) : [])];
+  const rows = [...since, ...(previous >= 0 && earlier[previous].message_type === "image" && pointsAtPhoto(search) ? earlier.slice(0, previous + 1) : [])];
   // Judged against the search, Neo's answer to a photo before it and Neo's answer to the search itself. A later
   // reply may be about another item, so it never widens the topic.
   const later = since.slice(0, at < 0 ? 0 : at);
@@ -143,6 +156,19 @@ function currentSearch(request: string, before: Row[]): { search: string; rows: 
     ? watchedOtherWords(request, topic)
     : otherWords(object, topic);
   return moved || another.length ? undefined : { search, rows };
+}
+
+/** Whether anything said since the cart request ends it, so that its buttons and follow-ups are dead. */
+function replaced(newer: Row[], topic: string[]): boolean {
+  return newer.some(row => {
+    const text = row.body ?? "";
+    if (row.message_type === "interactive") return !text.startsWith(ID) && !text.startsWith(ITEM_ID);
+    if (row.message_type === "image") return true;
+    if (QUANTITY_ONLY.test(text) || TYPED_SIZE.test(text) || ORDINAL.test(text)) return false;
+    const searchedAgain = !isWatchRequest(text) && !REFERENCE.test(text)
+      && (PLAIN_SEARCH.test(text) || (SHOP.test(text) && itemWords(text).length > 0));
+    return searchedAgain || movedOn(text, topic);
+  });
 }
 
 const short = (text: string) => {
@@ -194,38 +220,71 @@ export async function outsideShopTurn(
   // “x2” or “two please” counts only while the cart reply is the last thing Neo said.
   const counting = event.messageType === "text" && QUANTITY_ONLY.test(typed);
   if (counting && !CART_REPLY.test(rows.find(row => row.direction === "outbound")?.body ?? "")) return undefined;
+  // Naming the item again, or picking one of several, only continues the cart reply Neo has just given.
+  const ordinal = event.messageType === "text" ? ORDINAL.exec(typed)?.[1].toLowerCase() : undefined;
+  const referring = event.messageType === "text" && !ordinal && !answering && !counting && !isCartRequest(typed)
+    && !isWatchRequest(typed) && REFERENCE.test(typed) && !OWN_ORDER.test(typed);
+  if ((ordinal || referring) && !(rows[0]?.direction === "outbound" && CART_REPLY.test(rows[0].body ?? ""))) return undefined;
+  const continuing = answering || counting || Boolean(ordinal) || referring;
   let request = { text: typed, id: event.providerMessageId };
   let before = rows;
   let newer: Row[] = [];
-  if (answering || counting) {
+  if (continuing) {
     const at = rows.findIndex(row => row.direction === "inbound" && CART_REQUEST.test(row.body ?? ""));
     if (at < 0 || !isCartRequest(rows[at].body!)) return undefined;
     request = { text: rows[at].body!, id: rows[at].provider_message_id };
     before = rows.slice(at + 1);
     newer = rows.slice(0, at).filter(row => row.direction === "inbound");
   }
-  const sizeIn = (text: string) => SIZES.find(size => choiceId(event.fromPhoneNumber, request.id, size) === text)
-    ?? typedSize(text);
-  // A size already given for this request still stands when only the quantity follows.
-  const chosen = counting ? newer.map(row => sizeIn(row.body ?? "")).find(Boolean)
-    : event.messageType === "interactive"
+  // A button id counts only when it was tapped; typed, it is just text.
+  const sizeIn = (row: Row) => row.message_type === "interactive"
+    ? SIZES.find(size => choiceId(event.fromPhoneNumber, request.id, size) === row.body)
+    : typedSize(row.body ?? "");
+  const tappedItem = event.messageType === "interactive" && typed.startsWith(ITEM_ID);
+  const given = answering && !tappedItem
+    ? event.messageType === "interactive"
       ? SIZES.find(size => choiceId(event.fromPhoneNumber, request.id, size) === typed)
-      : typedSize(typed);
-  if (answering && !chosen) return undefined;
+      : typedSize(typed)
+    : undefined;
+  if (answering && !tappedItem && !given) return undefined;
+  // A size already given for this request still stands when only the quantity or the item follows.
+  const chosen = given ?? (continuing ? newer.map(sizeIn).find(Boolean) : undefined);
 
   const current = currentSearch(request.text, before);
   if (!current) return isWatchRequest(typed) ? plainSearchWatch(typed, before) : undefined;
+  if (continuing && replaced(newer, [current.search, ...current.rows.map(row => row.body ?? "")])) return undefined;
   const said = current.rows.filter(row => row.direction === "inbound");
   const texts = [request.text, current.search, ...said.map(row => row.body ?? "")];
   const named = current.search;
+  const photoLinked = pointsAtPhoto(named);
   const shop = SHOPS[SHOP.exec(named)![1].toLowerCase()];
 
   const price = texts.map(text => PRICE_LIMIT.exec(text)?.[0]).find(Boolean);
   const pages = itemPages(shop, current.rows);
   const noWatch = `I can’t watch prices on ${shop}, so nothing is being tracked and I won’t send a price alert.`;
-  if (!answering && !counting && !isCartRequest(typed)) {
+  // The words must be the item's own. A colour or fit Neo never saw is repeated back to be checked, not confirmed.
+  let described: string | undefined;
+  if (referring) {
+    const topic = [...texts, ...current.rows.map(row => row.body ?? "")];
+    if (!itemWords(typed).length || otherWords(typed, topic).some(word => !DESCRIBES.has(word))) return undefined;
+    described = typed.replace(/^\s*(?:(?:i mean|no|yes|sorry)[\s,]+)?(?:the|that|those|these)\s+|[?.!\s]+$/gi, "");
+  }
+
+  // Order is only meaningful when the pages came in one message.
+  const listed = pages.length > 1 && pages.length <= 10;
+  const inOneMessage = current.rows.some(row => row.direction === "outbound" && pages.every(page => row.body?.includes(page)));
+  const pageFor = (text: string, tapped: boolean) => {
+    const word = ORDINAL.exec(text)?.[1].toLowerCase();
+    if (word) return inOneMessage && listed ? pages[word === "last" ? pages.length - 1 : ORDINALS.indexOf(word)] : undefined;
+    return tapped ? pages.find(page => choiceId(event.fromPhoneNumber, request.id, page, ITEM_ID) === text) : undefined;
+  };
+  const own = pageFor(typed, event.messageType === "interactive");
+  const selected = own ?? (continuing ? newer.map(row => pageFor(row.body ?? "", row.message_type === "interactive")).find(Boolean) : undefined);
+  if ((tappedItem || ordinal) && !own) return undefined;
+
+  if (!continuing && !isCartRequest(typed)) {
     const check = pages.length === 1 ? pages[0] : `the item on ${shop}`;
-    return { body: [noWatch, [`You asked: “${short(named)}”.`, price && !named.includes(price) ? `Price limit you gave: ${price}.` : ""].filter(Boolean).join(" "),
+    return { photoLinked, body: [noWatch, [`You asked: “${short(named)}”.`, price && !named.includes(price) ? `Price limit you gave: ${price}.` : ""].filter(Boolean).join(" "),
       `To check the price, open ${check} again later.`].join("\n\n") };
   }
 
@@ -235,31 +294,41 @@ export async function outsideShopTurn(
   const quantity = word ? (QUANTITIES.indexOf(word) + 1 || Number(word)) : undefined;
   const set = quantity ? `set the quantity to ${quantity}` : "choose how many";
   const cannot = `I can’t add items to a ${shop} cart, and nothing has been added to any cart.`;
-  const where = pages.length === 1
-    ? `Open this item page: ${pages[0]}`
+  const one = selected ?? (pages.length === 1 ? pages[0] : undefined);
+  const offerItems = !one && listed;
+  const where = one
+    ? `Open this item page: ${one}`
     : pages.length
-      ? `Open the one item you want from the ${shop} links above`
+      ? `Open the one item you want from the ${shop} links above${offerItems ? " or choose it below" : ""}`
       : `Open the exact item you want on ${shop} (a page that lists several items is not one item yet)`;
 
-  if (chosen) {
-    return { body: [`Size ${chosen} noted. ${cannot}`, `${where}, then choose size ${chosen}, ${set} and add it there.`,
-      "Check that your size is in stock on that page."].join("\n\n") };
+  const check = described ? `You described it as “${short(described)}”. Check that before you add it.` : "";
+  const noted = (tappedItem || ordinal) && selected ? `Item ${pages.indexOf(selected) + 1} noted. ` : "";
+  if (chosen && !offerItems) {
+    return { photoLinked, body: [`${noted || `Size ${chosen} noted. `}${cannot}`, check, `${where}, then choose size ${chosen}, ${set} and add it there.`,
+      "Check that your size is in stock on that page."].filter(Boolean).join("\n\n") };
   }
 
   const photo = said.some(row => row.message_type === "image");
   const kept = [`You asked: “${short(named)}”.`, photo ? "I also have the photo you sent in this chat." : "",
     price && !named.includes(price) ? `Price limit you gave: ${price}.` : "",
     quantity ? `Quantity you want: ${quantity}.` : ""].filter(Boolean).join(" ");
-  const size = texts.map(text => SIZE_GIVEN.exec(text)?.[1] ?? typedSize(text)).find(Boolean);
+  const size = chosen ?? texts.map(text => SIZE_GIVEN.exec(text)?.[1] ?? typedSize(text)).find(Boolean);
   // Neo's own reply to a photo is often the only place the item is put into words.
   const footwear = [...texts, ...current.rows.map(row => row.body ?? "")].some(text => FOOTWEAR.test(text));
-  const listSizes = footwear && !size;
+  const listSizes = footwear && !size && !offerItems;
   const next = listSizes
     ? `${where}. Which size do you wear? Choose below, or type “size 43”.`
     : `${where}, ${size ? `choose size ${size}` : "choose your size or option"}, ${set} and add it there.`;
 
   return {
-    body: [cannot, ALSO_WATCH.test(request.text) || WATCH_REQUEST.test(request.text) ? noWatch : "", kept, next, listSizes ? "" : "Or tell me the size or option you want and I can search for it again."].filter(Boolean).join("\n\n"),
+    photoLinked,
+    body: [`${noted}${cannot}`, ALSO_WATCH.test(request.text) || WATCH_REQUEST.test(request.text) ? noWatch : "", kept, check, next,
+      offerItems ? pages.map((page, index) => `${index + 1}. ${short(pageName(page))}`).join("\n") : "",
+      listSizes || offerItems ? "" : "Or tell me the size or option you want and I can search for it again."].filter(Boolean).join("\n\n"),
     ...(listSizes ? { choices: SIZES.map(value => ({ id: choiceId(event.fromPhoneNumber, request.id, value), title: `Size ${value}` })) } : {}),
+    ...(offerItems ? { button: "Choose item", choices: pages.map((page, index) => ({
+      id: choiceId(event.fromPhoneNumber, request.id, page, ITEM_ID), title: `Item ${index + 1}`, description: pageName(page).slice(0, 72),
+    })) } : {}),
   };
 }

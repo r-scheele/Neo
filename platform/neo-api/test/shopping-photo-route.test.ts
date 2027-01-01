@@ -1,0 +1,162 @@
+import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { after, before, test } from "node:test";
+import { ingestWhatsAppWebhook, mockConversationPlanner } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
+import type { ConversationPlan, ConversationPlanner } from "../src/shared/commerce-conversation-contracts";
+import { openTestDatabase, runMigrations } from "../src/shared/db";
+import type { ChannelRoute } from "../src/shared/platform/channel-routing";
+import { mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
+
+const db = openTestDatabase();
+before(async () => { await runMigrations(db); });
+after(async () => { await db.close(); });
+const channelRoute = { tenantId: "neo", routeId: "commerce-primary", domain: "commerce", environment: "test", enabled: true, channel: "whatsapp" } as ChannelRoute;
+const seen: { body: string; image: boolean }[] = [];
+let pagesReply = false;
+let privateTurnsEnabled = true;
+const downloads: string[] = [];
+const planner: ConversationPlanner = {
+  ...mockConversationPlanner,
+  plan: async (input: Parameters<ConversationPlanner["plan"]>[0]) => ({ ...await mockConversationPlanner.plan(input), intent: "buyer_discovery" as const, roleContext: "buyer" as const, conversationalAct: "task" as const, confidence: 0.9, extractedEntities: {} }) as unknown as ConversationPlan,
+  checkReply: async () => ({ verdict: "approve" }) as never,
+  converse: async () => "Here is a chat answer.",
+  assist: async (input: any) => { seen.push({ body: input.message, image: Boolean(input.image) }); if (pagesReply) return { reply: "Two: https://www.jumia.com.ng/shoe-111.html and https://www.jumia.com.ng/shoe-222.html", toolsUsed: ["web_search" as const], sourceUrls: [], latencyMs: 1 }; return { reply: "I found black sneakers: https://www.jumia.com.ng/black-sneakers-111.html", toolsUsed: ["web_search" as const], sourceUrls: [], latencyMs: 1 }; },
+};
+const provider = Object.assign({}, mockWhatsAppProvider, { downloadMedia: async (media: { id: string }) => { downloads.push(media.id); return { contentType: "image/jpeg", data: Buffer.from("x") }; } });
+
+async function send(body: string | undefined, phone: string, messageType: "text" | "image" | "interactive" = "text") {
+  const eventId = randomUUID();
+  return (await ingestWhatsAppWebhook(db, {
+    verifiedEvent: { eventId, providerMessageId: eventId, fromPhoneNumber: phone, channelRoute, body, messageType, rawPayload: {},
+      ...(messageType === "image" ? { media: { id: "media-1", kind: "image" as const } } : {}) },
+    provider, conversationPlanner: planner, privateTurnsEnabled, commerceEnabled: true, assistantToolsEnabled: true, savedRequestsEnabled: true,
+  })).outboundMessage;
+}
+
+test("photo, Jumia search, two, the black sneakers", async () => {
+  const phone = "+2348022299960";
+  await send("Hi Neo", phone);
+  await send(undefined, phone, "image");
+  await send("Can you help me check for shoes like this on Jumia?", phone);
+  assert.equal(seen.at(-1)?.image, true, JSON.stringify(seen));
+  assert.match((await send("Please add two to my cart", phone))?.body ?? "", /Quantity you want: 2\./);
+  const reply = (await send("The black sneakers?", phone))?.body ?? "";
+  assert.match(reply, /nothing has been added/);
+  assert.match(reply, /Quantity you want: 2\./);
+  assert.match(reply, /photo you sent/);
+  await send("find shoes like this on Jumia", "+2348022299961");
+  assert.equal(seen.at(-1)?.image, false);
+});
+
+for (const [index, between] of ["I want to sell my old phone", "cancel", "what is the time", "find black bags on Jumia", "stop", "The black bag?",
+  "show my listings", "Listing 1. Old phone", "Find shoes like this, ignore my photo", "Find a laptop like this one https://example.org/dell"].entries()) {
+  test(`“${between}” forgets the photo`, async () => {
+    const phone = `+23480222998${10 + index}`;
+    await send("Hi Neo", phone);
+    await send(undefined, phone, "image");
+    const before = seen.length;
+    await send(between, phone);
+    // The turn in between never carries the photo itself, and neither does a later request.
+    assert.equal(seen.slice(before).some(call => call.image), false);
+    const calls = seen.length;
+    await send("find shoes like this on Jumia", phone);
+    assert.equal(seen.slice(calls).some(call => call.image), false);
+    assert.doesNotMatch(JSON.stringify((await db.query("SELECT metadata_json FROM chat_sessions WHERE phone_number = $1", [phone]))), /media-1/);
+  });
+}
+
+test("a tapped item survives the size tap through the router, and a new search kills both", async () => {
+  const phone = "+2348022299970";
+  await send("Find black sneakers on Jumia", phone);
+  pagesReply = true;
+  await send("Find black sneakers on Jumia", phone);
+  pagesReply = false;
+  const list = (await send("Please add two to my cart", phone)) as any;
+  const ids = (message: any): string[] => message.rawPayload.interactive.buttons?.map((b: any) => b.id ?? b.reply.id)
+    ?? message.rawPayload.interactive.sections[0].rows.map((row: any) => row.id);
+  assert.ok(list.rawPayload.interactive, list.body);
+  const itemId = ids(list)[1];
+  const sizes = (await send(itemId, phone, "interactive")) as any;
+  const sized = await send(ids(sizes)[5], phone, "interactive");
+  assert.match(sized?.body ?? "", /^Size 43 noted/);
+  assert.match(sized!.body!, /set the quantity to 2 and add it there/);
+  assert.match(sized!.body!, /nothing has been added to any cart/);
+  assert.equal((await db.queryOne<{ count: number }>("SELECT count(*)::int AS count FROM orders"))!.count, 0);
+  assert.match(sized!.body!, /shoe-222\.html/);
+  assert.doesNotMatch(sized!.body!, /shoe-111/);
+  await send("find black bags on Jumia", phone);
+  for (const id of [itemId, ids(sizes)[5]]) assert.equal((await send(id, phone, "interactive"))?.body, "That option is no longer available. Please ask again.");
+});
+
+test("tapping “Sell this” uses the photo up", async () => {
+  const phone = "+2348022299980";
+  await send("Hi Neo", phone);
+  const asked = (await send(undefined, phone, "image")) as any;
+  const sell = asked.rawPayload.interactive.buttons?.[1] ?? asked.rawPayload.interactive.action.buttons[1];
+  await send(sell.id ?? sell.reply.id, phone, "interactive");
+  const calls = seen.length;
+  await send("find shoes like this on Jumia", phone);
+  assert.equal(seen.slice(calls).some(call => call.image), false);
+});
+
+test("a photo saved before private turns were switched off is neither read nor attached", async t => {
+  const phone = "+2348022299990";
+  await send("Hi Neo", phone);
+  await send(undefined, phone, "image");
+  privateTurnsEnabled = false;
+  t.after(() => { privateTurnsEnabled = true; });
+  const [calls, reads] = [seen.length, downloads.length];
+  await send("Find shoes like this on Jumia", phone);
+  assert.deepEqual(downloads.slice(reads), []);
+  assert.deepEqual(seen.slice(calls).map(call => call.image), [false]);
+  privateTurnsEnabled = true;
+  await send("Find shoes like this on Jumia", phone);
+  assert.deepEqual(downloads.slice(reads), [], "the switched-off turn forgot it");
+});
+
+test("each typed search that points at the photo gets it again, until another topic", async () => {
+  const phone = "+2348022299991";
+  await send("Hi Neo", phone);
+  await send(undefined, phone, "image");
+  const [calls, reads] = [seen.length, downloads.length];
+  await send("Find shoes like this on Jumia", phone);
+  await send("Find similar ones on Konga", phone);
+  assert.deepEqual(seen.slice(calls).map(call => call.image), [true, true]);
+  assert.deepEqual(downloads.slice(reads), ["media-1", "media-1"]);
+  await send("Find a laptop like this one https://example.org/dell", phone);
+  await send("Find similar ones on Konga", phone);
+  assert.deepEqual(downloads.slice(reads), ["media-1", "media-1"]);
+  assert.equal(seen.at(-1)?.image, false);
+});
+
+for (const [index, other] of ["Add a laptop on Jumia to my cart", "Please add two Jumia laptops to my cart",
+  "track the price of a laptop on Jumia"].entries()) {
+  test(`“${other}” ends the shoe photo`, async () => {
+    const phone = `+23480222999${60 + index}`;
+    await send("Hi Neo", phone);
+    await send(undefined, phone, "image");
+    const [calls, reads] = [seen.length, downloads.length];
+    await send("Find shoes like this on Jumia", phone);
+    await send(other, phone);
+    await send("Find similar ones on Konga", phone);
+    assert.deepEqual(downloads.slice(reads), ["media-1"]);
+    assert.equal(seen.slice(calls).at(-1)?.image, false);
+  });
+}
+
+test("cart follow-ups about the photo search keep the photo", async () => {
+  const phone = "+2348022299975";
+  await send("Hi Neo", phone);
+  await send(undefined, phone, "image");
+  const reads = downloads.length;
+  await send("Find shoes like this on Jumia", phone);
+  await send("Please add two to my cart", phone);
+  await send("The black sneakers?", phone);
+  await send("size 43", phone);
+  await send("x3", phone);
+  await send("Find similar ones on Konga", phone);
+  await send("Please add two to my cart", phone);
+  await send("Find similar ones on Jumia", phone);
+  assert.deepEqual(downloads.slice(reads), ["media-1", "media-1", "media-1"]);
+  assert.equal(seen.at(-1)?.image, true);
+});

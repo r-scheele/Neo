@@ -1,3 +1,4 @@
+import { presentPrivateReply } from "../../../whatsapp/neo-commerce/src/private-presentation";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
@@ -56,14 +57,14 @@ test("the sneaker request keeps shop, photo, price limit and quantity, and offer
   const { session, ask } = await fixture(t);
   const ada = await session("s-ada", "ada", ADA);
   await ada(null, "inbound", "image");
-  await ada("Find similar shoes on Jumia under 30k");
+  await ada("Find shoes like this on Jumia under 30k");
   await ada("I found some black shoes. https://www.jumia.com.ng/mens-shoes/", "outbound");
 
   const request = event("Please add two to my cart");
   const reply = await ask(request);
   assert.ok(reply);
   assert.match(reply.body, /^I can’t add items to a Jumia cart, and nothing has been added to any cart\./);
-  assert.match(reply.body, /You asked: “Find similar shoes on Jumia under 30k”\./);
+  assert.match(reply.body, /You asked: “Find shoes like this on Jumia under 30k”\./);
   assert.match(reply.body, /photo you sent/);
   assert.match(reply.body, /a page that lists several items is not one item yet/);
   assert.doesNotMatch(reply.body, /mens-shoes/, "a category page is not handed over as the item");
@@ -372,4 +373,144 @@ test("the reply to a price watch with a delivery fee still says nothing is track
   for (const body of ["track the price of the delivery bag", "track the price and delivery fee", "tell me when the price drops, including shipping cost"]) {
     assert.match((await ask(event(body)))?.body ?? "", /nothing is being tracked/, body);
   }
+});
+
+const pages = [
+  "https://www.jumia.com.ng/fashion-mens-black-canvas-sneakers-111.html",
+  "https://www.jumia.com.ng/generic-black-running-sneakers-222.html",
+];
+
+test("photo, Jumia search, two in the cart, then “The black sneakers?” keeps the item, photo and quantity", async t => {
+  const { session, ask } = await fixture(t);
+  const ada = await session("s-ada", "ada", ADA);
+  await ada(null, "inbound", "image");
+  await ada("What would you like to do with this photo?", "outbound");
+  await ada("Can you help me check for shoes like this on Jumia?");
+  await ada("I found black sneakers like the ones in your photo.", "outbound");
+  const request = event("Please add two to my cart");
+  const first = await ask(request);
+  await ada(request.body!, "inbound", "text", request.providerMessageId);
+  await ada(first!.body, "outbound");
+
+  const followUp = event("The black sneakers?");
+  assert.equal(outsideShopIntent(followUp), true);
+  const reply = await ask(followUp);
+  assert.ok(reply);
+  assert.match(reply.body, /^I can’t add items to a Jumia cart, and nothing has been added/);
+  assert.match(reply.body, /You asked: “Can you help me check for shoes like this on Jumia\?”/);
+  assert.match(reply.body, /photo you sent/);
+  assert.match(reply.body, /Quantity you want: 2\./);
+  assert.match(reply.body, /You described it as “black sneakers”/);
+  assert.deepEqual(reply.choices, first!.choices, "the same size taps still work");
+
+  await ada(followUp.body!, "inbound", "text", followUp.providerMessageId);
+  await ada(reply.body, "outbound");
+  assert.match((await ask(event("make it three")))!.body, /Quantity you want: 3\./);
+  assert.match((await ask(event(reply.choices![5].id, { messageType: "interactive" })))!.body, /set the quantity to 2/);
+});
+
+test("a follow-up about something else, or after another reply, is left alone", async t => {
+  const { session, ask } = await fixture(t);
+  const ada = await session("s-ada", "ada", ADA);
+  await ada("find black sneakers on Jumia");
+  await ada("I found some black sneakers.", "outbound");
+  assert.equal(await ask(event("The black sneakers?")), undefined, "no cart reply yet");
+  const request = event("add two to my cart");
+  const first = await ask(request);
+  await ada(request.body!, "inbound", "text", request.providerMessageId);
+  await ada(first!.body, "outbound");
+  for (const body of ["The black bag?", "the price?", "the order", "that is all", "the delivery fee"]) {
+    assert.equal(await ask(event(body)), undefined, body);
+  }
+  assert.equal(await ask(event("The black sneakers?", { fromPhoneNumber: BOLA })), undefined, "another customer");
+  assert.equal(outsideShopIntent(event("The black sneakers?", { forwarded: true })), false);
+  await ada("Anything else?", "outbound");
+  assert.equal(await ask(event("The black sneakers?")), undefined, "the cart reply is no longer the last thing said");
+});
+
+test("several item pages are offered as a choice, and the chosen one is kept with the size and quantity", async t => {
+  const { session, ask } = await fixture(t);
+  const ada = await session("s-ada", "ada", ADA);
+  await ada("find black sneakers on Jumia");
+  await ada(`Two options: ${pages[0]} and ${pages[1]}`, "outbound");
+  const request = event("Please add two to my cart");
+  const first = await ask(request);
+  assert.equal(first!.choices?.length, 2);
+  // Two choices go out as reply buttons, which carry no description, so the body has to name each item.
+  const sent = presentPrivateReply("shopping", first!);
+  assert.equal(sent.messageType, "interactive");
+  assert.match(sent.body!, /1\. .+\n2\. generic black running sneakers/);
+  assert.ok(first!.choices.every(choice => choice.id.startsWith("shop:item:") && choice.title.length <= 20 && (choice.description?.length ?? 0) <= 72));
+  assert.match(first!.choices[1].description!, /generic black running sneakers/i);
+  assert.equal(outsideShopIntent(event(first!.choices[1].id, { messageType: "interactive" })), true);
+  await ada(request.body!, "inbound", "text", request.providerMessageId);
+  await ada(first!.body, "outbound");
+
+  const typed = await ask(event("the second one"));
+  assert.ok(typed!.body.includes(pages[1]) && !typed!.body.includes(pages[0]), typed!.body);
+  assert.equal(await ask(event(first!.choices[1].id, { messageType: "interactive", fromPhoneNumber: BOLA })), undefined);
+  assert.equal(await ask(event("shop:item:0000", { messageType: "interactive" })), undefined);
+
+  const tap = event(first!.choices[1].id, { messageType: "interactive" });
+  const chosen = await ask(tap);
+  assert.match(chosen!.body, /^Item 2 noted\. I can’t add items to a Jumia cart/);
+  assert.ok(chosen!.body.includes(pages[1]) && !chosen!.body.includes(pages[0]));
+  assert.match(chosen!.body, /set the quantity to 2|Quantity you want: 2\./);
+  assert.equal(chosen!.choices?.length, 8, "shoes still need a size");
+  await ada(tap.body!, "inbound", "interactive", tap.providerMessageId);
+  await ada(chosen!.body, "outbound");
+  const sized = await ask(event(chosen!.choices![5].id, { messageType: "interactive" }));
+  assert.match(sized!.body, /^Size 43 noted\./);
+  assert.ok(sized!.body.includes(pages[1]) && !sized!.body.includes(pages[0]), sized!.body);
+  assert.match(sized!.body, /set the quantity to 2/);
+});
+
+test("a photo sent before an unrelated Jumia search is not claimed for it", async t => {
+  const { session, ask } = await fixture(t);
+  const ada = await session("s-ada", "ada", ADA);
+  await ada(null, "inbound", "image");
+  await ada("That is a blue kettle.", "outbound");
+  await ada("find black sneakers on Jumia");
+  assert.doesNotMatch((await ask(event("add two to my cart")))!.body, /photo you sent/);
+  await ada("find me a blue kettle on Jumia");
+  assert.equal((await ask(event("add the sneakers to my cart"))), undefined);
+});
+
+for (const later of ["find black bags on Jumia", "find black sneakers on Jumia", "show me black bags"]) {
+  test(`old item and size buttons are dead after “${later}”`, async t => {
+    const { session, ask } = await fixture(t);
+    const ada = await session("s-ada", "ada", ADA);
+    await ada("Check for black sneakers on Jumia");
+    await ada(`Two options: ${pages[0]} and ${pages[1]}`, "outbound");
+    const request = event("Please add two to my cart");
+    const list = await ask(request);
+    await ada(request.body!, "inbound", "text", request.providerMessageId);
+    await ada(list!.body, "outbound");
+    const item = event(list!.choices![1].id, { messageType: "interactive" });
+    const sizes = await ask(item);
+    assert.ok(sizes);
+    await ada(item.body!, "inbound", "interactive", item.providerMessageId);
+    await ada(sizes!.body, "outbound");
+    await ada(later);
+    await ada("Here is what I found.", "outbound");
+    for (const id of [list!.choices![0].id, sizes!.choices![5].id]) {
+      assert.equal(await ask(event(id, { messageType: "interactive" })), undefined, id);
+    }
+  });
+}
+
+test("a button id typed as text chooses no item and no size", async t => {
+  const { session, ask } = await fixture(t);
+  const ada = await session("s-ada", "ada", ADA);
+  await ada("Check for black sneakers on Jumia");
+  await ada(`Two options: ${pages[0]} and ${pages[1]}`, "outbound");
+  const request = event("Please add two to my cart");
+  const list = await ask(request);
+  await ada(request.body!, "inbound", "text", request.providerMessageId);
+  await ada(list!.body, "outbound");
+  await ada(list!.choices![1].id);
+  await ada(list!.body, "outbound");
+  const again = await ask(event("x3"));
+  assert.equal(again!.choices?.length, 2, "the typed id did not pick an item");
+  assert.equal(await ask(event(list!.choices![1].id)), undefined);
 });

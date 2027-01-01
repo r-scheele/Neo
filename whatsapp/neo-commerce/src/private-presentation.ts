@@ -15,6 +15,8 @@ export type PrivateWorkflow = keyof typeof surfaces;
 export type PrivateReply = {
   body: string;
   choices?: readonly { id: string; title: string; description?: string }[];
+  /** Label of the list button when the surface's usual one would be wrong. */
+  button?: string;
   outcome?: "cancelled" | "completed" | "expired";
 };
 
@@ -41,7 +43,8 @@ export function presentPrivateReply(workflow: PrivateWorkflow, reply: PrivateRep
     return { messageType: "text", body: body.length + hint.length + 1 <= L.textBody ? body + "\n" + hint : body };
   };
   if (body.length > L.body || choices.length > L.listRows) return fallback("surface_limit");
-  const { prefix, button } = surfaces[workflow];
+  const { prefix } = surfaces[workflow];
+  const button = reply.button ?? surfaces[workflow].button;
   const ids = new Set<string>(), labels = new Set<string>();
   for (const { id, title, description } of choices) {
     const label = normalizeLabel(title);
