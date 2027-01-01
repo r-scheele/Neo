@@ -5,7 +5,7 @@ import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
 import { normalizeNigerianWhatsAppPhone } from "../../../platform/neo-api/src/shared/phone";
 import type { WhatsAppInboundWebhookEvent, WhatsAppOutboundMessagePayload } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
 import type { HomesSupplyConversationResult } from "./homes-conversation";
-import { homesReply } from "./homes-replies";
+import { homesReply, type HomesChoice } from "./homes-replies";
 import {
   confirmHomesSearchAction,
   createOrResumeHomesSearchDraft,
@@ -32,6 +32,7 @@ import {
   homesBudgetQuestion,
   homesLocalValueClarification,
   isHomesDemandIntent,
+  readHomesSearchEdit,
   type HomesDemandCriteriaExtraction,
 } from "../../../platform/neo-api/src/homes/homes-language";
 import {
@@ -149,7 +150,7 @@ export async function processHomesDemandConversation(
     return await stageAction(db, input, participant, search, verb, now);
   }
 
-  if (!draft && participant && /^(?:I\s+)?(?:change|update|raise|lower|remove|rent|annual rent|total upfront|must|prefer|require)/i.test(body)) {
+  if (!draft && participant && (/^(?:I\s+)?(?:change|update|raise|lower|remove|rent|annual rent|total upfront|must|prefer|require)/i.test(body) || readHomesSearchEdit(body, sourceTime, {}))) {
     const candidates=(await listHomesSearches(db,{tenantId:input.tenantId,participantId:participant.id})).filter(s=>s.status==='active'||s.status==='paused');
     if(candidates.length!==1)return response("homes_search_edit_ambiguous","Name the search you want to change. No search changed.",0);
     draft=candidates[0];
@@ -187,6 +188,8 @@ export async function processHomesDemandConversation(
   }
 
   const scope = searchScope(input, participant!, draft);
+  const before = draft;
+  let note = "";
   if (input.event.messageType === "location" && input.event.location) {
     draft = await setHomesSearchReferenceLocation(db, {
       ...scope, expectedVersion: draft.version, latitude: input.event.location.latitude, longitude: input.event.location.longitude,
@@ -205,7 +208,16 @@ export async function processHomesDemandConversation(
       return await requestedResults(db, input, draft, now, true);
     }
     try {
-      const extracted = extractHomesFollowUpDemandCriteria(body, sourceTime, { allowBareBudget: missing === "maximum rent", areaAsked: missing === "desired area or reference location",
+      const edit = readHomesSearchEdit(body, sourceTime, draft);
+      if (edit && "unclear" in edit) {
+        // The move-in question already has three buttons, so there the offered name replaces it.
+        const prompt = edit.request && missing === "move-in date" ? homesReply("", [{ id: "resume", title: "Continue search" }]) : await renderDemandPrompt(db, input, participant!, draft, missing, now);
+        return response("homes_search_answer_invalid", withNote(unchangedSearch(draft, edit.area), edit.request ? withChoice(prompt, { id: edit.request, title: "Use this name" }) : prompt), 0, draft.id);
+      }
+      if (edit && draft.referenceLatitude === undefined && changesNothing(draft, edit)) {
+        return response("homes_search_unchanged", withNote(`Your search is already set to that: ${searchDetails(draft)}.`, await renderDemandPrompt(db, input, participant!, draft, missing, now)), 0, draft.id);
+      }
+      const extracted = edit ?? extractHomesFollowUpDemandCriteria(body, sourceTime, { allowBareBudget: missing === "maximum rent", areaAsked: missing === "desired area or reference location",
         budgetKnown: !!(draft.maxRentMinorUnits || draft.maxUpfrontMinorUnits), areaKnown: !!draft.areaLabel || draft.referenceLatitude !== undefined, pendingBudget: await homesPendingBudget(db, draft) });
       const captured = Object.keys(extracted.criteria).length > 0;
       if (captured) {
@@ -213,20 +225,25 @@ export async function processHomesDemandConversation(
           ...scope,
           expectedVersion: draft.version,
           ...extracted.criteria,
+          // A new start date replaces the whole window. An old end date would keep hiding homes.
+          ...(extracted.criteria.moveInStart && !extracted.criteria.moveInEnd ? { moveInEnd: null } : {}),
+          ...(edit?.criteria.areaLabel && draft.referenceLatitude !== undefined ? { clearReferenceLocation: true } : {}),
           sourceEventId: `${input.sourceEventId}:criteria`,
           traceId: input.traceId,
           now,
         });
       }
+      note = changedSearch(before, draft);
       const clarification = clarificationPrompt(extracted);
-      if (clarification) return response("homes_search_clarification_needed", clarification, captured ? 1 : 0, draft.id);
+      if (clarification) return response("homes_search_clarification_needed", withNote(note, { messageType: "text", body: clarification }), captured ? 1 : 0, draft.id);
       if (!captured) {
         const applied = await applyAnswer(db, scope, draft, body, input.sourceEventId, input.traceId, now, sourceTime);
         if (!applied) {
           // After a "no", a bare "yes" is not consent: say what is.
-          const unread = missing !== "notification consent" ? "I did not find a budget in that message. "
+          const nothingSaved = missing === "maximum rent" || /^(?:ok(?:ay)?|alright|fine|sure|yes|no|thanks?|thank you)[\s.!]*$/i.test(body) ? "" : unchangedSearch(draft);
+          const unread = missing !== "notification consent" ? "I did not find a budget in that message, so nothing changed. "
             : await hasDeclinedHomesAlerts(db, scope.tenantId, draft.id) ? "To turn alerts on, reply \"notify me\"." : "";
-          return response("homes_search_answer_invalid", await renderDemandPrompt(db, input, participant!, draft, missing, now, unread), 0, draft.id);
+          return response("homes_search_answer_invalid", withNote(nothingSaved, await renderDemandPrompt(db, input, participant!, draft, missing, now, unread)), 0, draft.id);
         }
         draft = await getHomesSearchOwned(db, scope);
       }
@@ -237,10 +254,13 @@ export async function processHomesDemandConversation(
 
   const missing = await homesSearchMissingFields(db, scope);
   const pendingBudget = missing[0] === "maximum rent" ? await homesPendingBudget(db, draft) : undefined;
-  if (pendingBudget) return response("homes_search_clarification_needed", homesBudgetQuestion(pendingBudget), 0, draft.id);
-  if (missing.length === 1 && missing[0] === "notification consent") return { ...await requestedResults(db, input, draft, now), writes: 1 };
-  if (missing.length > 0) return response("homes_search_progress", await renderDemandPrompt(db, input, participant!, draft, missing[0], now), 1, draft.id);
-  return await stageAction(db, input, participant!, draft, draft.status==='paused'?"resume_search":"activate_search", now);
+  if (pendingBudget) return response("homes_search_clarification_needed", withNote(note, { messageType: "text", body: homesBudgetQuestion(pendingBudget) }), note ? 1 : 0, draft.id);
+  if (missing.length === 1 && missing[0] === "notification consent") {
+    const results = await requestedResults(db, input, draft, now);
+    return { ...results, message: withNote(note, results.message), writes: 1 };
+  }
+  if (missing.length > 0) return response("homes_search_progress", withNote(note, await renderDemandPrompt(db, input, participant!, draft, missing[0], now)), 1, draft.id);
+  return await stageAction(db, input, participant!, draft, draft.status==='paused'?"resume_search":"activate_search", now, note);
 }
 
 async function requestedResults(db: AppDatabase, input: { tenantId: string; sourceEventId: string; traceId: string; event: WhatsAppInboundWebhookEvent }, search: HomesSearchSubscription, now: string, declined = false): Promise<HomesSupplyConversationResult> {
@@ -291,7 +311,8 @@ async function applyAnswer(db: AppDatabase, scope: HomesSearchScope, search: Hom
   return false;
 }
 
-async function stageAction(db: AppDatabase, input: { tenantId: string; conversationIdentity: string; sourceEventId: string; traceId: string; event: WhatsAppInboundWebhookEvent }, participant: HomesParticipant, search: HomesSearchSubscription, action: HomesSearchAction, now: string): Promise<HomesSupplyConversationResult> {
+async function stageAction(db: AppDatabase, input: { tenantId: string; conversationIdentity: string; sourceEventId: string; traceId: string; event: WhatsAppInboundWebhookEvent }, participant: HomesParticipant, search: HomesSearchSubscription, action: HomesSearchAction, now: string, note = ""): Promise<HomesSupplyConversationResult> {
+  const rest = note ? "Nothing else changed." : "Nothing changed.";
   try {
     const staged = await stageHomesSearchAction(db, {
       ...searchScope(input, participant, search), action, expectedVersion: search.version, sourceEventId: `${input.sourceEventId}:review`, traceId: input.traceId,
@@ -300,10 +321,10 @@ async function stageAction(db: AppDatabase, input: { tenantId: string; conversat
     const scope = { participant: participant.id, workspace: input.tenantId, goal: search.id };
     const interaction = reviewActionInteraction(scope, String(search.version), new Date(Date.parse(now) + HOMES_OFFER_TTL_MS).toISOString(), staged.summary, searchActionLabel(action), staged.token);
     const rendered = await renderHomesOffer(db, input, offerTarget(search), interaction, now);
-    if (rendered) return { outcome: "homes_search_review_ready", listingId: staged.subscription.id, writes: 1, message: rendered };
-    return response("homes_search_review_unavailable", "The search could not be reviewed safely. Nothing changed.", 0, search.id);
+    if (rendered) return { outcome: "homes_search_review_ready", listingId: staged.subscription.id, writes: 1, message: withNote(note, rendered) };
+    return response("homes_search_review_unavailable", withNote(note, { messageType: "text", body: `The search could not be reviewed safely. ${rest}` }), note ? 1 : 0, search.id);
   } catch (error) {
-    return response("homes_search_review_unavailable", `${error instanceof Error ? error.message : "The search could not be reviewed."} Nothing changed.`, 0, search.id);
+    return response("homes_search_review_unavailable", withNote(note, { messageType: "text", body: `${error instanceof Error ? error.message : "The search could not be reviewed."} ${rest}` }), note ? 1 : 0, search.id);
   }
 }
 
@@ -348,6 +369,53 @@ function demandPrompt(field?: string, unread = ""): WhatsAppOutboundMessagePaylo
     "maximum rent": unread + "What is your budget? Say rent only with monthly or annual, or Total package for rent and included charges. For example: ₦3.5m rent a year, or ₦4m Total package.",
   } as Record<string, string>)[field ?? ""] ?? "Continue your apartment search when ready.";
   return homesReply(body, field ? [] : [{ id: "resume", title: "Continue search" }]);
+}
+
+const rentLimit = (search: HomesSearchSubscription) => search.maxRentMinorUnits ? `${formatNaira(search.maxRentMinorUnits)} a ${search.maxRentPeriod === "monthly" ? "month" : "year"}` : undefined;
+const packageLimit = (search: HomesSearchSubscription) => search.maxUpfrontMinorUnits ? `${formatNaira(search.maxUpfrontMinorUnits)} Total package` : undefined;
+const moveWindow = (search: HomesSearchSubscription) => search.moveInStart && `${search.moveInStart}${search.moveInEnd ? ` (until ${search.moveInEnd})` : ""}`;
+
+/** What a message replaced, read from the records before and after it, so a reply never claims a change that was not saved. */
+function changedSearch(before: HomesSearchSubscription, after: HomesSearchSubscription): string {
+  const switched = !!rentLimit(before) !== !!rentLimit(after) || !!packageLimit(before) !== !!packageLimit(after);
+  const budget = (search: HomesSearchSubscription) => [rentLimit(search) && `${rentLimit(search)} rent`, packageLimit(search)].filter(Boolean).join(" and ") || undefined;
+  const changes = ([["area", before.areaLabel, after.areaLabel], ["home type", before.apartmentType, after.apartmentType],
+    ...(switched ? [["budget", budget(before), budget(after)]] : [["rent limit", rentLimit(before), rentLimit(after)], ["budget", packageLimit(before), packageLimit(after)]]),
+    ["move-in date", moveWindow(before), moveWindow(after)]] as [string, string | undefined, string | undefined][]).filter(([, old, value]) => old && value && old !== value);
+  const pinned = before.referenceLatitude !== undefined, moved = after.areaLabel !== before.areaLabel;
+  const limits = before.maxDistanceKm || before.desiredTravelMinutes ? " and the distance or travel limit measured from it" : "";
+  const pin = pinned && after.referenceLatitude === undefined ? `I removed the location pin you shared${limits}, so I now search by area.` : pinned && moved ? "I still search around the location pin you shared." : "";
+  const said = changes.length ? `I changed your ${new Intl.ListFormat("en").format(changes.map(([name, old, value]) => `${name} from ${old} to ${value}`))}.${before.areaLabel && before.areaLabel === after.areaLabel ? ` Your area is still ${after.areaLabel}.` : ""}` : pin && moved ? `Your area is now ${after.areaLabel}.` : "";
+  return [said, pin].filter(Boolean).join(" ");
+}
+
+/** True when every detail asked for is already saved, so an active search is not paused for nothing. */
+function changesNothing(search: HomesSearchSubscription, { criteria, ...questions }: HomesDemandCriteriaExtraction): boolean {
+  const same = (key: string, value: unknown) => String((search as Record<string, unknown>)[key]).toLowerCase() === String(value).toLowerCase();
+  return !Object.values(questions).some(Boolean) && Object.entries(criteria).every(([key, value]) => same(key, value)) && (!criteria.moveInStart || same("moveInEnd", criteria.moveInEnd));
+}
+
+function searchDetails(search: HomesSearchSubscription): string {
+  const limits = [rentLimit(search), packageLimit(search)].filter(Boolean).join(" and ");
+  return [search.apartmentType, search.areaLabel && `in ${search.areaLabel}`, limits && `up to ${limits}`].filter(Boolean).join(" ");
+}
+
+function unchangedSearch(search: HomesSearchSubscription, possibleArea?: string): string {
+  const details = searchDetails(search);
+  return `I did not change your search.${details ? ` It is still: ${details}.` : ""} ${possibleArea ? `If the area you want is called “${possibleArea}”, tap Use this name.` : "To change it, send one new area, price or date, for example “Change the area to Wuse”."}`;
+}
+
+function withChoice(message: WhatsAppOutboundMessagePayload, choice: HomesChoice): WhatsAppOutboundMessagePayload {
+  const buttons = message.interactive?.type === "button" ? message.interactive.buttons : [];
+  return homesReply(message.body ?? "", [...buttons, choice]);
+}
+
+/** Puts a note before a reply. Like homesReply, a reply too long for buttons goes out as text. */
+function withNote(note: string, message: WhatsAppOutboundMessagePayload): WhatsAppOutboundMessagePayload {
+  const body = [note, message.body].filter(Boolean).join("\n\n");
+  if (!note) return message;
+  if (body.length > 1024) return { messageType: "text", body };
+  return { ...message, body, ...(message.interactive ? { interactive: { ...message.interactive, body } } : {}) };
 }
 
 function searchStatusChoices(status: string) {
