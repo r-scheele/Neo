@@ -32,7 +32,7 @@ const CONTROL = /^saved-request:(?:(page|pick):([1-9]\d?)|(confirm|discard|show|
 const REBUDGET = /^saved-request:budget:([1-9]\d{0,15}):(?:([1-9]\d?)|([0-9a-f-]{36}):([1-9]\d{0,8}))$/;
 const SAVE = /^\s*save\s+(?:a\s+|this\s+)?request\s*(?::|for\b)/i;
 const LIST = /^\s*(?:(?:show|list)\s+)?(?:my\s+(?:saved\s+)?|saved\s+)requests\s*[.!?]?$/i;
-const CANCEL = /^\s*(?:cancel\s+(?:my\s+|the\s+)?(?:saved\s+)?request|stop\s+looking(?:\s+for\s+(?:this|it|that))?)\s*[.!?]?$/i;
+const CANCEL = /^\s*(?:cancel\s+(?:my\s+|the\s+)?(?:saved\s+)?(?:shopping\s+)?request|stop\s+looking(?:\s+for\s+(?:this|it|that))?)\s*[.!?]?$/i;
 const SILENCE = /^\s*(?:stop|turn off)\s+(?:my\s+)?(?:saved\s+)?request\s+alerts\s*[.!?]?$/i;
 
 const MONITORING = /^\s*show\s+me\s+what\s+you(?:\s*['’]\s*re|\s+are)\s+(?:monitoring|watching|looking\s+for)(?:\s+for\s+me)?\s*[.!?]*$/i;

@@ -700,8 +700,8 @@ test("signed sale cancellation keeps a reminder review independent", async t => 
   const discard = button(reminder, "Cancel");
   const first = await send(sale);
   const cancel = button(first, "Cancel listing");
-  assert.doesNotMatch(first.text, /shop|merchant|Type Cancel|iPhone|350|Tanke/i);
-  assert.ok(first.text.includes(source.APP_URL + "/sell"));
+  assert.doesNotMatch(first.text, /shop|merchant|Type Cancel|https?:/i);
+  assert.match(first.text, /Save these details/);
   const question = await send("Cancel");
   assert.match(question.text, /which.*cancel/i);
   assert.equal(button(question, "Cancel review").id, discard.id);
@@ -730,4 +730,51 @@ test("signed sale cancellation keeps a reminder review independent", async t => 
   assert.doesNotMatch((await send(expired)).text, /closed this prompt/i);
   assert.deepEqual(await db.query("SELECT reference FROM neo_personal_items"), []);
   assert.deepEqual(await db.query("SELECT reference FROM personal_web_submissions"), []);
+});
+
+test("signed private sale previews, saves with consent, edits and confirms discard", async t => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const app = await customerServer(readEnv({ ...source, STAGING_PRIVATE_TURNS_ENABLED: "true" }))(db);
+  t.after(async () => { await app.close(); await db.close(); });
+  const phone = "+2348100101285";
+  const send = (input: string | { id: string; title: string }) => app.send(phone, input);
+  const button = (reply: Awaited<ReturnType<typeof send>>, title: string) => {
+    assert.ok(reply.controls?.type === "button", reply.text);
+    const choice = reply.controls.buttons.find(b => b.title === title);
+    assert.ok(choice, title);
+    return choice;
+  };
+  const drafts = () => db.query<{ facts: Record<string, unknown>; state: string }>("SELECT facts, state FROM neo_personal_items");
+  const sale = "I want to sell my iPhone 13, 128GB, fairly used, for ₦350,000 around Tanke, Ilorin.";
+  const preview = await send(sale);
+  for (const detail of ["iPhone 13", "128GB", "used", "350,000", "Tanke", "Ilorin"]) assert.ok(preview.text.includes(detail), preview.text);
+  const save = button(preview, "Save private draft");
+  await app.send("+2348100101286", save);
+  await app.send(phone, save, true);
+  await send(save.id);
+  assert.deepEqual(await drafts(), []);
+  const saved = await send(save);
+  assert.match(saved.text, /private draft/i);
+  const old = button(saved, "Cancel listing");
+  await send(save);
+  assert.equal((await drafts()).length, 1);
+  assert.match((await send("Actually make it ₦330k.")).text, /330,000/);
+  assert.match((await send("It’s 256GB.")).text, /256GB/);
+  assert.match((await send("The battery health is 89%.")).text, /89%/);
+  const edited = await send("There’s a small crack at the back.");
+  assert.match(edited.text, /small crack at the back/);
+  await send(old);
+  const review = await send(button(edited, "Review listing"));
+  assert.ok(review.text.includes(source.APP_URL + "/sell/items/"));
+  assert.doesNotMatch(review.text.split("/sell/items/")[1]!.split(/\s/)[0]!, /[?#]|iPhone|Tanke/);
+  const [draft] = await drafts();
+  assert.equal(draft.state, "draft");
+  assert.deepEqual(draft.facts, { name: "iPhone 13", storageGB: 256, condition: "used", priceKobo: 33000000,
+    area: "Tanke Ilorin", batteryHealthPercent: 89, faults: ["a small crack at the back"] });
+  const confirm = await send(button(review, "Cancel listing"));
+  assert.equal((await drafts())[0].state, "draft");
+  await send(button(confirm, "Discard draft"));
+  assert.equal((await drafts())[0].state, "withdrawn");
+  assert.deepEqual(await db.query("SELECT id FROM personal_web_reviews"), []);
 });

@@ -69,6 +69,8 @@ import type { WhatsAppInboundWebhookEvent, WhatsAppProvider, WhatsAppOutboundMes
 import { DEFAULT_PRESENTATION_ROUTE_CAPABILITIES, offerIdFromControlId, renderPresentation, resolveOfferReply, type Interaction, type InteractionChoice, type InteractionScope, type PresentationOffer } from "../../../platform/neo-api/src/shared/presentation";
 import { withoutBoundChoiceState } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
 import { isWatchRequest, outsideShopIntent, outsideShopTurn } from "./outside-shop-turn";
+import { listingIntent as ownListingIntent, listingView } from "./listing-view";
+import { privateSale, saleAction, saleFollowUp, saleFields, saleDescription, type SalePhoto } from "./private-sale";
 import { reminderReviewCancel } from "./task-conversation";
 import { presentPrivateReply } from "./private-presentation";
 import { expired as expiredPrivateReply, preparePrivateTurn, privateRouteAllowed, verifiedPrivateHomesRoute, type PrivateTurnOptions } from "./private-turn";
@@ -462,6 +464,7 @@ export async function ingestWhatsAppWebhook(
     retentionSavedIntentsEnabled?: boolean;
     retentionAlertsEnabled?: boolean;
     retentionPersonalizationEnabled?: boolean;
+    salePhoto?: SalePhoto;
     ownerEntry?: (route: { tenantId: string; routeId: string }) => Promise<string | undefined>;
     /** Private product requests (#976). Only the local Lab turns this on. */
     savedRequestsEnabled?: boolean;
@@ -734,24 +737,28 @@ export async function ingestWhatsAppWebhook(
   const activityTurn = personalRoute && (input.savedRequestsEnabled || privateEnabled) && activityIntent(event, privateEnabled);
   const sale = canNavigate && existingSession
     ? activeConversationMetadata(readChatMetadata(existingSession), existingSession.lastMessageAt, now) : undefined;
-  const saleControl = event.body?.startsWith("sale:cancel:");
+  const saleControl = event.body?.startsWith("sale:");
+  const currentSale = sale?.saleCancel;
+  const draftTap = privateEnabled && saleAction(event, currentSale, now);
   const saleTap = saleControl && event.messageType === "interactive" && sale?.personalSalePrompt === "private"
     && sale.saleCancel && sale.saleCancel.id === event.body && sale.saleCancel.expiresAt > Date.parse(now);
   const cancelSale = saleTap || (sale?.personalSalePrompt === "private" && event.messageType === "text"
     && /^cancel(?: listing)?[.?!]*$/i.test(event.body?.trim() ?? ""));
+  const canRoutePrivateTurn = personalRoute && !activityTurn && !command && !interestTurn && !deliveryTurn
+    && !activeShopNameChange && !requestedPostPurchaseOperation && !savedRequestControl
+    && categoryResolution.kind === "none" && boundChoice.kind === "none";
+  const listingControl = event.body?.trim().startsWith("listing:");
+  const ownListing = canRoutePrivateTurn && privateEnabled && ownListingIntent(event);
   // Retired controls must never answer the next question in another workflow.
-  if (commerceEnabled && ((saleControl && !saleTap) || (!activityTurn && event.messageType === "interactive" && event.body?.startsWith("activity:")))) {
+  if (commerceEnabled && ((listingControl && !ownListing) || (saleControl && !saleTap && !draftTap) || (!activityTurn && event.messageType === "interactive" && event.body?.startsWith("activity:")))) {
     return answerTapWithoutTurn(db, {
-      event: { ...event, body: saleControl ? "An earlier listing option" : "An earlier activity option" }, provider, now, routeConversationIdentity,
+      event: { ...event, body: saleControl || listingControl ? "An earlier listing option" : "An earlier activity option" }, provider, now, routeConversationIdentity,
       inboxEvent: input.lateEvent ? undefined : input.inboxEvent,
       respond: async (tx, session) => conversationSupportHold || input.lateEvent
         ? { supersedes: false }
         : sendOutOfDateReply(tx, session, provider, STALE_CHOICE_REPLY, now),
     });
   }
-  const canRoutePrivateTurn = personalRoute && !activityTurn && !command && !interestTurn && !deliveryTurn
-    && !activeShopNameChange && !requestedPostPurchaseOperation && !savedRequestControl
-    && categoryResolution.kind === "none" && boundChoice.kind === "none";
   // A size tap cannot answer another workflow or supersede its pending reply.
   if (commerceEnabled && existingSession && event.messageType === "interactive" && event.body?.startsWith("shop:size:")
       && (!canRoutePrivateTurn || savedRequestPrompt || !leavesWorkflowsAlone(existingSession, undefined, now))) {
@@ -761,7 +768,16 @@ export async function ingestWhatsAppWebhook(
     });
   }
   const canStartPrivateTurn = canRoutePrivateTurn && privateEnabled;
-  let privateTurn = canStartPrivateTurn && !cancelSale ? await preparePrivateTurn(db, event, now, input) : undefined;
+  let privateTurn = canStartPrivateTurn && !cancelSale && !ownListing ? await preparePrivateTurn(db, event, now, {
+    ...input, focus: existingSession && { sessionId: existingSession.id, current: sale?.commerceState?.focus },
+  }) : undefined;
+  if (ownListing && channel) {
+    const entry = await input.ownerEntry?.(channel);
+    privateTurn = async (tx, userId) => {
+      const reply = entry && await listingView(tx, event, userId, entry);
+      return reply ? presentPrivateReply("listing", reply) : { messageType: "text", body: "I couldn’t open your listings. Please try again later." };
+    };
+  }
   const savedRequestsOpen = Boolean(input.savedRequestsEnabled) && commerceEnabled && !input.lateEvent && !conversationSupportHold
     && !lexicalSupportRequested && !explicitSupportInteraction && !notificationControl && !hasSensitiveIdentityEvent(event)
     && (!existingUserIdentity || existingUserIdentity.identity_state === "active");
@@ -817,11 +833,21 @@ export async function ingestWhatsAppWebhook(
   const savedRequest = savedRequestsOpen && savedRequestOwned;
   const photoChoice = privateEnabled && boundChoice.kind === "matched" && boundChoice.reply.startsWith("photo:")
     ? boundChoice.reply.slice("photo:".length) : undefined;
-  let privateReply = cancelSale ? { body: "I’ve closed this prompt. Nothing was listed." } : !navigation && commerceEnabled && !input.lateEvent && !conversationSupportHold && !savedRequest
+  const followSale = privateEnabled && !listingIntent && !navigation && saleFollowUp(event, currentSale, now);
+  let privateReply = followSale ? { body: draftTap === "save"
+    ? "I couldn’t save this draft because sign-in is unavailable. Please try again later."
+    : "I couldn’t open this draft. Please try again later." }
+    : cancelSale ? { body: "I’ve closed this prompt. Nothing was listed." }
+    : !navigation && commerceEnabled && !input.lateEvent && !conversationSupportHold && !savedRequest
     && !lexicalSupportRequested && !explicitSupportInteraction && !notificationControl && !savedIntentChoice
     && (!existingUserIdentity || existingUserIdentity.identity_state === "active")
     ? await personalSaleGuidance(db, photoChoice ? { ...event, messageType: "text", body: photoChoice } : event,
         existingSession, now, listingIntent, input.ownerEntry) : undefined;
+  const startSale = privateEnabled && privateReply?.prompt === "private" && event.messageType === "text"
+    && (listingIntent === "sell" ? saleFields(event.body ?? "")
+      : sale?.personalSalePrompt === "private" && !currentSale?.draft && saleDescription(event.body ?? ""));
+  const draftEntry = channel && (startSale || followSale || (cancelSale && currentSale?.draft && privateEnabled))
+    ? await input.ownerEntry?.(channel) : undefined;
   if (photoChoice === "Find similar" || photoChoice === "Identify item") {
     const pending = existingSession && readChatMetadata(existingSession).pendingItemPhoto;
     const allowed = pending && channel && pending.tenantId === channel.tenantId && pending.routeId === channel.routeId
@@ -1199,7 +1225,7 @@ export async function ingestWhatsAppWebhook(
     if (categoryResolution.kind === "matched" && !(await isCategoryBrowsePromptCurrent(transaction, session))) {
       throw new Error("Conversation state conflict; retry this inbox event.");
     }
-    if ((boundChoice.kind === "matched" || priceSearch || cancelSale) && (session.id !== existingSession?.id || session.stateVersion !== existingSession.stateVersion)) {
+    if ((boundChoice.kind === "matched" || priceSearch || cancelSale || followSale) && (session.id !== existingSession?.id || session.stateVersion !== existingSession.stateVersion)) {
       throw new Error("Conversation state conflict; retry this inbox event.");
     }
     turnChoices.sessionId = session.id;
@@ -1702,6 +1728,7 @@ export async function ingestWhatsAppWebhook(
     const applicableDecisionTrace = plan.intents?.length && plan.confidence < 0.55
       ? { ...decisionTrace, entities: {}, proposedStateChanges: [] }
       : decisionTrace;
+    const turnFocus: import("./property-watch").TurnFocus = { sessionId: session.id, current: previousCommerceState.focus };
     let commerceState = applyConversationDecision(previousCommerceState, applicableDecisionTrace, now);
     if (plan.intent === "buyer_discovery" && event.messageType === "text" && event.body && !event.referredProduct) {
       const changedProduct = reconcileSearchBudget(event.body, previousCommerceState.buyer, commerceState.buyer);
@@ -1864,6 +1891,12 @@ export async function ingestWhatsAppWebhook(
                 : isBuyerDiscovery
                   ? "buyer_discovery_search"
                   : route.state;
+    // Listing navigation is read-only. Retire the last draft's edit and photo prompts.
+    if (ownListing && metadata.saleCancel?.draft) {
+      metadata = { ...metadata };
+      delete metadata.saleCancel;
+      delete metadata.personalSalePrompt;
+    }
     if (!privateTurn && !activityTurn && !clarifyCancel && (metadata.personalSalePrompt || metadata.savedRequestPrompt)) {
       metadata = { ...metadata };
       delete metadata.personalSalePrompt;
@@ -2641,7 +2674,7 @@ export async function ingestWhatsAppWebhook(
       nextMetadata = metadata;
       commerceState = previousCommerceState;
       outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider,
-        await privateTurn(transaction, user.id), now);
+        await privateTurn(transaction, user.id, turnFocus), now);
       conversationalReplySent = true;
     } else if (isConversationalTurn && deliveryTurn) {
       currentIntent = chatIntentValue(session.currentIntent) ?? "unknown";
@@ -2699,7 +2732,15 @@ export async function ingestWhatsAppWebhook(
       const review = cancelSale && privateEnabled && channel && /^cancel[.?!]*$/i.test(event.body?.trim() ?? "")
         ? await reminderReviewCancel(transaction, { tenantId: channel.tenantId, routeId: channel.routeId, userId: user.id, now })
         : undefined;
-      if (privateReply?.prompt === "private" || review) {
+      if (draftEntry && !review) {
+        const result = await privateSale(transaction, {
+          event, userId: user.id, messageId, sessionId: session.id, now, entry: draftEntry,
+          previous: startSale ? undefined : currentSale, cancel: Boolean(cancelSale),
+          expiresAt: Date.parse(now) + ACTIVE_CONVERSATION_TTL_MS, photo: input.salePhoto,
+        });
+        nextMetadata = { ...metadata, personalSalePrompt: result.control ? "private" : undefined, saleCancel: result.control };
+        content = result.buttons ? interactiveButtons(result.body, result.buttons) : textInputPrompt(result.body);
+      } else if (privateReply?.prompt === "private" || review) {
         const previous = review && activeMetadata.saleCancel;
         const control = previous && previous.expiresAt > Date.parse(now) ? previous
           : { id: "sale:cancel:" + randomUUID(), expiresAt: Date.parse(now) + ACTIVE_CONVERSATION_TTL_MS };
@@ -3353,6 +3394,7 @@ export async function ingestWhatsAppWebhook(
       confirmedAction: order && payment ? `order_created:${order.orderNumber}` : undefined,
       now,
     });
+    commerceState.focus = turnFocus.next;
     nextMetadata = commerceEnabled ? { ...nextMetadata, commerceState } : storedMetadata;
     if (!commerceEnabled) {
       roleContext = "unknown";
@@ -12447,7 +12489,7 @@ function personalListingIntent(body = "", managementEnabled: boolean) {
     || /^(?:i don sell am|i(?:[’']ve| have)? sold (?:(?:my|the) (?:phone|item)|it)|(?:my |the )?(?:phone|item) is sold|go back to (?:the )?(?:phone|item) i wanted to sell)$/i.test(text)) return "manage";
 }
 
-// Only the prompt survives the turn. Chat details and attachments never become listing inputs.
+// Routes without private draft capture still offer the separate owner form.
 async function personalSaleGuidance(db: AppDatabase, event: WhatsAppInboundWebhookEvent, session: ChatSessionRecord | undefined, now: string,
   intent: ReturnType<typeof personalListingIntent>, ownerEntry?: (route: { tenantId: string; routeId: string }) => Promise<string | undefined>):
   Promise<{ body: string; prompt?: ChatMetadata["personalSalePrompt"] } | undefined> {

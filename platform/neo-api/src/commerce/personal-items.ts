@@ -47,7 +47,7 @@ function label(value: string) {
     && value.replace(/\D/g, "").length < 7 && !/\b(street|st|road|rd|avenue|ave|close|lane|flat|house|plot|block|building|apartment|drive|call|phone number|whatsapp|email|telegram|contact|https?|www)\b/i.test(value);
 }
 
-function validate(f: Draft) {
+export function validatePersonalItemFacts(f: Draft) {
   const allowed = [...required, "model", "size", "variant", "storageGB", "batteryHealthPercent", "description", "imageIds"];
   if (Object.keys(f).some(key => !allowed.includes(key))
     || (f.name !== undefined && !label(f.name))
@@ -113,7 +113,7 @@ export function savePersonalItemDraft(db: AppDatabase, context: CanonicalPartici
     if (current && Boolean(await tx.queryOne("SELECT 1 AS web FROM personal_web_submissions WHERE reference=$1", [current.reference]))
       !== (origin === "web")) throw new Error("Stale draft.");
     const facts = { ...current?.facts, ...patch };
-    validate(facts);
+    validatePersonalItemFacts(facts);
     if (!await imagesEligible(tx, user, facts.imageIds)) throw new Error("Ineligible item image.");
     const reference = current?.reference ?? randomUUID();
     if (current) {
@@ -154,7 +154,7 @@ export function reviewPersonalItem(db: AppDatabase, context: CanonicalParticipan
     if (action === "publish" || action === "price") {
       if (!submission) throw new Error("Independent web submission required.");
       const facts = structuredClone(submission.facts);
-      validate(facts);
+      validatePersonalItemFacts(facts);
       if (missing(facts).length) throw new Error("Incomplete web submission.");
       if (action === "price" && personalItemSubmissionDigest(facts) !== personalItemSubmissionDigest({
         ...item.facts, priceKobo: facts.priceKobo,

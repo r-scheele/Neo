@@ -20,7 +20,7 @@ import { maskNeoWebCsrf } from "./neo-web-csrf";
 import { stagingPersonalItemsOn } from "./staging-personal-items";
 import { neoProgrammeFormProof, readNeoProgrammeForm } from "./neo-programme-session";
 import {
-  ownerHome, ownerItemResponse, staffReviewResponse, type PageRequest, type PageResponse, type PersonalImages,
+  ownerHome, ownerItemResponse, returnReference, staffReviewResponse, type PageRequest, type PageResponse, type PersonalImages,
 } from "./personal-item-pages";
 
 // Private owner sign-in at /sell. It exists only where a local or test composition supplies a
@@ -81,6 +81,8 @@ export async function ownerSessionResponse(db: AppDatabase, env: RuntimeEnv, ori
       && publicItems.tenantId === route.tenantId && publicItems.origin === origin ? publicItems : undefined;
     return ownerItemResponse(db, { ...shared, route, token, links: !!shareSite, shareSite });
   }
+  const asked = returnReference(request.cookie);
+  const landing = asked ? `/sell/items/${asked}` : "/sell";
   const existingNonce = cookie(request.cookie, NONCE_COOKIE);
   const nonce = existingNonce ?? randomBytes(32).toString("base64url");
   const formProof = (...purpose: string[]) => neoProgrammeFormProof(secret, ["commerce-owner", ...purpose]);
@@ -99,7 +101,7 @@ export async function ownerSessionResponse(db: AppDatabase, env: RuntimeEnv, ori
     const done = await continueWhatsAppSignIn(whatsApp, { method, origin, previousToken: token });
     if ("status" in done) return done;
     return { status: 303, contentType: "text/plain; charset=utf-8", body: "",
-      headers: { ...HEADERS, Location: "/sell", "Set-Cookie": setCookie(SESSION_COOKIE, done.token, OWNER_SESSION_TTL_MS / 1000) } };
+      headers: { ...HEADERS, Location: landing, "Set-Cookie": setCookie(SESSION_COOKIE, done.token, OWNER_SESSION_TTL_MS / 1000) } };
   }
   const notice = (message?: string) => message ? `<p class="error" role="alert">${message}</p>` : "";
   const phonePage = (status = 200, error?: string) => page(status, "Sign in to sell", `
@@ -171,7 +173,7 @@ export async function ownerSessionResponse(db: AppDatabase, env: RuntimeEnv, ori
   const session = await verifyOwnerChallenge(db, { route, secret, challengeId, code: read.form.get("code")!, previousToken: token });
   if (!session) return codePage(challengeId, 400, "That code did not work. Check it, or start again for a new one.");
   return { status: 303, contentType: "text/plain; charset=utf-8", body: "",
-    headers: { ...HEADERS, Location: "/sell", "Set-Cookie": setCookie(SESSION_COOKIE, session.token, OWNER_SESSION_TTL_MS / 1000) } };
+    headers: { ...HEADERS, Location: landing, "Set-Cookie": setCookie(SESSION_COOKIE, session.token, OWNER_SESSION_TTL_MS / 1000) } };
 }
 
 function cookie(header: string | undefined, name: string): string | undefined {

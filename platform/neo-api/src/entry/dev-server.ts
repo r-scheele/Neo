@@ -468,6 +468,7 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
     reminderDeliveryAvailable: reminders?.available ?? (fixtures && env.MOCK_WHATSAPP_PROVIDER ? input.reminderDeliveryAvailable : undefined),
     propertyDeliveryAvailable: property?.available ?? (fixtures && env.MOCK_WHATSAPP_PROVIDER ? input.propertyDeliveryAvailable : undefined),
     ownerEntry: personalSaleEntry(db, env, input.ownerSession),
+    saleImages: input.ownerSession?.images,
     metaCatalogId: env.META_COMMERCE_CATALOG_ID,
     deliveryUrl: input.itemInterest?.testDelivery && fixtures && env.MOCK_WHATSAPP_PROVIDER
       ? new URL(applicationUrl(env)).origin : undefined,

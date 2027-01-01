@@ -1,3 +1,4 @@
+import { chatPhoto } from "../commerce/chat-photo";
 import { recordReplyCost, settleReplyCost } from "./costs/whatsapp-pricing";
 import { verifiedPrivateHomesRoute } from "../../../../whatsapp/neo-commerce/src/private-turn";
 import { applyNotificationIngressForEvent, applyVerifiedNotificationIngress, recordNotificationIngress, verifiedNotificationIngress, withLegacyNotificationPolicy, type VerifiedNotificationIngress } from "./notifications/preferences";
@@ -122,6 +123,7 @@ export type RuntimeWorkerDependencies = PersonalShoppingRuntime & {
   retentionReorderEnabled?: boolean;
   retentionSavedIntentsEnabled?: boolean;
   retentionAlertsEnabled?: boolean;
+  saleImages?: Parameters<typeof chatPhoto>[1];
   ownerEntry?: (route: { tenantId: string; routeId: string }) => Promise<string | undefined>;
   savedRequestsEnabled?: boolean;
   retentionPersonalizationEnabled?: boolean;
@@ -1012,6 +1014,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         retentionSavedIntentsEnabled: dependencies.retentionSavedIntentsEnabled,
         retentionAlertsEnabled: dependencies.retentionAlertsEnabled,
         ownerEntry: dependencies.ownerEntry,
+        salePhoto: dependencies.ownerEntry ? chatPhoto(db, dependencies.saleImages, provider) : undefined,
         savedRequestsEnabled: dependencies.savedRequestsEnabled && (!dependencies.stagingCommerceEnv
           || stagingSaveAllowed(dependencies.stagingCommerceEnv, inbound.channelRoute, inbound.fromPhoneNumber)),
         retentionPersonalizationEnabled: dependencies.retentionPersonalizationEnabled,

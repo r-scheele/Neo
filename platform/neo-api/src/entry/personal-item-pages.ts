@@ -5,7 +5,7 @@ import { cardControls, cardSource } from "./item-card";
 import { approvedItemLink, publicItemLink, type PublicItemSite } from "../commerce/public-item";
 import { adminSessionContext } from "../commerce/admin-auth";
 import {
-  addDescriptionChunk, addImage, APPROVED_PAGE, canReviewPhoto, changeFaults, clearDescription, createSubmission, decideReview,
+  addDescriptionChunk, addImage, APPROVED_PAGE, canReviewPhoto, changeDetails, lapsedChatDraft, changeFaults, clearDescription, createSubmission, decideReview,
   discardPrice, isApprovedPublication, listSubmissions, namedReviewerSignIn, proposedFacts, proposePrice, PublicationError, readSubmission, removeImage,
   requestReview, reviewQueue, type Operator, type PersonalImageProcessor, type StagingReviewer, type Submission,
 } from "../commerce/owner-publication";
@@ -71,6 +71,13 @@ const page = (shell: Shell, status: number, title: string, content: string): Pag
 });
 const redirect = (location: string): PageResponse =>
   ({ status: 303, contentType: "text/plain; charset=utf-8", body: "", headers: { ...HEADERS, Location: location } });
+
+const RETURN_SECONDS = 10 * 60;
+const returnCookie = (reference: string, seconds: number) =>
+  `neo_owner_return=${reference}; HttpOnly; Secure; SameSite=Lax; Path=/sell; Max-Age=${seconds}`;
+/** The item the person asked for before signing in. */
+export const returnReference = (header: string | undefined) =>
+  /(?:^|;)\s*neo_owner_return=([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})(?:;|$)/.exec(header ?? "")?.[1];
 const crossSite = (origin: string, request: PageRequest) =>
   request.fetchSite ? request.fetchSite !== "same-origin" : Boolean(request.origin) && request.origin !== origin;
 
@@ -90,7 +97,8 @@ function kobo(value: string | null | undefined): number {
   return Number(price[1]) * 100 + Number((price[2] ?? "").padEnd(2, "0"));
 }
 
-function basics(form: URLSearchParams): Partial<PersonalItemFacts> {
+// A saved draft may stay unfinished: an empty answer is then no answer. A new item needs them all.
+function basics(form: URLSearchParams, partial = false): Partial<PersonalItemFacts> {
   const text = (name: string) => form.get(name)?.trim() || undefined;
   const whole = (name: string) => {
     const value = text(name);
@@ -98,11 +106,12 @@ function basics(form: URLSearchParams): Partial<PersonalItemFacts> {
     if (!/^[0-9]{1,9}$/.test(value)) throw new PublicationError("invalid");
     return Number(value);
   };
-  if (!["yes", "no"].includes(form.get("offers") ?? "")) throw new PublicationError("invalid");
+  const offers = form.get("offers") ?? "";
+  if (!["yes", "no", ...(partial ? [""] : [])].includes(offers)) throw new PublicationError("invalid");
   const facts = {
     name: text("name"), condition: text("condition") as PersonalItemFacts["condition"], area: text("area"),
-    priceKobo: kobo(text("price")), quantity: whole("quantity"),
-    acceptsOffers: form.get("offers") === "yes", fulfilment: text("fulfilment") as PersonalItemFacts["fulfilment"],
+    priceKobo: partial && !text("price") ? undefined : kobo(text("price")), quantity: whole("quantity"),
+    acceptsOffers: offers ? offers === "yes" : undefined, fulfilment: text("fulfilment") as PersonalItemFacts["fulfilment"],
     durationDays: whole("days"), model: text("model"), variant: text("variant"), size: text("size"),
     storageGB: whole("storageGB"), batteryHealthPercent: whole("battery"),
   };
@@ -112,6 +121,36 @@ function basics(form: URLSearchParams): Partial<PersonalItemFacts> {
 const field = (label: string, name: string, extra = "required maxlength=\"80\"") => `<label>${label} <input name="${name}" ${extra}></label>`;
 const choice = (label: string, name: string, options: [string, string][]) =>
   `<label>${label} <select name="${name}" required>${options.map(([value, text]) => `<option value="${value}">${text}</option>`).join("")}</select></label>`;
+
+/**
+ * The structured fields, filled with what is already saved. A new item starts on the first choice and
+ * needs each answer. A saved draft that never had one starts empty, and only its name is required.
+ */
+function detailFields(facts: Partial<PersonalItemFacts>, fresh = false) {
+  const filled = (value: unknown) => value === undefined ? "" : ` value="${escape(value)}"`;
+  const select = (label: string, name: string, options: [string, string][], chosen?: string) =>
+    choice(label, name, fresh ? options : [["", "Choose"], ...options])
+      .replace(`value="${chosen}"`, `value="${chosen}" selected`);
+  const fields = [
+    field("Item name", "name", `required maxlength="80"${filled(facts.name)}`),
+    select("Condition", "condition", [["used", "Used"], ["new", "New"], ["refurbished", "Refurbished"]], facts.condition),
+    field("Area (no address)", "area", `required maxlength="80"${filled(facts.area)}`),
+    field("Price in naira", "price", `required inputmode="decimal" maxlength="12"${filled(facts.priceKobo && facts.priceKobo / 100)}`),
+    field("Quantity", "quantity", `required inputmode="numeric" maxlength="6"${filled(facts.quantity)}`),
+    select("Accept offers", "offers", [["no", "No"], ["yes", "Yes"]],
+      facts.acceptsOffers === undefined ? undefined : facts.acceptsOffers ? "yes" : "no"),
+    select("Handover", "fulfilment", [["pickup", "Pickup"], ["delivery", "Delivery"], ["either", "Either"]], facts.fulfilment),
+    field("Days to list", "days", `required inputmode="numeric" maxlength="3"${filled(facts.durationDays)}`),
+    field("Model (optional)", "model", `maxlength="80"${filled(facts.model)}`),
+    field("Colour or variant (optional)", "variant", `maxlength="80"${filled(facts.variant)}`),
+    field("Size (optional)", "size", `maxlength="10"${filled(facts.size)}`),
+    field("Storage in GB (optional)", "storageGB", `inputmode="numeric" maxlength="5"${filled(facts.storageGB)}`),
+    field("Battery health % (optional)", "battery", `inputmode="numeric" maxlength="3"${filled(facts.batteryHealthPercent)}`),
+  ].join("\n    ");
+  if (fresh) return fields;
+  const [name, ...rest] = fields.split("\n    ");
+  return [name, ...rest.map(html => html.replace(" required", ""))].join("\n    ");
+}
 
 /** The list and new item form on the signed-in /sell page. */
 export async function ownerHome(db: AppDatabase, input: {
@@ -129,29 +168,18 @@ export async function ownerHome(db: AppDatabase, input: {
       : `<p>You have no items yet.</p>`}
     <form class="checkout-form" method="post" action="/sell/items"><h2>Add an item</h2>
     ${hidden("csrf", csrf)}${hidden("creationKey", key)}
-    ${field("Item name", "name")}
-    ${choice("Condition", "condition", [["used", "Used"], ["new", "New"], ["refurbished", "Refurbished"]])}
-    ${field("Area (no address)", "area")}
-    ${field("Price in naira", "price", "required inputmode=\"decimal\" maxlength=\"12\"")}
-    ${field("Quantity", "quantity", "required inputmode=\"numeric\" maxlength=\"6\" value=\"1\"")}
-    ${choice("Accept offers", "offers", [["no", "No"], ["yes", "Yes"]])}
-    ${choice("Handover", "fulfilment", [["pickup", "Pickup"], ["delivery", "Delivery"], ["either", "Either"]])}
-    ${field("Days to list", "days", "required inputmode=\"numeric\" maxlength=\"3\" value=\"30\"")}
-    ${field("Model (optional)", "model", "maxlength=\"80\"")}
-    ${field("Colour or variant (optional)", "variant", "maxlength=\"80\"")}
-    ${field("Size (optional)", "size", "maxlength=\"10\"")}
-    ${field("Storage in GB (optional)", "storageGB", "inputmode=\"numeric\" maxlength=\"5\"")}
-    ${field("Battery health % (optional)", "battery", "inputmode=\"numeric\" maxlength=\"3\"")}
+    ${detailFields({ quantity: 1, durationDays: 30 }, true)}
     <button class="primary submit" type="submit">Save item</button></form>
     ${input.signOut}`);
 }
 
 const summary = (facts: PersonalItemFacts) => `<dl>${[
   ["Name", facts.name], ["Condition", facts.condition], ["Area", facts.area],
-  ["Price", naira(facts.priceKobo)], ["Quantity", facts.quantity], ["Offers", facts.acceptsOffers ? "Yes" : "No"],
+  ["Price", facts.priceKobo === undefined ? undefined : naira(facts.priceKobo)], ["Quantity", facts.quantity],
+  ["Offers", facts.acceptsOffers === undefined ? undefined : facts.acceptsOffers ? "Yes" : "No"],
   ["Handover", facts.fulfilment], ["Days listed", facts.durationDays], ["Model", facts.model], ["Variant", facts.variant],
   ["Size", facts.size], ["Storage (GB)", facts.storageGB], ["Battery (%)", facts.batteryHealthPercent],
-  ["Faults", facts.faults?.join(", ") || "None listed"],
+  ["Faults", facts.faults ? facts.faults.join(", ") || "None listed" : "Not answered"],
 ].filter(([, value]) => value !== undefined).map(([label, value]) => `<dt>${label}</dt><dd>${escape(value)}</dd>`).join("")}</dl>`;
 
 const NO_LINK = " Link sharing isn’t available here.";
@@ -236,6 +264,8 @@ function itemPage(input: View) {
     ${input.canShare ? `<a href="${base}/share">Share</a>` : ""}
     <section class="summary"><h2>${item.state === "published" ? "What buyers see" : "What buyers would see"}</h2>
     ${summary(draft ? proposedFacts(item) : item.facts)}</section>
+    ${draft ? `<section class="summary"><h2>Item details</h2>
+    ${form("details", detailFields(item.facts) + button("Save details", "secondary"))}</section>` : ""}
     <section class="summary"><h2>Photos</h2>
     ${item.imageIds.map((_, index) => `<figure><img src="${base}/photo/${index}" alt="Item photo ${index + 1}">${draft && input.images
       ? form("remove-photo", hidden("index", index) + button("Remove photo"), "") : ""}</figure>`).join("")}
@@ -252,7 +282,8 @@ function itemPage(input: View) {
       });</script>` : ""}</section>
     ${draft ? `<section class="summary"><h2>Faults</h2><ul>${(item.facts.faults ?? []).map((fault, index) =>
       `<li>${escape(fault)} ${form("remove-fault", hidden("index", index) + `<button type="submit" aria-label="Remove ${escape(fault)}">Remove</button>`, "")}</li>`).join("")}</ul>
-      ${form("faults", field("One fault (for example Scratched back)", "fault") + button("Add fault"), "")}</section>
+      ${form("faults", field("One fault (for example Scratched back)", "fault") + button("Add fault"), "")}
+      ${item.facts.faults ? "" : `<p>Not answered yet. Add each fault, or say there are none.</p>${form("no-faults", button("No faults", "secondary"), "")}`}</section>
     <section class="summary"><h2>Private description</h2><p>Staff and buyers do not see this.</p>
       ${item.facts.description ? `<p>${escape(item.facts.description)}</p>${form("clear-description", button("Clear description"), "")}` : ""}
       ${form("description", hidden("index", item.chunks.length)
@@ -264,7 +295,8 @@ function itemPage(input: View) {
 }
 
 const ACTIONS: Record<string, string[]> = {
-  faults: ["fault"], "remove-fault": ["index"], description: ["index", "text"], "clear-description": [],
+  details: FIELDS.filter(name => name !== "creationKey"),
+  faults: ["fault"], "no-faults": [], "remove-fault": ["index"], description: ["index", "text"], "clear-description": [],
   review: ["textOnly"], "remove-photo": ["index"], price: ["price"], "discard-price": [], prepare: ["action", "allowStatus"],
 };
 
@@ -316,7 +348,13 @@ export async function ownerItemResponse(db: AppDatabase, input: {
   const [, reference, action, photo] = match;
   const { request, shell, secret, images, method } = input;
   const refused = () => page(shell, 403, "Page expired", `<h1>This page expired</h1><p><a href="/sell">Start again</a></p>`);
-  const signIn = () => method === "GET" ? redirect("/sell") : refused();
+  const signIn = () => {
+    if (method !== "GET") return refused();
+    const back = redirect("/sell");
+    // Only the reference is kept, so signing in returns to this item. It is read again as that owner.
+    if (reference) back.headers["Set-Cookie"] = returnCookie(reference, RETURN_SECONDS);
+    return back;
+  };
   if (!input.token) return signIn();
   const token = input.token;
   const run = <T>(work: (tx: AppDatabase, userId: string, context: CanonicalParticipantContext) => Promise<T>) =>
@@ -325,6 +363,11 @@ export async function ownerItemResponse(db: AppDatabase, input: {
       return work(tx, owner.userId, context!);
     });
   const link = input.shareSite && publicItemLink(input.shareSite);
+  // Being told there is no such item ends the wish to return to it after sign-in.
+  const gone = (response: PageResponse) => {
+    if (method === "GET" && returnReference(request.cookie)) response.headers = { ...response.headers, "Set-Cookie": returnCookie("", 0) };
+    return response;
+  };
   const show = async (code?: string, decision?: Decision) => {
     const shown = await run(async (tx, userId, context) => {
       const item = await readSubmission(tx, userId, reference!);
@@ -333,12 +376,18 @@ export async function ownerItemResponse(db: AppDatabase, input: {
       return { item, visible, canShare: visible && !!link && !!await link(tx, reference!, version) };
     });
     if (!shown) return signIn();
-    return itemPage({ ...shown.value, token, secret, images, links: input.links, shell,
+    const response = itemPage({ ...shown.value, token, secret, images, links: input.links, shell,
       ...(code ? { status: 400, error: MESSAGES[code] } : {}),
       ...(decision ? { notice: decision.outcome === "confirmed" ? QUESTIONS[decision.action].done : "Cancelled. Nothing changed." } : {}) });
+    if (method === "GET" && returnReference(request.cookie)) response.headers = { ...response.headers, "Set-Cookie": returnCookie("", 0) };
+    return response;
   };
 
   try {
+    // Checked before every read and post, including a form that was on screen when the draft lapsed.
+    if (reference && (await run((tx, userId) => lapsedChatDraft(tx, userId, reference)))?.value) {
+      throw new PublicationError("unavailable");
+    }
     if (action === "share" && reference && photo === undefined) {
       if (!link || !input.shareSite) return undefined;
       if (method === "POST" && (request.origin !== input.origin || crossSite(input.origin, request))) return refused();
@@ -467,7 +516,13 @@ export async function ownerItemResponse(db: AppDatabase, input: {
     if (!form) return refused();
     const index = Number(form.get("index") ?? -1);
     const done = await run(async (tx, userId, context) => {
-      if (action === "faults") await changeFaults(tx, context, userId, reference, revision, { add: form.get("fault") ?? "" });
+      if (action === "details") await changeDetails(tx, context, userId, reference, revision,
+        // An emptied box removes that detail. Staff review still needs the complete set.
+        { condition: undefined, area: undefined, priceKobo: undefined, quantity: undefined, acceptsOffers: undefined,
+          fulfilment: undefined, durationDays: undefined, model: undefined, variant: undefined, size: undefined,
+          storageGB: undefined, batteryHealthPercent: undefined, ...basics(form, true) });
+      else if (action === "faults") await changeFaults(tx, context, userId, reference, revision, { add: form.get("fault") ?? "" });
+      else if (action === "no-faults") await changeFaults(tx, context, userId, reference, revision, { none: true });
       else if (action === "remove-fault") await changeFaults(tx, context, userId, reference, revision, { remove: index });
       else if (action === "description") await addDescriptionChunk(tx, context, userId, reference, revision, index,
         (form.get("text") ?? "").replace(/\r\n/g, "\n"));
@@ -493,8 +548,9 @@ export async function ownerItemResponse(db: AppDatabase, input: {
     if (!code) throw error;
     if (action === "media") return { status: 400, contentType: "text/plain; charset=utf-8", body: MESSAGES[code]!, headers: HEADERS };
     if (reference && code !== "unavailable") return await show(code);
-    return page(shell, code === "unavailable" ? 404 : 400, "Sell an item",
+    const refusal = page(shell, code === "unavailable" ? 404 : 400, "Sell an item",
       `<h1>Sell an item</h1><p class="error" role="alert">${MESSAGES[code]}</p><p><a href="/sell">Back to your items</a></p>`);
+    return code === "unavailable" ? gone(refusal) : refusal;
   }
 }
 

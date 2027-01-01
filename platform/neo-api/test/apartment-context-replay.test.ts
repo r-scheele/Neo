@@ -157,3 +157,46 @@ for (const incident of ["A", "B"]) {
     assert.deepEqual(await db.query("SELECT participant_id FROM neo_notification_permissions WHERE granted"), []);
   });
 }
+
+test("a delayed status question follows the selected search only until the topic changes", async t => {
+  const { db, send } = await replay(t);
+  const phone = "+2348100101202";
+  await send(phone, "I’m looking for a one-bedroom apartment in Karsana under ₦3 million per year.");
+  const selected = () => db.queryOne<{ id: string | null }>(
+    "SELECT metadata_json::jsonb #>> '{commerceState,focus,reference,id}' AS id FROM chat_sessions WHERE phone_number=$1", [phone]);
+  const search = await db.queryOne<{ id: string }>("SELECT id FROM homes_search_subscriptions");
+  assert.ok(search?.id);
+  assert.equal((await selected())?.id, search.id);
+  t.mock.timers.tick(65 * 60_000);
+  const update = await send(phone, "Anything new yet?");
+  assert.match(update.text, /Karsana.*3,000,000/is);
+  await send(phone, "Remind me in two hours to call my mum");
+  assert.equal((await selected())?.id, null);
+  assert.doesNotMatch((await send(phone, "Anything new yet?")).text, /Karsana/i);
+  assert.deepEqual(await db.query("SELECT id FROM neo_notification_intents"), []);
+});
+
+for (const boundary of ["purchases", "expiry"]) {
+  test("repeating a status question cannot restore rental focus after " + boundary, async t => {
+    const { send } = await replay(t);
+    const phone = "+2348100101203";
+    await send(phone, "I’m looking for a one-bedroom apartment in Karsana under ₦3 million per year.");
+    if (boundary === "purchases") await send(phone, "My purchases");
+    else t.mock.timers.tick(25 * 60 * 60_000);
+    for (let attempt = 0; attempt < 2; attempt++) {
+      assert.doesNotMatch((await send(phone, "Anything new yet?")).text, /Karsana/i);
+    }
+  });
+}
+
+test("the worker may save a search after the original message arrives", async t => {
+  const { db, send } = await replay(t);
+  const phone = "+2348100101204";
+  await send(phone, "I’m looking for a one-bedroom apartment in Karsana under ₦3 million per year.");
+  // Simulate a worker starting one second after receipt, without changing the saved version.
+  await db.execute("UPDATE inbox_events SET created_at=$1 WHERE event_type='whatsapp_message'", [new Date(Date.now() - 1000).toISOString()]);
+  assert.match((await send(phone, "Anything new yet?")).text, /Karsana/i);
+  assert.match((await send(phone, "Did you save my apartment search?")).text, /draft.*Karsana/i);
+  assert.match((await send(phone, "Please create an alert for this")).text, /Karsana/i);
+  assert.deepEqual(await db.query("SELECT id FROM neo_notification_intents"), []);
+});
