@@ -18,6 +18,7 @@ import {
 import {
   extractHomesBrowseBudget,
   extractHomesFollowUpDemandCriteria,
+  homesAreaUnreadNote,
   homesLocalValueClarification,
   type HomesBudgetReplies,
   type HomesInitialDemandCriteria,
@@ -82,8 +83,9 @@ export const homesCanonicalSearchPlanner: HomesSearchPlanner = {
       areaKnown,
     });
     const questions: string[] = [];
+    const areaNote = homesAreaUnreadNote(extraction.areaUnread, input.search?.areaLabel);
     const localValueQuestion = homesLocalValueClarification(extraction);
-    if (localValueQuestion) questions.push(localValueQuestion);
+    if (areaNote || localValueQuestion) questions.push([areaNote, localValueQuestion].filter(Boolean).join(" "));
     if (extraction.proximityReference) {
       questions.push(`To use "close to ${extraction.proximityReference}", share that place on the map and set a maximum distance.`);
     }
