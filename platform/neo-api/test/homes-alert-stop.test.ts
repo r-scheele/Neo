@@ -295,6 +295,8 @@ test(`${rental}: a slow worker that lost its claim during the call still saves t
 for (const [name, answer] of [
   ["times out", () => { throw Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" }); }],
   ["answers without a message id", () => meta(200, {})],
+  ["answers 503", () => meta(503, { error: { message: "Service unavailable" } })],
+  ["answers 408", () => meta(408, { error: { message: "Request timeout" } })],
 ] as const) {
   test(`${rental}: when Meta ${name}, it may have arrived and is not sent again`, (t) => withHomes(t, async (f) => {
     await f.queue(rental);
