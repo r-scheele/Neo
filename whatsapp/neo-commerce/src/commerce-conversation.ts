@@ -1,6 +1,6 @@
 import { isWithheldMessage, WITHHELD_IDENTITY_MESSAGE, WITHHELD_MESSAGE } from "../../../platform/neo-api/src/shared/secret-redaction";
 import { jobMatchesReply, jobRequest, latestJobReportReply } from "./job-report-presentation";
-import { createOpenAiAssistant, type AssistantTool, type AssistantTurnInput, type AssistantTurnResult, type AssistantTurnRunner }from "../../../platform/neo-api/src/shared/assistant-turn";
+import { createOpenAiAssistant, unansweredReason, type AssistantTool, type AssistantTurnFailure, type AssistantTurnInput, type AssistantTurnResult, type AssistantTurnRunner }from "../../../platform/neo-api/src/shared/assistant-turn";
 import { assertStagingCommerceWrite, stagingCommerceWriteRefusal } from "../../../platform/neo-api/src/commerce/staging-writes";
 import { neoBrand } from "../../../platform/neo-api/src/shared/brand";
 import { confirmedChoices, type FeatureChoice } from "../../../platform/neo-api/src/shared/confirmed-features";
@@ -63,7 +63,7 @@ import { COMMERCE_PLANNER_SCHEMA_VERSION, CONVERSATION_INTENT_TYPES, CONVERSATIO
 import type { ChatIntent, ChatRoleContext, ConversationReplyMode, ConversationAction, ConversationPlanner, ConversationPlannerInput, ConversationPlan, OpenAiConversationPlannerConfig, CatalogueAiProvider, ChatSessionRecord, MessageEventRecord, BuyerRecommendation, WebhookEventRow, BuyerReturnMetadata, ExternalBuyerRecommendation, BuyerDiscoveryMetadata, ChatMetadata, SellerRegistrationMetadata, ProductCreationMetadata, SellerOrdersMetadata, SellerCustomersMetadata, WhatsAppOutboundMessageContent, ChatSessionRow, MessageEventRow, ConversationToolExecutionSnapshot, CatalogueDraft } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
 import { optional, required, DEFAULT_OPENAI_API_BASE_URL, DEFAULT_OPENAI_CONVERSATION_MODEL, createOpenAiConversationPlannerProvider, mockWhatsAppProvider, verifyAndParseWhatsAppWebhook, redactSensitiveIdentityEvent, isSensitiveIdentityMessage, shortText, assertMessageType, requireMessageContent, outboundMessageBody, isSensitiveStructuredKey, stringValue, numberValue, arrayValue, recordValue, positiveInteger } from "../../../platform/neo-api/src/shared/whatsapp-provider";
 import { composeGreetingReply, createOpenAiGreetingWriter, fallbackGreeting, normalizeGreetingText, type GreetingReply } from "../../../platform/neo-api/src/shared/conversation-greeting";
-import { claimsFollowUp, UNSAVED_FOLLOW_UP, asksAboutWebAccess, CONVERSATIONAL_ACTS, CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, CONVERSATIONAL_REPLY_PROMPT_VERSION, composeConversationalReply, createOpenAiConversationalReplyChecker, createOpenAiConversationalReplyWriter, fallbackConversationalReply, type ConversationalAct, type ConversationalReply, type ConversationalReplyContext, type ConversationHistory, type NeoCapability, checkClarificationQuestion, type ClarificationQuestionCheck } from "../../../platform/neo-api/src/shared/conversation-about-neo";
+import { CHAT_UNANSWERED, claimsFollowUp, UNSAVED_FOLLOW_UP, asksAboutWebAccess, CONVERSATIONAL_ACTS, CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, CONVERSATIONAL_REPLY_PROMPT_VERSION, composeConversationalReply, createOpenAiConversationalReplyChecker, createOpenAiConversationalReplyWriter, fallbackConversationalReply, type ConversationalAct, type ConversationalReply, type ConversationalReplyContext, type ConversationHistory, type NeoCapability, checkClarificationQuestion, type ClarificationQuestionCheck } from "../../../platform/neo-api/src/shared/conversation-about-neo";
 import { composeWebLookupReply, detectWebLookupRequest, formatWebLookupUnavailableReply, type WebLookupProvider, type WebLookupReplyResult } from "../../../platform/neo-api/src/shared/conversation-web-lookup";
 import { commerceChatCapabilities } from "./commerce-capabilities";
 import { capabilitiesForTurn, offeredVocabulary, plannerInstructions, withinCapabilities } from "../../../platform/neo-api/src/shared/turn-capabilities";
@@ -1165,6 +1165,8 @@ export async function ingestWhatsAppWebhook(
     ? referencedPhoto(event, readChatMetadata(existingSession).pendingItemPhoto,
       { userId: existingSession.userId, tenantId: channel.tenantId, routeId: channel.routeId }, now)
     : undefined;
+  let assistantFailure: AssistantTurnFailure | undefined;
+  const onFailure = (reason: AssistantTurnFailure) => { assistantFailure = reason; };
   const assistantTurn = !directReply && input.assistantToolsEnabled && conversationPlanner.assist && openTurn && !event.forwarded
     && (!existingUserIdentity || existingUserIdentity.identity_state === "active")
     && plan.action === "none" && plan.selectionIndex === 0 && !asksAboutWebAccess(event.body ?? "")
@@ -1183,6 +1185,7 @@ export async function ingestWhatsAppWebhook(
         chatSessionId: existingSession?.id,
         webLookupProvider: webLookupLive ? input.webLookupProvider : undefined,
         image: shownPhoto ? await downloadPhoto(provider, { id: shownPhoto, kind: "image" }) : undefined,
+        onFailure,
       })
     : undefined;
   // A photo no step is waiting for is something to talk about. Receipts, return evidence and product photos are not.
@@ -1201,6 +1204,7 @@ export async function ingestWhatsAppWebhook(
         chatSessionId: existingSession?.id,
         webLookupProvider: webLookupLive ? input.webLookupProvider : undefined,
         image: photo,
+        onFailure,
       })
     : undefined;
   const answeredTurn = assistantTurn ?? photoTurn;
@@ -3587,7 +3591,7 @@ export async function ingestWhatsAppWebhook(
       ...(preparedConversationalReply
         ? { conversationalReply: { kind: preparedConversationalReply.kind, used: conversationalReplySent, ...(preparedConversationalReply.alongsideTask ? { alongsideTask: true } : {}), source: preparedConversationalReply.source, modelFailure: preparedConversationalReply.failure, modelRejection: preparedConversationalReply.rejection, modelViolations: preparedConversationalReply.violations, redrafted: preparedConversationalReply.redrafted, modelLatencyMs: preparedConversationalReply.latencyMs, promptVersion: CONVERSATIONAL_REPLY_PROMPT_VERSION, checkPromptVersion: CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, capabilityIds: chatCapabilities.map((capability) => capability.id) } }
         : {}),
-      ...(answeredTurn ? { assistant: { tools: answeredTurn.toolsUsed, latencyMs: answeredTurn.latencyMs } } : {}),
+      ...(answeredTurn ? { assistant: { tools: answeredTurn.toolsUsed, latencyMs: answeredTurn.latencyMs } } : assistantFailure ? { assistant: { failure: assistantFailure } } : {}),
       ...(preparedWebLookupReply
         ? { webLookup: { used: webLookupReplySent, provider: input.webLookupProvider?.name ?? "unconfigured", source: preparedWebLookupReply.source, reason: preparedWebLookupReply.reason, sourceCount: preparedWebLookupReply.sourceUrls.length, sourceUrls: preparedWebLookupReply.sourceUrls } }
         : {}),
@@ -9821,6 +9825,7 @@ async function answerWithAssistant(db: AppDatabase, assist: AssistantTurnRunner,
   webLookupProvider?: WebLookupProvider;
   image?: AssistantTurnInput["image"];
   replyPreferences?: AssistantTurnInput["replyPreferences"];
+  onFailure?: AssistantTurnInput["onFailure"];
 }): Promise<AssistantTurnResult | undefined> {
   const message = turn.event.body?.trim() ?? "";
   if ((!message && !turn.image) || message.length > 1_000) return undefined;
@@ -9868,7 +9873,7 @@ async function answerWithAssistant(db: AppDatabase, assist: AssistantTurnRunner,
       },
     }] : []),
   ];
-  const answer = await assist({ message, history, tools, now: turn.now, ...(turn.image ? { image: turn.image } : {}), ...(turn.replyPreferences ? { replyPreferences: turn.replyPreferences } : {}) });
+  const answer = await assist({ message, history, tools, now: turn.now, ...(turn.image ? { image: turn.image } : {}), ...(turn.replyPreferences ? { replyPreferences: turn.replyPreferences } : {}), ...(turn.onFailure ? { onFailure: turn.onFailure } : {}) });
   return answer && claimsFollowUp(answer.reply) ? { ...answer, reply: UNSAVED_FOLLOW_UP, sourceUrls: [] } : answer;
 }
 
@@ -9910,8 +9915,8 @@ async function readConversationHistory(db: AppDatabase, chatSessionId: string, p
        ORDER BY created_at ASC, id ASC LIMIT 1`,
       [chatSessionId, since, withheld],
     ),
-    db.query<{ direction: string; body: string }>(
-      `SELECT direction, body FROM message_events
+    db.query<{ direction: string; body: string; created_at: string }>(
+      `SELECT direction, body, created_at FROM message_events
        WHERE chat_session_id = $1 AND created_at >= $2 AND body IS NOT NULL AND ${notWithheld}
        ORDER BY created_at DESC, id DESC LIMIT 30`,
       [chatSessionId, since, withheld],
@@ -9925,10 +9930,19 @@ async function readConversationHistory(db: AppDatabase, chatSessionId: string, p
     ),
   ]);
   if (!latest.length) return undefined;
+  const answered = latest.find((row) => row.direction === "outbound");
+  // A reply carries its message's timestamp, and the decision names that message.
+  const decision = answered?.body === CHAT_UNANSWERED ? await db.queryOne<{ tool_results_json: string }>(
+    `SELECT decisions.tool_results_json FROM conversation_decisions decisions JOIN message_events said ON said.id = decisions.message_event_id
+     WHERE decisions.chat_session_id = $1 AND said.created_at = $2 ORDER BY decisions.created_at DESC LIMIT 1`,
+    [chatSessionId, answered.created_at],
+  ) : undefined;
+  const unanswered = unansweredReason(decision?.tool_results_json);
   const names = named.map((row) => row.body).filter((body) => NAME_STATEMENT.test(body.trim())).slice(0, 3).reverse();
   return {
     firstMessage: first?.body,
     ...(names.length ? { aboutThemselves: names } : {}),
+    ...(unanswered ? { unanswered } : {}),
     recent: latest.reverse().map((row) => ({ from: row.direction === "inbound" ? "person" as const : "neo" as const, text: row.body })),
   };
 }

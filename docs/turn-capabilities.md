@@ -72,7 +72,15 @@ Offering a capability is not permission to act. Each handler checks ownership, v
 3. `capabilitiesForTurn` builds the offered list. Exact controls and saved activities are handled before any model call.
 4. Otherwise the planner is called once. `plannerInstructions` writes the prompt and `offeredVocabulary` limits the answer.
 5. `withinCapabilities` and the remaining rules check the answer.
-6. An ordinary question is answered by the assistant turn, which has read-only tools.
+6. An ordinary question is answered by the assistant turn, which has read-only tools. A reply may carry a short code example.
+   Inside a code block, and nowhere else, an address on the reader's own machine (`localhost`) or a reserved example address
+   (`example.com`) is allowed. Every other link must come from a search in that turn. The language name after the opening
+   backticks is removed, because WhatsApp shows it as code. A reply over 1,500 characters is still refused.
+   When the assistant gives nothing, the decision record keeps a short code (`assistant.failure` in `tool_results_json`, such as
+   `provider_error`, `timed_out` or `refused_length`) and no text. If the chat reply fails as well, the person gets “Sorry, I can’t
+   answer that one right now.” On the next turn the model is told that no answer was sent and, where it was recorded, why, and that
+   it must not give another reason. Code: `assistant-turn.ts` (`reviewAssistantReply`, `unansweredReason`). Tests:
+   `assistant-turn.test.ts`, `conversation-about-neo.test.ts` and the “no answer could be given” test in `whatsapp.test.ts`.
 7. One transaction reads the session again, saves the inbound message, runs the handler, saves the reply and the decision, and
    updates the session. A `seller` label is not saved for someone without a shop.
 

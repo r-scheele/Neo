@@ -9677,6 +9677,39 @@ test("with assistant tools on, the model sees the conversation and answers chat 
   });
 });
 
+test("after no answer could be given, the next turn is told so and why instead of inventing a reason", async () => {
+  await withWhatsAppDb(async (db) => {
+    const phone = "+2348022299933";
+    const asked: AssistantTurnInput[] = [];
+    let failure: "refused_length" | undefined = "refused_length";
+    const planner: ConversationPlanner = {
+      name: "assistant-unanswered",
+      plan: () => ({ ...testPlan({ intent: "unknown", roleContext: "unknown" }), conversationalAct: "chat" }),
+      checkReply: approveReply,
+      converse: async () => { throw new Error("down"); },
+      assist: async (turn) => {
+        asked.push(turn);
+        if (turn.message.startsWith("Why")) return { reply: "I could not write it.", toolsUsed: [], sourceUrls: [], latencyMs: 1 };
+        if (failure) turn.onFailure?.(failure);
+        return undefined;
+      },
+    };
+    const send = async (index: number, body: string) => (await ingestMockWhatsApp(db, `unanswered-${index}`, body, phone, { conversationPlanner: planner, assistantToolsEnabled: true })).outboundMessage?.body;
+    const trace = async () => JSON.parse((await db.queryOne<{ tool_results_json: string }>("SELECT tool_results_json FROM conversation_decisions ORDER BY created_at DESC, id DESC LIMIT 1"))!.tool_results_json) as { assistant?: unknown };
+
+    assert.equal(await send(1, "Write a load balancer in python"), "Sorry, I can’t answer that one right now.");
+    assert.deepEqual((await trace()).assistant, { failure: "refused_length" });
+    await send(2, "Why can't you answer?");
+    assert.equal(asked[1]!.history?.unanswered, "the reply was too long to send, then the service that writes replies failed");
+    await send(3, "Why is the sky blue?");
+    assert.equal(asked[2]!.history?.unanswered, undefined, "an answered turn leaves no reason behind");
+    failure = undefined;
+    await send(4, "Write a queue in python");
+    await send(5, "Why not?");
+    assert.equal(asked[4]!.history?.unanswered, "the service that writes replies failed");
+  });
+});
+
 test("with assistant tools on, a name survives a long chat and a photo reaches the model", async () => {
   await withWhatsAppDb(async (db) => {
     const phone = "+2348022299932";

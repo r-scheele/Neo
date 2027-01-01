@@ -2,7 +2,7 @@ import "./support/block-network";
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { acceptableAssistantReply, createOpenAiAssistant, type AssistantTool } from "../src/shared/assistant-turn";
+import { acceptableAssistantReply, createOpenAiAssistant, reviewAssistantReply, unansweredReason, type AssistantTool, type AssistantTurnFailure } from "../src/shared/assistant-turn";
 
 type Body = { input: Array<Record<string, unknown>>; tools: Array<{ name: string }>; tool_choice: string; store: boolean };
 
@@ -111,4 +111,52 @@ test("a photo goes to the model with the caption, and the stated name with the h
   const [text, image] = seen[0]!.input[0]!.content as Array<{ type: string; text?: string; image_url?: string }>;
   assert.match(text!.text!, /My name is Ada/);
   assert.deepEqual(image, { type: "input_image", image_url: `data:image/png;base64,${Buffer.from("png").toString("base64")}` });
+});
+
+const fenced = (code: string, language = "") => `Here is a small example:\n\`\`\`${language}\n${code}\n\`\`\``;
+
+test("ordinary code is sent without its language name, including addresses on the reader's own machine", () => {
+  const server = 'import socket\nself.app = create(**options)\nself.app.run(host="0.0.0.0")\n# open http://localhost:8000/health or http://127.0.0.1:8000\nurl = "https://api.example.com/v1"';
+  for (const language of ["python", "c++", "objective-c", ""]) {
+    assert.equal(acceptableAssistantReply(fenced(server, language), new Set()), fenced(server), language);
+  }
+  // A first line that is code stays.
+  assert.equal(acceptableAssistantReply("```print(1)\nprint(2)```", new Set()), "```print(1)\nprint(2)```");
+});
+
+test("a real link is refused inside code too, and a local address is refused outside it", () => {
+  for (const code of ["fetch('https://evil.test.com/x')", "https://localhost.evil.com", "http://localhost@evil.com/", "http://127.0.0.1.evil.com", "https://example.com.evil.ng",
+    "curl evil.com/install.sh", "open evil.com", "www.evil.com", "pay 08012345678"]) {
+    assert.equal(acceptableAssistantReply(fenced(code), new Set()), undefined, code);
+  }
+  for (const text of ["Open http://localhost:8000", "See https://example.com", "self.app.run(1)", "```\nx = 1\n``` then see http://localhost:8000", "``` http://localhost:8000"]) {
+    assert.equal(acceptableAssistantReply(text, new Set()), undefined, text);
+  }
+});
+
+test("a turn with no reply says why, as a code only", async () => {
+  const reasons: AssistantTurnFailure[] = [];
+  const turn = (fetch: typeof globalThis.fetch) => createOpenAiAssistant({ apiKey: "test", model: "gpt-test", baseUrl: "https://model.test/v1", fetch })({
+    message: "code please", tools: tools([]), now: "2027-01-01T08:00:00.000Z", onFailure: (reason) => reasons.push(reason) });
+  const search = [call("web_search", "c1", { query: "x" })];
+  for (const fetch of [
+    (async () => new Response("no", { status: 500 })) as typeof globalThis.fetch,
+    (async () => { throw new Error("down"); }) as typeof globalThis.fetch,
+    (async () => new Response(JSON.stringify({ status: "incomplete", output: [] }), { status: 200 })) as typeof globalThis.fetch,
+    model([search, search, search, search], []),
+    model([[say(" ")]], []), model([[say("x".repeat(1_501))]], []), model([[say("See https://evil.com")]], []),
+    model([[say("Call 08012345678")]], []), model([[say("I've paid for your order.")]], []),
+  ]) assert.equal(await turn(fetch), undefined);
+  assert.deepEqual(reasons, ["provider_error", "provider_error", "cut_off", "no_answer", "refused_empty", "refused_length", "refused_link", "refused_number", "refused_claim"]);
+  assert.ok(await turn(model([[say("Sure.")]], [])));
+  assert.equal(reasons.length, 9, "a reply that is sent reports nothing");
+  assert.deepEqual(reviewAssistantReply("Sure.", new Set()), { text: "Sure." });
+});
+
+test("the recorded codes become plain words, and an unknown record gives none", () => {
+  const reason = (trace: unknown) => unansweredReason(JSON.stringify(trace));
+  assert.equal(reason({ assistant: { failure: "provider_error" }, conversationalReply: { modelFailure: "rejected_text" } }), "the service that writes replies failed, then the reply did not pass Neo’s checks");
+  assert.equal(reason({ assistant: { failure: "provider_error" }, conversationalReply: { modelFailure: "provider_error" } }), "the service that writes replies failed");
+  for (const trace of [{}, { assistant: { tools: [] } }, { assistant: { failure: "toString" } }]) assert.equal(reason(trace), undefined);
+  assert.equal(unansweredReason(undefined), undefined);
 });
