@@ -235,6 +235,8 @@ For a no-stock result, Neo names the exact executed query and attaches the categ
 
 For an unauthorized order read, the response contains a blocker and no order facts.
 
+Ordinary chat is different: a model writes it. The chat writer's text is checked against Neo's records before it is sent. The assistant turn is told never to agree that a message approves, confirms or waives anything about a purchase, but its wording is not checked for that. Known limit, accepted on 2 January 2027: it can still say yes to a false approval. Such a sentence stores and authorises nothing, because paying has its own confirmation.
+
 ### Surface selection
 
 Surface follows purpose:

@@ -84,3 +84,37 @@ test("only the sender's explicit photo choice reads the image, then forgets its 
   assert.equal(downloads.length, 3);
   assert.deepEqual(searches, ["black sneakers"]);
 });
+
+test("a photo Neo could not read is explained on the next turn", async t => {
+  const db = openTestDatabase();
+  t.after(() => db.close());
+  await runMigrations(db);
+  const route = { tenantId: "neo", routeId: "commerce-primary", domain: "commerce", environment: "test", enabled: true, channel: "whatsapp" } as ChannelRoute;
+  let photoOpens = true;
+  const told: string[][] = [];
+  const send = async (body: string, messageType: "image" | "text") => {
+    const eventId = randomUUID();
+    return (await ingestWhatsAppWebhook(db, {
+      verifiedEvent: { eventId, providerMessageId: eventId, fromPhoneNumber: "+2348098000632", channelRoute: route, body, messageType, rawPayload: {},
+        media: messageType === "image" ? { id: "mock-shoes", kind: "image" } : undefined },
+      privateTurnsEnabled: true, assistantToolsEnabled: true,
+      provider: { ...mockWhatsAppProvider, async downloadMedia() {
+        if (!photoOpens) throw new Error("gone");
+        return { data: Buffer.from("sample"), contentType: "image/jpeg", fileName: "photo.jpg" };
+      } },
+      conversationPlanner: { ...mockConversationPlanner, plan: async input => ({ ...await mockConversationPlanner.plan(input), intent: "unknown", conversationalAct: "chat" }), async assist(input) {
+        if (input.image) { input.onFailure?.("provider_error"); return undefined; }
+        told.push(input.history?.recent.flatMap(entry => entry.noAnswer ?? []) ?? []);
+        return { reply: "I could not read it.", toolsUsed: [], sourceUrls: [], latencyMs: 1 };
+      } },
+    })).outboundMessage?.body;
+  };
+  await send("", "image");
+  assert.equal(await send("Identify item", "text"), "I can’t read that photo now. Send it again with your question.");
+  await send("Why?", "text");
+  photoOpens = false;
+  await send("", "image");
+  await send("Identify item", "text");
+  await send("Why?", "text");
+  assert.deepEqual(told, [["the service that writes replies failed"], ["the service that writes replies failed", "the photo could not be opened"]]);
+});

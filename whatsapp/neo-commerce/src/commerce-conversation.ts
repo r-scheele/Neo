@@ -1,6 +1,6 @@
 import { isWithheldMessage, WITHHELD_IDENTITY_MESSAGE, WITHHELD_MESSAGE } from "../../../platform/neo-api/src/shared/secret-redaction";
 import { jobMatchesReply, jobRequest, latestJobReportReply } from "./job-report-presentation";
-import { createOpenAiAssistant, type AssistantTool, type AssistantTurnInput, type AssistantTurnResult, type AssistantTurnRunner }from "../../../platform/neo-api/src/shared/assistant-turn";
+import { createOpenAiAssistant, unansweredReason, type UnansweredTrace, type AssistantTool, type AssistantTurnFailure, type AssistantTurnInput, type AssistantTurnResult, type AssistantTurnRunner }from "../../../platform/neo-api/src/shared/assistant-turn";
 import { assertStagingCommerceWrite, stagingCommerceWriteRefusal } from "../../../platform/neo-api/src/commerce/staging-writes";
 import { neoBrand } from "../../../platform/neo-api/src/shared/brand";
 import { confirmedChoices, type FeatureChoice } from "../../../platform/neo-api/src/shared/confirmed-features";
@@ -930,6 +930,9 @@ export async function ingestWhatsAppWebhook(
       : sale?.personalSalePrompt === "private" && !currentSale?.draft && saleDescription(event.body ?? ""));
   const draftEntry = channel && (startSale || followSale || (cancelSale && currentSale?.draft && privateEnabled))
     ? await input.ownerEntry?.(channel) : undefined;
+  let assistantFailure: AssistantTurnFailure | undefined;
+  const onFailure = (reason: AssistantTurnFailure) => { assistantFailure = reason; };
+  let photoUnanswered = false;
   if (photoChoice === "Find similar" || photoChoice === "Identify item") {
     const pending = existingSession && readChatMetadata(existingSession).pendingItemPhoto;
     const allowed = pending && channel && pending.tenantId === channel.tenantId && pending.routeId === channel.routeId
@@ -937,9 +940,11 @@ export async function ingestWhatsAppWebhook(
       && pending.expiresAt > Date.parse(now) && input.assistantToolsEnabled && conversationPlanner.assist;
     const image = allowed ? await downloadPhoto(provider, { id: pending.mediaId, kind: "image" }) : undefined;
     const answer = image && conversationPlanner.assist && await answerWithAssistant(db, conversationPlanner.assist, {
-      event: { ...event, body: photoChoice }, commerceEnabled, now, replyPreferences: await replyPreferences(), chatSessionId: existingSession?.id, image,
+      event: { ...event, body: photoChoice }, commerceEnabled, now, replyPreferences: await replyPreferences(), chatSessionId: existingSession?.id, image, onFailure,
       webLookupProvider: photoChoice === "Find similar" && webLookupLive ? input.webLookupProvider : undefined,
     });
+    if (allowed && !image) onFailure("no_photo");
+    photoUnanswered = !answer;
     privateReply = { body: answer?.reply ?? "I can’t read that photo now. Send it again with your question." };
   }
   let plannerRecovery: { planner: string } | undefined;
@@ -1183,6 +1188,7 @@ export async function ingestWhatsAppWebhook(
         chatSessionId: existingSession?.id,
         webLookupProvider: webLookupLive ? input.webLookupProvider : undefined,
         image: shownPhoto ? await downloadPhoto(provider, { id: shownPhoto, kind: "image" }) : undefined,
+        onFailure,
       })
     : undefined;
   // A photo no step is waiting for is something to talk about. Receipts, return evidence and product photos are not.
@@ -1201,6 +1207,7 @@ export async function ingestWhatsAppWebhook(
         chatSessionId: existingSession?.id,
         webLookupProvider: webLookupLive ? input.webLookupProvider : undefined,
         image: photo,
+        onFailure,
       })
     : undefined;
   const answeredTurn = assistantTurn ?? photoTurn;
@@ -1282,7 +1289,7 @@ export async function ingestWhatsAppWebhook(
     chatCapabilities.unshift({ id: "personal_listing", summary: "Sign in to list an item you want to sell without opening a shop" });
   }
   const preparedConversationalReply: PreparedConversationalReply | undefined = directReply
-    ? { kind: "chat", knownHelpPhrase: false, source: "fallback",
+    ? { kind: "chat", knownHelpPhrase: false, source: "fallback", ...(photoUnanswered ? { unanswered: true as const } : {}),
         body: privateTurn ? "That option is no longer available. Please ask again."
           : withheld ? "I removed that message because it may have had a password or PIN in it. Please don’t send those here. Send your request again without it."
           : stop ? notificationCommandReply(stop)
@@ -3587,7 +3594,9 @@ export async function ingestWhatsAppWebhook(
       ...(preparedConversationalReply
         ? { conversationalReply: { kind: preparedConversationalReply.kind, used: conversationalReplySent, ...(preparedConversationalReply.alongsideTask ? { alongsideTask: true } : {}), source: preparedConversationalReply.source, modelFailure: preparedConversationalReply.failure, modelRejection: preparedConversationalReply.rejection, modelViolations: preparedConversationalReply.violations, redrafted: preparedConversationalReply.redrafted, modelLatencyMs: preparedConversationalReply.latencyMs, promptVersion: CONVERSATIONAL_REPLY_PROMPT_VERSION, checkPromptVersion: CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, capabilityIds: chatCapabilities.map((capability) => capability.id) } }
         : {}),
-      ...(answeredTurn ? { assistant: { tools: answeredTurn.toolsUsed, latencyMs: answeredTurn.latencyMs } } : {}),
+      ...(answeredTurn ? { assistant: { tools: answeredTurn.toolsUsed, latencyMs: answeredTurn.latencyMs } } : assistantFailure ? { assistant: { failure: assistantFailure } } : {}),
+      // Only the message that carried that reply: a saved activity may have answered in its place.
+      ...(conversationalReplySent && preparedConversationalReply?.unanswered && outboundMessage?.body === preparedConversationalReply.body ? { unansweredMessageId: outboundMessage.id } : {}),
       ...(preparedWebLookupReply
         ? { webLookup: { used: webLookupReplySent, provider: input.webLookupProvider?.name ?? "unconfigured", source: preparedWebLookupReply.source, reason: preparedWebLookupReply.reason, sourceCount: preparedWebLookupReply.sourceUrls.length, sourceUrls: preparedWebLookupReply.sourceUrls } }
         : {}),
@@ -9821,13 +9830,16 @@ async function answerWithAssistant(db: AppDatabase, assist: AssistantTurnRunner,
   webLookupProvider?: WebLookupProvider;
   image?: AssistantTurnInput["image"];
   replyPreferences?: AssistantTurnInput["replyPreferences"];
+  onFailure: (reason: AssistantTurnFailure) => void;
 }): Promise<AssistantTurnResult | undefined> {
   const message = turn.event.body?.trim() ?? "";
-  if ((!message && !turn.image) || message.length > 1_000) return undefined;
+  const failed = (reason: AssistantTurnFailure) => { turn.onFailure(reason); return undefined; };
+  if (!message && !turn.image) return failed("no_answer");
+  if (message.length > 1_000) return failed("long_message");
   // A first message may need a search. Bind every read to its owner.
   const owner = await findOrCreateWhatsAppUser(db, turn.event.fromPhoneNumber, "assistant", turn.event.channelRoute);
   const identity = await db.queryOne<{ identity_state: string }>("SELECT identity_state FROM users WHERE id = $1", [owner.id]);
-  if (identity?.identity_state !== "active") return undefined;
+  if (identity?.identity_state !== "active") return failed("account_closed");
   const history = turn.chatSessionId
     ? await readConversationHistory(db, turn.chatSessionId, turn.event.fromPhoneNumber, turn.now).catch(() => undefined)
     : undefined;
@@ -9868,8 +9880,10 @@ async function answerWithAssistant(db: AppDatabase, assist: AssistantTurnRunner,
       },
     }] : []),
   ];
-  const answer = await assist({ message, history, tools, now: turn.now, ...(turn.image ? { image: turn.image } : {}), ...(turn.replyPreferences ? { replyPreferences: turn.replyPreferences } : {}) });
-  return answer && claimsFollowUp(answer.reply) ? { ...answer, reply: UNSAVED_FOLLOW_UP, sourceUrls: [] } : answer;
+  let reason: AssistantTurnFailure = "no_answer";
+  const answer = await assist({ message, history, tools, now: turn.now, ...(turn.image ? { image: turn.image } : {}), ...(turn.replyPreferences ? { replyPreferences: turn.replyPreferences } : {}), onFailure: (why) => { reason = why; } });
+  if (!answer) return failed(reason);
+  return claimsFollowUp(answer.reply) ? { ...answer, reply: UNSAVED_FOLLOW_UP, sourceUrls: [] } : answer;
 }
 
 /** The person asked about a shop that is not Neo, so Neo's own catalogue is not what they want. */
@@ -9910,8 +9924,8 @@ async function readConversationHistory(db: AppDatabase, chatSessionId: string, p
        ORDER BY created_at ASC, id ASC LIMIT 1`,
       [chatSessionId, since, withheld],
     ),
-    db.query<{ direction: string; body: string }>(
-      `SELECT direction, body FROM message_events
+    db.query<{ id: string; direction: string; body: string; created_at: string }>(
+      `SELECT id, direction, body, created_at FROM message_events
        WHERE chat_session_id = $1 AND created_at >= $2 AND body IS NOT NULL AND ${notWithheld}
        ORDER BY created_at DESC, id DESC LIMIT 30`,
       [chatSessionId, since, withheld],
@@ -9925,11 +9939,23 @@ async function readConversationHistory(db: AppDatabase, chatSessionId: string, p
     ),
   ]);
   if (!latest.length) return undefined;
+  // A failure is known by the message its decision names, never by what a message says. A reply carries its message's timestamp,
+  // which finds the decision even when that message is just past the ones read here.
+  const failures = new Map((await db.query<{ trace: string }>(
+    `SELECT tool_results_json AS trace FROM conversation_decisions
+     WHERE chat_session_id = $1 AND tool_results_json LIKE '%"unansweredMessageId"%' AND message_event_id IN (
+       SELECT id FROM message_events WHERE chat_session_id = $1 AND direction = 'inbound' AND created_at = ANY($2::text[]))`,
+    [chatSessionId, latest.filter(({ direction }) => direction === "outbound").map(({ created_at }) => created_at)],
+  )).flatMap(({ trace }) => {
+    // One record that cannot be read must not cost the whole history.
+    try { const failed = JSON.parse(trace) as UnansweredTrace; return [[failed.unansweredMessageId, unansweredReason(failed) ?? "unknown"] as const]; } catch { return []; }
+  }));
   const names = named.map((row) => row.body).filter((body) => NAME_STATEMENT.test(body.trim())).slice(0, 3).reverse();
   return {
     firstMessage: first?.body,
     ...(names.length ? { aboutThemselves: names } : {}),
-    recent: latest.reverse().map((row) => ({ from: row.direction === "inbound" ? "person" as const : "neo" as const, text: row.body })),
+    recent: latest.reverse().map((row) => ({ from: row.direction === "inbound" ? "person" as const : "neo" as const, text: row.body,
+      ...(failures.has(row.id) ? { noAnswer: failures.get(row.id) } : {}) })),
   };
 }
 
