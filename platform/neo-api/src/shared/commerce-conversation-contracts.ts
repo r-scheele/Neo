@@ -234,6 +234,8 @@ export type ChatMetadata = {
   personalSalePrompt?: "intent" | "private";
   saleCancel?: {
     id: string; expiresAt: number;
+    /** Something else was started since, so a loose “make it 330k” may not be about this sale. Its buttons still work. */
+    paused?: boolean;
     draft?: {
       userId: string; tenantId: string; routeId: string; sources: string[]; actions: string[];
       reference?: string; version?: number; addingPhoto: boolean;

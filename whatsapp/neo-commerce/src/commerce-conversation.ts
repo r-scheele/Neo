@@ -733,12 +733,17 @@ export async function ingestWhatsAppWebhook(
     && event.body?.startsWith("saved-request:") ? event.body : undefined;
   const savedRequestPrompt = event.messageType === "text" && !event.forwarded && existingSession
     ? activeConversationMetadata(readChatMetadata(existingSession), existingSession.lastMessageAt, now).savedRequestPrompt : undefined;
+  // A sale button or its exact label names its own sale, so it works while another step waits, and leaves that step waiting.
+  const storedSale = existingSession && readChatMetadata(existingSession).saleCancel;
+  const saleChoice = Boolean(saleAction(event, storedSale, now)) || (storedSale?.draft && (event.messageType === "interactive"
+    ? event.body === storedSale.id : event.messageType === "text" && CANCEL_LISTING.test(event.body?.trim() ?? "")));
   const navigationAllowed = commerceEnabled && !event.referredProduct && !event.flowResponse && !event.catalogOrder && !event.location
     && !input.lateEvent && !conversationSupportHold && !lexicalSupportRequested && !explicitSupportInteraction
     && !notificationControl && !savedIntentChoice && !hasSensitiveIdentityEvent(event)
     && (!existingUserIdentity || existingUserIdentity.identity_state === "active")
-    && existingSession?.state !== "buyer_order_payment_pending"
-    && (!existingSession || savedRequestPrompt || !awaitsTypedStepAnswer(existingSession, readChatMetadata(existingSession), now));
+    && (saleChoice
+      || (existingSession?.state !== "buyer_order_payment_pending"
+        && (!existingSession || savedRequestPrompt || !awaitsTypedStepAnswer(existingSession, readChatMetadata(existingSession), now))));
   const command = commerceEnabled && !conversationSupportHold && event.messageType === "text"
     && !event.forwarded && event.channelRoute?.enabled && event.channelRoute.domain === "commerce"
     && (!existingUserIdentity || existingUserIdentity.identity_state === "active") ? parseNotificationCommand(event.body) : undefined;
@@ -797,10 +802,15 @@ export async function ingestWhatsAppWebhook(
   const saleControl = event.body?.startsWith("sale:");
   const currentSale = sale?.saleCancel;
   const draftTap = privateEnabled && saleAction(event, currentSale, now);
-  const saleTap = saleControl && event.messageType === "interactive" && sale?.personalSalePrompt === "private"
-    && sale.saleCancel && sale.saleCancel.id === event.body && sale.saleCancel.expiresAt > Date.parse(now);
-  const cancelSale = saleTap || (sale?.personalSalePrompt === "private" && event.messageType === "text"
-    && /^cancel(?: listing)?[.?!]*$/i.test(event.body?.trim() ?? ""));
+  const saleAsked = sale?.personalSalePrompt === "private";
+  const saleOpen = Boolean(currentSale && currentSale.expiresAt > Date.parse(now));
+  const saleTap = saleControl && event.messageType === "interactive" && saleOpen && currentSale?.id === event.body;
+  const saleDraftOpen = saleOpen && Boolean(currentSale?.draft);
+  const bareCancel = event.messageType === "text" && /^cancel[.?!]*$/i.test(event.body?.trim() ?? "");
+  // A bare “cancel” is about the sale while nothing else has been started, or when a reminder review waits too: then Neo asks which.
+  const cancelSale = saleTap || (event.messageType === "text" && (saleAsked || saleDraftOpen) && CANCEL_LISTING.test(event.body?.trim() ?? ""))
+    || (bareCancel && (saleAsked || (saleDraftOpen && (!currentSale?.paused || Boolean(privateEnabled && channel && existingSession?.userId
+      && await reminderReviewCancel(db, { tenantId: channel.tenantId, routeId: channel.routeId, userId: existingSession.userId, now }))))));
   const canRoutePrivateTurn = personalRoute && !activityTurn && !command && !interestTurn && !deliveryTurn
     && !activeShopNameChange && !requestedPostPurchaseOperation && !savedRequestControl
     && categoryResolution.kind === "none" && boundChoice.kind === "none";
@@ -896,7 +906,7 @@ export async function ingestWhatsAppWebhook(
   const savedRequest = savedRequestsOpen && savedRequestOwned;
   const photoChoice = privateEnabled && boundChoice.kind === "matched" && boundChoice.reply.startsWith("photo:")
     ? boundChoice.reply.slice("photo:".length) : undefined;
-  const followSale = privateEnabled && !listingIntent && !navigation && !isWithheldMessage(event.body) && saleFollowUp(event, currentSale, now);
+  const followSale = privateEnabled && !listingIntent && !navigation && !isWithheldMessage(event.body) && saleFollowUp(event, currentSale, now, saleAsked);
   let privateReply = followSale ? { body: draftTap === "save"
     ? "I couldn’t save this draft because sign-in is unavailable. Please try again later."
     : "I couldn’t open this draft. Please try again later." }
@@ -2000,13 +2010,7 @@ export async function ingestWhatsAppWebhook(
                 : isBuyerDiscovery
                   ? "buyer_discovery_search"
                   : route.state;
-    // Listing navigation is read-only. Retire the last draft's edit and photo prompts.
-    if (ownListing && metadata.saleCancel?.draft) {
-      metadata = { ...metadata };
-      delete metadata.saleCancel;
-      delete metadata.personalSalePrompt;
-    }
-    if (!privateTurn && !activityTurn && !clarifyCancel && !isWithheldMessage(event.body) && (metadata.personalSalePrompt || metadata.savedRequestPrompt)) {
+    if (!privateTurn && !activityTurn && !clarifyCancel && !isWithheldMessage(event.body) && (metadata.personalSalePrompt || metadata.saleCancel || metadata.savedRequestPrompt)) {
       metadata = { ...metadata };
       delete metadata.personalSalePrompt;
       delete metadata.saleCancel;
@@ -3772,6 +3776,18 @@ export async function ingestWhatsAppWebhook(
     }
     // Anything sent from here on would have no stored offer, so it keeps its own ids.
     turnChoices.sessionId = undefined;
+
+    // An open sale outlives an interruption. Only saving, cancelling, replacing or its expiry closes it.
+    const openSale = storedMetadata.saleCancel;
+    if (openSale?.draft && openSale.expiresAt > Date.parse(now)
+      && !cancelSale && !(followSale && draftEntry) && !startSale && privateReply?.prompt !== "private") {
+      // Reminders and homes read their own follow-ups before the sale does, so they need no pause. A list of drafts does:
+      // a loose change could be for any of them.
+      const pauses = ownListing || (!pureGreetingRequested && (route.intent !== "unknown" || Boolean(itemSearch) || savedRequestOwned));
+      // The sale is no longer the last thing said, so a photo or a bare “yes” is not its answer.
+      nextMetadata = { ...nextMetadata, saleCancel: { ...openSale, ...(pauses ? { paused: true } : {}) },
+        personalSalePrompt: nextMetadata.personalSalePrompt === "private" ? undefined : nextMetadata.personalSalePrompt };
+    }
 
     // No turn, whatever it was read as, leaves someone without a shop labelled as a seller.
     if (commerceEnabled && roleContext === "seller" && !ownsShop && !merchant) {
@@ -13283,6 +13299,8 @@ const CATALOGUE_OVERVIEW_TITLE_LIMIT = 60;
  * States whose next typed message is the answer to the step: an address, a detail, a confirmation, a claim, evidence or a
  * required choice. Paying happens outside the chat, so an order awaiting payment does not wait on a typed answer.
  */
+const CANCEL_LISTING = /^cancel listing[.?!]*$/i;
+
 const TYPED_STEP_STATES = /(?:_confirmation_pending|_address_pending|_details_pending|_payment_method_pending|_collect_details|_claim_pending|_evidence_pending|_required)$/;
 
 /** True while the chat is waiting on a typed answer; a step left idle past the conversation timeout no longer is. */
