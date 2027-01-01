@@ -166,15 +166,20 @@ async function afterRental(db: AppDatabase, input: Intent) {
   if (text && !supply(text) && (begins(text) || (detailsAnswer(text) && /\d/.test(text)))) return previous?.event_id;
 }
 
-async function current(db: AppDatabase, input: Intent) {
+type HomeTarget = { id: string; version: number };
+
+async function current(db: AppDatabase, input: Intent, target?: HomeTarget) {
   const rows = await db.query<{ id: string; participant_id: string; step: Step; status: string; user_id: string; version: number; updated_at: string }>(
     `SELECT s.id,s.version,s.status,s.updated_at,s.participant_id,s.commerce_watch_step AS step,u.id AS user_id
      FROM users u JOIN homes_participants p ON p.canonical_phone=u.phone_number
      JOIN homes_search_subscriptions s ON s.participant_id=p.id AND s.tenant_id=p.tenant_id
      WHERE u.identity_state='active' AND u.phone_number=$1 AND s.tenant_id=$2 AND (p.user_id IS NULL OR p.user_id=u.id) AND s.source_route_id=$3
        AND s.conversation_identity=$4 AND s.status IN ('draft','active','paused') AND s.commerce_watch_step IS NOT NULL
-       AND (s.expires_at IS NULL OR s.expires_at>$5) ORDER BY s.updated_at DESC LIMIT 2`,
-    [input.phone, input.homesBrowseTenantId, input.routeId, propertyWatchIdentity(input, input.userId!), input.now ?? new Date().toISOString()]);
+       AND (s.expires_at IS NULL OR s.expires_at>$5)
+       AND ($6::text IS NULL OR (s.id=$6 AND s.version=$7 AND u.id=$8))
+       ORDER BY s.updated_at DESC LIMIT 2`,
+    [input.phone, input.homesBrowseTenantId, input.routeId, propertyWatchIdentity(input, input.userId!),
+      input.now ?? new Date().toISOString(), target?.id ?? null, target?.version ?? null, input.userId ?? null]);
   return rows[0] && { ...rows[0], ambiguous: rows.length > 1 };
 }
 
@@ -346,12 +351,12 @@ export function propertyActivityChoices(search: { id: string; version: number; s
 
 // A planner hint can display the existing versioned control, never press it or advance a step.
 export async function reviewHomeFocus(db: AppDatabase, input: Intent & { userId: string; now: string },
-  purpose: "resume_home" | "request_home_alert", available: boolean): Promise<Reply> {
+  purpose: "resume_home" | "request_home_alert", available: boolean, target?: HomeTarget & { check?: boolean }): Promise<Reply> {
   const { focus, homesBrowseTenantId: tenantId, userId, now } = input;
   const clarify = { body: "Which home search do you mean? Nothing changed." };
-  if (!focus || !tenantId) return clarify;
-  const row = await current(db, input);
-  if (!row || row.ambiguous || await otherHomeSearch(db, userId, now)) return clarify;
+  if (!focus || !tenantId || (target && (purpose !== "resume_home" || !target.id || !Number.isSafeInteger(target.version)))) return clarify;
+  const row = await current(db, input, target);
+  if (!row || row.ambiguous || (!target && await otherHomeSearch(db, userId, now))) return clarify;
   const scope = { actorUserId: userId, chatSessionId: focus.sessionId, tenantId, routeId: input.routeId };
   const reference = { kind: "home", id: row.id, version: row.version };
   if (purpose === "request_home_alert" && resolveFocus({ scope, now, focus: focus.current,
@@ -364,7 +369,8 @@ export async function reviewHomeFocus(db: AppDatabase, input: Intent & { userId:
   if (purpose === "resume_home") {
     const expiry = Date.parse(now) + 24 * 60 * 60000;
     focus.next = recordFocus(scope, reference, new Date(search.expiresAt ? Math.min(expiry, Date.parse(search.expiresAt)) : expiry).toISOString());
-    return { body, choices: propertyActivityChoices(row) };
+    if (target?.check) return { body: await browse(db, search, now) };
+    return target ? { body } : { body, choices: propertyActivityChoices(row) };
   }
   focus.next = focus.current;
   if (row.status !== "draft" || row.step !== "results") return { body: body + " Nothing changed." };

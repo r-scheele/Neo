@@ -199,6 +199,7 @@ export async function isCanonicalParticipantTenant(db: AppDatabase, tenantId: st
 export async function resolveCanonicalParticipant(
   db: AppDatabase,
   input: CanonicalParticipantContext,
+  options: { existingOnly?: boolean } = {},
 ): Promise<CanonicalParticipant | undefined> {
   if (!isCanonicalParticipantContext(input) || !input.routeId.trim()) return undefined;
   const phone = await canonicalParticipantPhoneKey(db, input.phoneNumber);
@@ -212,13 +213,13 @@ export async function resolveCanonicalParticipant(
     if (!await isCanonicalParticipantTenant(transaction, input.tenantId)) return undefined;
     const users = await transaction.query<CanonicalUserRow>(
       `SELECT id, phone_number, identity_state FROM users
-       WHERE canonical_participant_phone_key(phone_number) = $1 ORDER BY id LIMIT 2 FOR UPDATE`,
+       WHERE canonical_participant_phone_key(phone_number) = $1 ORDER BY id LIMIT 2 ${options.existingOnly ? "" : "FOR UPDATE"}`,
       [canonicalPhone],
     );
     const homes = await transaction.query<CanonicalHomesRow>(
       `SELECT p.id, p.tenant_id, p.canonical_phone, p.user_id, p.erased_at
        FROM homes_participants p JOIN canonical_participant_tenants t ON t.tenant_id = p.tenant_id
-       WHERE canonical_participant_phone_key(p.canonical_phone) = $1 ORDER BY p.id LIMIT 2 FOR UPDATE OF p`,
+       WHERE canonical_participant_phone_key(p.canonical_phone) = $1 ORDER BY p.id LIMIT 2 ${options.existingOnly ? "" : "FOR UPDATE OF p"}`,
       [canonicalPhone],
     );
     const user = users[0];
@@ -238,6 +239,11 @@ export async function resolveCanonicalParticipant(
       return { userId: user.id, canonicalPhone };
     }
 
+    if (options.existingOnly) {
+      if (!user || (input.domain === "homes" && (!home || home.user_id !== user.id))) return undefined;
+      return input.domain === "homes" && home ? { userId: user.id, canonicalPhone, participantId: home.id }
+        : { userId: user.id, canonicalPhone };
+    }
     const canonicalUser = user ?? await insertCanonicalUser(transaction, canonicalPhone);
     if (!canonicalUser) return undefined;
     if (input.domain === "commerce") return { userId: canonicalUser.id, canonicalPhone };
