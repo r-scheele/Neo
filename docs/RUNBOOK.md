@@ -375,6 +375,10 @@ Keep `HOMES_MATCHING_ENABLED=false` on every Neo application until all of these 
 - A separate change lets someone who stopped agree again, and the Homes chat and app show when alerts are stopped. Until
   then, anyone who ever sent **STOP**, **stop apartment alerts** or **stop promotions** gets no Homes alert, even after
   START or a new agreement, and Neo does not tell them why.
+- Every running worker sends a rental cost notice at most once. Older ones can send it twice after a crash or a
+  timeout. See [Rental cost notices](HOMES_RENTAL_COSTS.md#rental-cost-notices).
+- A separate change gives match alerts, lister consent, introduction and match media notices the same protection.
+  Today a match alert is sent twice when its worker dies after Meta took it.
 - The owner approves turning alerts on.
 
 With the setting off, a worker finishes a queued Homes notice without sending it. The stop check needs no migration and
