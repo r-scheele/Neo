@@ -31,7 +31,7 @@ Native buttons on replies to a customer message need neither the dispatch flag n
 | Open access | `STAGING_OPEN_ACCESS_ENABLED=true`: anyone may message staging, with no signup or tester list (owner direction, 2026-12-31, #1012). Staff permissions, moderation, consent and budgets are unchanged | Open access on (coordinator, earlier on 2026-12-31) | Keep on | Config check `open-access`; URL check `public-access` | Unverified |
 | Sender isolation | A named staging `META_WHATSAPP_PHONE_NUMBER_ID`, with production numbers in `PRODUCTION_FORBIDDEN_PHONE_NUMBER_IDS`. Leave both tester lists empty | Not rechecked | Confirm both on the server | `sender-isolation`, `env-valid` | Unverified |
 | Reminder cost | Verify zero charge for the exact account, number and reminder use before setting STAGING_REMINDER_ZERO_CHARGE | The check requires coverage past the two-minute test and at most seven days of validity | Verify the actual service rate at the due time and dispatch separately. The [recorded Nigerian rate](neo-core/0517-provider-pricing.md) blocks delivery even with unused free units | `reminder-charge` checks the approval interval only, not the rate database | Blocked |
-| Conversation controls | `STAGING_PRIVATE_TURNS_ENABLED=true` | Open access works in local tests | Verify with an unlisted sender | `private-turns`, `env-valid` | Pending deployment |
+| Conversation controls | `COMMERCE_WHATSAPP_ENABLED=true` (default) and `STAGING_PRIVATE_TURNS_ENABLED=true` | Open access works in local tests | Verify with an unlisted sender | `commerce-whatsapp`, `private-turns`, `env-valid` | Pending deployment |
 | Task wakes | `NEO_TASK_WAKE_PRODUCTION_ENABLED=true` | Not in `staging.env.example`; defaults off | Set it on staging after R1 and R2 | `task-wakes` | Missing |
 | Worker | `PROCESS_ROLE` `all` or `worker` (unset means `all`), one process sweeping | Template uses `all` | Confirm on the server | `worker-role`; a due wake runs after a restart | Unverified |
 | Send certification | A proactive send accepted by the provider guard | Replies reached listed testers without certification (notes, 2026-12-21). Not established for reminders | Notification owner to prove which gate applies | Test with the guarded provider | Unknown |
@@ -80,7 +80,7 @@ node --import tsx -- scripts/staging-readiness.ts --profile reminder --base-url 
   --allow-host <staging-host> --expect-commit <full-commit-hash>
 ```
 
-Both URL profiles require `/health.whatsappMocked=false`. A real database or AI provider alone cannot establish WhatsApp readiness.
+All URL profiles require `/health.whatsappMocked=false`. A real database or AI provider alone cannot establish WhatsApp readiness.
 Test checkout, photo storage and actual delivery separately. For personal items, open the reply in the browser that started sign-in.
 Shop, order, creator and staff links require an existing eligible account and a recent message from its own phone.
 
@@ -89,15 +89,38 @@ When supplied, `--expect-commit` requires a full commit hash and a server URL. T
 
 Leave out `--profile` for the buying and selling checks, which also require Homes, private saves, personal
 items and a valid public WhatsApp number. An owner authentication template is unnecessary on open staging. Exit 0 means every check passed, 1 means a check failed,
-2 means it could not run. It sends no message, submits no form and uses no credentials.
+2 means it could not run. The URL checks use no credentials. No check sends a message or submits a form.
 
-- The reminder profile reads only `/health` and `/ready`. **Passing does not show that a reminder can be created
+- The reminder and rental URL checks read only `/health` and `/ready`. **Passing does not show that a reminder can be created
   or sent**: R1 to R3 are not visible from outside.
 - A buying and selling page passes only with status 200, HTML, its own heading and the form that starts its
   journey, because the app answers unknown paths with 200.
 - The URL check passes `public-access` only when `/health.publicTesting.stagingOpenAccess` is `true`. A release
   that does not report that field fails it.
 - The legacy retention flags must stay off, alone or together.
+
+## Check free reminders and rental alerts separately
+
+From `platform/neo-api`, use an approved staging settings file with read-only database credentials.
+Omit `--check-database` for offline settings checks. Certification and cost then remain unverified.
+
+```bash
+node --import tsx -- scripts/staging-readiness.ts --profile reminder --env-file /path/to/staging.env --check-database
+node --import tsx -- scripts/staging-readiness.ts --profile rental --env-file /path/to/staging.env --check-database
+```
+
+Both profiles fail `commerce-whatsapp` when `COMMERCE_WHATSAPP_ENABLED` is off, even if private turns
+are enabled. Leaving it unset keeps Commerce WhatsApp on. Both need private turns, an all or worker
+process and general dispatch off. Reminders need task wakes
+and reminder evidence through the two-minute test. Rentals use their own sweep. Check `rental-route`
+for the private Homes mapping and `rental-charge` for current `STAGING_PROPERTY_ALERT_ZERO_CHARGE`
+evidence covering the exact account, sender and Homes tenant. Each approval lasts at most seven days.
+
+The optional read-only transaction checks the configured Meta route, credential version and callback
+against the certification records. It checks the Nigerian service cost now and, for reminders, also
+two minutes ahead. Missing rates, missing conversions and positive estimates fail the free path.
+Do not change a rate to make this pass. This check neither evaluates paid budgets nor reserves funds.
+A pass cannot confirm a running worker, consent, STOP status, an open 24-hour window or delivery.
 
 ## Before the manual reminder test
 

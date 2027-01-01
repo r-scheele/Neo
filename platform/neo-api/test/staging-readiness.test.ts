@@ -4,11 +4,15 @@ import { promisify } from "node:util";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import test from "node:test";
-import { checkStagingConfig, smokeStaging } from "../scripts/staging-readiness";
+import { checkDeliveryRecords, checkStagingConfig, smokeStaging } from "../scripts/staging-readiness";
 import { createAppServer } from "../src/entry/dev-server";
 import { openTestDatabase, runMigrations } from "../src/shared/db";
-import type { RuntimeEnv } from "../src/shared/env";
+import { readEnv, type RuntimeEnv } from "../src/shared/env";
 import type { ChannelRoute } from "../src/shared/platform/channel-routing";
+
+import { configuredStagingWhatsAppRoute } from "../src/shared/whatsapp-routing";
+import { certifyPropertyRoute } from "./property-certification-fixture";
+import { loadProviderPricing } from "../src/shared/costs/pricing-import";
 
 const good = {
   APP_ENV: "staging", STAGING_OPEN_ACCESS_ENABLED: "true",
@@ -184,6 +188,9 @@ const reminderFailed = (source: Record<string, string>) =>
 
 test("the reminder profile needs a sweeping worker, no tester list and not Homes", () => {
   assert.deepEqual(reminderFailed(reminder), []);
+  for (const COMMERCE_WHATSAPP_ENABLED of ["false", "0", " NO "]) {
+    assert.deepEqual(reminderFailed({ ...reminder, COMMERCE_WHATSAPP_ENABLED }), ["commerce-whatsapp"]);
+  }
   assert.deepEqual(reminderFailed({ ...reminder, NEO_TASK_WAKE_PRODUCTION_ENABLED: "false" }), ["task-wakes"]);
   assert.deepEqual(reminderFailed({ ...reminder, NEO_TASK_WAKE_PRODUCTION_ENABLED: "" }), ["task-wakes"]);
   assert.deepEqual(reminderFailed({ ...reminder, PROCESS_ROLE: " web " }), ["worker-role"]);
@@ -264,4 +271,72 @@ test("the CLI rejects missing or blank values before contacting the server", asy
 test("health details never echo a server-supplied release label", async (t) => {
   const { base } = await fixture(t, { ...wired, "/health": [200, { ...health, applicationRelease: "private-label" }] });
   assert.doesNotMatch(JSON.stringify(await smokeStaging(base)), /private-label/);
+});
+
+const mapping = { routeId: "commerce-primary", tenantId: "neo", homesTenantId: "neo-homes", catalogue: "local",
+  accountId: "40001", addressId: "30001" };
+const evidence = { routeId: "commerce-primary", accountId: "40001", phoneNumberId: "30001", homesTenantId: "neo-homes",
+  verifiedAt: "2026-08-03T00:00:00Z", expiresAt: "2026-08-09T00:00:00Z" };
+const zeroRate = { provider: "Meta", product: "WhatsApp Business Platform", model: "",
+  operation: "service message (delivered, non-template inside open customer-service window)", market: "NG",
+  billingCategory: "messaging", unit: "delivered message", currency: "NGN", unitPrice: "0", tiers: [], freeAllowance: null,
+  effectiveFrom: "2026-08-01", effectiveTo: null, sourceUrl: "https://example.com/rate", verifiedOn: "2026-08-01",
+  confidence: "verified" as const };
+const stagingSource = {
+  ...Object.fromEntries(["PAYMENT", "LOGISTICS", "AI", "IDENTITY", "NIN", "UPLOAD"].map(name => [`MOCK_${name}_PROVIDER`, "true"])),
+  APP_ENV: "staging", STAGING_OPEN_ACCESS_ENABLED: "true", STAGING_SAVED_REQUESTS_ENABLED: "true",
+  STAGING_PRIVATE_TURNS_ENABLED: "true", APP_URL: "https://stage.example.test",
+  DATABASE_URL: "postgresql://localhost:5549/staging_fixture", AUTH_SESSION_SECRET: "synthetic-session-secret-for-testing",
+  PROVIDER_CERTIFICATION_ENVIRONMENT: "staging-test", PRODUCTION_FORBIDDEN_DB_HOSTS: "db.production.example.test",
+  PRODUCTION_FORBIDDEN_HOSTS: "production.example.test", PRODUCTION_FORBIDDEN_STORAGE_BUCKETS: "production-fixtures",
+  PRODUCTION_FORBIDDEN_WABA_IDS: "10001", PRODUCTION_FORBIDDEN_PHONE_NUMBER_IDS: "20001", STAGING_ALLOWED_RECIPIENT_PHONES: "",
+  CLOSED_BETA_PROVIDER_WRITES_ENABLED: "true", AUTOMATED_COMMERCE_WRITES_ENABLED: "true",
+  PAYSTACK_SECRET_KEY: "sk_test_synthetic_fixture", CLOSED_BETA_PHONE_NUMBERS: "", MOCK_WHATSAPP_PROVIDER: "false",
+  META_WHATSAPP_WEBHOOK_VERIFY_TOKEN: "synthetic-verify-token", META_CREDENTIAL_VERSION: "meta-staging-fixture",
+  META_WHATSAPP_ACCESS_TOKEN: "synthetic-access-token", META_WHATSAPP_PHONE_NUMBER_ID: "30001",
+  META_WHATSAPP_BUSINESS_ACCOUNT_ID: "40001",
+};
+
+const rental = { ...stagingSource, META_APP_SECRET: "synthetic-app-secret", STAGING_PRIVATE_HOMES_ROUTE: JSON.stringify(mapping),
+  STAGING_PROPERTY_ALERT_ZERO_CHARGE: JSON.stringify(evidence) };
+
+test("rental alerts require their own evidence and worker but no reminder wake", t => {
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T09:50:00Z") });
+  const failures = (changes: Record<string, string>) =>
+    checkStagingConfig({ ...rental, ...changes }, undefined, "rental").filter(c => !c.ok).map(c => c.id);
+  assert.deepEqual(failures({}), []);
+  for (const COMMERCE_WHATSAPP_ENABLED of ["false", "0", " NO "]) {
+    assert.deepEqual(failures({ COMMERCE_WHATSAPP_ENABLED }), ["commerce-whatsapp"]);
+  }
+  assert.deepEqual(failures({ PROCESS_ROLE: "web" }), ["worker-role"]);
+  assert.deepEqual(failures({ STAGING_PROPERTY_ALERT_ZERO_CHARGE: "" }), ["rental-charge"]);
+  assert.deepEqual(failures({ STAGING_PRIVATE_HOMES_ROUTE: "", STAGING_PROPERTY_ALERT_ZERO_CHARGE: "" }), ["rental-route", "rental-charge"]);
+  assert.ok(failures({ STAGING_PROPERTY_ALERT_ZERO_CHARGE: JSON.stringify({ ...evidence, accountId: "wrong" }) }).includes("rental-charge"));
+  t.mock.timers.tick(7 * 86400000);
+  assert.deepEqual(failures({}), ["rental-charge"]);
+});
+
+test("delivery diagnostics distinguish missing rates, paid rates and exact route certification", async t => {
+  const db = openTestDatabase();
+  t.after(() => db.close());
+  await runMigrations(db);
+  const env = readEnv(rental);
+  const at = "2026-08-03T09:50:00.000Z";
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse(at) });
+  const failures = async (profile: "reminder" | "rental", settings = env) => {
+    const checks = await checkDeliveryRecords(db, settings, profile);
+    assert.doesNotMatch(JSON.stringify(checks), /synthetic|40001|30001|stage.example/);
+    return checks.filter(c => !c.ok).map(c => c.id);
+  };
+  assert.deepEqual(await failures("rental"), ["rental-certification", "rental-cost"]);
+  await certifyPropertyRoute(db, env, configuredStagingWhatsAppRoute(env), "meta", at);
+  assert.deepEqual(await failures("reminder"), ["reminder-cost"]);
+  await loadProviderPricing(db, [zeroRate]);
+  assert.deepEqual(await failures("rental"), []);
+  assert.deepEqual(await failures("reminder"), []);
+  assert.deepEqual(await failures("rental", { ...env, META_CREDENTIAL_VERSION: "rotated" }), ["rental-certification"]);
+  await loadProviderPricing(db, [{ ...zeroRate, unitPrice: "1", effectiveFrom: "2026-08-04", verifiedOn: "2026-08-04" }]);
+  t.mock.timers.tick(86400000);
+  assert.deepEqual(await failures("reminder"), ["reminder-cost"]);
+  assert.deepEqual(await failures("rental"), ["rental-cost"]);
 });
