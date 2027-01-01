@@ -10,7 +10,7 @@ import { createOrResumeHomesSearchDraft, updateHomesSearch } from "../src/homes/
 import { setHomesSearchAlertConsent } from "../src/homes/mobile-privacy-notifications/alert-consents";
 import { createNeoWorkspaceBilling } from "../src/neo-core/workspace-billing";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
-import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
+import { bindReservedConnection, openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 import { claimNextOutboxCommand, getOutboxCommand, receiveInboxEvent, replayOutboxCommand, resolveOutboxReconciliation, runDurableWorkerOnce } from "../src/shared/durable-queue";
 import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant } from "../src/shared/identity";
 import { apartmentAlertsStopped, applyVerifiedNotificationIngress, notificationRouteBinding, parseNotificationCommand, recordNotificationIngress, setNotificationPurposeConsent } from "../src/shared/notifications/preferences";
@@ -515,18 +515,67 @@ test("match alert: after that crash its delivery record claims nothing, and the 
   assert.equal((await delivery(f)).length, 1, "no second alert is created");
 }));
 
+const editSearch = async (f: Awaited<ReturnType<typeof fixture>>) => {
+  const search = (await f.db.queryOne<{ id: string; participant_id: string; version: number }>("SELECT id, participant_id, version FROM homes_search_subscriptions"))!;
+  await updateHomesSearch(f.db, { tenantId: homes, participantId: search.participant_id, subscriptionId: search.id, actorId: seeker, conversationIdentity: "homes:seeker", expectedVersion: search.version,
+    sourceEventId: "edit", traceId: "edit", maxRentMinorUnits: 390000000, maxRentPeriod: "annual" });
+  assert.equal((await f.alert())?.status, "suppressed");
+};
+
 // An edit hides the first alert, so the same home can be queued again, here from another search of the same person.
 for (const [when, settled] of [["at once", false], ["after it is known to be lost", true]] as const) test(`match alert: one that may have arrived still counts when its search is edited ${when}`, (t) => withHomes(t, async (f) => {
   await f.queue("match alert");
   await f.dies();
   if (settled) await f.tick(60_000);
-  const search = (await f.db.queryOne<{ id: string; participant_id: string; version: number }>("SELECT id, participant_id, version FROM homes_search_subscriptions"))!;
-  await updateHomesSearch(f.db, { tenantId: homes, participantId: search.participant_id, subscriptionId: search.id, actorId: seeker, conversationIdentity: "homes:seeker", expectedVersion: search.version,
-    sourceEventId: "edit", traceId: "edit", maxRentMinorUnits: 390000000, maxRentPeriod: "annual" });
-  assert.equal((await f.alert())?.status, "suppressed");
+  await editSearch(f);
   await f.queueFromSecondSearch();
   for (const ms of [0, ...later, ...later]) await f.tick(ms);
   assert.equal(f.seen.calls.length, 1);
+}));
+
+for (const message of ["deadlock detected", "Connection terminated due to connection timeout"]) {
+  test(`match alert: after that crash, a worker that cannot read the delivery (${message}) leaves it unknown`, (t) => withHomes(t, async (f) => {
+    await f.queue("match alert");
+    await f.dies();
+    const queryOne = f.db.queryOne.bind(f.db);
+    let failed = 0;
+    f.db.queryOne = (async (sql: string, params?: unknown[]) => {
+      if (!failed && sql.includes("FROM homes_match_alerts") && sql.includes("status = 'delivered'")) { failed++; throw new Error(message); }
+      return await queryOne(sql, params);
+    }) as typeof f.db.queryOne;
+    assert.equal((await f.tick(60_000))?.status, "reconciling", "not failed, and not waiting for another try");
+    assert.equal(failed, 1);
+    await editSearch(f);
+    await f.queueFromSecondSearch();
+    for (const ms of later) await f.tick(ms);
+    assert.equal(f.seen.calls.length, 1);
+  }));
+}
+
+test("lister consent: a mark that cannot be saved in time is given up, and its connection is free again", { timeout: 60_000 }, (t) => withHomes(t, async (f) => {
+  await f.queue("lister consent");
+  let release = () => {};
+  const released = new Promise<void>((resolve) => { release = resolve; });
+  let held: Promise<unknown> | undefined;
+  // Somebody else holds the command from before the mark until the end of the test.
+  f.during.guard = AsyncResource.bind(() => new Promise<void>((resolve, reject) => {
+    held = f.db.transaction(async (tx) => {
+      await tx.queryOne("SELECT id FROM outbox_commands WHERE command_type = 'domain_notification' AND status = 'processing' FOR UPDATE");
+      resolve();
+      await released;
+    });
+    held.catch(reject);
+  }));
+  const reserved = bindReservedConnection(() => f.db.transaction((tx) => tx.queryOne("SELECT 1 AS free")), 3_000);
+  try {
+    await assert.rejects(f.deliver(), /Nothing was sent/);
+    assert.deepEqual(await reserved(), { free: 1 }, "other notices can use the connection while the command is still held");
+  } finally {
+    release();
+    await held;
+  }
+  assert.equal(f.seen.calls.length, 0);
+  assert.equal((await f.db.queryOne<{ response_json: string | null }>("SELECT response_json FROM outbox_commands WHERE status = 'processing'"))?.response_json, null, "and it is not saved late");
 }));
 
 test("match alert: when the delivery cannot be saved after Meta took it, it is not sent again", (t) => withHomes(t, async (f) => {
