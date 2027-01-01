@@ -89,7 +89,7 @@ import { bindChoices, choiceSubjectVersion, isBoundControlId, resolveBoundChoice
 import { AsyncLocalStorage } from "node:async_hooks";
 
 const CONVERSATION_HISTORY_MAX_AGE_MS = 90 * 86_400_000;
-export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v7" as const;
+export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v9" as const;
 
 const SHOP_PRODUCTS_CHOICE: FeatureChoice = { feature: "shopping", id: "Shop products", title: "Shop products" };
 
@@ -356,21 +356,15 @@ export function groundHumanSupportEscalationPlan(plan: ConversationPlan, existin
   };
 }
 
-function isValidatedHumanSupportEscalationPlan(plan: ConversationPlan): boolean {
+/** The planner recognised the request. Its remaining fields are fixed, so a slip in one of them never loses it. */
+function recognisesHumanSupportRequest(plan: ConversationPlan): boolean {
   const delta = plan.semanticDelta;
   return plan.action === "none"
-    && !plan.requiresConfirmation
-    && plan.intents?.length === 1
-    && plan.intents[0]?.type === "human_support_request"
-    && plan.requiredTools?.length === 1
-    && plan.requiredTools[0] === "request_human_support"
+    && !plan.needsClarification
+    && Boolean(plan.intents?.some((intent) => intent.type === "human_support_request"))
     && delta?.goal.type === "human_support_escalation"
     && (delta.goal.operation === "start" || delta.goal.operation === "continue")
-    && delta.dialogueActs.length === 1
-    && delta.dialogueActs[0] === "request_support"
-    && delta.constraints.length === 0
-    && delta.reference?.type === "active_goal"
-    && delta.clarification === "proceed";
+    && delta.dialogueActs.includes("request_support");
 }
 
 function plannerFailureRecoveryPlan(session: ConversationPlannerInput["session"]): ConversationPlan {
@@ -943,6 +937,7 @@ export async function ingestWhatsAppWebhook(
     privateReply = { body: answer?.reply ?? "I can’t read that photo now. Send it again with your question." };
   }
   let plannerRecovery: { planner: string } | undefined;
+  let semanticSupportRequested = false;
   let planned: ConversationPlan;
   let proposedIntent: ChatIntent | undefined;
   const plannerStartedAt = performance.now();
@@ -987,13 +982,16 @@ export async function ingestWhatsAppWebhook(
           conversationalAct: "none", needsClarification: false, clarificationQuestion: "", intents: [{ type: sold ? "read_seller_orders" : "track_order", confidence: 1 }],
           action: "none", selectionIndex: 0, requiredTools: [], extractedEntities: {}, proposedStateChanges: [], semanticDelta: undefined };
       }
+      semanticSupportRequested = recognisesHumanSupportRequest(planned);
+      if (semanticSupportRequested) {
+        planned = { ...groundHumanSupportEscalationPlan(planned, Boolean(existingSupportCase)), language: planned.language };
+      }
     } catch (error) {
       plannerRecovery = { planner: conversationPlanner.name };
       planned = plannerFailureRecoveryPlan(planningSession);
     }
   }
   const plannerLatencyMs = elapsedMilliseconds(plannerStartedAt);
-  const semanticSupportRequested = !existingSupportCase && isValidatedHumanSupportEscalationPlan(planned);
   const supportRequested = lexicalSupportRequested || semanticSupportRequested || explicitSupportInteraction;
   const pendingOrderConfirmation = commerceEnabled ? parsePendingActionConfirmation(event.body) : undefined;
   const pendingGroupDealConfirmation = commerceEnabled ? parsePendingGroupDealParticipationConfirmation(event.body) : undefined;

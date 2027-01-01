@@ -76,7 +76,7 @@ export const TURN_CAPABILITIES: Record<TurnCapabilityId, Capability> = {
     permission: "The verified sender, for their own conversation.", confirmation: "None.",
     returns: "An open support case.", recovery: "Say the request was not sent.", cost: noCost, controls: "Text.",
     intents: [], decisions: ["human_support_request"], tools: ["request_human_support"], goals: ["human_support_escalation"],
-    guidance: "A request for a person, support agent, or customer care uses intent unknown with goal type human_support_escalation, exactly one request_support dialogue act, no constraints, active_goal, and only request_human_support; the backend binds it to the verified requester and decides what it pauses. ",
+    guidance: "When the sender asks, in any wording or language, to talk to, hear from or be handed to a person on the Neo team, a support agent or customer care, use intent unknown with goal type human_support_escalation, exactly one request_support dialogue act, no constraints, active_goal, and only request_human_support; the backend binds it to the verified requester and decides what it pauses. Mentioning a person, asking who is on the team, or wanting to reach somebody else is not that request. ",
   },
   privacy: {
     does: "Take a request to delete the person's Neo data.",

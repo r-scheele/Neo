@@ -65,6 +65,24 @@ also fails when this table and the code differ.
 
 Offering a capability is not permission to act. Each handler checks ownership, version and confirmation again when it runs.
 
+## Asking for a person
+
+A support case opens when the sender asks to reach somebody at Neo. Mentioning a person does not open one, so "Mention one person
+on the team" and "a gift for a person who likes football" are ordinary messages.
+
+1. `isHumanSupportRequest` in `support.ts` opens a case without a model call for wordings that can only mean this, in English and
+   Pidgin. It needs the way of asking and who is asked for. It leaves out refusals, reminders, quoted words and somebody else's
+   request.
+2. Every other wording goes to the planner. When the planner names the request, the backend fills in the fixed fields itself, so a
+   slip in one of them does not lose it.
+3. When the planner fails, the fixed reply tells the sender to send "talk to support". Those words need no model. The assistant
+   turn and the facts Neo knows about itself give the same words.
+
+A case opened this way does not pause the chat. Neo keeps answering, and "keep using Neo" goes back to the last task. Asking again
+adds to the open case. Neo never closes a case, whether it is open or assigned: staff claim it and close it with a note at
+`/admin/support`. A case opened by mistake therefore stays for staff to close, and the sender can carry on meanwhile. Only a hold
+on the whole conversation pauses Neo, and only staff release it.
+
 ## From a message to the reply
 
 1. `provider-runtime.ts` takes a verified inbox event and calls `ingestWhatsAppWebhook` in `commerce-conversation.ts`.
@@ -106,5 +124,6 @@ measured: the tests use scripted plans.
 
 ```bash
 cd platform/neo-api
-npm run test:postgres:sharded -- test/turn-capabilities.test.ts
+npm run test:postgres:sharded -- test/turn-capabilities.test.ts test/support-request.test.ts
+node --test --import tsx test/support.test.ts   # wordings that do and do not ask for a person
 ```

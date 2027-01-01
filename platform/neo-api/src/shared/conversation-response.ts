@@ -935,8 +935,8 @@ function composeGroundedBuyerDiscoveryResponseImpl(input:
     nextStep: retryTarget === "product_search" ? "retry_search" : "retry_request",
     surface: "text",
     body: retryTarget === "product_search"
-      ? "I couldn't interpret that reliably just now, so I made no commerce changes. Please send the product search again."
-      : "I couldn't interpret that reliably just now, so I made no commerce changes. Please send your request again.",
+      ? "I couldn't interpret that reliably just now, so I made no commerce changes. Please send the product search again. To reach a person on the Neo team, send \"talk to support\"."
+      : "I couldn't interpret that reliably just now, so I made no commerce changes. Please send your request again. To reach a person on the Neo team, send \"talk to support\".",
   };
 }
 

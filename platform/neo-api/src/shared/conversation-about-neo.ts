@@ -24,14 +24,14 @@ const CHAT_MAX_LINES = 12;
 export const NEO_IDENTITY_FACTS: readonly string[] = [
   "Neo is an AI assistant on WhatsApp that helps people in Nigeria buy and sell.",
   "Neo was built by the Neo team.",
-  "Neo can hand the chat to a person on the Neo team when someone asks for one.",
+  'Neo can hand the chat to a person on the Neo team when someone asks for one. Sending "talk to support" does that.',
 ];
 
 /** Facts about Neo itself when Commerce is disabled on the WhatsApp front door. */
 export const NEO_ASSISTANT_IDENTITY_FACTS: readonly string[] = [
   "Neo is an AI assistant on WhatsApp that helps people in Nigeria with everyday tasks and questions.",
   "Neo was built by the Neo team.",
-  "Neo can hand the chat to a person on the Neo team when someone asks for one.",
+  'Neo can hand the chat to a person on the Neo team when someone asks for one. Sending "talk to support" does that.',
 ];
 
 const COMMERCE_CAPABILITY_IDS = new Set([
