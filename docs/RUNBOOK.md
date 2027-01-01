@@ -358,19 +358,34 @@ each require all of this:
 
 - The reminder is a one-time one, due within the last ten minutes, and unchanged since it was confirmed.
 - The request and the confirmation are two stored, signature-checked WhatsApp messages from that number to the staging
-  number, both within 24 hours, the confirmation later. The confirmed words and time are the reminder's own.
-- Task updates are allowed and there is no STOP. The send is never a template.
+  number, both within 24 hours by WhatsApp's own time, the confirmation later. The confirmed words and time are the reminder's own.
+- Task updates are allowed and there is no STOP. The send is never a template. The send guard also requires no pause, no
+  message waiting to be read, and exactly the reminder's text and three buttons. It reads permission last, after the cost.
 - The attempt has not been used. It is used up as soon as it is taken, whatever follows: delivered, refused, rate
   limited, timed out, or stopped by a later check. Nothing gives it back, including a restart, an erasure or a new setting.
-- The whole test fits in US$0.05. Every message to that number since their first reminder request in the last 24 hours
-  is counted at the recorded price as if charged, whether or not Meta's free allowance covers it. So are messages
-  that only Meta's receipts show, this reminder, and the reply to its button. A template in that time stops it.
+- The whole test fits in US$0.05, as below.
 
-If a price, an exchange rate or any evidence is missing, nothing is sent. At US$0.0067 a message seven fit; the plain
-test uses four (the review, "saved", the reminder, and the reply to Done).
+**What the US$0.05 covers.** The test begins with Neo's first reply to a reminder request from that number
+(`notification.reminder_test_started` in `audit_logs`, which names the stored request and no person), and never restarts.
+From then on the send guard counts every message to that number at the recorded price, as if charged, whether or not
+Meta's free allowance covers it: replies, each retry, answers to the reminder's buttons however often they are tapped,
+the reminder, and messages that only Meta's receipts show. A message that would pass US$0.05 is refused and its queue
+command ends as a dead letter. Each send is recorded before it is counted, so messages leaving at the same moment cannot
+pass the limit between them. At US$0.0067 a message seven fit; the plain test uses four (the review, "saved", the
+reminder, and the reply to Done).
 
-Limits to know: the cap stops the reminder, not ordinary replies, so a person who keeps chatting after the reminder
-still gets replies, each priced as usual. Nigerian numbers only.
+If a price, an exchange rate or any evidence is missing, or the request that began the test was erased, nothing more is
+sent to that number. A recorded certification changes none of this.
+
+Limits to know:
+
+- After the seventh message Neo stays silent to that one number on staging, including sign-in codes, until
+  `STAGING_REMINDER_SENDS` is emptied. Incoming messages, STOP included, are still received. Nobody else is affected.
+- Messages from before the test began are not part of it. Earlier messages are counted at today's recorded price.
+- Replies on other staging numbers (Homes, registration) are counted but not stopped.
+- "Once ever" is per database. The server cannot tell whose number it was given. Nigerian numbers only.
+
+Empty the setting when the test is over.
 
 Before setting it, the server also needs:
 

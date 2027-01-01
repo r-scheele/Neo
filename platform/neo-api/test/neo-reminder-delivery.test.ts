@@ -15,6 +15,7 @@ import {
   setNotificationPause, setNotificationPreferences, syncNotificationInbox,
 } from "../src/shared/notifications/preferences";
 import { cancelReminderNotifications, grantReminderPermission, reminderDeliveryStatus } from "../src/shared/notifications/reminders";
+import { ownerTestDecision } from "../src/shared/notifications/owner-test";
 import { publishNotificationIntent } from "../src/shared/notifications/store";
 import { proposeNotificationTemplate, saveNotificationTemplateSnapshot } from "../src/shared/notifications/templates";
 import { defineChannelRoute } from "../src/shared/platform/channel-routing";
@@ -373,11 +374,11 @@ function stagingSetup(named = phone) {
   return { staging, env };
 }
 
-type Staging = { named?: string; failure?: "timeout" | "429" | "400"; cents?: string | null; fx?: boolean };
+type Staging = { certified?: boolean; named?: string; failure?: "timeout" | "429" | "400"; cents?: string | null; fx?: boolean };
 const minutes = (count: number) => new Date(Date.now() + count * 60_000).toISOString();
 
 /** The one staging reminder behind the real send guard. No certification is ever on record here. */
-async function openStaging(f: Fixture, { named = phone, failure, cents = "0.67", fx = true }: Staging = {}) {
+async function openStaging(f: Fixture, { certified = false, named = phone, failure, cents = "0.67", fx = true }: Staging = {}) {
   const { staging, env } = stagingSetup(named);
   const today = new Date().toISOString().slice(0, 10);
   const rate = (minorPerUnit: string, effectiveAt: string) => f.db.execute(
@@ -389,13 +390,21 @@ async function openStaging(f: Fixture, { named = phone, failure, cents = "0.67",
   if (fx) await f.db.execute(`INSERT INTO neo_cost_fx_rates (id,currency,effective_on,ngn_minor_per_minor,source_url,verified_on,confidence)
     VALUES ($1,'USD',$2,'1500','https://pricing.example.test/fx',$2,'verified')`, [randomUUID(), today]);
   const sends: WhatsAppOutboundMessage[] = [];
+  const replies: WhatsAppOutboundMessage[] = [];
+  const access = commerceWhatsAppAccessPolicy(env);
+  assert.equal(access.openStaging?.reminderTest?.recipient, named);
   const guarded = createCertifiedWhatsAppProvider(f.db, { name: "meta", async sendMessage(message: WhatsAppOutboundMessage) {
+    if (message.commandContext?.idempotencyKey.includes(":whatsapp_response:")) {
+      replies.push(message);
+      return { providerMessageId: `wamid.${message.commandContext.commandId}` };
+    }
     sends.push(message);
     if (failure === "429" || failure === "400") throw new ProviderResponseError("Refused", {}, Number(failure));
     if (failure === "timeout") throw new Error("No reply");
     return { providerMessageId: `wamid.${randomUUID()}` };
-  } } as unknown as WhatsAppProvider, { required: true, target: { environment: "staging-fixture", provider: "meta", capability: "whatsapp",
-    adapterVersion: "test", callbackUrl: "https://example.invalid/webhooks/whatsapp", credentialVersion: "v1" } }, commerceWhatsAppAccessPolicy(env));
+  } } as unknown as WhatsAppProvider, { required: !certified, target: { environment: "staging-fixture", provider: "meta", capability: "whatsapp",
+    adapterVersion: "test", callbackUrl: "https://example.invalid/webhooks/whatsapp", credentialVersion: "v1" } },
+  { ...access, openStaging: { ...access.openStaging, reminderTest: { recipient: named, routeId: route.routeId } } });
   const compose = (to = named) => composeReminderDelivery(f.db, { ...env, STAGING_REMINDER_SENDS: `1:${to}` },
     new Map([[route.routeId, staging]]), new Map([[route.routeId, guarded]]), { routeId: route.routeId, recipient: to })!;
   const delivery = compose();
@@ -403,24 +412,42 @@ async function openStaging(f: Fixture, { named = phone, failure, cents = "0.67",
     `INSERT INTO neo_notification_windows (participant_id, route_id, route_binding, last_inbound_at) VALUES ($1, $2, $3, now())`,
     [f.participantId, route.routeId, notificationRouteBinding(staging)]);
 
-  /** One WhatsApp message as the signed webhook stores it, and Neo's queued replies to it. */
-  async function signed(at: string, answer: (eventId: string) => ReturnType<typeof taskConversation>) {
+  let last = "";
+  /** One WhatsApp message as the signed webhook stores it, with the provider's own time, and Neo's reply to it. */
+  async function signed(at: string, answer?: (eventId: string) => ReturnType<typeof taskConversation>) {
     const eventId = `wamid.${randomUUID()}`;
-    await receiveInboxEvent(f.db, { tenantId: "neo", domain: "commerce", provider: "meta", eventType: "whatsapp_message",
+    const { event } = await receiveInboxEvent(f.db, { tenantId: "neo", domain: "commerce", provider: "meta", eventType: "whatsapp_message",
       providerEventId: `${route.routeId}:${eventId}`, conversationKey: `${route.routeId}:${phone}`, occurredAt: at, now: at,
-      payload: { eventId, fromPhoneNumber: phone, channelAddress: { businessAccountId: route.accountId, phoneNumberId: route.addressId } },
+      payload: { eventId, fromPhoneNumber: phone, occurredAt: at, channelAddress: { businessAccountId: route.accountId, phoneNumberId: route.addressId } },
       completed: { outcome: "processed", result: {} } });
-    const reply = (await answer(eventId))!;
+    last = event.id;
+    const reply = (await answer?.(eventId))!;
     await sent(at);
     return reply;
   }
-  /** A reply already delivered to this person, as the outbox keeps it. */
-  async function sent(at: string, messageType = "text") {
+  /** A reply to the last message, claimed by a worker as the outbox keeps it. */
+  async function queued(at = minutes(-0.05), messageType = "text") {
     const { command } = await enqueueOutboxCommand(f.db, { commandType: "whatsapp_send", aggregateType: "conversation",
       aggregateId: `${route.routeId}:${phone}`, payload: { message: { toPhoneNumber: phone, messageType } },
-      idempotencyKey: `${randomUUID()}:whatsapp_response:0`, orderingSequence: 0, provider: "meta", traceId: randomUUID().replaceAll("-", ""), now: at } as never);
-    await f.db.execute("UPDATE outbox_commands SET status = 'completed', attempts = 1, provider_reference = $2 WHERE id = $1", [command.id, `wamid.${command.id}`]);
+      idempotencyKey: `${last}:whatsapp_response:${Math.floor(Math.random() * 1e9)}`, orderingSequence: 0, provider: "meta", traceId: randomUUID().replaceAll("-", ""), now: at } as never);
+    await f.db.execute("UPDATE outbox_commands SET status = 'processing', attempts = 1 WHERE id = $1", [command.id]);
+    return { toPhoneNumber: phone, messageType: "text", body: "Reply", channelAddress: { routeId: route.routeId, businessAccountId: route.accountId, phoneNumberId: route.addressId },
+      commandContext: { commandId: command.id, idempotencyKey: command.idempotencyKey, attempt: 1, timeoutMs: 1000, traceId: command.traceId } } as WhatsAppOutboundMessage;
   }
+  const settle = (message: WhatsAppOutboundMessage, status: string, reference: string | null) => f.db.execute(
+    "UPDATE outbox_commands SET status = $2, provider_reference = $3 WHERE id = $1", [message.commandContext!.commandId, status, reference]);
+  /** The reply through the real send guard. False when the guard refused it. */
+  async function transmit(message: WhatsAppOutboundMessage) {
+    try {
+      await settle(message, "completed", (await guarded.sendMessage(message)).providerMessageId);
+      return true;
+    } catch (error) {
+      assert.match(String(error), /staging reminder test/);
+      await settle(message, "dead_letter", null);
+      return false;
+    }
+  }
+  const sent = async (at?: string) => await transmit(await queued(at));
   const turn = (at: string, eventId: string, said: { text?: string; choiceId?: string }) => f.db.transaction((tx) => taskConversation(tx, {
     tenantId: "neo", routeId: route.routeId, userId: f.participantId, now: at, eventId, context: canonicalEntryFromVerifiedRoute(staging, phone)!, ...said }));
   /** Asked three minutes ago for two minutes later and confirmed at once, so it is due now and its notice is waiting. */
@@ -440,7 +467,7 @@ async function openStaging(f: Fixture, { named = phone, failure, cents = "0.67",
     outbox: (command) => dispatchNotification(f.db, command, delivery.runtime),
   }, { now });
   const counted = async () => (await f.db.query("SELECT 1 FROM audit_logs WHERE action = 'notification.reminder_reserved'")).length;
-  return { delivery, compose, guarded, sends, tick, staging, counted, rate, ask, sent };
+  return { delivery, compose, guarded, sends, replies, tick, staging, counted, rate, ask, sent, signed, turn, queued, transmit, settle };
 }
 
 const spent = { state: "held", reasonCode: "budget_unavailable" };
@@ -468,7 +495,11 @@ for (const [what, change] of [
   ["the messages came from a test provider", "UPDATE inbox_events SET provider = 'mock'"],
   ["the messages came from another person", "UPDATE inbox_events SET conversation_key = 'commerce-reminder:+2348019700099'"],
   ["the messages reached another number", "UPDATE inbox_events SET payload_json = replace(payload_json, 'test-number', 'other-number')"],
-  ["the messages are more than a day old", "UPDATE inbox_events SET occurred_at = '2020-01-01T00:00:00.000Z'"],
+  ["the messages are more than a day old", `UPDATE inbox_events SET occurred_at = '2020-01-01T00:00:00.000Z',
+     payload_json = jsonb_set(payload_json::jsonb, '{occurredAt}', '"2020-01-01T00:00:00.000Z"')::text`],
+  ["WhatsApp gave no time for the messages", "UPDATE inbox_events SET payload_json = (payload_json::jsonb - 'occurredAt')::text"],
+  ["the request that began the test was erased", "UPDATE inbox_events SET privacy_erased_at = now() WHERE receipt_order = (SELECT min(receipt_order) FROM inbox_events)"],
+  ["the start of the test is not on record", "DELETE FROM audit_logs WHERE action = 'notification.reminder_test_started'"],
   ["the review was not completed", "UPDATE platform_pending_confirmations SET status = 'cancelled'"],
   ["the review was for another time", "UPDATE platform_pending_confirmations SET canonical_payload_json = jsonb_set(canonical_payload_json::jsonb, '{when,at}', '\"2027-01-01T00:00:00.000Z\"')::text"],
   ["the review was for other words", "UPDATE platform_pending_confirmations SET canonical_payload_json = jsonb_set(canonical_payload_json::jsonb, '{text}', '\"something else\"')::text"],
@@ -509,7 +540,7 @@ for (const [extra, kind, goes] of [[3, "text", true], [4, "text", false], [1, "t
   test(`with ${extra} more ${kind} sent during the test the reminder ${goes ? "still goes" : "is held"}`, () => withDb(async (f) => {
     const staged = await openStaging(f);
     const occurrence = await staged.ask();
-    for (let i = 0; i < extra; i++) await staged.sent(minutes(-1), kind);
+    for (let i = 0; i < extra; i++) await staged.settle(await staged.queued(minutes(-1), kind), "completed", `wamid.${i}`);
     await staged.tick();
     assert.equal(staged.sends.length, goes ? 1 : 0);
     assert.equal((await f.status(occurrence))?.state, goes ? "accepted" : "held");
@@ -582,7 +613,7 @@ test("without certification the send guard passes this one reminder and nothing 
   const staged = await openStaging(f);
   await staged.ask();
   const check = staged.guarded.prepareMessageSend!;
-  const refused = (message: WhatsAppOutboundMessage, why: string) => assert.rejects(async () => { await check(message); }, /certification/, why);
+  const refused = (message: WhatsAppOutboundMessage, why: string) => assert.rejects(async () => { await check(message); }, /certification|staging reminder test/, why);
   const adapters = staged.delivery.runtime.adapters as Map<string, NotificationAdapter>;
   const adapter = adapters.get(route.routeId)!;
   let message: WhatsAppOutboundMessage | undefined;
@@ -602,12 +633,34 @@ test("without certification the send guard passes this one reminder and nothing 
       await refused({ ...real, channelAddress: { ...real.channelAddress!, phoneNumberId: "other" } }, "another number");
       await refused({ ...real, channelAddress: { ...real.channelAddress!, routeId: "other" } }, "another route");
       await refused({ ...real, body: "Something else" }, "other words");
+      const shown = real.interactive as { type: "button"; body: string; buttons: { id: string; title: string }[] };
+      await refused({ ...real, interactive: { ...shown, buttons: shown.buttons.map((button) => ({ ...button, id: button.id + "9" })) } }, "other buttons");
+      await refused({ ...real, interactive: { ...shown, footer: "Visit example.test" } } as WhatsAppOutboundMessage, "an added footer");
+      await refused({ ...real, interactive: { type: "cta_url", body: shown.body, buttonText: "Open", url: "https://example.test" } } as unknown as WhatsAppOutboundMessage, "a link");
+      // A STOP that arrives while the cost is being read is still seen, because permission is read last.
+      const slow = { transaction: (action: (tx: AppDatabase) => Promise<unknown>) => f.db.transaction((tx) => action(new Proxy(tx, {
+        get(target, key) {
+          const value = Reflect.get(target, key);
+          if (typeof value !== "function") return value;
+          return async (sql: string, args: unknown[]) => {
+            if (String(sql).includes("neo_cost_fx_rates")) await f.db.execute(`INSERT INTO neo_notification_ingress (inbox_event_id, receipt_order, phone, route_id, route_binding)
+              SELECT id, receipt_order, '${phone}', 'commerce-reminder', 'x' FROM inbox_events LIMIT 1 ON CONFLICT DO NOTHING`);
+            return await (value as (...all: unknown[]) => unknown).call(target, sql, args);
+          };
+        } }))) } as unknown as AppDatabase;
+      const scope = { recipient: phone, routeId: route.routeId };
+      assert.equal(await ownerTestDecision(f.db, real, scope), "reminder");
+      assert.equal(await ownerTestDecision(slow, real, scope), "refused", "a STOP during the cost check");
+      await f.db.execute("DELETE FROM neo_notification_ingress");
       await refused({ ...real, messageType: "template", template: { name: "reminder", languageCode: "en", components: [] } }, "a template");
       const undone = new Error("undo");
       for (const [why, change] of [
         ["finished attempt", "UPDATE neo_notification_attempts SET state = 'accepted'"],
         ["attempt never taken", "DELETE FROM audit_logs WHERE action = 'notification.reminder_reserved'"],
         ["permission withdrawn", "UPDATE neo_notification_permissions SET granted = false"],
+        ["everything paused", `INSERT INTO neo_notification_preferences (participant_id, paused_until) VALUES ('${f.participantId}', now() + interval '1 hour')
+           ON CONFLICT (participant_id) DO UPDATE SET paused_until = EXCLUDED.paused_until`],
+        ["reminders paused", "UPDATE neo_notification_permissions SET paused_until = now() + interval '1 hour' WHERE scope = 'purpose'"],
         ["cancelled reminder", "UPDATE neo_notification_intents SET suppressed_reason = 'superseded'"],
         ["unsigned tap", "DELETE FROM inbox_events WHERE receipt_order = (SELECT max(receipt_order) FROM inbox_events)"],
         ["a message waiting to be read", `INSERT INTO neo_notification_ingress (inbox_event_id, receipt_order, phone, route_id, route_binding)
@@ -626,6 +679,75 @@ test("without certification the send guard passes this one reminder and nothing 
   await staged.tick();
   assert.ok(message);
   assert.deepEqual(await f.db.query("SELECT state FROM neo_notification_attempts"), [{ state: "accepted" }]);
+}));
+
+/** Everything the test sent, which at US$0.0067 may never pass seven. */
+const delivered = (staged: Awaited<ReturnType<typeof openStaging>>) => staged.sends.length + staged.replies.length;
+
+test("replaying the reminder's buttons cannot take the whole test past five cents, and nobody else is held to it", () => withDb(async (f) => {
+  const staged = await openStaging(f);
+  await staged.ask();
+  await staged.tick();
+  assert.equal(staged.sends.length, 1);
+  const [done] = (staged.sends[0]!.interactive as { buttons: { id: string }[] }).buttons;
+  for (let tap = 0; tap < 8; tap++) await staged.signed(minutes(-0.05), (id) => staged.turn(minutes(-0.05), id, { choiceId: done!.id }));
+  assert.equal(delivered(staged), 7);
+  assert.equal((await f.db.query("SELECT 1 FROM outbox_commands WHERE status = 'dead_letter'")).length, 4, "the other answers never left");
+  const scope = { recipient: phone, routeId: route.routeId };
+  const reply = await staged.queued();
+  assert.equal(await ownerTestDecision(f.db, reply, scope), "refused");
+  assert.equal(await ownerTestDecision(f.db, { ...reply, commandContext: undefined }, scope), "refused", "a send with no record cannot be counted");
+  assert.equal(await ownerTestDecision(f.db, { ...reply, toPhoneNumber: "+2348019700099" }, scope), "other");
+  assert.equal(await ownerTestDecision(f.db, reply, { ...scope, recipient: "+2348019700099" }), "other");
+}));
+
+test("replies leaving together stay inside five cents between them", () => withDb(async (f) => {
+  const staged = await openStaging(f);
+  await staged.ask();
+  const left = await Promise.all(Array.from({ length: 12 }, () => staged.sent()));
+  assert.ok(delivered(staged) <= 7, `${delivered(staged)} sent`);
+  assert.equal(left.filter(Boolean).length, staged.replies.length - 2);
+}));
+
+test("a reminder and replies leaving together stay inside five cents, with room for one or the other", () => withDb(async (f) => {
+  const staged = await openStaging(f);
+  await staged.ask();
+  for (let i = 0; i < 3; i++) assert.equal(await staged.sent(), true);
+  await Promise.all([staged.tick(), ...Array.from({ length: 4 }, () => staged.sent())]);
+  assert.ok(delivered(staged) <= 7, `${delivered(staged)} sent`);
+}));
+
+test("a retried reply is counted each time it is tried", () => withDb(async (f) => {
+  const staged = await openStaging(f);
+  await staged.ask();
+  const reply = await staged.queued();
+  await f.db.execute("UPDATE outbox_commands SET attempts = 5 WHERE id = $1", [reply.commandContext!.commandId]);
+  assert.equal(await staged.transmit(reply), true, "two replies and a fifth try make seven");
+  assert.equal(await staged.sent(), false);
+}));
+
+test("once the person who began the test is erased, its cost is unknown and nothing more is sent to the number", () => withDb(async (f) => {
+  const staged = await openStaging(f);
+  await staged.ask();
+  await f.db.execute("UPDATE inbox_events SET privacy_erased_at = now(), conversation_key = 'erased:' || id");
+  assert.equal(await staged.sent(), false);
+  assert.equal(await staged.delivery.available(staged.staging, phone), false);
+}));
+
+test("a certification on record does not send a reminder whose own check failed, or lift the cost", () => withDb(async (f) => {
+  const staged = await openStaging(f, { certified: true });
+  const occurrence = await staged.ask();
+  // Every check the worker makes passes. Permission goes just before the guard's own.
+  const send = staged.guarded.sendMessage.bind(staged.guarded);
+  staged.guarded.sendMessage = async (message) => {
+    if (message.messageType === "interactive") await setNotificationPurposeConsent(f.db, f.participantId, "task_updates", false);
+    return await send(message);
+  };
+  await staged.tick();
+  assert.equal(staged.sends.length, 0);
+  assert.notEqual((await f.status(occurrence))?.state, "accepted");
+  for (let i = 0; i < 9; i++) await staged.sent();
+  assert.ok(delivered(staged) <= 7);
 }));
 
 test("the lease is checked after the last check is read", () => withDb(async (f) => {

@@ -1,4 +1,3 @@
-import { insertAuditLogAsync } from "../shared/audit";
 import type { AppDatabase } from "../shared/db";
 import { stagingReminderRecipient, type RuntimeEnv } from "../shared/env";
 import { canonicalParticipantPhoneKeyOf } from "../shared/identity";
@@ -59,10 +58,7 @@ export function composeReminderDelivery(db: AppDatabase, env: RuntimeEnv, routes
       if (first?.eventType !== "reminder") return await items?.reserve?.(tx, send) ?? true;
       if (fixture) return true;
       if (send.category !== "service" || send.estimatedMinor === null) return false;
-      return await takeOwnerTest(tx, (action) => insertAuditLogAsync(tx, {
-        actor: { actorType: "system", actorId: "neo-notifications" }, action, entityType: "neo_notification_attempt",
-        entityId: send.attemptId, before: null, after: { routeId: route.routeId, estimatedMinor: send.estimatedMinor },
-      }));
+      return await takeOwnerTest(tx, send.attemptId, { routeId: route.routeId, estimatedMinor: send.estimatedMinor });
     },
     stillAuthorised: (intents, at, send) => intents[0]?.eventType === "reminder" || (items?.stillAuthorised?.(intents, at, send) ?? true),
     async sendStillFree(held, intents, at, send) {

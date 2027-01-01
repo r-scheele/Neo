@@ -67,7 +67,8 @@ messages are free). The preliminary figures were checked and match the official 
 Authentication-international applies only to eligible businesses (>750,000 authentication messages
 outside customer-service windows in a moving 30-day period across all accounts) whose primary business
 location is outside the recipient market. Meta's pricing page also lists future 2027-01-01 updates
-(USD decreases for India/Indonesia; Colombia increases) and Meta Business Agent at `$2.00/1M tokens`;
+(USD decreases for India/Indonesia; Colombia increases). The USD card effective 2027-01-01, read on that date, keeps
+every Nigerian price above unchanged. It also lists Meta Business Agent at `$2.00/1M tokens`;
 Meta Business Agent has no code path in Neo. Source:
 [Meta pricing](https://developers.facebook.com/documentation/business-messaging/whatsapp/pricing) and
 its official USD rate-card/volume-tier CSV links (downloaded 2026-12-24).

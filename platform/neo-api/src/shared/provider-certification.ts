@@ -9,7 +9,7 @@ import { pendingCreatorSignInChallengeId } from "./creator-auth";
 import { canonicalParticipantPhoneKeyOf } from "./identity";
 import { apiUrl, isRemoteDeployedEnv, type RuntimeEnv } from "./env";
 import { isClosedBetaPhoneAuthorized, type ClosedBetaPolicy } from "./closed-beta";
-import { isOwnerTestReminder } from "./notifications/owner-test";
+import { ownerTestDecision } from "./notifications/owner-test";
 import type { PaymentProvider } from "./payments";
 import type { PayoutProvider } from "./payout-provider";
 import type { LogisticsProvider } from "./shipments";
@@ -463,10 +463,12 @@ export function createCertifiedWhatsAppProvider(db: AppDatabase, provider: Whats
   const prepareMessageSend = async (message: WhatsAppOutboundMessage) => {
     const authorized = await isClosedBetaPhoneAuthorized(db, closedBeta, message.toPhoneNumber);
     const open = closedBeta?.openStaging;
-    if (!authorized || (open && !await isPublicStagingReply(db, message)
+    const test = open?.reminderTest && await ownerTestDecision(db, message, open.reminderTest);
+    // Not even a certification sends it: the one reminder's own check failed, or the test would pass its cost.
+    if (test === "refused") throw new ProviderCertificationRequiredError("This message is outside the one staging reminder test.");
+    if (!authorized || (open && test !== "reminder" && !await isPublicStagingReply(db, message)
         && !await isSignInReply?.(message)
-        && !(open.signIn && await isSignInDelivery(db, message, open.signIn))
-        && !(open.reminderTo && await isOwnerTestReminder(db, message, open.reminderTo)))) {
+        && !(open.signIn && await isSignInDelivery(db, message, open.signIn)))) {
       await assertProviderCertification(db, gate);
     }
     return provider.prepareMessageSend ? await provider.prepareMessageSend(message) : () => provider.sendMessage(message);
