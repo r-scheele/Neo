@@ -2495,6 +2495,9 @@ test("Commerce property watch keeps the rental criteria, verifies consent and ne
       return (await propertyWatch(db, { ...scope, ...receipt, text }))!.body;
     };
     await turn("I need an apartment.");
+    await turn("Rent");
+    assert.match((await turn("one bedroom apartment in lekki phase 1\npreferably in an estate, rent ₦3m per year"))!.body, /one bedroom apartment in lekki phase 1, up to ₦3,000,000/i);
+    await turn("I need an apartment.");
     assert.doesNotMatch(await followLast(), /Karsana/);
     await turn("Rent");
     const twoBed = "2 bedroom in Karsana, 3m a year";
