@@ -1,3 +1,4 @@
+import { TYPOGRAPHY_CSS } from "../shared/typography";
 import { NeoTenantIsolationError, resolveNeoCoreTenantContext } from "../neo-core/tenant-isolation";
 import { readOperatingCostReport, type CustomerRevenue } from "../shared/costs/reports";
 import type { AppDatabase } from "../shared/db";
@@ -487,15 +488,16 @@ function completenessNotes(report: CostReport, revenue: CustomerRevenue | null):
 function htmlShell(title: string, body: string): string {
   return `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
     <title>${escapeHtml(title)} · Neo</title><style>
-    *{box-sizing:border-box}body{overflow-wrap:anywhere;margin:0;background:#f4f6f8;color:#182730;font:1rem/1.5 system-ui,sans-serif}
-    main{max-width:78rem;margin:auto;padding:clamp(1rem,4vw,3rem)}a{color:#006a62}h1,h2{line-height:1.15}
+    ${TYPOGRAPHY_CSS}h1,h2,h3,th,strong,b{font-weight:600}
+    *{box-sizing:border-box}body{overflow-wrap:anywhere;margin:0;background:#f4f6f8;color:#182730;font:var(--neo-text-body)/1.5 var(--neo-font-sans)}
+    main{max-width:78rem;margin:auto;padding:clamp(1rem,4vw,3rem)}a{color:#006a62}h1,h2{line-height:1.15;font-weight:600;letter-spacing:var(--neo-tracking-heading)}
     form,section{background:white;border:1px solid #dce4e9;border-radius:.75rem;padding:1rem;margin:1rem 0}
     fieldset{min-inline-size:0;margin:0 0 .75rem;border:1px solid #dce4e9}label{display:block;margin:.35rem 0}input,select,button{font:inherit}
     button,a.button{background:#006a62;color:white;border:0;border-radius:.35rem;padding:.55rem .8rem;margin-top:.5rem;display:inline-block;text-decoration:none}
     .totals{display:grid;grid-template-columns:repeat(auto-fill,minmax(15rem,1fr));gap:.5rem;margin:0;padding:0}
     .totals div{background:#f4f6f8;border-radius:.5rem;padding:.6rem}.totals dt{color:#49626e;font-size:.85rem}.totals dd{margin:.2rem 0 0;font-size:1.05rem}
     .table{overflow-x:auto}table{border-collapse:collapse;width:100%;min-width:44rem}td,th{padding:.5rem;border-bottom:1px solid #dce4e9;text-align:start;vertical-align:top}
-    code{font-family:ui-monospace,monospace;font-size:.9rem}.warning{background:#fff4e5;border:1px solid #e6a23c;border-radius:.5rem;padding:.75rem;margin:1rem 0}
+    code{font-family:var(--neo-font-mono);font-size:.9rem}.warning{background:#fff4e5;border:1px solid #e6a23c;border-radius:.5rem;padding:.75rem;margin:1rem 0}
     tr.high-cost td{background:#fdf1f1}tr.negative td{color:#9e1b1b;font-weight:600}
     @media(max-width:640px){main{padding:1rem}td,th{padding:.4rem}}
     </style><main>${body}</main></html>`;

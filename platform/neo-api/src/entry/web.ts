@@ -1,3 +1,4 @@
+import { TYPOGRAPHY_CSS } from "../shared/typography";
 import { neoProviderRegistryResponse } from "./neo-provider-registry";
 import { approveHomesStaffHandoff, HomesStaffAuthorizationError } from "../homes/homes-staff-authorization";
 import { homesPhotoResponse } from "../homes/homes-photos";
@@ -290,8 +291,12 @@ type SellerWaitlistInput = {
 const OPS_ADMIN_ROLES: UserRole[] = ["ops_admin", "super_admin"];
 const PROGRAMME_PAGE_EXPORTS: readonly NeoProgrammePageExport[] = [abujaFootballRosterExport];
 const CSRF_FIELD_NAME = "csrfToken";
-const NEO_LANDING_PAGE = readFileSync(new URL("../../../../landing/landing-parent.html", import.meta.url), "utf8");
-const NEO_NOT_FOUND_PAGE = readFileSync(new URL("../../../../landing/landing-404.html", import.meta.url), "utf8");
+/** The landing pages are plain files, so the server puts the shared type system into them. */
+function landingPage(name: string): string {
+  return readFileSync(new URL(`../../../../landing/${name}`, import.meta.url), "utf8").replace("/* __NEO_TYPOGRAPHY__ */", TYPOGRAPHY_CSS);
+}
+const NEO_LANDING_PAGE = landingPage("landing-parent.html");
+const NEO_NOT_FOUND_PAGE = landingPage("landing-404.html");
 const SEED_CATALOGUE_ASSET_ROOT = resolve(fileURLToPath(new URL("../../assets/seed/catalogue/", import.meta.url)));
 const LANDING_CITY_ROOT = resolve(fileURLToPath(new URL("../../../../landing/city/", import.meta.url)));
 const LANDING_CITY_CONTENT_TYPES: Record<string, string> = {
@@ -306,11 +311,6 @@ const LANDING_CITY_CONTENT_TYPES: Record<string, string> = {
 /** Every servable file of the Neo city landing page, read once at start-up. Sources and notes are not served. */
 const { assets: LANDING_CITY_ASSETS, version: LANDING_CITY_ASSET_VERSION } = loadLandingCityAssets();
 const PUBLIC_ASSETS = new Map<string, { body: Buffer; contentType: string }>([
-  ["/assets/fonts/geist/Geist-Variable.woff2", { body: readFileSync(new URL("../../assets/fonts/geist/Geist-Variable.woff2", import.meta.url)), contentType: "font/woff2" }],
-  ["/assets/fonts/geist/GeistMono-Variable.woff2", { body: readFileSync(new URL("../../assets/fonts/geist/GeistMono-Variable.woff2", import.meta.url)), contentType: "font/woff2" }],
-  ["/assets/fonts/ojuju/Ojuju.woff2", { body: readFileSync(new URL("../../assets/fonts/ojuju/Ojuju.woff2", import.meta.url)), contentType: "font/woff2" }],
-  ["/assets/fonts/source-sans-3/SourceSans3.woff2", { body: readFileSync(new URL("../../assets/fonts/source-sans-3/SourceSans3.woff2", import.meta.url)), contentType: "font/woff2" }],
-  ["/assets/fonts/source-sans-3/SourceSans3-Naira.woff2", { body: readFileSync(new URL("../../assets/fonts/source-sans-3/SourceSans3-Naira.woff2", import.meta.url)), contentType: "font/woff2" }],
   ["/assets/web/neo-web-system.css", { body: readFileSync(new URL("../../assets/web/neo-web-system.css", import.meta.url)), contentType: "text/css; charset=utf-8" }],
   ["/assets/web/neo-scroll-motion.js", { body: readFileSync(new URL("../../assets/web/neo-scroll-motion.js", import.meta.url)), contentType: "text/javascript; charset=utf-8" }],
   ["/assets/brand/neo/neo-logo.png", { body: readFileSync(new URL("../../assets/brand/neo/neo-logo.png", import.meta.url)), contentType: "image/png" }],
@@ -6006,40 +6006,43 @@ function pageShell(title: string, body: string): string {
   <title>${escapeHtml(`${brand.name} | ${title}`)}</title>
   <meta name="theme-color" content="${brand.themeColor}">
   <link rel="icon" type="image/png" href="/assets/brand/neo/neo-mark.png">
-  <link rel="stylesheet" href="/assets/web/neo-web-system.css?v=20260810-5">
+  <link rel="stylesheet" href="/assets/web/neo-web-system.css?v=20270101-1">
   <style>
+    ${TYPOGRAPHY_CSS}
     :root { color-scheme: light; --ink: #17211c; --muted: #5d665f; --line: #dfe5dd; --paper: #fbfcf8; --panel: #ffffff; --trust: #176b45; --sun: #b86b10; --soft: #eef4ef; }
     * { box-sizing: border-box; }
-    body { margin: 0; font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: var(--ink); background: var(--paper); }
+    body { margin: 0; font: var(--neo-weight-regular) var(--neo-text-body)/var(--neo-leading-body) var(--neo-font-sans); color: var(--ink); background: var(--paper); }
     .site-brand { width: min(1120px, 100%); margin: 0 auto; padding: 14px 16px 0; }
     .site-brand a { display: inline-flex; align-items: center; color: var(--ink); text-decoration: none; }
     .neo-mark { width: 42px; height: 42px; overflow: hidden; border-radius: 8px; background: transparent; }
     .neo-mark img { width: 100%; height: 100%; object-fit: contain; }
     main { width: min(1120px, 100%); margin: 0 auto; padding: 16px; }
     h1, h2, p { margin: 0; }
-    h1 { font-size: 2.3rem; line-height: 1; max-width: 880px; overflow-wrap: anywhere; }
-    h2 { font-size: 1rem; }
+    h1 { font-size: var(--neo-text-title); font-weight: var(--neo-weight-strong); line-height: var(--neo-leading-display); letter-spacing: var(--neo-tracking-display); max-width: 880px; overflow-wrap: anywhere; }
+    h2 { font-size: var(--neo-text-subhead); font-weight: var(--neo-weight-strong); line-height: var(--neo-leading-heading); letter-spacing: var(--neo-tracking-heading); }
+    h3 { font-size: var(--neo-text-body); line-height: var(--neo-leading-heading); }
+    h3, strong, b, th { font-weight: var(--neo-weight-strong); }
     a { color: inherit; }
     .store-head { padding: 24px 0 20px; border-bottom: 1px solid var(--line); }
-    .eyebrow { color: var(--sun); font-weight: 700; text-transform: uppercase; font-size: .78rem; }
-    .lede { margin-top: 14px; color: var(--muted); max-width: 700px; font-size: 1.05rem; line-height: 1.6; }
+    .eyebrow { color: var(--sun); font-weight: 600; text-transform: uppercase; font-size: var(--neo-text-caption); letter-spacing: .06em; }
+    .lede { margin-top: 14px; color: var(--muted); max-width: 700px; font-size: var(--neo-text-lead); line-height: 1.45; }
     .badges { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
     .badges span { border: 1px solid var(--line); background: var(--soft); border-radius: 999px; padding: 7px 10px; font-size: .86rem; color: #26362d; }
     .actions, .card-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 18px; }
-    .primary, .secondary, .card-actions a { border-radius: 8px; padding: 12px 14px; text-decoration: none; font-weight: 750; }
+    .primary, .secondary, .card-actions a { border-radius: 8px; padding: 12px 14px; text-decoration: none; font-weight: 600; }
     .primary { background: var(--trust); color: white; }
     .secondary, .card-actions a { border: 1px solid var(--line); background: white; }
     .section-head { display: grid; align-items: end; gap: 8px; margin: 24px 0 12px; }
     .section-head p, .stock, .product-card p, .crumb { color: var(--muted); }
     .product-grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); }
     .product-card { border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 10px; }
-    .product-link { display: grid; gap: 10px; text-decoration: none; font-weight: 800; }
+    .product-link { display: grid; gap: 10px; text-decoration: none; font-weight: 600; }
     .product-card img, .hero-image, .image-fallback { width: 100%; aspect-ratio: 4 / 3; border-radius: 6px; object-fit: cover; background: #e9eee6; }
-    .image-fallback { display: grid; place-items: center; color: var(--muted); text-transform: uppercase; font-weight: 800; }
-    .price { margin-top: 10px; color: var(--trust); font-weight: 900; font-size: 1.2rem; }
+    .image-fallback { display: grid; place-items: center; color: var(--muted); text-transform: uppercase; font-weight: 600; }
+    .price { margin-top: 10px; color: var(--trust); font-weight: 600; font-size: 1.2rem; }
     .price-row { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 16px; align-items: end; }
     .price-row span, .price-row strong { display: grid; gap: 4px; }
-    .price-row small { color: var(--muted); font-size: .72rem; text-transform: uppercase; font-weight: 800; }
+    .price-row small { color: var(--muted); font-size: .72rem; text-transform: uppercase; font-weight: 600; }
     .price-row strong { color: var(--trust); font-size: 1.4rem; }
     .product-detail { display: grid; gap: 18px; padding-top: 12px; }
     .detail-copy { align-self: center; }
@@ -6051,10 +6054,10 @@ function pageShell(title: string, body: string): string {
     .checkout-layout { display: grid; gap: 16px; }
     .checkout-form, .summary { border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 16px; }
     fieldset { border: 0; padding: 0; margin: 18px 0 0; display: grid; gap: 12px; }
-    legend { font-weight: 850; margin-bottom: 4px; }
-    label { display: grid; gap: 6px; color: var(--muted); font-weight: 700; }
-    input, select { width: 100%; border: 1px solid var(--line); border-radius: 8px; padding: 12px; font: inherit; color: var(--ink); background: white; }
-    textarea { width: 100%; min-height: 120px; border: 1px solid var(--line); border-radius: 8px; padding: 12px; font: inherit; color: var(--ink); background: white; resize: vertical; }
+    legend { font-weight: 600; margin-bottom: 4px; }
+    label { display: grid; gap: 6px; color: var(--muted); font-weight: 600; }
+    input, select { width: 100%; border: 1px solid var(--line); border-radius: 8px; padding: 12px; font: inherit; font-weight: var(--neo-weight-regular); color: var(--ink); background: white; }
+    textarea { width: 100%; min-height: 120px; border: 1px solid var(--line); border-radius: 8px; padding: 12px; font: inherit; font-weight: var(--neo-weight-regular); color: var(--ink); background: white; resize: vertical; }
     .field-row { display: grid; gap: 12px; grid-template-columns: 1fr; }
     .submit { border: 0; margin-top: 18px; cursor: pointer; width: 100%; }
     .summary h2 { margin-bottom: 10px; }
@@ -6084,7 +6087,7 @@ function pageShell(title: string, body: string): string {
     .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
     .consent { grid-template-columns: auto 1fr; align-items: start; border-radius: 8px; line-height: 1.4; }
     .consent input { margin-top: 3px; }
-    .order-mini { border: 1px solid var(--line); background: var(--soft); border-radius: 8px; padding: 12px; color: var(--ink); font-weight: 800; }
+    .order-mini { border: 1px solid var(--line); background: var(--soft); border-radius: 8px; padding: 12px; color: var(--ink); font-weight: 600; }
     .seller-auth { display: grid; gap: 18px; padding: 24px 0; }
     .seller-shell { display: grid; gap: 16px; }
     .seller-sidebar { display: flex; gap: 8px; overflow-x: auto; border-bottom: 1px solid var(--line); padding-bottom: 12px; }
@@ -6094,7 +6097,7 @@ function pageShell(title: string, body: string): string {
     .seller-main { min-width: 0; }
     .seller-topline { display: grid; gap: 12px; padding: 8px 0 18px; border-bottom: 1px solid var(--line); }
     .seller-status { display: flex; flex-wrap: wrap; gap: 8px; align-content: start; }
-    .seller-status span { border: 1px solid var(--line); background: var(--soft); border-radius: 999px; padding: 8px 10px; font-weight: 800; }
+    .seller-status span { border: 1px solid var(--line); background: var(--soft); border-radius: 999px; padding: 8px 10px; font-weight: 600; }
     .seller-metrics, .seller-next-grid { display: grid; gap: 12px; margin-top: 16px; }
     .seller-metrics article, .seller-next-grid article, .seller-panel { border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 14px; }
     .seller-metrics span { color: var(--muted); font-size: .86rem; }
@@ -6113,11 +6116,11 @@ function pageShell(title: string, body: string): string {
     .seller-ai-panel ul { margin: 14px 0 0; padding-left: 18px; color: var(--muted); line-height: 1.55; }
     .inline-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; }
     .seller-filter-row, .order-action-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
-    .seller-filter { border: 1px solid var(--line); border-radius: 999px; background: white; padding: 8px 10px; text-decoration: none; color: var(--muted); font-weight: 800; font-size: .9rem; }
+    .seller-filter { border: 1px solid var(--line); border-radius: 999px; background: white; padding: 8px 10px; text-decoration: none; color: var(--muted); font-weight: 600; font-size: .9rem; }
     .seller-filter.active { border-color: var(--trust); background: var(--trust); color: white; }
     .seller-order-list, .seller-order-detail, .seller-payout-list { display: grid; gap: 12px; margin-top: 16px; }
     .seller-order-card .section-head, .seller-payout-card .section-head { margin: 0; align-items: start; }
-    .order-status { border: 1px solid var(--line); border-radius: 999px; background: var(--soft); padding: 8px 10px; color: var(--trust); font-size: .86rem; font-weight: 850; white-space: nowrap; }
+    .order-status { border: 1px solid var(--line); border-radius: 999px; background: var(--soft); padding: 8px 10px; color: var(--trust); font-size: .86rem; font-weight: 600; white-space: nowrap; }
     .seller-order-items { display: grid; gap: 8px; margin-top: 12px; }
     .seller-order-items p, .order-status-strip { border-top: 1px solid var(--line); padding-top: 8px; }
     .seller-order-items p { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; color: var(--muted); }
@@ -6129,7 +6132,6 @@ function pageShell(title: string, body: string): string {
     .site-footer { width: min(1120px, 100%); margin: 36px auto 0; padding: 20px 16px 28px; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 16px; color: var(--muted); font-size: .9rem; }
     @media (min-width: 760px) {
       main { padding: 28px; }
-      h1 { font-size: 4rem; }
       .section-head { display: flex; gap: 16px; }
       .product-detail { grid-template-columns: minmax(300px, 520px) 1fr; }
       .info-grid { grid-template-columns: repeat(3, 1fr); }

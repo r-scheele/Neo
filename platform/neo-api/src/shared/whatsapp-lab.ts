@@ -1,3 +1,4 @@
+import { TYPOGRAPHY_CSS } from "./typography";
 import { constants, createCipheriv, createDecipheriv, createHash, createHmac, createPrivateKey, createPublicKey, generateKeyPairSync, publicEncrypt, randomBytes, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
@@ -92,8 +93,6 @@ const LAB_PRODUCT_IMAGE = readFileSync(new URL("../../assets/seed/catalogue/cate
 const LAB_ROOM_IMAGE = readFileSync(new URL("../../assets/lab/sample-room.jpg", import.meta.url));
 const LAB_MP4 = readFileSync(new URL("../../assets/lab/video-codec-fixture.mp4", import.meta.url));
 const LAB_BRAND_ASSETS = new Map<string, { body: Buffer; contentType: string }>([
-  ["/assets/fonts/geist/Geist-Variable.woff2", { body: readFileSync(new URL("../../assets/fonts/geist/Geist-Variable.woff2", import.meta.url)), contentType: "font/woff2" }],
-  ["/assets/fonts/geist/GeistMono-Variable.woff2", { body: readFileSync(new URL("../../assets/fonts/geist/GeistMono-Variable.woff2", import.meta.url)), contentType: "font/woff2" }],
   ["/assets/web/neo-web-system.css", { body: readFileSync(new URL("../../assets/web/neo-web-system.css", import.meta.url)), contentType: "text/css; charset=utf-8" }],
   ["/assets/brand/neo/neo-mark.png", { body: readFileSync(new URL("../../assets/brand/neo/neo-mark.png", import.meta.url)), contentType: "image/png" }],
   ["/assets/brand/commerce/neo-commerce-mark.png", { body: readFileSync(new URL("../../assets/brand/commerce/neo-commerce-mark.png", import.meta.url)), contentType: "image/png" }],
@@ -1128,6 +1127,7 @@ function renderLabPage(): string {
   <link rel="icon" type="image/png" href="${baseBrand.markPath}">
   <title>Neo Commerce Lab</title>
   <style>
+    ${TYPOGRAPHY_CSS}
     :root {
       color-scheme: light;
       --canvas: #c9c9c4;
@@ -1142,7 +1142,7 @@ function renderLabPage(): string {
       --commerce: #ef5b24;
       --homes: #10a99a;
       --success: #327b43;
-      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-family: var(--neo-font-sans);
       background: var(--canvas);
       color: var(--ink);
     }
@@ -1159,20 +1159,20 @@ function renderLabPage(): string {
     .topbar { display: flex; min-height: 86px; align-items: center; justify-content: space-between; gap: 24px; border-bottom: 1px solid var(--line); padding: 16px clamp(20px, 3vw, 42px); background: rgba(255,253,248,.78); }
     .lab-brand { display: flex; align-items: center; gap: 14px; min-width: 0; }
     .lab-brand img { width: 46px; height: 46px; flex: 0 0 auto; object-fit: contain; filter: drop-shadow(0 1px 1px rgba(27,27,25,.2)); }
-    .brand-kicker, .eyebrow, .panel-label, .card-kicker { margin: 0; color: var(--muted); font-size: .68rem; font-weight: 900; letter-spacing: .12em; text-transform: uppercase; }
-    .lab-brand h1 { margin: 3px 0 0; font-size: clamp(1.35rem, 2vw, 1.8rem); letter-spacing: -.035em; line-height: 1; }
+    .brand-kicker, .eyebrow, .panel-label, .card-kicker { margin: 0; color: var(--muted); font-size: .68rem; font-weight: 600; letter-spacing: .12em; text-transform: uppercase; }
+    .lab-brand h1 { margin: 3px 0 0; font-size: clamp(1.35rem, 2vw, 1.8rem); letter-spacing: var(--neo-tracking-display); line-height: 1; }
     .top-actions { display: flex; align-items: center; gap: 12px; }
-    .environment-pill { display: inline-flex; align-items: center; gap: 8px; border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; background: var(--paper-light); color: var(--muted); font-size: .77rem; font-weight: 800; }
+    .environment-pill { display: inline-flex; align-items: center; gap: 8px; border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; background: var(--paper-light); color: var(--muted); font-size: .77rem; font-weight: 600; }
     .environment-pill::before { width: 8px; height: 8px; border-radius: 50%; background: var(--success); content: ""; }
 
     .lab-layout { display: grid; grid-template-columns: minmax(220px, 260px) minmax(480px, 1fr) minmax(320px, 390px); min-height: calc(100vh - 128px); }
     .control-panel { position: sticky; top: 0; align-self: start; min-height: calc(100vh - 128px); border-right: 1px solid var(--line); padding: 28px 24px; background: rgba(255,253,248,.55); }
     .control-group { display: grid; gap: 10px; padding: 0 0 24px; }
     .control-group + .control-group { border-top: 1px solid var(--line); padding-top: 24px; }
-    .control-panel label, .debug label, .lab-location label, .lab-media label, .lab-product label, .flow label { display: grid; gap: 7px; color: var(--muted); font-size: .78rem; font-weight: 800; }
+    .control-panel label, .debug label, .lab-location label, .lab-media label, .lab-product label, .flow label { display: grid; gap: 7px; color: var(--muted); font-size: .78rem; font-weight: 600; }
     input, select, textarea { width: 100%; min-width: 0; border: 1px solid var(--line); border-radius: 10px; padding: 11px 12px; background: var(--paper-light); color: var(--ink); }
     input::placeholder, textarea::placeholder { color: #8b8981; }
-    .button, button { min-height: 42px; border: 1px solid transparent; border-radius: 10px; padding: 10px 13px; background: var(--accent); color: var(--accent-contrast); font-weight: 830; transition: transform .18s ease, filter .18s ease; }
+    .button, button { min-height: 42px; border: 1px solid transparent; border-radius: 10px; padding: 10px 13px; background: var(--accent); color: var(--accent-contrast); font-weight: 600; transition: transform .18s ease, filter .18s ease; }
     button:hover { filter: brightness(.96); transform: translateY(-1px); }
     button.secondary { border-color: var(--line); background: var(--paper-light); color: var(--ink); }
     .control-panel button { width: 100%; }
@@ -1188,7 +1188,7 @@ function renderLabPage(): string {
     .workspace { min-width: 0; padding: clamp(26px, 3vw, 46px); }
     .intro { display: grid; grid-template-columns: minmax(0, 1fr) minmax(230px, .55fr); gap: 32px; align-items: end; padding-bottom: 30px; }
     .eyebrow { color: var(--accent); }
-    .intro h2 { max-width: 720px; margin: 12px 0 0; font-size: clamp(2.9rem, 4.6vw, 5.2rem); font-weight: 830; letter-spacing: -.071em; line-height: .89; }
+    .intro h2 { max-width: 720px; margin: 12px 0 0; font-size: var(--neo-text-section); font-weight: 600; letter-spacing: var(--neo-tracking-display); line-height: var(--neo-leading-display); }
     .intro p:last-child { max-width: 420px; margin: 0; color: var(--muted); font-size: .92rem; line-height: 1.6; }
     .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
     .grid[data-view="single"] { grid-template-columns: minmax(0, 1fr); }
@@ -1196,23 +1196,23 @@ function renderLabPage(): string {
     .conversation-card { --context: var(--commerce); display: flex; min-height: 360px; flex-direction: column; overflow: hidden; border-top: 4px solid var(--context); }
     .conversation-card[data-domain="homes"] { --context: var(--homes); }
     .card-head { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 17px 18px 14px; }
-    .card-head h3 { margin: 4px 0 0; font-size: 1.18rem; letter-spacing: -.025em; }
+    .card-head h3 { margin: 4px 0 0; font-size: 1.18rem; letter-spacing: var(--neo-tracking-heading); }
     .card-kicker { color: var(--context); }
-    .presence { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: .72rem; font-weight: 750; }
+    .presence { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: .72rem; font-weight: 600; }
     .presence::before { width: 7px; height: 7px; border-radius: 50%; background: var(--success); content: ""; }
     .messages { display: flex; min-height: 210px; max-height: 430px; flex: 1 1 auto; flex-direction: column; gap: 10px; overflow: auto; border-block: 1px solid var(--line); padding: 16px; background: rgba(232,225,211,.34); scrollbar-color: var(--line) transparent; }
     .grid[data-view="single"] .messages { min-height: 420px; max-height: 58vh; }
     .message { width: fit-content; max-width: 88%; align-self: flex-end; border: 1px solid #cadce5; border-radius: 14px 14px 4px 14px; padding: 11px 12px; background: #eaf3f7; line-height: 1.4; }
     .message.outbound { align-self: flex-start; border-color: #ded8cd; border-radius: 14px 14px 14px 4px; background: var(--paper-light); }
-    .message small { display: block; margin-bottom: 5px; color: var(--muted); font-size: .68rem; font-weight: 750; }
+    .message small { display: block; margin-bottom: 5px; color: var(--muted); font-size: .68rem; font-weight: 600; }
     .message button, .flow button { min-height: 35px; margin: 9px 6px 0 0; border-color: color-mix(in srgb, var(--context) 70%, black); background: var(--context); color: #171712; font-size: .78rem; }
     .message.media-replies button { display: block; width: 100%; margin: 0; min-height: 44px; border: 0; border-top: 1px solid var(--line); border-radius: 0; background: transparent; color: #087ea4; font-size: .9rem; }
     .message.media-replies button:first-of-type { margin-top: 10px; }
-    .message a { display: inline-flex; margin-top: 8px; color: var(--context); font-weight: 850; }
+    .message a { display: inline-flex; margin-top: 8px; color: var(--context); font-weight: 600; }
     .composer { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; padding: 14px 16px 16px; }
     .composer button { background: var(--context); color: #171712; }
     .utility-panel { display: grid; gap: 12px; border-top: 1px solid var(--line); padding: 14px 16px 16px; background: #faf7f0; }
-    .utility-title { margin: 0; color: var(--homes); font-size: .68rem; font-weight: 900; letter-spacing: .1em; text-transform: uppercase; }
+    .utility-title { margin: 0; color: var(--homes); font-size: .68rem; font-weight: 600; letter-spacing: .1em; text-transform: uppercase; }
     .utility-grid { display: grid; grid-template-columns: 1.25fr .75fr; gap: 12px; }
     .lab-location, .lab-media, .lab-product { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; align-items: end; }
     .lab-location label:last-of-type, .lab-location button, .lab-media button, .lab-product label, .lab-product button { grid-column: 1 / -1; }
@@ -1222,16 +1222,16 @@ function renderLabPage(): string {
 
     .debug { position: sticky; top: 0; align-self: start; min-width: 0; min-height: calc(100vh - 128px); border: 0; border-left: 1px solid #32322e; border-radius: 0; padding: 28px 24px; background: #1b1b19; color: #fffdf8; box-shadow: none; }
     .debug-head { display: flex; align-items: end; justify-content: space-between; gap: 14px; }
-    .debug h2 { margin: 5px 0 0; font-size: 1.55rem; letter-spacing: -.04em; }
+    .debug h2 { margin: 5px 0 0; font-size: 1.55rem; letter-spacing: var(--neo-tracking-display); }
     .debug .panel-label { color: #a8a69e; }
     .debug label { color: #d5d2c9; }
     .debug select { border-color: #4b4a45; background: #292925; color: #fffdf8; }
     .debug .status { color: #aaa89f; }
-    .debug pre { max-height: calc(100vh - 310px); margin: 20px 0 0; overflow: auto; border-top: 1px solid #3c3c38; padding: 20px 0 40px; color: #d8f0c5; font: 11px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; scrollbar-color: #55554e transparent; }
+    .debug pre { max-height: calc(100vh - 310px); margin: 20px 0 0; overflow: auto; border-top: 1px solid #3c3c38; padding: 20px 0 40px; color: #d8f0c5; font: 11px/1.55 var(--neo-font-mono); white-space: pre-wrap; overflow-wrap: anywhere; scrollbar-color: #55554e transparent; }
 
     .modal { position: fixed; z-index: 20; inset: 0; display: flex; align-items: center; justify-content: center; padding: 18px; background: rgba(27,27,25,.72); }
     .flow { width: min(600px, 100%); max-height: 90vh; overflow: auto; border: 1px solid var(--line); border-radius: 26px; padding: 22px; background: var(--paper); box-shadow: 0 28px 80px rgba(0,0,0,.28); }
-    .flow h2 { margin: 18px 0; font-size: 2rem; letter-spacing: -.045em; }
+    .flow h2 { margin: 18px 0; font-size: 2rem; letter-spacing: var(--neo-tracking-display); }
     .flow h3 { margin: 18px 0 0; }
     .flow label { margin-top: 12px; }
     .option { display: flex !important; grid-template-columns: auto 1fr; align-items: center; gap: 8px; margin: 8px 0; }
@@ -1278,7 +1278,7 @@ function renderLabPage(): string {
     .neo-lab .choice-list button { width: 100%; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: white; color: #111b21; padding: 14px; text-align: left; }
     .neo-lab .choice-list small { display: block; margin-top: 4px; color: #667781; }
   </style>
-  <link rel="stylesheet" href="/assets/web/neo-web-system.css?v=20260810-5">
+  <link rel="stylesheet" href="/assets/web/neo-web-system.css?v=20270101-1">
 </head>
 <body class="neo-web neo-lab">
   <div class="site-frame">

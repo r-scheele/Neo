@@ -1,3 +1,4 @@
+import { TYPOGRAPHY_CSS } from "../shared/typography";
 import { NeoApplicationLifecycleError } from "../neo-core/application-lifecycle";
 import type { NeoFieldDefinition } from "../neo-core/application-definition";
 import { exportNeoDocumentChecklist, getNeoDocumentChecklist, listNeoApplicantDocumentProgrammes, listNeoDocumentApplicants, NeoDocumentCollectionError } from "../neo-core/document-collection";
@@ -451,18 +452,19 @@ export function programmeHtmlResponse(status: number, body: string, title: strin
     },
     body: `<!doctype html><html lang="${escapeHtml(copy.locale)}" dir="${copy.direction}"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
       <title${englishFallbackAttributes(titleMessage)}>${escapeHtml(titleMessage.value)} · Neo</title><style>
-      *{box-sizing:border-box}body{margin:0;background:#f4f6f8;color:#182730;font:1rem/1.55 system-ui,sans-serif}
+    ${TYPOGRAPHY_CSS}h1,h2,h3,th,strong,b{font-weight:600}
+      *{box-sizing:border-box}body{margin:0;background:#f4f6f8;color:#182730;font:var(--neo-text-body)/1.55 var(--neo-font-sans)}
       main{max-inline-size:72rem;margin-inline:auto;min-inline-size:0;overflow-wrap:anywhere;padding:clamp(1rem,4vw,3rem)}header{margin-bottom:1.5rem}header>p:first-child{color:#49626e;margin:0}
-      h1,h2,p,dl{margin:.25rem 0 1rem}h1{font-size:clamp(1.85rem,4vw,2.75rem);line-height:1.15}h2{font-size:1.22rem}
+      h1,h2,p,dl{margin:.25rem 0 1rem}h1{font-size:clamp(1.85rem,4vw,2.75rem);line-height:1.15;letter-spacing:var(--neo-tracking-heading)}h2{font-size:var(--neo-text-subhead)}h1,h2{font-weight:600}
       .panel{background:#fff;border:1px solid #dce4e9;border-radius:.75rem;margin:1rem 0;padding:clamp(.9rem,2vw,1.4rem)}
       .metrics,.board{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,10rem),1fr));gap:1rem;margin-bottom:0}
-      .metrics>div,.board>div{border-inline-start:3px solid #087a69;padding-inline-start:.75rem}dt{color:#49626e}dd{font-size:1.25rem;font-weight:650;margin:0}
+      .metrics>div,.board>div{border-inline-start:3px solid #087a69;padding-inline-start:.75rem}dt{color:#49626e}dd{font-size:1.25rem;font-weight:600;margin:0}
       meter{display:block;width:100%;height:1rem}nav,form{display:flex;gap:1rem;flex-wrap:wrap;align-items:end}a{color:#006a62}
-      a[aria-current]{font-weight:650}a:focus-visible,button:focus-visible,input:focus-visible{outline:3px solid #11858a;outline-offset:3px}
+      a[aria-current]{font-weight:600}a:focus-visible,button:focus-visible,input:focus-visible{outline:3px solid #11858a;outline-offset:3px}
       .table-wrap{overflow-x:auto}table{width:100%;border-collapse:collapse;text-align:start}td,th{padding:.65rem;border-bottom:1px solid #dce4e9}
       .applicant-reference{overflow-wrap:anywhere}
       .history{list-style:none;padding:0}
-      .table-wrap+nav{margin-top:1rem}fieldset{min-inline-size:0;margin:.75rem 0;border:1px solid #dce4e9;border-radius:.4rem}legend{font-weight:650}
+      .table-wrap+nav{margin-top:1rem}fieldset{min-inline-size:0;margin:.75rem 0;border:1px solid #dce4e9;border-radius:.4rem}legend{font-weight:600}
       label{display:block;margin:.35rem 0}input:not([type=checkbox]),select,textarea{display:block;max-width:100%;padding:.5rem;border:1px solid #a9bbc4;border-radius:.3rem;font:inherit}
       .application-description{width:min(100%,42rem)}.application-description textarea{width:100%}details{margin-top:1rem}pre{overflow:auto}
       button{padding:.55rem .9rem;background:#006a62;color:white;border:0;border-radius:.3rem;font:inherit}
