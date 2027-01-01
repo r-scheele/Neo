@@ -24,6 +24,7 @@ import {
 import { commerceChatCapabilities, type CommerceCapabilitySwitches } from "../../../whatsapp/neo-commerce/src/commerce-capabilities";
 
 const allOff: CommerceCapabilitySwitches = {
+  ownsShop: true,
   automatedCommerceWritesEnabled: false,
   inWhatsAppPaymentAvailable: false,
   checkoutRefusedForSender: false,
@@ -54,7 +55,10 @@ test("the commerce chat describes only the abilities its switches leave reachabl
     "human_support",
     "privacy_request",
   ]);
+  // Someone without a shop is never told about shop work.
+  assert.deepEqual(ids({ ...allOff, ownsShop: false }), ["catalogue_discovery", "order_tracking", "order_remedies", "human_support", "privacy_request"]);
   const everything = ids({
+    ownsShop: true,
     automatedCommerceWritesEnabled: true,
     inWhatsAppPaymentAvailable: true,
     checkoutRefusedForSender: false,

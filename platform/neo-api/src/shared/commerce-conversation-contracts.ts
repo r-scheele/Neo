@@ -1,3 +1,4 @@
+import type { TurnCapabilityId } from "./turn-capabilities";
 import type { AssistantTurnRunner } from "./assistant-turn";
 import { type DisputeType } from "./domain";
 import { type CatalogueSearchResult } from "../commerce/catalog";
@@ -382,6 +383,8 @@ export type ConversationPlannerInput = {
   capabilities?: readonly string[];
   /** False when Commerce is disabled on the WhatsApp front door. Defaults to true. */
   commerceEnabled?: boolean;
+  /** The capabilities this person may use on this turn, decided from records and switches. Left out, no shop is assumed. */
+  offered?: readonly TurnCapabilityId[];
 };
 
 export type ConversationPlannerCapture = {

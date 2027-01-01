@@ -263,6 +263,70 @@ async function cardToPrepare(db: AppDatabase): Promise<{ sessionId: string; orde
 const bodyOf = (result: Result) => result.outboundMessage?.body ?? "";
 const orderStatuses = (db: AppDatabase) => db.query("SELECT id, status FROM orders ORDER BY id");
 
+test("an open confirmation takes only its own choices, and a wrong shop guess reads nothing behind it", async () => {
+  await withDb(async (db) => {
+    const { orderIds } = await seed(db, { paidOrders: true });
+    const shopTask = async (sessionId: string) => {
+      const { sellerOrders, sellerCustomers } = (await getChatSession(db, sessionId)).metadata as { sellerOrders?: { dispatchConfirmation?: unknown }; sellerCustomers?: unknown };
+      return { sellerOrders, sellerCustomers };
+    };
+    /** An unrelated message planned as this shop task gets an ordinary answer, and the confirmation waits unchanged. */
+    const unrelated = async (sessionId: string, intent: ChatIntent) => {
+      const before = await shopTask(sessionId);
+      const reply = await ingest(db, "Can you suggest a birthday venue?", SELLER, { intent, roleContext: "seller" });
+      assert.ok(bodyOf(reply));
+      assert.doesNotMatch(bodyOf(reply), /order|serum|naira|₦|handoff|courier|recipient|customer|Ada/i);
+      assert.deepEqual(await shopTask(sessionId), before);
+    };
+    const label = (body: string, intent: ChatIntent) => ingest(db, body, SELLER, { intent, roleContext: "seller" });
+
+    const list = await sellerList(db);
+    const sessionId = list.session.id;
+    const review = await tap(db, choice(await tap(db, choices(list)[0]!.id, SELLER), "Accept order").id, SELLER);
+    await unrelated(sessionId, "seller_orders");
+    // The typed label is this confirmation's answer. Typing it still accepts nothing, and the button still works.
+    assert.match(bodyOf(await label("Confirm acceptance", "seller_orders")), /Accept .+ and start preparing it\?/);
+    assert.deepEqual(await statuses(db, orderIds), ["paid", "paid"]);
+    const orderId = (await selectedOrder(db, sessionId))!;
+    let card = await tap(db, choice(review, "Confirm acceptance").id, SELLER);
+    assert.equal((await getOrder(db, orderId)).status, "accepted");
+
+    card = await tap(db, choice(card, "Mark preparing").id, SELLER);
+    card = await tap(db, choice(card, "Mark ready").id, SELLER);
+    card = await tap(db, choice(card, "Request dispatch").id, SELLER);
+    const dispatch = await tap(db, choice(card, "Confirm dispatch").id, SELLER);
+    assert.match(bodyOf(dispatch), /until you confirm this exact current quote/);
+    assert.ok((await shopTask(sessionId)).sellerOrders?.dispatchConfirmation);
+    const status = (await getOrder(db, orderId)).status;
+    await unrelated(sessionId, "seller_orders");
+    assert.match(bodyOf(await label("Confirm dispatch", "seller_orders")), /Nothing was dispatched/);
+    assert.equal((await getOrder(db, orderId)).status, status);
+
+    await ingest(db, "Show my customers", SELLER);
+    await ingest(db, "1", SELLER);
+    const preview = await ingest(db, "thank_you", SELLER);
+    choice(preview, "Confirm send");
+    await unrelated(sessionId, "seller_customers");
+    assert.match(bodyOf(await label("Confirm send", "seller_customers")), /Review the recipient and message/);
+  });
+});
+
+test("a sold order number planned as shopping opens that order for its shop only", async () => {
+  await withDb(async (db) => {
+    const { orderIds } = await seed(db, { paidOrders: true });
+    const order = await getOrder(db, orderIds[0]!);
+    const ask = (from: string) => ingest(db, `Can you find ${order.orderNumber} for me?`, from, { intent: "buyer_discovery", roleContext: "buyer" });
+    const shop = await ask(SELLER);
+    assert.equal(shop.session.currentIntent, "seller_orders");
+    assert.match(bodyOf(shop), /Glow Serum/);
+    assert.match(bodyOf(shop), /Accept order/);
+    const stranger = await ask(OTHER_BUYER);
+    assert.match(bodyOf(stranger), /order/i);
+    assert.doesNotMatch(bodyOf(stranger), /Glow Serum|Bound Store|Ada|paid/i);
+    assert.deepEqual(await statuses(db, orderIds), ["paid", "paid"]);
+  });
+});
+
 test("a second tap on a completed action sends the current state again and does not act again", async () => {
   await withDb(async (db) => {
     const { sessionId, orderId, button } = await cardToPrepare(db);
