@@ -778,3 +778,46 @@ test("signed private sale previews, saves with consent, edits and confirms disca
   assert.equal((await drafts())[0].state, "withdrawn");
   assert.deepEqual(await db.query("SELECT id FROM personal_web_reviews"), []);
 });
+
+test("signed reminder management after selling and searching for housing", async t => {
+  const db = openTestDatabase();
+  const start = customerServer(readEnv({ ...source, STAGING_PRIVATE_TURNS_ENABLED: "true",
+    STAGING_PRIVATE_HOMES_ROUTE: JSON.stringify({ routeId: "commerce-primary", tenantId: "neo",
+      homesTenantId: "neo-homes", catalogue: "local", accountId: source.META_WHATSAPP_BUSINESS_ACCOUNT_ID,
+      addressId: source.META_WHATSAPP_PHONE_NUMBER_ID }) }));
+  let server: Awaited<ReturnType<typeof start>> | undefined;
+  t.after(async () => { await server?.close(); await db.close(); });
+  await runMigrations(db);
+  let app = server = await start(db);
+  const send = async (text: string) => (await app.send("+2348100101296", text)).text;
+  await send("Remind me in two minutes to drink water.");
+  assert.match(await send("Confirm reminder"), /reminder saved/i);
+  assert.match(await send("I want to sell my phone"), /sell/i);
+  assert.match(await send("I’m looking for a one-bedroom apartment in Karsana under ₦3 million per year."), /Karsana/i);
+  await app.close();
+  app = server = await start(db);
+  for (const text of ["Cancel only my reminder.", "Pause only that reminder."]) {
+    assert.match(await send(text), /Your reminders.*drink water/is);
+    assert.deepEqual(await db.query("SELECT state FROM neo_tasks"), [{ state: "running" }]);
+  }
+  for (const action of ["Pause", "Resume", "Change", "Cancel"] as const) {
+    assert.match(await send(action + " that reminder"), /Your reminders.*drink water/is);
+    assert.match(await send("Reminder 1"), /drink water/i);
+    if (action === "Change") {
+      await send("Reschedule");
+      const due = async () => (await db.query<{ next_due_at: Date }>("SELECT next_due_at FROM neo_task_wake_rules WHERE status='active'"))[0].next_due_at;
+      const previous = await due();
+      const startTime = Date.now();
+      const review = await send("in five minutes");
+      assert.match(review, /drink water.*Confirm/is);
+      const reviewed = Date.now();
+      assert.deepEqual(await due(), previous);
+      assert.match(await send("Confirm reminder"), /saved/i);
+      const updated = (await due()).getTime();
+      assert.ok(updated >= startTime + 300_000 && updated <= reviewed + 300_000);
+    } else {
+      assert.match(await send(action + " reminder"), { Pause: /paused/i, Resume: /saved/i, Cancel: /cancelled/i }[action]);
+    }
+  }
+  assert.deepEqual(await db.query("SELECT state FROM neo_tasks"), [{ state: "cancelled" }]);
+});

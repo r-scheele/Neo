@@ -265,17 +265,54 @@ test("signed planner hints can open a review but never grant consent", async t =
     SELECT $1,tenant_id,participant_id,conversation_identity,source_route_id,$1,'paused',apartment_type,area_label,created_at,updated_at,'watching'
     FROM homes_search_subscriptions WHERE id=$2`, [randomUUID(), saved.id]);
   purpose = "request_home_alert";
+  assert.match(await send(phone, "Please create an alert for this."), /which home search/i);
   assert.match(await send(phone, ask), /which home search/i);
   purpose = "resume_home";
   assert.match(await send(phone, back), /which home search/i);
   assert.deepEqual(await db.query("SELECT id FROM neo_tasks"), []);
   assert.deepEqual(await db.query("SELECT id FROM homes_search_subscriptions WHERE notification_consent OR status='active'"), []);
   const unavailable = "+2348019700033";
-  await send(unavailable, question);
+  const rental = "I’m looking for a one-bedroom apartment in Karsana, preferably in an estate. My budget is ₦3 million per year.";
+  await send(unavailable, rental);
   purpose = "request_home_alert";
   assert.match(await send(unavailable, ask), /alerts are unavailable/i);
-  assert.deepEqual(buttons, []);
+  assert.equal(buttons.length, 0);
   assert.deepEqual(generated, []);
+  // A generic follow-up must not silently cross topics. Return to Homes explicitly first.
+  handlers = runtime(true, true, true);
+  for (const customer of [unavailable, "+2348019700092", "+2348019700093"]) {
+    purpose = undefined;
+    if (customer !== unavailable) await send(customer, rental);
+    const details = /one-bedroom apartment in Karsana, up to ₦3,000,000 a year, preferably in an estate/i;
+    const alert = "Please create an alert for this.";
+    if (customer !== "+2348019700093") {
+      await send(customer, "My purchases");
+      purpose = "request_home_alert";
+      assert.match(await send(customer, alert), /which home search/i);
+      purpose = "resume_home";
+      assert.match(await send(customer, back), details);
+    }
+    generated.length = 0;
+    t.mock.timers.tick((customer === unavailable ? 173 : 307) * 60_000);
+    purpose = undefined;
+    const checked = await send(customer, "Can you check again?");
+    assert.match(checked, details);
+    t.diagnostic(checked);
+    const result = await send(customer, alert, "text", true);
+    t.diagnostic(result);
+    assert.deepEqual(generated, []);
+    assert.match(result, details);
+    assert.match(result, /alerts are off/i);
+    if (customer === unavailable) {
+      assert.match(result, /unavailable.*manually/i);
+      assert.ok(!buttons.some(b => b.title === "Notify me"));
+    } else {
+      assert.match(result, /move in.*confirm/i);
+      assert.ok(buttons.some(b => b.title === "Flexible"));
+    }
+  }
+  assert.deepEqual(await db.query("SELECT id FROM homes_search_subscriptions WHERE notification_consent OR status='active'"), []);
+  assert.deepEqual(await db.query("SELECT id FROM neo_notification_intents"), []);
   handlers = runtime(true);
   failure = true;
   await send("+2348019700083", "How do I change settings?");

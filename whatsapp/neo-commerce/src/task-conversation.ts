@@ -33,7 +33,7 @@ const polite = /^(?:(?:please|abeg) )?can you (?:please )?(?=remind me (?:in \w+
 const opening = /^(?:(?:please|abeg) )?(?:remind me\b|every .{1,70}remind me\b|daily.{0,30}remind me\b|remember to ask me\b)/i;
 const start = { test: (s: string) => opening.test(s.replace(polite, "")) };
 const changeTime = /^change that reminder to (?:in )?([a-z]+|\d{1,5}) (mins?|minutes?|hours?|days?|weeks?)$/i;
-const manage = /^(?:(?:show|list|manage|view)(?: me)? )?(?:my )?reminders?$|^(?:pause|resume|cancel|stop|reschedule|change|complete|snooze)(?: my| the| this)? reminder$/i;
+const manage = /^(?:(?:show|list|manage|view)(?: me)? )?(?:my )?reminders?$|^(?:pause|resume|cancel|stop|reschedule|change|complete|snooze)(?: only)?(?: my| the| this| that)? reminder$/i;
 const pending = /^(?:what['’]s waiting for my approval|what is waiting for my approval|pending reminders?|show pending reminders?)$/i;
 const memory = /^(?:what do you remember about me|forget this|stop everything)$/i;
 const normal = (s?: string) => (s ?? "").trim().replace(/[.?!]+$/, "").toLowerCase();

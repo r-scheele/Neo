@@ -207,7 +207,9 @@ function otherHomeSearch(db: AppDatabase, userId: string, now: string) {
 // A later status question may refer to the last rental conversation. It cannot revive an old button or consent.
 async function rentalContext(db: AppDatabase, input: Intent, row: Awaited<ReturnType<typeof current>>) {
   if (!row || !input.homesBrowseTenantId || !input.userId || row.step === "details" || row.step === "kind") return false;
-  if (input.focus?.current && input.now && interestIntent(input.text ?? "") === "check") {
+  const intent = interestIntent(input.text ?? "");
+  if (input.focus?.current && input.now && (intent === "check" || intent === "request")) {
+    if (intent === "request" && await otherHomeSearch(db, input.userId, input.now)) return false;
     return !row.ambiguous && resolveFocus({
       now: input.now, focus: input.focus.current,
       scope: { actorUserId: input.userId, chatSessionId: input.focus.sessionId, routeId: input.routeId, tenantId: input.homesBrowseTenantId },
@@ -216,7 +218,7 @@ async function rentalContext(db: AppDatabase, input: Intent, row: Awaited<Return
   }
   // Consecutive questions can share context, but never skip a change of topic or an erased turn.
   const history = await previousTurns(db, input, 16, true);
-  if (interestIntent(input.text ?? "") === "confusion"
+  if (intent === "confusion"
       && (history[0]?.message_type !== "text" || interestIntent(history[0].body ?? "") !== "check")) return false;
   const prior = history.find((turn, index) => {
     if (turn.message_type !== "text" || !turn.body) return true;

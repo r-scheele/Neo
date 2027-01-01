@@ -47,8 +47,9 @@ async function conversation(t: TestContext, permitted = true) {
       return { providerMessageId: "wamid." + randomUUID() };
     },
   };
+  let passes = 0;
   async function listen(pool: typeof db) {
-    const server = createAppServer({ db: pool, env, whatsappProvider: provider, savedRequestsEnabled: true,
+    const server = createAppServer({ db: pool, env, onWorkerStateChange(running) { if (!running) passes++; }, whatsappProvider: provider, savedRequestsEnabled: true,
       privateTurnsEnabled: true, reminderDeliveryPermission: permitted ? { routeId: "commerce-primary" } : undefined });
     await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
     const stop = () => new Promise<void>(resolve => server.close(() => resolve()));
@@ -99,7 +100,7 @@ async function conversation(t: TestContext, permitted = true) {
     timestamp = Math.floor(now / 1000);
     endpoint = await listen(pool);
   }
-  return { db, env, provider, send, restart, reopen };
+  return { db, env, provider, send, restart, reopen, sent, passes: () => passes };
 }
 
 function controls(reply: WhatsAppOutboundMessage) {
@@ -273,3 +274,31 @@ for (const scenario of ["restart", "change time", "reschedule", "cancel saved", 
       [{ next_due_at: new Date(after + minutes * 60_000) }]);
   });
 }
+
+test("a restarted worker sends the confirmed reminder once without another inbound message", async t => {
+  const chat = await conversation(t);
+  const [confirm] = controls(await chat.send(request));
+  await chat.send(confirm);
+  const db = await chat.restart();
+  const [rule] = await db.query<{ next_due_at: Date }>("SELECT next_due_at FROM neo_task_wake_rules WHERE status='active'");
+  const before = chat.sent.length;
+  chat.env.NEO_TASK_WAKE_PRODUCTION_ENABLED = true;
+  chat.env.PROCESS_ROLE = "worker";
+  await chat.reopen(db, rule.next_due_at.getTime() + 1000);
+  const deadline = performance.now() + 15000;
+  while (performance.now() < deadline) {
+    const occurrence = await db.queryOne<{ id: string }>("SELECT id FROM neo_task_wake_occurrences");
+    if (occurrence && (await reminderDeliveryStatus(db, { participantId: "customer", occurrenceId: occurrence.id }))?.state === "accepted") break;
+    await delay(50);
+  }
+  t.mock.timers.tick(2000);
+  const completed = chat.passes();
+  while (chat.passes() < completed + 2 && performance.now() < deadline) await delay(50);
+  assert.ok(chat.passes() >= completed + 2, "Expected another worker sweep after delivery");
+  const rows = await db.query<{ id: string }>("SELECT id FROM neo_task_wake_occurrences");
+  assert.equal(rows.length, 1);
+  assert.equal((await reminderDeliveryStatus(db, { participantId: "customer", occurrenceId: rows[0].id }))?.state, "accepted");
+  assert.equal(chat.sent.length, before + 1);
+  assert.match(chat.sent[before].interactive?.body ?? "", /drink water/i);
+  assert.equal((await db.query("SELECT id FROM inbox_events")).length, 2);
+});
