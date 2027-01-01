@@ -170,6 +170,10 @@ For a private beta using a real courier, keep `CLOSED_BETA_PROVIDER_WRITES_ENABL
 
 Promoting the same deployment from conversation testing to a certified public transactional beta requires no further access-control shortcut. Complete and record every exact-target certification required by the selected Meta, payment, refund, logistics, catalogue, and object-storage providers; confirm `/health/providers` reports the required capabilities as certified; replace test-only payment credentials with the approved live credentials and matching rotation labels where applicable; then set `CLOSED_BETA_PROVIDER_WRITES_ENABLED=false`, remove or rotate the private invite material, keep automated writes and all provider delivery modes on `outbox`, and redeploy. Do not remove the certification wrapper or reuse private-beta or public-conversation evidence as provider certification.
 
+## Application rollback
+
+If the release enabled reply preferences, follow the [reply preference rollback steps](neo-core/ASSISTANT_REPLY_PREFERENCES.md) so expiry and deletion still run.
+
 ## SQLite cutover and rollback
 
 1. Run `npm run db:copy:postgres -- --sqlite file:/absolute/path/neo.sqlite --postgres postgresql://...` and archive the dry-run report.

@@ -9,6 +9,11 @@ direct command. The worker checks for duplicates and late messages before invoki
 the handler. The preference is scoped to the canonical person and tenant. It
 can be shown, replaced by a new explicit choice or deleted immediately.
 
+This slice supports the Commerce WhatsApp route. Homes routes and Homes accounts
+using only Homes cannot save or load these choices. Homes-only deletion does not
+erase this store. Adding Homes reply preferences requires extending that deletion
+path and verifying that a later Homes sign-in cannot recover erased choices.
+
 The retention period is 90 days from the last explicit save. This matches how long
 Neo keeps an explicitly confirmed workspace preference and gives repeat users a
 stable default. Ordinary messages and reads do not extend retention. The existing

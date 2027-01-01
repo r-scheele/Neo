@@ -1,6 +1,7 @@
 import { eligibleOwner } from "../commerce/personal-items";
 import type { AppDatabase } from "../shared/db";
 import { resolveCanonicalParticipant, type CanonicalParticipantContext } from "../shared/identity";
+import type { WhatsAppInboundWebhookEvent } from "../shared/whatsapp-contracts";
 
 const PURPOSE = "assistant_replies";
 const RETENTION_MS = 90 * 86_400_000;
@@ -25,7 +26,7 @@ function parsePreferenceCommand(body: string | undefined): PreferenceCommand | u
   const forget = /^forget my reply (language|length)$/.exec(text ?? "");
   if (forget) return { action: "forget", kind: forget[1] as Kind };
   const remember = /^remember my reply (language|length)\s*:\s*(.*)$/.exec(text ?? "");
-  if (!remember) return;
+  if (!remember) return text?.startsWith("remember my reply ") ? { action: "unsupported" } : undefined;
   const kind = remember[1] as Kind;
   const value = options[kind].find(option => option === remember[2]);
   if (value) return { action: "remember", kind, value };
@@ -33,11 +34,29 @@ function parsePreferenceCommand(body: string | undefined): PreferenceCommand | u
 }
 
 async function owner(db: AppDatabase, context: CanonicalParticipantContext, write = false) {
+  if (context.domain !== "commerce" || context.claim.kind !== "verified_entry") return;
   const participant = await resolveCanonicalParticipant(db, context, { existingOnly: true });
   if (!participant) return;
   if (write) await db.queryOne("SELECT id FROM users WHERE id=$1 FOR UPDATE", [participant.userId]);
   if (!await db.queryOne(`SELECT 1 FROM users u WHERE u.id=$1 AND ${eligibleOwner}`, [participant.userId])) return;
   return [context.tenantId, participant.userId, PURPOSE] as const;
+}
+
+async function matchesOwnedInbox(db: AppDatabase, context: CanonicalParticipantContext, body: string | undefined) {
+  const row = await db.queryOne<{ payload_json: string }>(`SELECT payload_json FROM inbox_events
+    WHERE id=$1 AND tenant_id=$2 AND domain=$3 AND event_type='whatsapp_message'
+      AND status='processing' AND privacy_erased_at IS NULL AND conversation_key=$4`,
+  [context.inboundEventId, context.tenantId, context.domain, `${context.routeId}:${context.phoneNumber}`]);
+  if (!row) return false;
+  try {
+    // The raw provider envelope can include code units PostgreSQL JSONB cannot represent.
+    const payload = JSON.parse(row.payload_json) as Partial<WhatsAppInboundWebhookEvent> | null;
+    return payload?.channelRoute?.routeId === context.routeId && payload?.channelRoute?.domain === context.domain
+      && payload?.fromPhoneNumber === context.phoneNumber && payload?.messageType === "text"
+      && payload.body === body && (payload.forwarded === undefined || payload.forwarded === false);
+  } catch {
+    return false;
+  }
 }
 
 async function read(db: AppDatabase, scope: readonly [string, string, string], now: string): Promise<Preferences> {
@@ -74,16 +93,7 @@ export async function assistantPreferenceReply(db: AppDatabase, context: Canonic
     // The canonical participant lock covers the eligibility check and write, as it does for erasure.
     const scope = await owner(tx, context, command.action !== "show");
     if (!scope) return "Your reply preferences are unavailable here.";
-    if (!await tx.queryOne(`SELECT 1 FROM inbox_events e
-      WHERE e.id=$1 AND e.tenant_id=$2 AND e.domain=$3 AND e.event_type='whatsapp_message'
-        AND e.status='processing' AND e.privacy_erased_at IS NULL AND e.conversation_key=$4
-        AND e.payload_json::jsonb->'channelRoute'->>'routeId'=$5
-        AND e.payload_json::jsonb->>'fromPhoneNumber'=$6
-        AND e.payload_json::jsonb->>'messageType'='text' AND e.payload_json::jsonb->>'body'=$7
-        AND COALESCE(e.payload_json::jsonb->>'forwarded','false')='false'`,
-    [source, context.tenantId, context.domain, `${context.routeId}:${context.phoneNumber}`, context.routeId, context.phoneNumber, input.body])) {
-      return unavailable;
-    }
+    if (!await matchesOwnedInbox(tx, context, input.body)) return unavailable;
     if (command.action === "show") {
       const saved = await read(tx, scope, input.now);
       const lines = [saved.language && "Language: " + (saved.language === "pidgin" ? "Pidgin" : "English"),

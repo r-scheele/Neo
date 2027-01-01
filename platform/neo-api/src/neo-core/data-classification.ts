@@ -482,6 +482,7 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
   {
     table: "neo_assistant_preferences", category: "workspace_metadata",
     privacySensitiveFields: ["participant_id", "value", "source_event_id"],
+    nonSensitiveFields: ["tenant_id", "purpose", "kind", "consented_at", "expires_at"],
     retention: { kind: "fixed_days", days: 90, note: "An explicitly saved reply preference expires 90 days after the last save." },
     deletion: { method: "participant_erase", note: "Forgetting clears the choice immediately. Privacy fulfilment erases all remaining choices under its scoped hold rules." },
     legalHold: "supported",

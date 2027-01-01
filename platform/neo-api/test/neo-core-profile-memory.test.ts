@@ -223,6 +223,46 @@ test("reply preferences need an explicit choice and support correction, expiry, 
   assert.match((await reply("Remember my reply language: Pidgin"))!, /unavailable/);
 });
 
+test("reply preferences reject Homes and foreign inbox data without parsing provider JSON in PostgreSQL", async () => {
+  const at = NOW.toISOString();
+  const command = "Remember my reply language: Pidgin";
+  const commerce = { tenantId: "neo", routeId: "reply-test", domain: "commerce" };
+  const homes = { tenantId: "neo-homes", routeId: "homes-primary", domain: "homes" };
+  const homesPerson = await verifiedHomesParticipant(db, "+2348010177022");
+  const ordinary = await createUser(db, { phoneNumber: "+2348010177023", roles: ["buyer"] });
+  const other = await createUser(db, { phoneNumber: "+2348010177024", roles: ["buyer"] });
+  const input = { body: command, forwarded: false, messageType: "text", now: at };
+  async function claimed(route: typeof commerce, fromPhoneNumber: string) {
+    const { event } = await receiveInboxEvent(db, { tenantId: route.tenantId, domain: route.domain,
+      provider: "meta", eventType: "whatsapp_message", providerEventId: randomUUID(),
+      conversationKey: `${route.routeId}:${fromPhoneNumber}`, now: at,
+      payload: { channelRoute: route, fromPhoneNumber, messageType: "text", body: command, rawPayload: { unrelated: "\ud800" } },
+    });
+    const active = await claimNextInboxEvent(db, "preferences-boundary", { now: at });
+    assert.equal(active?.id, event.id);
+    return event.id;
+  }
+
+  const homesEvent = await claimed(homes, homesPerson.canonicalPhone);
+  const homesContext = canonicalEntryFromVerifiedRoute(homes, homesPerson.canonicalPhone, homesEvent)!;
+  assert.match((await assistantPreferenceReply(db, homesContext, input))!, /unavailable/);
+  assert.equal(await readAssistantPreferences(db, homesContext, at), undefined);
+  assert.deepEqual(await db.query("SELECT 1 FROM neo_assistant_preferences WHERE tenant_id=$1", [homes.tenantId]), []);
+  await completeInboxEvent(db, homesEvent, undefined, at);
+
+  const event = await claimed(commerce, ordinary.phoneNumber);
+  const trusted = canonicalEntryFromVerifiedRoute(commerce, ordinary.phoneNumber, event)!;
+  const wrongSender = canonicalEntryFromVerifiedRoute(commerce, other.phoneNumber, event)!;
+  const wrongRoute = canonicalEntryFromVerifiedRoute({ ...commerce, routeId: "another-route" }, ordinary.phoneNumber, event)!;
+  assert.match((await assistantPreferenceReply(db, wrongSender, input))!, /unchanged/);
+  assert.match((await assistantPreferenceReply(db, wrongRoute, input))!, /unchanged/);
+  assert.match((await assistantPreferenceReply(db, trusted, { ...input, body: "Remember my reply length: brief" }))!, /unchanged/);
+  assert.deepEqual(await readAssistantPreferences(db, trusted, at), {});
+  assert.match((await assistantPreferenceReply(db, trusted, input))!, /90 days/);
+  assert.deepEqual(await readAssistantPreferences(db, trusted, at), { language: "pidgin" });
+  await completeInboxEvent(db, event, undefined, at);
+});
+
 test("the signed-in canonical participant can manage choices through the private route", async () => {
   const actor = await owner("+2348010177009");
   const homes = await verifiedHomesParticipant(db, actor.phoneNumber);
