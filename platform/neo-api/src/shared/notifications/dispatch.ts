@@ -113,6 +113,27 @@ function isLostConnection(error: unknown) {
     || error instanceof Error && /connection terminated|not queryable|Postgres transaction is not active|connection is not active/i.test(error.message);
 }
 
+/** About 20 seconds of tries: an unsent notice is put back unless the database stays away for most of the lease. */
+const PUT_BACK_TRIES = 20;
+
+/** Runs a step that is safe to repeat before anything was sent, again while the connection is dropped or busy. */
+async function rideOutDrops<T>(step: () => Promise<T>, most = 3): Promise<T> {
+  for (let tries = 1; ; tries += 1) {
+    try {
+      return await step();
+    } catch (error) {
+      if (tries === most || !isRetryableDurablePreDispatchDatabaseError(error) && !isLostConnection(error)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, tries * 100));
+    }
+  }
+}
+
+/** Whether the send is still covered. "unread" means the database could not answer, which is not a refusal. */
+async function stillCovered(read: () => Promise<boolean> | undefined) {
+  return await rideOutDrops(async () => await read() === true).catch((error: unknown) =>
+    isRetryableDurablePreDispatchDatabaseError(error) || isLostConnection(error) ? "unread" as const : false);
+}
+
 function canUseClaim(db: AppDatabase, command: OutboxCommand<unknown, string>, now: string) {
   return lockMessageClaim(db, command).then((expires) => Boolean(expires && expires > now));
 }
@@ -201,7 +222,8 @@ export async function dispatchNotification(db: AppDatabase, command: OutboxComma
   });
   if (!prepared) return;
   // Read before the lease and time checks below, so a slow read cannot carry the send past them.
-  const covered = !prepared.fenced || await runtime.sendStillFree?.(db, prepared.fenced, clock(), prepared.reservation).catch(() => false) === true;
+  // A dropped connection is retried here, on the same attempt and the same hold.
+  const covered = !prepared.fenced || await stillCovered(() => runtime.sendStillFree?.(db, prepared.fenced!, clock(), prepared.reservation));
   // That read took time with no lock held. One last statement sees what arrived since the attempt was reserved:
   // a waiting message, a stop, a pause, or withdrawn consent. This send then waits and is decided again.
   const stopped = prepared.fenced !== undefined && await db.queryOne(
@@ -213,35 +235,40 @@ export async function dispatchNotification(db: AppDatabase, command: OutboxComma
          AND (scope = 'purpose' AND scope_key = $6 OR scope = 'task' AND scope_key = $4))
        OR EXISTS (SELECT 1 FROM neo_tasks WHERE id = $4 AND participant_id = $1 AND state = 'paused')
        OR NOT EXISTS (SELECT 1 FROM neo_notification_intents WHERE delivery_id = $5 AND suppressed_reason IS NULL)`,
-    [delivery.participant_id, participant.phone, clock(), prepared.taskId ?? null, delivery.id, prepared.fenced[0]!.purpose]).then(Boolean, () => true);
+    [delivery.participant_id, participant.phone, clock(), prepared.taskId ?? null, delivery.id, prepared.fenced[0]!.purpose]).then(Boolean, () => "unread" as const);
   // A marketing opt out can arrive from the provider while a send is prepared. It covers every marketing purpose.
   const optedOutOfMarketing = prepared.category === "marketing" && await db.queryOne(
     "SELECT 1 FROM neo_notification_preferences WHERE participant_id = $1 AND marketing_opted_out",
-    [delivery.participant_id]).then(Boolean, () => true);
+    [delivery.participant_id]).then(Boolean, () => "unread" as const);
   const dispatchAt = clock();
   const leaseExpired = dispatchAt >= (command.leaseExpiresAt ?? "");
-  if (leaseExpired || stopped || optedOutOfMarketing || !prepared.stillEligible(dispatchAt)) {
-    await db.withAdvisoryLock(participantLock, () => db.transaction(async (tx) => {
+  const changed = leaseExpired || stopped === true || optedOutOfMarketing === true || !prepared.stillEligible(dispatchAt);
+  const unread = covered === "unread" || stopped === "unread" || optedOutOfMarketing === "unread";
+  // An unused marker left behind by a dropped connection would read as an unknown send, so these writes are retried too.
+  if (changed || unread) {
+    await rideOutDrops(() => db.withAdvisoryLock(participantLock, () => db.transaction(async (tx) => {
       // This worker never invoked transport. A matching fence may abandon its own unused marker.
       if (!await lockMessageClaim(tx, command)) return;
       await tx.execute("UPDATE neo_notification_attempts SET state = 'rejected', updated_at = $2 WHERE id = $1",
         [prepared.attemptId, dispatchAt]);
       await releaseUnsentCostReservation(tx, delivery.id, prepared.attemptId);
-      const reason = leaseExpired ? "lease_expired_before_send" : "policy_changed";
+      const reason = leaseExpired ? "lease_expired_before_send" : changed ? "policy_changed" : "check_unavailable";
+      // An unreadable check waits a little; a change is decided again at once.
+      const until = changed ? dispatchAt : new Date(Date.parse(dispatchAt) + 30_000).toISOString();
       await updateDelivery(tx, delivery.id, "deferred", reason, dispatchAt, true);
-      await deferOutboxCommand(tx, command as OutboxCommand, dispatchAt, dispatchAt, { reasonCode: reason });
-    }));
+      await deferOutboxCommand(tx, command as OutboxCommand, until, dispatchAt, { reasonCode: reason });
+    })), PUT_BACK_TRIES);
     return;
   }
   if (!covered) {
-    await db.withAdvisoryLock(participantLock, () => db.transaction(async (tx) => {
+    await rideOutDrops(() => db.withAdvisoryLock(participantLock, () => db.transaction(async (tx) => {
       if (!await lockMessageClaim(tx, command)) return;
       await tx.execute("UPDATE neo_notification_attempts SET state = 'rejected', updated_at = $2 WHERE id = $1",
         [prepared.attemptId, dispatchAt]);
       await releaseUnsentCostReservation(tx, delivery.id, prepared.attemptId);
       // Held rather than retried: the next preparation may read the same stale publisher estimate.
       await finishWithoutSend(tx, command, delivery.id, "held", "budget_unavailable", dispatchAt);
-    }));
+    })), PUT_BACK_TRIES);
     return;
   }
   // The durable reservation is the send boundary. The transport runs with no participant
