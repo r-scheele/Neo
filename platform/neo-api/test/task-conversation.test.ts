@@ -384,3 +384,29 @@ test("an interrupted reminder accepts only its current review cancellation", asy
   assert.equal(await reminderReviewCancel(db, actor), undefined);
   assert.deepEqual(await listReminders(db, actor), saved);
 });
+
+test("two-minute reminders need one current review and cannot be confirmed at the deadline", async t => {
+  const db = openTestDatabase();
+  t.after(() => db.close());
+  await runMigrations(db);
+  const route = { tenantId: "neo", routeId: "chat", domain: "commerce" as const };
+  const phone = "+2348019600001";
+  await insertFixtureUser(db, "owner", phone);
+  const actor = { ...route, userId: "owner", context: canonicalEntryFromVerifiedRoute(route, phone)!, now };
+  const send = (text?: string, choiceId?: string, at = now) => db.transaction(tx =>
+    taskConversation(tx, { ...actor, eventId: randomUUID(), now: at, text, choiceId, deliveryAvailableAt: async () => true }));
+  const first = await send(water);
+  const next = await send("Remind me in two minutes to call my mum.");
+  assert.match(next!.body, /replaces your previous unsaved reminder/i);
+  assert.match(next!.body, /call my mum.*10:02.*WhatsApp task updates/is);
+  assert.equal((await send(undefined, first!.choices![0].id))?.outcome, "expired");
+  assert.deepEqual(await send("Show pending reminders"), next);
+  const late = await send(undefined, next!.choices![0].id, "2026-12-31T09:02:21.000Z");
+  assert.match(late!.body, /time has passed.*what time/is);
+  assert.equal((await listReminders(db, actor)).length, 0);
+  assert.notEqual((await getNotificationPermission(db, "owner", "purpose", "task_updates"))?.granted, true);
+  const changed = await send("in two minutes", undefined, "2026-12-31T09:02:22.000Z");
+  const saved = await send(undefined, changed!.choices![0].id, "2026-12-31T09:02:30.000Z");
+  assert.equal(saved!.body, "Reminder saved for today at 10:04 (Africa/Lagos).");
+  assert.deepEqual((await listReminders(db, actor)).map(r => r.nextDueAt), ["2026-12-31T09:04:22.000Z"]);
+});

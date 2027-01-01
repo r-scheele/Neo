@@ -20,7 +20,10 @@ After switching topics, type **Show pending reminders** to return to the open re
 **Cancel review** discards only that review. Buttons from a discarded review cannot
 change a newer reminder or cancel a listing.
 
-Confirmation saves the task and its schedule together and allows WhatsApp task updates.
+One confirmation saves the task and its schedule together and allows WhatsApp task updates.
+“In two minutes” counts from the request. Confirming at or after the due time asks
+for a new time. A second complete request tells you that it replaces the previous
+unsaved reminder. Only the latest buttons work.
 A prior STOP remains in effect. A delivery warning means the reminder can be saved
 but messaging is unavailable for that time. A saved reminder does not prove delivery.
 The worker checks permission again when it runs. If the provider times out,

@@ -118,7 +118,7 @@ export async function taskConversation(db: AppDatabase, input: Input): Promise<R
     });
     return render(body, draft, confirmation.id);
   }
-  async function review(d: Omit<Draft, "options">): Promise<Reply> {
+  async function review(d: Omit<Draft, "options">, replacing = false): Promise<Reply> {
     if (!d.text || /^(?:this|that|it|about this)$/i.test(d.text))
       return show("What should I remind you about? Reply “to call my landlord”, for example.", { ...d, text: undefined, options: [discard] });
     if (d.text.length > 240 || unsafe.test(d.text)) return Promise.resolve({ body: "Use a short description without passwords, codes or card numbers. Nothing was saved." });
@@ -126,7 +126,8 @@ export async function taskConversation(db: AppDatabase, input: Input): Promise<R
     const at = d.when.kind === "once" ? d.when.at : resolveNeoTaskWallTime(d.when.local, d.zone);
     if (Date.parse(at) <= Date.parse(now)) return show("That time has passed. Choose a future time.", { ...d, when: undefined, options: [discard] });
     const cadence = d.when.kind === "once" ? "One-time" : d.when.kind;
-    return show(d.text + "\n" + display(at, now, d.zone) + "\n" + cadence + " reminder\nChoose “Confirm reminder” to allow WhatsApp task updates, including this reminder." + await deliveryNote(at),
+    const notice = replacing ? "This replaces your previous unsaved reminder.\n" : "";
+    return show(notice + d.text + "\n" + display(at, now, d.zone) + "\n" + cadence + " reminder\n“Confirm reminder” saves it and allows WhatsApp task updates." + await deliveryNote(at),
       { ...d, options: [{ title: "Confirm reminder", action: "save" }, { title: "Change time", action: "change" }, discard] });
   }
   const activeReminders = async () => (await listReminders(db, actor)).filter(r => r.state === "scheduled" || r.state === "paused");
@@ -152,7 +153,7 @@ export async function taskConversation(db: AppDatabase, input: Input): Promise<R
       const request = reminderRequest(text.replace(polite, "").replace(/^(please|abeg) /i, "").replace(/^remember to ask me/i, "remind me"), now, zone);
       if (request.needsDate) return askDate;
       if (!request.text && request.date && d?.text && !d.target) request.text = d.text;
-      return await review({ ...request, zone });
+      return await review({ ...request, zone }, !!d?.text && !!d.when && !d.target);
     }
     const change = !choiceId && changeTime.exec(s);
     if (change) {
@@ -192,7 +193,8 @@ export async function taskConversation(db: AppDatabase, input: Input): Promise<R
     if (!action || (!due && (!open || !d))) return stale;
     if (action === "save" && d?.when) {
       const dueAt = d.when.kind === "once" ? d.when.at : resolveNeoTaskWallTime(d.when.local, d.zone);
-      if (Date.parse(dueAt) <= Date.parse(now)) return await review({ ...d, when: undefined });
+      if (Date.parse(dueAt) <= Date.parse(now)) return await show("That time has passed. What time should I use instead?",
+        { ...d, when: undefined, options: [discard] });
     }
     const target = due ? { reminderId: due[2], expectedVersion: Number(due[3]) } : selected?.target ?? d?.target;
     const r = target && (await listReminders(db, actor)).find(x => x.id === target.reminderId && x.version === target.expectedVersion);
@@ -224,7 +226,10 @@ export async function taskConversation(db: AppDatabase, input: Input): Promise<R
         const saved = target ? await rescheduleReminder(tx, actor, { ...target, when: d.when })
           : await createReminder(tx, actor, { requestId, text: d.text, when: d.when, zone: d.zone });
         const granted = await grantReminderPermission(tx, userId, { routeId, eventId });
-        result = { body: "Reminder saved.\n" + describe(saved, now, d.zone) + (granted ? note : "\nTask notifications are stopped. No message will be sent.") };
+        const acknowledgement = granted && !note && d.when.kind === "once" && saved.nextDueAt
+          ? "Reminder saved for " + display(saved.nextDueAt, now, d.zone).replace(/^Today/, "today") + "."
+          : "Reminder saved.\n" + describe(saved, now, d.zone) + (granted ? note : "\nTask notifications are stopped. No message will be sent.");
+        result = { body: acknowledgement };
       } else if (target && r) {
         const args = { ...target, requestId };
         const changed = action === "snooze" ? await snoozeReminder(tx, actor, { ...args, minutes: 15 })
