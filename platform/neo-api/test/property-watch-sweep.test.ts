@@ -568,20 +568,32 @@ test("a home answered before its first alert is queued gets none, and someone el
   assert.deepEqual(sent.map((message) => message.toPhoneNumber), [other!.phone]);
 }); });
 
-for (const replaced of [false, true])
-  test(`opening a home whose photo fails does not hold back its ${replaced ? "replacement" : "first"} alert`, (t) => { atSendTime(t); return withWatchers(1, async (db, [person]) => {
+/** The person opens the home and its cover photo cannot be prepared, so Neo asks staff for another one. */
+async function openWithBrokenPhoto(db: AppDatabase, match: { id: string; seeker: string }) {
+  const renter = { tenantId: "neo-homes", participantId: match.seeker };
+  await db.execute("UPDATE homes_listings SET matched_media_permission=TRUE");
+  await db.execute("UPDATE homes_listing_media SET status='approved'");
+  const broken: UploadStorage = { ...storage, async get() { throw new Error("photo unavailable"); } };
+  const shown = await homesMediaPreview(db, { tenantId: "neo-homes", sourceEventId: "open", routeId: route.routeId, uploadStorage: broken,
+    mediaConfig: { baseUrl: "http://127.0.0.1", secret: "synthetic-media-secret" } }, renter, await homesPropertyDetail(db, renter, match.id));
+  assert.equal(shown.outcome, "homes_property_photo_failed");
+}
+/** The task exactly as the version before this rule saved it. Its words are spelled out so a change to them fails here. */
+const openOnOlderWorker = (db: AppDatabase, match: { id: string; seeker: string; listing: string }) =>
+  requestHomesOperation(db, { tenantId: "neo-homes", participantId: match.seeker }, { kind: "question", matchId: match.id, sourceEventId: "open",
+    question: `Approved photo for Home ${match.listing.slice(0, 8)} could not be prepared. Staff should obtain a usable permitted replacement.` });
+
+for (const replaced of [false, true]) for (const by of ["this worker", "an older worker and retried by this one", "this worker and retried by an older one"])
+  test(`a home opened with a failing photo, saved by ${by}, makes one staff task and keeps its ${replaced ? "replacement" : "first"} alert`, (t) => { atSendTime(t); return withWatchers(1, async (db, [person]) => {
     let covered = replaced;
     const { sent, property, drain } = await delivering(db, async () => covered);
     assert.equal((await property.sweep(now)).captures, replaced ? 1 : 0);
-    const match = (await db.queryOne<{ id: string; seeker: string }>("SELECT id, seeker_participant_id AS seeker FROM homes_matches"))!;
-    const renter = { tenantId: "neo-homes", participantId: match.seeker };
-    await db.execute("UPDATE homes_listings SET matched_media_permission=TRUE");
-    await db.execute("UPDATE homes_listing_media SET status='approved'");
-    const broken: UploadStorage = { ...storage, async get() { throw new Error("photo unavailable"); } };
-    const shown = await homesMediaPreview(db, { tenantId: "neo-homes", sourceEventId: "open", routeId: route.routeId, uploadStorage: broken,
-      mediaConfig: { baseUrl: "http://127.0.0.1", secret: "synthetic-media-secret" } }, renter, await homesPropertyDetail(db, renter, match.id));
-    assert.equal(shown.outcome, "homes_property_photo_failed");
-    assert.equal((await db.query("SELECT id FROM homes_operations_tasks WHERE match_id=$1", [match.id])).length, 1, "staff were asked for a photo");
+    const match = (await db.queryOne<{ id: string; seeker: string; listing: string }>(
+      "SELECT id, seeker_participant_id AS seeker, listing_id AS listing FROM homes_matches"))!;
+    if (by.startsWith("an older")) await openOnOlderWorker(db, match);
+    await openWithBrokenPhoto(db, match);
+    if (by.endsWith("an older one")) await openOnOlderWorker(db, match);
+    assert.deepEqual(await db.query("SELECT source_event_id AS event, match_id AS match FROM homes_operations_tasks"), [{ event: "open", match: match.id }]);
     covered = true;
     if (replaced) {
       await setRent(saying(db, person!), "₦3.5m");

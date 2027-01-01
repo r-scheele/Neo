@@ -56,7 +56,7 @@ const ANSWERED = `(EXISTS (SELECT 1 FROM homes_listing_reports a WHERE a.tenant_
     AND (EXISTS (SELECT 1 FROM homes_interests a WHERE a.tenant_id=o.tenant_id AND a.match_id=o.id
         AND a.seeker_participant_id=o.seeker_participant_id)
       OR EXISTS (SELECT 1 FROM homes_operations_tasks a WHERE a.tenant_id=o.tenant_id AND a.match_id=o.id
-        AND NOT starts_with(a.source_event_id,'${HOMES_PREVIEW_TASK}'))
+        AND NOT (a.kind='question' AND a.question=replace('${HOMES_PREVIEW_TASK}','{home}',left(o.listing_id,8))))
       OR EXISTS (SELECT 1 FROM homes_media_dispatches a WHERE a.tenant_id=o.tenant_id
         AND a.participant_id=o.seeker_participant_id AND a.match_id=o.id)
       OR EXISTS (SELECT 1 FROM homes_connection_events a WHERE a.tenant_id=o.tenant_id AND a.subject_type='match'
