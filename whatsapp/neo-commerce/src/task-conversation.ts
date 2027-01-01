@@ -9,7 +9,7 @@ import { grantReminderPermission } from "../../../platform/neo-api/src/shared/no
 import { NeoTaskError } from "../../../platform/neo-api/src/neo-core/tasks";
 import { DEFAULT_NEO_TASK_ZONE, resolveNeoTaskWallTime } from "../../../platform/neo-api/src/neo-core/task-wake-rules";
 import { createReminder, listReminders, rescheduleReminder, cancelReminder, pauseReminder, resumeReminder,
-  completeReminder, snoozeReminder, type Reminder } from "../../../platform/neo-api/src/neo-core/reminders";
+  completeReminder, snoozeReminder, reminderTargetsCurrent, type Reminder } from "../../../platform/neo-api/src/neo-core/reminders";
 import { reminderRequest, localDay, type Timing } from "./reminder-request";
 
 type Turn = { tenantId: string; routeId: string; userId: string; now: string; text?: string; choiceId?: string };
@@ -45,6 +45,25 @@ async function current(db: AppDatabase, t: Turn) {
   if (open && open.confirmation.expiresAt > t.now && verifyDomainConfirmationDigests(open.confirmation)) return open;
 }
 const reviewChoiceId = (id: string, index: number) => "rt:" + id + ":" + index;
+
+/** A delayed rejection must never offer typed actions from a different review or task version. */
+export async function reminderFallbackText(db: AppDatabase, tenantId: string, routeId: string | undefined,
+  phone: string, body: string, choices: { id: string; title: string }[]): Promise<string> {
+  const owner = await db.queryOne<{ id: string }>("SELECT id FROM users WHERE phone_number=$1 AND identity_state='active'", [phone]);
+  if (!owner || !routeId) return stale.body;
+  const actor = { tenantId, routeId, userId: owner.id, now: new Date().toISOString() };
+  const review = (await current(db, actor))?.confirmation;
+  if (!review || review.displayedSummary !== body || review.payload.options.length !== choices.length ||
+      !choices.every(({ id, title }, i) => id === reviewChoiceId(review.id, i)
+        && title === review.payload.options[i].title && typed(review.payload, normal(title)) === review.payload.options[i])) {
+    return choices[0]?.title === "Confirm reminder"
+      ? "That reminder option is no longer available. Type Show pending reminders to check." : stale.body;
+  }
+  const { target, options } = review.payload;
+  const targets = target ? [target] : options.flatMap(o => o.target ? [o.target] : []);
+  if (!await reminderTargetsCurrent(db, actor, targets)) return stale.body;
+  return [body, "Options:", ...options.map(o => "- " + o.title), "Reply with one of these options."].join("\n");
+}
 
 export async function reminderReviewCancel(db: AppDatabase, actor: Turn): Promise<string | undefined> {
   const review = (await current(db, actor))?.confirmation;
@@ -135,10 +154,11 @@ export async function taskConversation(db: AppDatabase, input: Input): Promise<R
     const all = rowsForEdit ?? (activeOnly ? await activeReminders() : await listReminders(db, actor));
     if (activeOnly && !all.length) return { body: "No active reminders to change." };
     const rows = all.slice(page * 9, page * 9 + 9);
-    if (!rows.length) return { body: "No reminders here. Try “Remind me in 2 minutes to drink water”." };
+    const notice = s === "stop everything" ? "Nothing stopped yet. Select a reminder to cancel. Other tasks and alerts are separate.\n" : "";
+    if (!rows.length) return { body: notice + "No reminders here. Try “Remind me in 2 minutes to drink water”." };
     const options: Option[] = rows.map((r, i) => ({ title: "Reminder " + (i + 1), description: r.text.slice(0, 60), action: "select", target: targetOf(r) }));
     if (all.length > page * 9 + rows.length) options.push({ title: "More reminders", action: "next" });
-    return show("Your reminders\n" + rows.map((r,i) => (i+1) + ". " + describe({ ...r, text: r.text.slice(0, 46) }, now, zone).slice(0, 98)).join("\n") + "\nChoose a reminder or type Reminder 1.", { zone, options, page, activeOnly });
+    return show(notice + "Your reminders\n" + rows.map((r,i) => (i+1) + ". " + describe({ ...r, text: r.text.slice(0, 46) }, now, zone).slice(0, 98)).join("\n") + "\nChoose a reminder or type Reminder 1.", { zone, options, page, activeOnly });
   }
   await db.execute("SAVEPOINT reminder_turn");
   try {
@@ -171,10 +191,7 @@ export async function taskConversation(db: AppDatabase, input: Input): Promise<R
     if (!choiceId && pending.test(s)) return c && d && d.page === undefined && (d.text !== undefined || d.when || d.date) ? render(c.displayedSummary, d, c.id) : { body: "No reminder is waiting for confirmation." };
     if (!choiceId && memory.test(s) && !(s === "forget this" && c && d?.page === undefined && d?.options.some(o => o.action === "discard"))) {
       const reminders = (await listReminders(db, actor)).filter(r => r.state !== "done" && r.state !== "cancelled");
-      if (s === "stop everything") {
-        const reply = await list();
-        return { ...reply, body: "Nothing stopped yet. Select a reminder to cancel. Other tasks and alerts are separate.\n" + reply.body };
-      }
+      if (s === "stop everything") return await list();
       const summary = reminders.length ? reminders.length + " current reminder(s). Type Show my reminders." : "No current reminders.";
       const review = c && d?.text ? " One reminder review is open. Type Forget this to discard it." : "";
       return { body: summary + review + " Type My activity for searches and other tasks. This excludes long-term profile preferences." };
