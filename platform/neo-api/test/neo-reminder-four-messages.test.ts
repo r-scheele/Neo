@@ -46,7 +46,16 @@ const source = {
 /** The offline planner does not know this request by its words, as the real one does. */
 const planner: typeof mockConversationPlanner = { ...mockConversationPlanner, plan: (input) => /^delete my neo data$/i.test(input.body ?? "")
   ? { intent: "privacy_request", roleContext: "buyer", confidence: 1, replyMode: "text", action: "none", selectionIndex: 0, needsClarification: false, clarificationQuestion: "", language: "en-NG", reason: "fixture" }
+  : POINTING[input.body ?? ""] ? { ...mockConversationPlanner.plan(input), purpose: "existing_activity",
+    activity: { kind: "any", name: "", position: 0, day: "none", ...POINTING[input.body!] } } as unknown as ReturnType<typeof mockConversationPlanner.plan>
   : mockConversationPlanner.plan(input) };
+/** What the real planner would say these words point at, for the replies that can follow what a conversation is about. */
+const POINTING: Record<string, object> = {
+  "Pause that one": { operation: "pause", reference: "focus" }, "pause it": { operation: "pause", reference: "none", kind: "reminder" },
+  "What about that one?": { operation: "show", reference: "none", kind: "reminder" },
+  "cancel that one": { operation: "cancel", reference: "recent", day: "today", kind: "reminder" },
+  "Show that one": { operation: "show", reference: "recent", day: "today" }, "the first one": { operation: "pause", reference: "ordinal", position: 1 },
+  "Pause call my mum": { operation: "pause", reference: "named", kind: "reminder", name: "call my mum" } };
 const settings = (named: string | null = owner) => readEnv({ ...source, STAGING_REMINDER_SENDS: named ? `1:${named}` : "" });
 const route = configuredStagingWhatsAppRoute(settings());
 
@@ -629,7 +638,7 @@ for (const sent of [true, false]) journey(`words that only point at the test's r
   if (sent) await s.remind(); else await s.confirm();
   const questions = async () => (await s.db.query("SELECT 1 FROM platform_pending_confirmations WHERE domain = 'reminder-chat'")).length;
   const before = await questions();
-  for (const words of ["Pause that one", "pause it", "What about that one?", "cancel that one", "Show that one", "the first one", "Pause call my mum"]) {
+  for (const words of Object.keys(POINTING)) {
     const { out } = await s.says(owner, words);
     for (const reply of out) assert.doesNotMatch(JSON.stringify(reply), /rt:|call my mum/, words);
   }

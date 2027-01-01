@@ -80,5 +80,7 @@ focus needs no extra marking for it. In the change that connects the module:
   message that asked for it and the signed tap on its button.
 - Read reminders through `listReminders`, which leaves out the test's reminder once the test is over. Do not settle on a
   reminder kept in focus without finding it there again.
-- Test "what about that one?", "the second one", "pause it" and a reminder named by its words, each for the test's
-  reminder and for another one, during and after the test.
+- Words alone can then open a reminder's question, as "pause that one" does. They cannot reach the test's reminder: a message
+  during the test cancels it before the reply is worked out, and afterwards `listReminders` leaves it out. Keep
+  `test/neo-reminder-four-messages.test.ts` ("words that only point at the test's reminder") passing with the module
+  connected. It gives the planner's answer for each phrase.
