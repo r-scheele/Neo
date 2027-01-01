@@ -1105,7 +1105,7 @@ for (const when of ["before the failure is recorded", "while the failure reads t
   }));
 }
 
-for (const [moment, handed] of [["before the handover", false], ["after the handover", true]] as const) {
+for (const [moment, handed] of [["before the handover", false], ["after a handover whose reply was lost", true]] as const) {
   test(`erasing a person ${moment} ${handed ? "keeps" : "releases"} the money held, and nothing is sent after it`, () => withDb(async (f) => {
     const staged = await paidReminder(f);
     await f.publish();
