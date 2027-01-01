@@ -166,6 +166,8 @@ Example: continuing to pay can create a payment-pending order, reserve inventory
 
 ### When a reply is rejected
 
+The outbound sender inventory tracks both Flow and text replacements under `enqueueWhatsAppFailureFallback`. Run `node --import tsx --test test/security-outbound-inventory.test.ts` from `platform/neo-api` to check that the queue call still matches the reviewed entry.
+
 If Meta rejects a reply's buttons, list or link with HTTP 400 and code 100, 131008, 131009 or 131051, nothing was sent. The worker queues the same words once as plain text. It runs no action and takes no payment. A newer customer message still supersedes it. Once a reply has a Flow fallback or a text copy, replaying the rejected command sends nothing.
 
 **Unknown fallback outcome.** A Flow fallback or text copy that times out may have arrived. It stays `reconciling`: `queue:ops` refuses both replay and `reconcile-failed`, whatever note or reference is given, because Neo stores no receipt that could prove it did not arrive. `reconcile-succeeded` still records it as delivered when the provider shows it was. Unlike other unknown replies, it does not hold back later replies to the customer, since it will never be sent again.
