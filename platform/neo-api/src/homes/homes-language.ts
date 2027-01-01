@@ -96,8 +96,6 @@ const editBudget = /^(.+?)(?:\s*,\s*|\s+)(?:(?:and|for|with|at)\s+)?(?:(?:change
 const quotedArea = /^[“"]([^“”"]*\p{L}[^“”"]*)[”"]$/u;
 // “Lekki, preferably in an estate”: the area, then a wish that `extractHomesFollowUpDemandCriteria` reads. “I prefer it” is a remark.
 const editWish = /^([“"][^“”"]+[”"][^“”"]*?|[^“”"]+?)(?:\s*[,.;(–—]\s*|\s+-\s+|\s+)(?:(?:and|with)\s+)?((?:(?:(?:i|we)(?:['’]d)?\s+(?:would\s+)?)?prefer(?:ably)?|ideally|(?:(?:i|we|it)\s+)?must\s+have|(?:it\s+)?must\s+be|(?:i|we)\s+require)\b(?!\s+(?:it|that|this|there|them)\b).*)$/is;
-// An amount on its own may be the cost of the wish before it, so Neo does not use it as the budget.
-const amountAlone = /^(?:(?:for|at|under|below|up\s+to|max)\s+)?(?:(?:₦|NGN|N)\s?\d[\d,.]*|\d[\d,.]*\s?(?:k|m|million|thousand)\b)(?:\s?(?:k|m|million|thousand))?(?:\s*(?:\/|per|an?|every)?\s*(?:year|yr|annum|month|yearly|annually|monthly))?(?:\s+max)?$/i;
 const courtesy = /^(?:(?:please|pls|abeg|thanks|thank\s+you|and|also)\b(?:\s+(?:a\s+lot|so\s+much|very\s+much|in\s+advance|sir|ma|neo)\b)*[\s,]*)+/i;
 const wishBreak = /[.;!?](?=\s|$)|\n|(?:,\s*(?:and\s+)?|\s+and\s+)(?=(?:(?:i|we|it)\s+)?must\s+have\b)/i;
 const wishStart = /^(?:(?:and|also)\s+)?(?:(?:(?:i|we)(?:['’]d)?\s+(?:would\s+)?)?prefer|ideally|(?:(?:i|we|it)\s+)?must\s+have|(?:it\s+)?must\s+be|(?:i|we)\s+require)/i;
@@ -164,6 +162,25 @@ function readHomeRequest(text: string, now: string | undefined): HomesDemandCrit
   return { ...budget, criteria: { ...budget?.criteria, apartmentType } };
 }
 
+const budgetNoun = /\b(?:budget|rent|limit|package|(?:i|we)\s+(?:can|could|will)\s+(?:pay|spend|afford))\b/i;
+const budgetVerb = /^(?:(?:change|set|make|raise|increase|reduce|lower|update)\s+)?(?=.)|\b(?:between|from|now|new)\b/gi;
+const moveWords = /\b(?:(?:i|we)\s+(?:can|will|want\s+to|need\s+to)|move|moving|date|is|my|our|\d{4}|\d{1,2})\b/gi;
+
+/** A home type, a budget or a move-in date, when that is the whole text. `amount` marks money that is not clearly the budget. */
+function readWholePart(text: string, now: string | undefined): { read?: HomesDemandCriteriaExtraction; amount?: boolean } {
+  const home = readHomeRequest(text, now);
+  if (home) return { read: home };
+  const { criteria: { apartmentType: _mentioned, areaLabel: _place, ...criteria }, proximityReference: _landmark, ...questions } = extractHomesFollowUpDemandCriteria(text, now, { budgetKnown: true, areaKnown: true });
+  const { amounts } = scanLocalValues(text), [first] = amounts, final = amounts.at(-1);
+  if (first && final) {
+    const phrase = budgetPhrase(text, 0, { start: final.start, end: final.end }), before = text.slice(0, first.start).replace(budgetVerb, " ");
+    const between = text.slice(first.end, Math.max(first.end, final.start)).replace(/\b(?:and|to|or|per|a|year|month)\b/gi, "");
+    const whole = budgetNoun.test(text) && budgetClause.test(before) && !/[\p{L}\d]/u.test(between + text.slice(phrase?.end ?? final.end));
+    return whole ? { read: { ...questions, criteria } } : { amount: true };
+  }
+  return criteria.moveInStart && !/[a-z\d]/i.test(text.replace(dateWords, "").replace(moveWords, "")) ? { read: { criteria: { moveInStart: criteria.moveInStart, ...(criteria.moveInEnd ? { moveInEnd: criteria.moveInEnd } : {}) } } } : {};
+}
+
 /**
  * What follows the area: a wish, then any further sentences. Every part is either used or returned in `unread`,
  * so a reply can name it. A part that contradicts an earlier one is not used.
@@ -179,7 +196,7 @@ function readEditWish(text: string, area: string, now: string | undefined): Home
     return true;
   };
   // “St. Mary” and “No. 5” are not the end of a sentence. “Main St.” is.
-  const sentences = text.replace(/(?<![A-Z]\w*\s)\b(St|Dr|Mr|Mrs)\.(?=\s+[A-Z])|\b(No)\.(?=\s+\d)/g, "$1$2").split(wishBreak).map(part => part.trim()).filter(part => /[\p{L}\d]/u.test(part));
+  const sentences = text.replace(/(?<![A-Z]\w*\s)\b(St|Dr|Mr|Mrs)\.(?=\s+[A-Z])|\b(No)\.(?=\s+\d)/g, "$1$2").split(wishBreak).map(part => part.replace(/^[\s(•*–—-]+/, "").trim()).filter(part => /[\p{L}\d]/u.test(part));
   let last: "preferences" | "hardRequirements" = "preferences";
   for (const [index, sentence] of sentences.entries()) {
     if (!index || wishStart.test(sentence)) {
@@ -192,16 +209,17 @@ function readEditWish(text: string, area: string, now: string | undefined): Home
       if (saved) last = criteria.hardRequirements ? "hardRequirements" : "preferences";
       continue;
     }
-    // “With a balcony” or “and a borehole” on the next line goes on with the last wish.
-    if (/^(?:with|and\s+an?)\s+\S/i.test(sentence)) { use(sentence, { criteria: { [last]: sentence } }); continue; }
     const said = sentence.replace(courtesy, "");
     if (!said) continue;
-    const home = readHomeRequest(said, now);
-    if (home) { use(sentence, home); continue; }
-    for (const part of said.split(/,\s+(?:(?:and|but|then)\s+)?|\s+(?:and|but|then)\s+/i).filter(Boolean)) {
-      if (amountAlone.test(part)) { all.unread.push(part); amountLeft = true; continue; }
-      const { criteria: { apartmentType: _mentioned, areaLabel, ...criteria }, proximityReference: _landmark, ...questions } = extractHomesFollowUpDemandCriteria(part, now, { budgetKnown: true, areaKnown: true });
-      use(part, readHomeRequest(part, now) ?? (areaLabel ? undefined : { ...questions, criteria }));
+    const whole = readWholePart(said, now);
+    if (whole.read) { use(said, whole.read); continue; }
+    // “With a balcony” or “and a borehole” on the next line goes on with the last wish.
+    if (!whole.amount && /^(?:with|and\s+an?)\s+\S/i.test(sentence)) { use(sentence, { criteria: { [last]: sentence } }); continue; }
+    for (const part of said.split(/,\s*(?!\d)(?:(?:and|but|then|so)\s+)?|\s+(?:and|but|then|so)\s+|\s+for\s+(?=an?\s)|\s+(?=with\s+an?\s)/i).filter(Boolean)) {
+      // “My budget” left over from “my budget for a 3 bedroom flat is ₦5m” says nothing by itself.
+      if (budgetClause.test(part)) continue;
+      const { read, amount } = readWholePart(part, now);
+      if (!use(part, read) && amount) amountLeft = true;
     }
   }
   all.amountInWish = amountLeft || scanLocalValues([all.criteria.preferences, all.criteria.hardRequirements].filter(Boolean).join("; ")).amounts.length > 0;
