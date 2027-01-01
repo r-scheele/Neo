@@ -123,13 +123,20 @@ test("ordinary code is sent without its language name, including addresses on th
   for (const language of ["python", "c++", "Objective-C", "SQL ", ""]) {
     assert.equal(acceptableAssistantReply(fenced(server, language), new Set()), fenced(server), language);
   }
+  assert.equal(acceptableAssistantReply("```python\t\r\nx = 1\n```", new Set()), "```\r\nx = 1\n```");
+  // Visible characters stay. Invisible ones are removed, in code as anywhere else, because they can hide what it does.
+  assert.equal(acceptableAssistantReply(fenced('print("a\u200b\u202eb — ₦ é")'), new Set()), fenced('print("ab — ₦ é")'));
+  for (const code of ["# see example.com.", "connect example.com:8080/path?x=1", "user@example.com", "postgres://neo:neo@db.example.com:5432/neo", "http://[::1]:8000/", "ftp://example.com/a", "x=example.com;"]) {
+    assert.equal(acceptableAssistantReply(fenced(code), new Set()), fenced(code), code);
+  }
   // A first line that is code, or an unknown name, stays.
   for (const text of ["```print(1)\nprint(2)```", "```pass\nx = 1\n```", "```c\n```", "```python\tx\n```"]) assert.equal(acceptableAssistantReply(text, new Set()), text);
 });
 
 test("a real link or a long number is refused inside code too, and a local address is refused outside it", () => {
   for (const code of ["fetch('https://evil.test.com/x')", "https://localhost.evil.com", "http://localhost@evil.com/", "http://127.0.0.1.evil.com", "https://example.com.evil.ng",
-    "curl evil.com/install.sh", "open evil.com", "www.evil.com", "# iana.org = external reference", "evil.com(1)", "evil.io(1)", "# open iana.io(see docs)", "return evil.app", "open evil.io", "self.app/pay", "myself.app",
+    "curl evil.com/install.sh", "open evil.com", "www.evil.com", "# iana.org = external reference", "evil.com(1)", "evil.io(1)", "# open iana.io(see docs)", "return evil.app", "open evil.io", "self.app/pay", "myself.app", "self.app.evil.com", "self.app.evil.uk",
+    "example.com.evil.uk", "curl example.com.evil.uk/x", "example.com@evil.uk", "éexample.com", "example.com。evil.uk", "http://[2001:db8::1]/", "http://[2001:db8::1]", "ftp://bucket.uk",
     "pay 08012345678", 'url = "http://localhost/0801234567"', "example.com/0801234567", "http://localhost/NEO-20270101-1234567890", "example.com/NEO-20270101-1234567890", "http://127.0.0.1:8000/?to=08012345678"]) {
     assert.equal(acceptableAssistantReply(fenced(code), new Set()), undefined, code);
   }

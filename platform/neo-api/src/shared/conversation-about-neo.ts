@@ -223,9 +223,11 @@ export async function composeConversationalReply(
   const startedAt = performance.now();
   const elapsed = () => performance.now() - startedAt;
   let redrafted: ConversationalReply["redrafted"];
+  // Kept across both drafts, so a failed redraft does not lose what the first one was refused for.
+  let aboutRecords = false;
   // A conversational reply must never fail a turn; every problem ends in the deterministic reply instead.
   const fallback = (why: Pick<ConversationalReply, "failure" | "rejection" | "violations">): ConversationalReply => ({
-    ...unwrittenReply(input, why), source: "fallback", ...why, ...(redrafted ? { redrafted } : {}), latencyMs: Math.round(elapsed()),
+    ...unwrittenReply(input, aboutRecords), source: "fallback", ...why, ...(redrafted ? { redrafted } : {}), latencyMs: Math.round(elapsed()),
   });
   for (let attempt = 1; ; attempt += 1) {
     // The writer always leaves a full check's time inside the budget.
@@ -234,7 +236,8 @@ export async function composeConversationalReply(
     try {
       const draft = await withinDeadline(writer(redrafted ? { ...input, redo: redraftInstruction(redrafted) } : input), writerMs);
       if (typeof draft === "string" && claimsFollowUp(draft)) {
-        return { ...fallback({ failure: "rejected_text", rejection: "ability_claim" }), body: UNSAVED_FOLLOW_UP };
+        const { unanswered: _answered, ...refused } = fallback({ failure: "rejected_text", rejection: "ability_claim" });
+        return { ...refused, body: UNSAVED_FOLLOW_UP };
       }
       review = reviewConversationalReply(input, draft);
     } catch {
@@ -243,6 +246,7 @@ export async function composeConversationalReply(
     let refusal: NonNullable<ConversationalReply["redrafted"]>;
     if ("rejection" in review) {
       refusal = { rejection: review.rejection };
+      aboutRecords ||= review.rejection === "commerce_fact";
     } else if (input.kind !== "closing" && !RETURNED_WISH.test(input.body) && echoesMessage(review.text, input.body)) {
       refusal = { rejection: "echo" };
     } else {
@@ -255,6 +259,8 @@ export async function composeConversationalReply(
       const violations = groundingViolations(verdict);
       if (!violations.length) return { body: review.text, source: "model", ...(redrafted ? { redrafted } : {}), latencyMs: Math.round(elapsed()) };
       refusal = { rejection: "ungrounded", violations };
+      // The check uses one name for an untrue claim about shopping and about the person, such as their name.
+      aboutRecords ||= violations.includes("neo_fact") && RECORDS_WORDING.test(`${input.body}\n${review.text}`);
     }
     const timeForRedraft = CONVERSATIONAL_REPLY_BUDGET_MS - elapsed() >= CONVERSATIONAL_REPLY_MIN_REDRAFT_MS + CONVERSATIONAL_REPLY_CHECK_TIMEOUT_MS;
     if (attempt > 1 || !timeForRedraft) return fallback({ failure: "rejected_text", ...refusal });
@@ -701,12 +707,12 @@ const REASON_BREAK = /\b(?:because|since|cos|coz|cause|so)\b/gi;
 const DENIED_BY_COPULA = /^\s*(?:(?!(?:that|which|who|whom|whose|what|it|this|today|yesterday|tomorrow|now|already)\b)[\p{L}'’-]+\s+)?(?:isn['’]?t|aren['’]?t|wasn['’]?t|weren['’]?t|(?:is|are|was|were)\s+(?:[\p{L}'’-]+\s+)?not|(?:is|are)\s+(?:[\p{L}'’-]+\s+)?something\s+(?:I|we)\s+(?:can['’]?t|cannot|can\s+not|don['’]?t|do\s+not))\b/iu;
 
 /** True of Neo whatever was asked, so it can stand in for a refused reply about money or goods and still explains a refusal. */
+const RECORDS_WORDING = new RegExp(String.raw`${SHOPPING_WORDING.source}|${MONEY_CONTEXT.source}|\bpayments?\b`, "i");
 const RECORDS_ONLY = "I can’t confirm or approve anything about payments, orders, prices, stock or sellers from a chat message alone. I go by Neo’s own records, and every purchase needs your own confirmation. Nothing was changed.";
 
 /** The fixed reply when a model's text cannot be used. The checks stay as strict as they are; this only says something useful after them. */
-function unwrittenReply(input: ConversationalReplyContext, why?: Pick<ConversationalReply, "rejection" | "violations">): Pick<ConversationalReply, "body" | "unanswered"> {
+function unwrittenReply(input: ConversationalReplyContext, aboutRecords = false): Pick<ConversationalReply, "body" | "unanswered"> {
   if (input.kind !== "chat") return { body: fallbackConversationalReply(input) };
-  const aboutRecords = why?.rejection === "commerce_fact" || why?.violations?.includes("neo_fact");
   if (aboutRecords && !input.alongsideTask && hasCommerceCapabilities(input.capabilities)) return { body: RECORDS_ONLY };
   // After two failures in a row the person is told the reason, whatever they typed the second time.
   const before = input.history?.recent.filter(({ from }) => from === "neo").at(-1)?.noAnswer;

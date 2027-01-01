@@ -932,6 +932,7 @@ export async function ingestWhatsAppWebhook(
     ? await input.ownerEntry?.(channel) : undefined;
   let assistantFailure: AssistantTurnFailure | undefined;
   const onFailure = (reason: AssistantTurnFailure) => { assistantFailure = reason; };
+  let photoUnanswered = false;
   if (photoChoice === "Find similar" || photoChoice === "Identify item") {
     const pending = existingSession && readChatMetadata(existingSession).pendingItemPhoto;
     const allowed = pending && channel && pending.tenantId === channel.tenantId && pending.routeId === channel.routeId
@@ -942,6 +943,8 @@ export async function ingestWhatsAppWebhook(
       event: { ...event, body: photoChoice }, commerceEnabled, now, replyPreferences: await replyPreferences(), chatSessionId: existingSession?.id, image, onFailure,
       webLookupProvider: photoChoice === "Find similar" && webLookupLive ? input.webLookupProvider : undefined,
     });
+    if (allowed && !image) onFailure("no_photo");
+    photoUnanswered = !answer;
     privateReply = { body: answer?.reply ?? "I can’t read that photo now. Send it again with your question." };
   }
   let plannerRecovery: { planner: string } | undefined;
@@ -1286,7 +1289,7 @@ export async function ingestWhatsAppWebhook(
     chatCapabilities.unshift({ id: "personal_listing", summary: "Sign in to list an item you want to sell without opening a shop" });
   }
   const preparedConversationalReply: PreparedConversationalReply | undefined = directReply
-    ? { kind: "chat", knownHelpPhrase: false, source: "fallback",
+    ? { kind: "chat", knownHelpPhrase: false, source: "fallback", ...(photoUnanswered ? { unanswered: true as const } : {}),
         body: privateTurn ? "That option is no longer available. Please ask again."
           : withheld ? "I removed that message because it may have had a password or PIN in it. Please don’t send those here. Send your request again without it."
           : stop ? notificationCommandReply(stop)
@@ -3592,7 +3595,8 @@ export async function ingestWhatsAppWebhook(
         ? { conversationalReply: { kind: preparedConversationalReply.kind, used: conversationalReplySent, ...(preparedConversationalReply.alongsideTask ? { alongsideTask: true } : {}), source: preparedConversationalReply.source, modelFailure: preparedConversationalReply.failure, modelRejection: preparedConversationalReply.rejection, modelViolations: preparedConversationalReply.violations, redrafted: preparedConversationalReply.redrafted, modelLatencyMs: preparedConversationalReply.latencyMs, promptVersion: CONVERSATIONAL_REPLY_PROMPT_VERSION, checkPromptVersion: CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, capabilityIds: chatCapabilities.map((capability) => capability.id) } }
         : {}),
       ...(answeredTurn ? { assistant: { tools: answeredTurn.toolsUsed, latencyMs: answeredTurn.latencyMs } } : assistantFailure ? { assistant: { failure: assistantFailure } } : {}),
-      ...(conversationalReplySent && preparedConversationalReply?.unanswered && outboundMessage ? { unansweredMessageId: outboundMessage.id } : {}),
+      // Only the message that carried that reply: a saved activity may have answered in its place.
+      ...(conversationalReplySent && preparedConversationalReply?.unanswered && outboundMessage?.body === preparedConversationalReply.body ? { unansweredMessageId: outboundMessage.id } : {}),
       ...(preparedWebLookupReply
         ? { webLookup: { used: webLookupReplySent, provider: input.webLookupProvider?.name ?? "unconfigured", source: preparedWebLookupReply.source, reason: preparedWebLookupReply.reason, sourceCount: preparedWebLookupReply.sourceUrls.length, sourceUrls: preparedWebLookupReply.sourceUrls } }
         : {}),
@@ -9938,9 +9942,12 @@ async function readConversationHistory(db: AppDatabase, chatSessionId: string, p
   // A failure is known by the message its decision names, never by what a message says.
   const failures = new Map((await db.query<{ trace: string }>(
     `SELECT tool_results_json AS trace FROM conversation_decisions
-     WHERE chat_session_id = $1 AND created_at >= $2 AND tool_results_json LIKE '%"unansweredMessageId"%'`,
-    [chatSessionId, latest.at(-1)!.created_at],
-  )).map(({ trace }) => JSON.parse(trace) as UnansweredTrace).map((trace) => [trace.unansweredMessageId, unansweredReason(trace) ?? "unknown"]));
+     WHERE chat_session_id = $1 AND message_event_id = ANY($2::text[]) AND tool_results_json LIKE '%"unansweredMessageId"%'`,
+    [chatSessionId, latest.filter(({ direction }) => direction === "inbound").map(({ id }) => id)],
+  )).flatMap(({ trace }) => {
+    // One record that cannot be read must not cost the whole history.
+    try { const failed = JSON.parse(trace) as UnansweredTrace; return [[failed.unansweredMessageId, unansweredReason(failed) ?? "unknown"] as const]; } catch { return []; }
+  }));
   const names = named.map((row) => row.body).filter((body) => NAME_STATEMENT.test(body.trim())).slice(0, 3).reverse();
   return {
     firstMessage: first?.body,
