@@ -109,11 +109,13 @@ requests. The maximum verification age defaults to 24 hours and can be set with
   notice with no tries left fails as `dispatch_error` and holds no money. When a worker fails, the command,
   the attempt and the hold are saved in one transaction. If that is lost too, the claim runs out and
   the next worker recovers the notice, even after the last try. Privacy erasure also releases the hold of
-  a `pending` attempt before it deletes it, and keeps any other. It stops every send whose handover
+  every `pending` attempt before it deletes it, and keeps any other. It stops every send whose handover
   is not saved yet. A send whose handover was saved first can still go out once, because the provider is
   called with no lock held. A signed receipt that arrives while
   a failure is being recorded decides the outcome. The column has no default
   and must never be backfilled. Older workers ignore it and mark such attempts unknown, as before.
+  An unknown attempt that is still `pending` was never sent. It is not resent, but its hold is released
+  when an operator closes it or the person is erased. Any other unknown attempt keeps its hold then.
   Run migration 220 before starting workers with this code. Check it with the handover tests in
   `test/neo-reminder-delivery.test.ts`.
   Explicit retryable rejection and transient database errors before the send use backoff. Possible acceptance

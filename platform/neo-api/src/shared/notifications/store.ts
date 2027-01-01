@@ -250,11 +250,12 @@ export async function getNotificationOffer(db: AppDatabase, participantId: strin
  * Retires an attempt that was saved but never handed to the provider, and returns its hold. False when it was, or may
  * have been, handed over: that send stays unknown. The handover changes this same row and needs it to be `pending`, so
  * only one of the two can happen. An empty `handoff` comes from a version that did not record the handover. It is never
- * taken back, because that worker may still be sending.
+ * taken back, because that worker may still be sending. Such a version can also mark a `pending` attempt unknown. It was
+ * still never handed over, and can no longer be.
  */
 export async function takeBackUnsent(tx: AppDatabase, deliveryId: string, attemptId: string, now: string) {
   const taken = await tx.execute(
-    "UPDATE neo_notification_attempts SET state = 'rejected', updated_at = $2 WHERE id = $1 AND state = 'started' AND handoff = 'pending'",
+    "UPDATE neo_notification_attempts SET state = 'rejected', updated_at = $2 WHERE id = $1 AND state IN ('started', 'unknown') AND handoff = 'pending'",
     [attemptId, now]);
   if (!taken.changes) return false;
   await releaseUnsentCostReservation(tx, deliveryId, attemptId);
@@ -280,7 +281,7 @@ export async function eraseParticipantNotifications(db: AppDatabase, participant
     const unsent = await tx.query<{ id: string; deliveryId: string }>(
       `SELECT attempt.id, attempt.delivery_id AS "deliveryId" FROM neo_notification_attempts attempt
        JOIN neo_notification_deliveries delivery ON delivery.id = attempt.delivery_id
-       WHERE delivery.participant_id = $1 AND attempt.state = 'started' AND attempt.handoff = 'pending'`, [participantId]);
+       WHERE delivery.participant_id = $1 AND attempt.handoff = 'pending'`, [participantId]);
     for (const attempt of unsent) await takeBackUnsent(tx, attempt.deliveryId, attempt.id, now);
     await tx.execute("DELETE FROM neo_notification_intents WHERE participant_id = $1", [participantId]);
     await tx.execute("DELETE FROM neo_notification_deliveries WHERE participant_id = $1", [participantId]);

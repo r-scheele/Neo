@@ -10,7 +10,7 @@ import { ProviderResponseError, receiveInboxEvent, runDurableWorkerOnce, Transie
 import type { RuntimeEnv } from "../src/shared/env";
 import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant } from "../src/shared/identity";
 import type { NotificationIntent } from "../src/shared/notifications/contract";
-import { dispatchNotification, recordNotificationQueueFailure } from "../src/shared/notifications/dispatch";
+import { closeUnknownNotification, dispatchNotification, recordNotificationQueueFailure } from "../src/shared/notifications/dispatch";
 import {
   applyNotificationCommand, getNotificationPermission, notificationRouteBinding, parseNotificationCommand, setNotificationPurposeConsent, recordNotificationIngress,
   setNotificationPause, setNotificationPreferences, syncNotificationInbox,
@@ -839,6 +839,8 @@ async function goesOnceLater(f: Fixture, staged: Paid, occurrenceId: string) {
   assert.equal(staged.sends.length, 0, "nothing was handed to the provider");
   assert.deepEqual(await f.status(occurrenceId), { state: "deferred", reasonCode: "check_unavailable" });
   assert.deepEqual(await staged.holds(), [{ amount: 7, released: "not_sent", open: false }]);
+  assert.deepEqual(await f.db.query(`SELECT extract(epoch FROM next_attempt_at::timestamptz - updated_at::timestamptz)::float8 AS wait
+    FROM outbox_commands WHERE command_type = 'neo_notification'`), [{ wait: 30 }], "waits 30 seconds");
   await staged.tick();
   assert.equal(staged.sends.length, 0, "not retried at once");
   for (const ms of [240_000, 360_000]) await staged.tick(ahead(ms));
@@ -1169,6 +1171,33 @@ test("erasing a person whose worker died before the handover releases the money 
   await eraseParticipantNotifications(f.db, f.participantId, new Date().toISOString());
   assert.deepEqual(await staged.holds(), [{ amount: 7, released: "not_sent", open: false }]);
 }));
+
+for (const handoff of ["pending", "sending", null]) {
+  for (const end of ["erased", "closed by an operator"]) {
+    test(`an attempt marked unknown with handover ${handoff} ${handoff === "pending" ? "releases" : "keeps"} its money when ${end}`, () => withDb(async (f) => {
+      const staged = await paidReminder(f);
+      const { occurrenceId } = await f.publish();
+      await diesBeforeHandover(staged);
+      // What an older worker makes of it: it does not read the handover, so any leftover attempt is unknown.
+      await f.db.execute("UPDATE neo_notification_attempts SET handoff = NULL");
+      await staged.tick(ahead(120_000));
+      await f.db.execute("UPDATE neo_notification_attempts SET handoff = $1", [handoff]);
+      assert.equal((await f.status(occurrenceId))?.state, "unknown");
+      if (end === "erased") await eraseParticipantNotifications(f.db, f.participantId, new Date().toISOString());
+      else {
+        await f.db.execute(`INSERT INTO users (id, phone_number, roles_json, created_at, updated_at)
+          VALUES ('ops-fixture', '+2348019600099', '["ops_admin"]', $1, $1)`, [new Date().toISOString()]);
+        const delivery = (await f.db.queryOne<{ id: string }>("SELECT id FROM neo_notification_deliveries"))!;
+        assert.equal(await closeUnknownNotification(f.db, delivery.id, { actorType: "admin", actorId: "ops-fixture" }, "Fixture check"), true);
+        assert.deepEqual(await f.status(occurrenceId), { state: "failed", reasonCode: "provider_outcome_unresolved" });
+      }
+      for (const ms of [240_000, 360_000]) await staged.tick(ahead(ms));
+      assert.equal(staged.sends.length, 0);
+      const released = handoff === "pending";
+      assert.deepEqual(await staged.holds(), [{ amount: 7, released: released ? "not_sent" : null, open: !released }]);
+    }));
+  }
+}
 
 test("a notice that was never handed over holds no money once its person can no longer be reached", () => withDb(async (f) => {
   const staged = await paidReminder(f);

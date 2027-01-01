@@ -699,6 +699,10 @@ export async function closeUnknownNotification(
          error_type = 'NotificationOutcomeClosedUnknown', updated_at = $2 WHERE id = $1`, [row.outbox_id, now],
     );
     await updateDelivery(tx, deliveryId, "failed", "provider_outcome_unresolved", now);
+    // An older worker can have marked a send unknown that was never handed over. Only that one gives its hold back here.
+    const unsent = await tx.queryOne<{ id: string }>(
+      "SELECT id FROM neo_notification_attempts WHERE delivery_id = $1 AND state = 'unknown' AND handoff = 'pending'", [deliveryId]);
+    if (unsent) await takeBackUnsent(tx, deliveryId, unsent.id, now);
     await insertAuditLogAsync(tx, { actor, action: "notification.closed_unknown", entityType: "outbox_command",
       entityId: row.outbox_id, before: { state: "unknown" },
       after: { state: "failed", reasonCode: "provider_outcome_unresolved", note: reason } });
