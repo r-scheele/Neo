@@ -10,7 +10,7 @@ import { ProviderResponseError, receiveInboxEvent, runDurableWorkerOnce } from "
 import type { RuntimeEnv } from "../src/shared/env";
 import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant } from "../src/shared/identity";
 import type { NotificationIntent } from "../src/shared/notifications/contract";
-import { dispatchNotification } from "../src/shared/notifications/dispatch";
+import { dispatchNotification, recordNotificationQueueFailure } from "../src/shared/notifications/dispatch";
 import {
   applyNotificationCommand, getNotificationPermission, notificationRouteBinding, parseNotificationCommand, setNotificationPurposeConsent, recordNotificationIngress,
   setNotificationPause, setNotificationPreferences, syncNotificationInbox,
@@ -823,7 +823,12 @@ for (const cause of ["the database stays away past every try to put it back", "a
         dropped += 1;
         throw Object.assign(new Error("Connection terminated unexpectedly"), { code: "57P01" });
       }) as typeof f.db.withAdvisoryLock;
-      await staged.tick().catch(() => undefined);
+      // The live worker records a failed command through this step too.
+      await runDurableWorkerOnce(f.db, {
+        inbox: () => ({}), notificationsEnabled: staged.delivery.scope,
+        outbox: (command) => dispatchNotification(f.db, command, staged.delivery.runtime),
+        afterOutboxFailure: (command) => recordNotificationQueueFailure(f.db, command, command.updatedAt),
+      }).catch(() => undefined);
       away = false;
       assert.equal(dropped, 20, "every try to put it back was used");
       await staged.tick(later());
