@@ -112,8 +112,12 @@ export const mockConversationPlanner: ConversationPlanner = {
   schemaVersion: CONVERSATION_PLANNER_SCHEMA_VERSION,
   plan(input) {
     const intent = chatIntentValue(input.session?.currentIntent) ?? "unknown";
+    // Offline only: with no model to name a product, a request in so many words names itself. Live planners never use this.
+    const asksFor = intent === "buyer_discovery" && /^(?:please )?(?:find|search for|look for|show me|i (?:want|need)|i'm looking for|do you have)\b/i.test(input.body?.trim() ?? "")
+      && !isContextualBuyerProductFollowUp(input.body);
 
     return {
+      ...(asksFor ? { extractedEntities: { productQuery: input.body?.trim() } } : {}),
       intent,
       roleContext: input.session?.roleContext ?? "unknown",
       confidence: 0,
@@ -6634,21 +6638,31 @@ async function advanceBuyerDiscovery(
     };
   }
 
-  if (selected && existing?.step === "selected" && isContextualBuyerProductFollowUp(answer) && !input.structuredSearchRequested) {
+  const asksAboutPick = isContextualBuyerProductFollowUp(answer);
+  // After a pick, a number chooses from the same list again. A planned position counts only when the message is not about the pick or a new search.
+  const picksAgain = existing?.step === "selected" && Boolean(existing.recommendations?.length)
+    && (buyerSelectionIndex(answer, undefined) !== undefined || (Boolean(input.selectionIndex) && !asksAboutPick && !input.structuredSearchRequested));
+
+  // Only a plan that names a product, colour, size or price starts a new search. Otherwise the pick stays, even when the words match stock.
+  if (selected && existing?.step === "selected" && answer && !picksAgain && !input.structuredSearchRequested && !isGroupDealSearch(answer)) {
+    const body = asksAboutPick ? selectedProductContextBody(selected)
+      : `${selected.title} is still your choice. Do you want to go on with it, or look for something else? If something else, tell me what to find.`;
     const responseComposition = input.groundedResponseEnabled
       ? composeGroundedWorkflowResponse({
           purpose: "product_context",
           groundedFacts: [selectedProductResponseFact(selected, "selected_product")],
           recovery: "none",
           nextStep: "add_to_cart",
-          surface: publicMediaUrl(selected.imageUrl, input.appUrl) ? "image" : "text",
-          body: selectedProductContextBody(selected),
+          surface: asksAboutPick && publicMediaUrl(selected.imageUrl, input.appUrl) ? "image" : "text",
+          body,
         })
       : undefined;
     return {
       buyerDiscovery: existing,
       state: "buyer_product_selected",
-      outboundMessage: await sendSelectedProductContextMessage(db, input, selected, responseComposition?.body),
+      outboundMessage: asksAboutPick
+        ? await sendSelectedProductContextMessage(db, input, selected, responseComposition?.body ?? body)
+        : await insertOutboundWhatsAppMessage(db, input.session, input.provider, textInputPrompt(responseComposition?.body ?? body), input.now),
       recommendations: existing.recommendations,
       selectedRecommendation: selected,
       responseComposition,
@@ -6708,7 +6722,7 @@ async function advanceBuyerDiscovery(
 
   const selectionIndex = buyerSelectionIndex(answer, input.selectionIndex);
 
-  if (existing?.step === "results" && selectionIndex !== undefined) {
+  if (existing && (existing.step === "results" || picksAgain) && selectionIndex !== undefined) {
     const nativeRecommendationCount = existing.recommendations?.length ?? 0;
     const external = existing.externalRecommendations?.[selectionIndex - nativeRecommendationCount - 1];
     if (external) {

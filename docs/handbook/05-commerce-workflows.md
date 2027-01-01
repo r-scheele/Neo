@@ -325,6 +325,22 @@ Before checkout, offers may span sellers. Selecting one offer locks the later ca
 
 Unsafe or unavailable product images fall back to the Neo placeholder. Image availability never changes price, stock, or selection authority.
 
+### After someone picks a product
+
+A picked product stays picked until the person asks for something else. The decision comes from the plan, not from the words:
+
+- A plan that names a product, colour, size or price starts a new search. If nothing matches, Neo says so for that product.
+- A plan that names none of these does not search. "Ok thanks" keeps the pick, even when an item in stock is called "OK Thanks Mug".
+  Neo says which product is still chosen and asks whether to go on or look for something else.
+- A typed number picks again from the same list, so "2" keeps the second product and "1" switches to the first.
+
+The offline rule planner has no model to name a product. There, a request such as "find black shoes" counts as naming one, and a
+bare "black shoes" after a pick gets the question instead. That rule is not used with a live model.
+
+Two limits remain. A live plan that wrongly names a product still starts a search. An outside shop's offer is not kept this way.
+
+Test: `platform/neo-api/test/selection-follow-up.test.ts`. It uses scripted plans, so it does not measure a live model.
+
 ### Hybrid supply fallback
 
 Native sellers remain the default. When the current native catalogue has no result, an explicitly enabled and reviewed external adapter may return a high-confidence, time-bounded listing. The buyer sees the provider name, price, freshness, and any available delivery estimate as provider information—not Neo inventory.
