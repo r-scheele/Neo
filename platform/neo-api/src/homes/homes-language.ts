@@ -14,7 +14,7 @@ export type HomesDemandCriteriaExtraction = {
   proximityReference?: string;
   budgetQuestion?: string;
   moveDateNeedsClarification?: true | readonly [string, string];
-  /** The place of the home asked for, when an area is already saved and Neo could not read this one as a name. The saved area stays. */
+  /** The place of the home asked for, when Neo could not read it as a name. Empty when only an unwanted place was named. A caller must ask, never act as if no area was mentioned. */
   areaUnread?: string;
 };
 
@@ -90,13 +90,15 @@ export function extractHomesFollowUpDemandCriteria(body: string, now: string | u
     ...(budgetQuestion ? { budgetQuestion } : {}),
     ...(clarify ? { moveDateNeedsClarification: clarify } : {}),
     ...(proximityReference ? { proximityReference } : {}),
-    ...(context.areaKnown && requested?.unread && !result.areaLabel ? { areaUnread: requested.unread } : {}),
+    ...(requested && !result.areaLabel ? { areaUnread: requested.unread ?? "" } : {}),
   };
 }
 
-/** Names the words that were not used, so a saved area is never kept in silence. */
-export function homesAreaUnreadNote(words: string): string {
-  return `I was not sure “${words.slice(0, 60).trim()}” is an area, so I kept your saved area. To change it, send “Change the area to” and the name.`;
+/** Names the words that were not used, so an area is never ignored or kept in silence. Nothing to say when they are the saved area. */
+export function homesAreaUnreadNote(words: string | undefined, savedArea?: string): string | undefined {
+  if (words === undefined || (savedArea && words.toLowerCase() === savedArea.toLowerCase())) return undefined;
+  const unsure = words ? `I was not sure “${words.slice(0, 60).trim()}” is an area` : "I could not tell which area you want";
+  return savedArea ? `${unsure}, so I kept ${savedArea}. To change it, send “Change the area to” and the name.` : `${unsure}.`;
 }
 
 const editLead = /^(?:(?:please|pls|abeg|actually|ok|okay)[\s,]+){0,3}(?:(?:(?:i|we) (?:want|need|would like) to|i['’]d like to|can you|could you|let['’]?s)\s+(?:please\s+)?)?(?:change|switch|update|set)\s+(?:(?:my|the|this|our)\s+)?(?:(?:home|homes|apartment|flat|house|rental|property|saved)\s+)?/i;
@@ -188,6 +190,8 @@ function readWholePart(part: string, now: string | undefined, savedPeriod?: stri
   const { criteria: { apartmentType: _mentioned, areaLabel: _place, ...criteria }, proximityReference: _landmark, areaUnread: _unread, ...questions } = extractHomesFollowUpDemandCriteria(text, now, { budgetKnown: true, areaKnown: true });
   const { amounts } = scanLocalValues(text), [first] = amounts, final = amounts.at(-1);
   if (first && final) {
+    // “Rent between ₦4m a year and ₦5m a year” gives two limits. Without a question to ask, it is quoted back.
+    if (first !== final && !questions.budgetQuestion && /\bbetween\b/i.test(text)) return { amount: true };
     const phrase = budgetPhrase(text, 0, { start: final.start, end: final.end }), before = text.slice(0, first.start).replace(budgetVerb, " ");
     const between = text.slice(first.end, Math.max(first.end, final.start)).replace(/\b(?:and|to|or|per|a|year|month)\b/gi, "");
     const whole = budgetNoun.test(text) && budgetClause.test(before) && !/[\p{L}\d]/u.test(between + text.slice(phrase?.end ?? final.end));
@@ -400,10 +404,11 @@ const notWanted = new RegExp(String.raw`(?:(?:\b(?:not|no|no\s+longer)|n['’]?t
 const requestWord = /\b(?:need|want|find|looking|searching|like|prefer|you)\b/i;
 const homeInPlace = new RegExp(String.raw`${dwelling.source}\s+(?:in|around)\s`, "i");
 // “Around here”, “around me”, “in two weeks”, “in quiet environment”, “around 3m” and “in First Avenue” name no other area, so the first place stays.
-const noNewPlace = new RegExp(String.raw`^(?:here|there|th(?:is|at|ese|ose|e)|same|such|next|me|us|it|work|his|her|their|very|quiet|calm|safe|secure|peaceful|nice|clean|gated|tarred|estates?|hurry|Christmas|Easter|(?:(?:one|two|three|four|five|six|a\s+few|few)\s+)?(?:days?|weeks?|months?|years?)`
+const noNewPlace = new RegExp(String.raw`^(?:here|there|th(?:is|at|ese|ose|e)|same|such|next|me|us|it|work|his|her|their|very|quiet|calm|safe|secure|peaceful|nice|clean|gated|tarred|estates?|hurry|Christmas|Easter|early|mid|late|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sept?|Oct|Nov|Dec|(?:(?:one|two|three|four|five|six|a\s+few|few)\s+)?(?:days?|weeks?|months?|years?)`
   + String.raw`|[₦n#]?\d[\d,.]*\s?(?:k|m|million|thousand|st|nd|rd|th|days?|weeks?|months?|years?)|\d{1,3}|(?:phase|zone|block|sector|cluster|gate)\s+\w{1,5}$|(?:first|second|third|fourth|fifth|sixth|seventh)\s+(?:avenue|gate|street|road))\b`, "i");
 // The later place replaces the first only when it is written as a name. “Gwarinpa”, “Lekki phase 1” and “Life camp” are. “me”, “gated estate” and “Yaba can call me” are not.
-const writtenAsName = /^[A-Z][\w'’-]*(?:(?:,|,? (?:or|and|&))? (?:[A-Z][\w'’-]*|\d{1,2}|(?:phase|island|camp|estate|extension|layout|town|city|area|axis|junction|market|one|two|three)\b))*$/;
+const writtenAsName = /^(?!.*\s[A-Z]$)[A-Z][\w'’-]*(?:(?:,|,? (?:or|and|&))? (?:[A-Z][\w'’-]*|\d{1,2}|(?:phase|zone|harcourt|island|camp|estate|extension|layout|town|city|area|axis|junction|market|one|two|three)\b))*$/;
+const afterName = /(?:[\s,]+(?:please|pls|abeg|urgently|asap|now|thanks|thank\s+you|(?:with|for)\s.*))+$/i;
 const requestedHome = new RegExp(String.raw`\b(?:need|want|would\s+like|dey\s+find|(?<!\bup\s+)trying|(?:find|get)\s+me|(?<=(?:^|[.!?;,\n]|\b(?:please|pls|abeg|you|help(?:\s+me)?|and|but|so)\b)\s*)(?:find|get)|(?:looking|searching)\s+for)\s+(?:(?:to\s+(?:find|get|rent|see)|an?|another|some|mini|newly|built|spacious|standard|luxury|new|nice|clean|cheap|affordable|decent|good|small|big|furnished|unfurnished|serviced|modern)\s+)*(?:${dwelling.source}(?:\s+terrace)?|accommodation|property|(?:(?:one|two|three|four|five|\d+)\s+)?(?:flats|rooms|houses|apartments))(?:\s+(?:for|to)\s+(?:rent|let|lease))?\s+(?=(?:in|around)\s)`, "gi");
 
 /**
@@ -421,11 +426,16 @@ function requestedLocation(body: string): { match: RegExpMatchArray | null; pric
   if (!request || homeInPlace.test(body.slice(first, request.index))) return undefined;
   const at = request.index + request[0].length, place = /^\w+\s+([^,.;!?\n₦]*)/.exec(body.slice(at))![1]!.replace(descriptionTail, "").trim();
   if (!place || notAPlace.test(place.split(" ")[0]!) || /^an?\s/i.test(place) || noNewPlace.test(place)) return refused ? { match: null } : undefined;
+  // “I need a 2 bedroom close to my place. I want to find a place in Ajah for my mum” asks for two homes.
+  if (/\b(?:close|near|nearby)\b/i.test(body.slice(first, request.index))) return { match: null, unread: place.replace(afterName, "") };
   const found = body.slice(at).match(directLocation), match = found?.index === 0 ? Object.assign(found, { index: at }) : null;
   const label = locationSpan(match)?.label.replace(descriptionTail, "").replace(/[\s,-]+$/, "");
+  // “Gwarinpa please” and “Gwarinpa for my family” name Gwarinpa. In a message all in capitals, capitals mark no name.
+  const name = label?.replace(afterName, ""), isName = !!name && writtenAsName.test(name) && /[a-z]/.test(body);
   // A lowercase place that the ordinary reading also finds is read as before.
-  if (label && !writtenAsName.test(label) && body.match(directLocation)?.index === at) return undefined;
-  if (label) return writtenAsName.test(label) ? { match } : { match: null, unread: label };
+  if (label && !isName && body.match(directLocation)?.index === at) return undefined;
+  if (label && isName && name !== label) { const span = locationSpan(match)!; return { match: null, priced: { label: name!, start: span.start, end: span.end - (span.label.length - name!.length) } }; }
+  if (label) return isName ? { match } : { match: null, unread: label };
   const priced = homeAreaBeforeNaira(body.slice(request.index));
   return { match: null, unread: place, ...(priced ? { priced: { ...priced, start: priced.start + request.index, end: priced.end + request.index } } : {}) };
 }

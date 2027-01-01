@@ -185,7 +185,7 @@ export async function processHomesDemandConversation(
     if (clarification) return response("homes_search_clarification_needed", clarification, 1, draft.id);
     const missing = await homesSearchMissingFields(db, searchScope(input, participant, draft));
     if (missing.every(field => field === "notification consent")) return { ...await requestedResults(db, input, draft, now), writes: 1 };
-    return response("homes_search_started", await renderDemandPrompt(db, input, participant, draft, missing[0], now), 1, draft.id);
+    return response("homes_search_started", withNote(homesAreaUnreadNote(extraction.areaUnread) ?? "", await renderDemandPrompt(db, input, participant, draft, missing[0], now)), 1, draft.id);
   }
 
   const scope = searchScope(input, participant!, draft);
@@ -236,13 +236,18 @@ export async function processHomesDemandConversation(
           now,
         });
       }
+      const areaNote = homesAreaUnreadNote(extracted.areaUnread, draft.areaLabel);
       const limit = [rentLimit(draft) && `rent limit is still ${rentLimit(draft)}`, packageLimit(draft) && `budget is still ${packageLimit(draft)}`].filter(Boolean).join(" and ");
       const sameLimit = amountInWish && limit && rentLimit(before) === rentLimit(draft) && packageLimit(before) === packageLimit(draft) && !change.budgetQuestion;
-      const rest = [leftOut, extracted.areaUnread && homesAreaUnreadNote(extracted.areaUnread), sameLimit && `Your ${limit}. To change it, send “Change my budget to” and the amount.`].filter(Boolean).join(" ");
+      const rest = [leftOut, areaNote, sameLimit && `Your ${limit}. To change it, send “Change my budget to” and the amount.`].filter(Boolean).join(" ");
       note = [changedSearch(before, draft, !!edit), rest].filter(Boolean).join(" ");
       shortNote = [changedSearch(before, draft, !!edit, true), rest].filter(Boolean).join(" ");
       const clarification = clarificationPrompt(extracted);
       if (clarification) return response("homes_search_clarification_needed", withNote(note, { messageType: "text", body: clarification }), captured ? 1 : 0, draft.id);
+      // The whole message is never the area when it named a place Neo could not read.
+      if (!captured && extracted.areaUnread !== undefined) {
+        return response("homes_search_answer_invalid", withNote(areaNote ?? unchangedSearch(draft), await renderDemandPrompt(db, input, participant!, draft, missing, now)), 0, draft.id);
+      }
       if (!captured) {
         const applied = await applyAnswer(db, scope, draft, body, input.sourceEventId, input.traceId, now, sourceTime);
         if (!applied) {

@@ -3,7 +3,7 @@ import type { IncomingMessage } from "node:http";
 import type { UploadStorage } from "../../shared/uploads";
 import { HOMES_MOBILE_DEFAULT_TENANT_ID } from "../homes-mobile-auth";
 import { publicHomesAreaLabel } from "../homes-listings";
-import { extractHomesBrowseBudget, homesLocalValueClarification } from "../homes-language";
+import { extractHomesBrowseBudget, homesAreaUnreadNote, homesLocalValueClarification } from "../homes-language";
 import { findHomesRequestedListings } from "../homes-matching";
 import { homesListingDraftReviewCard, homesListingMissingFieldsCard } from "./cards";
 import {
@@ -59,6 +59,12 @@ export function createHomesListingsRouteHandler(
         const meaning = ctx.url.searchParams.get("budgetMeaning") ?? "";
         if ([confirmation, answer, meaning].some(reply => reply.length > 600)) throw new HomesListingsError("invalid_request", "Keep your budget reply under 600 characters.", 400);
         const browse = extractHomesBrowseBudget(text, new Date().toISOString(), { budgetConfirmation: confirmation, budgetAnswer: answer, budgetMeaning: meaning });
+        // Homes from anywhere are not an answer to a place Neo could not read.
+        const areaNote = homesAreaUnreadNote(browse.extraction.areaUnread);
+        if (areaNote) {
+          ctx.sendJson(200, { listings: [], clarification: `${areaNote} Search again with its name, for example: 2 bedroom in Yaba.` });
+          return true;
+        }
         const clarification = /^\W*(?:yes|no)\W*$/i.test(text) ? "Describe the whole search, for example: 2 bedroom in Yaba, budget ₦2m a year."
           : homesLocalValueClarification(browse.extraction);
         if (clarification && !browse.budgetStep) {
