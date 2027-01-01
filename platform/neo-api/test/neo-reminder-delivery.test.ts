@@ -1189,6 +1189,39 @@ for (const step of ["the next worker", "a failing worker"]) {
   }));
 }
 
+for (const last of ["lets it go", "cannot be read", "refuses it"] as const) {
+  test(`a worker does not put back its attempt once an older worker marked it unknown, when the last cost check ${last}`, () => withDb(async (f) => {
+    const staged = await paidReminder(f);
+    const { occurrenceId } = await f.publish();
+    const { runtime } = staged.delivery;
+    const check = runtime.sendStillFree!;
+    runtime.sendStillFree = async (...args) => {
+      runtime.sendStillFree = check;
+      // What the failure step of an older worker saves when it paused after reading the command and finds this newer attempt.
+      await f.db.execute("UPDATE neo_notification_attempts SET state = 'unknown'");
+      await f.db.execute("UPDATE neo_notification_deliveries SET state = 'unknown', reason_code = 'provider_outcome_unknown'");
+      if (last === "refuses it") return false;
+      if (last === "lets it go") return await check(...args);
+      dropConnection(staged, 3);
+      throw droppedConnection();
+    };
+    await staged.live();
+    await staysUnknown(f, staged, occurrenceId, 0);
+  }));
+}
+
+test("an unknown notice whose worker then fails its last try still waits for an operator", () => withDb(async (f) => {
+  const staged = await paidReminder(f);
+  const { occurrenceId } = await f.publish();
+  await diesBeforeHandover(staged);
+  await f.db.execute("UPDATE neo_notification_attempts SET state = 'unknown'");
+  await f.db.execute("UPDATE neo_notification_deliveries SET state = 'unknown', reason_code = 'provider_outcome_unknown'");
+  await f.db.execute("UPDATE outbox_commands SET status = 'dead_letter' WHERE command_type = 'neo_notification'");
+  const { id } = (await f.db.queryOne<{ id: string }>("SELECT id FROM outbox_commands WHERE command_type = 'neo_notification'"))!;
+  await recordNotificationQueueFailure(f.db, await getOutboxCommand(f.db, id), new Date().toISOString());
+  await staysUnknown(f, staged, occurrenceId, 0);
+}));
+
 for (const handoff of ["pending", "sending", null]) {
   for (const end of ["erased", "closed by an operator"]) {
     test(`an attempt marked unknown with handover ${handoff} ${handoff === "pending" ? "releases" : "keeps"} its money when ${end}`, () => withDb(async (f) => {
