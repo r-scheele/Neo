@@ -168,8 +168,10 @@ export async function updateHomesSearch(
   db: AppDatabase,
   input: HomesSearchScope & {
     expectedVersion: number; sourceEventId: string; traceId: string; allowIncompleteCosts?: boolean; hardRequirements?: string; preferences?: string; apartmentType?: string; areaLabel?: string;
-    maxRentMinorUnits?: number; maxRentPeriod?: "monthly" | "annual"; maxUpfrontMinorUnits?: number; unresolvedBudgetMinorUnits?: number | null; unconfirmedBudgetPeriod?: HomesPendingBudget["unconfirmedPeriod"]; feeTreatment?: HomesSearchSubscription["feeTreatment"]; moveInStart?: string; moveInEnd?: string;
+    maxRentMinorUnits?: number; maxRentPeriod?: "monthly" | "annual"; maxUpfrontMinorUnits?: number; unresolvedBudgetMinorUnits?: number | null; unconfirmedBudgetPeriod?: HomesPendingBudget["unconfirmedPeriod"]; feeTreatment?: HomesSearchSubscription["feeTreatment"]; moveInStart?: string; moveInEnd?: string | null;
     maxDistanceKm?: number; desiredTravelMinutes?: number; travelMode?: HomesSearchSubscription["travelMode"];
+    /** Matching ignores the named area while a pin is saved, so a search moved to a new area drops its old pin and the distance and travel limits measured from it. */
+    clearReferenceLocation?: boolean;
     mobilityPreferenceConfirmed?: boolean;
     notificationPreference?: HomesSearchSubscription["notificationPreference"]; notificationConsent?: boolean; expiresAt?: string; now?: string;
   },
@@ -202,15 +204,17 @@ export async function updateHomesSearch(
         fee_treatment = CASE WHEN $8 THEN $9 ELSE fee_treatment END,
         move_in_start = CASE WHEN $10 THEN $11 ELSE move_in_start END,
         move_in_end = CASE WHEN $12 THEN $13 ELSE move_in_end END,
-        max_distance_km = CASE WHEN $14 THEN $15 ELSE max_distance_km END,
-        desired_travel_minutes = CASE WHEN $16 THEN $17 ELSE desired_travel_minutes END,
-        travel_mode = CASE WHEN $16 THEN $18 ELSE travel_mode END,
+        max_distance_km = CASE WHEN $14 THEN $15 WHEN $41 THEN NULL ELSE max_distance_km END,
+        desired_travel_minutes = CASE WHEN $16 THEN $17 WHEN $41 THEN NULL ELSE desired_travel_minutes END,
+        travel_mode = CASE WHEN $16 THEN $18 WHEN $41 THEN NULL ELSE travel_mode END,
         mobility_preference_confirmed = CASE WHEN $19 THEN $20 ELSE mobility_preference_confirmed END,
         notification_preference = CASE WHEN $21 THEN $22 ELSE notification_preference END,
         notification_consent = CASE WHEN $23 THEN $24 ELSE notification_consent END,
         notification_consent_at = CASE WHEN $23 THEN CASE WHEN $24 THEN $25 ELSE NULL END ELSE notification_consent_at END,
         notification_consent_event_id = CASE WHEN $23 THEN CASE WHEN $24 THEN $26 ELSE NULL END ELSE notification_consent_event_id END,
         expires_at = CASE WHEN $27 THEN $28 ELSE expires_at END,
+        reference_latitude = CASE WHEN $41 THEN NULL ELSE reference_latitude END, reference_longitude = CASE WHEN $41 THEN NULL ELSE reference_longitude END,
+        reference_location_source = CASE WHEN $41 THEN NULL ELSE reference_location_source END, reference_location_event_id = CASE WHEN $41 THEN NULL ELSE reference_location_event_id END,
         review_digest = NULL, version = version + 1, updated_at = $29 WHERE id = $30`,
       [input.apartmentType !== undefined, input.apartmentType ?? null, input.areaLabel !== undefined, input.areaLabel ?? null,
         input.maxRentMinorUnits !== undefined, input.maxRentMinorUnits ?? null, input.maxRentPeriod ?? null, input.feeTreatment !== undefined, input.feeTreatment ?? null,
@@ -222,9 +226,9 @@ export async function updateHomesSearch(
         input.expiresAt !== undefined, input.expiresAt ?? null, now, current.id,
         input.maxUpfrontMinorUnits !== undefined, input.maxUpfrontMinorUnits ?? null,
         input.unresolvedBudgetMinorUnits !== undefined, input.unresolvedBudgetMinorUnits ?? null,
-        input.hardRequirements !== undefined, input.hardRequirements ?? null,input.preferences !== undefined,input.preferences ?? null,input.allowIncompleteCosts !== undefined,input.allowIncompleteCosts ?? false],
+        input.hardRequirements !== undefined, input.hardRequirements ?? null,input.preferences !== undefined,input.preferences ?? null,input.allowIncompleteCosts !== undefined,input.allowIncompleteCosts ?? false, input.clearReferenceLocation === true],
     );
-    return { fieldsUpdated: true, exactReferenceLocationChanged: false, ...(input.unresolvedBudgetMinorUnits ? { unconfirmedBudgetPeriod: input.unconfirmedBudgetPeriod ?? null } : {}) };
+    return { fieldsUpdated: true, exactReferenceLocationChanged: input.clearReferenceLocation === true && current.referenceLatitude !== undefined, ...(input.unresolvedBudgetMinorUnits ? { unconfirmedBudgetPeriod: input.unconfirmedBudgetPeriod ?? null } : {}) };
   });
 }
 

@@ -86,8 +86,15 @@ test("an area before a naira sign is read only when the whole message asks for o
     "2 bedroom flat in Lugbe Service Charge ₦300k", "a flat with built in wardrobe ₦3m per year",
   ]) assert.equal(area(request), undefined, request);
   const replacing = (request: string) => extractHomesFollowUpDemandCriteria(request, "2027-01-01T09:00:00Z", { areaKnown: true }).criteria.areaLabel;
-  for (const request of ["I need a flat in Lekki for ₦5m per year", "abeg find me a flat in Lekki for ₦5m", "Looking for a flat in Lekki, ₦5m per year"]) assert.equal(replacing(request), "Lekki", request);
-  for (const request of ["House in Kano for ₦3m", "2 bedroom flat in Yaba for ₦2m per year", "₦5m per year", "my budget is now ₦5m per year"]) assert.equal(replacing(request), undefined, request);
+  for (const request of ["I need a flat in Lekki for ₦5m per year", "abeg find me a flat in Lekki for ₦5m", "Looking for a flat in Lekki, ₦5m per year",
+    "Can you find me a flat in Lekki for ₦5m per year?", "Could you please get me a flat in Lekki for ₦5m", "I now want a flat in Lekki for ₦5m per year", "Actually, I need a flat in Lekki for ₦5m per year", "I want to rent a flat in Lekki for ₦5m per year"]) assert.equal(replacing(request), "Lekki", request);
+  for (const request of ["House in Kano for ₦3m", "House in Kano for ₦3m?", "Actually house in Kano for ₦3m", "Can you believe a flat in Yaba for ₦2m?", "I need a flat in Yaba for ₦2m?", "2 bedroom flat in Yaba for ₦2m per year", "₦5m per year", "my budget is now ₦5m per year"]) assert.equal(replacing(request), undefined, request);
+});
+
+test("a move-in date is never read as an area", () => {
+  for (const request of ["Change my move-in date to 2027-05-10", "I want to move in March", "move in date May 2027"])
+    assert.equal(extractHomesFollowUpDemandCriteria(request, "2027-01-01T09:00:00Z").criteria.areaLabel, undefined, request);
+  assert.equal(extractHomesFollowUpDemandCriteria("I want to move in March, flat in Lekki", "2027-01-01T09:00:00Z").criteria.areaLabel, "Lekki");
 });
 
 test("the area, the preference, the home type and the budget come apart in any order", () => {
