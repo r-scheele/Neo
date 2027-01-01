@@ -257,10 +257,11 @@ export async function gradeConversationDecisions(
   }>(
     `SELECT id, decision_id, attempt_count
      FROM conversation_grading_jobs
-     WHERE status IN ('queued', 'failed') AND attempt_count < $1
+     WHERE status IN ('queued', 'failed') AND attempt_count < $1 AND decision_id = ANY($3::text[])
      ORDER BY CASE risk_tier WHEN 'high' THEN 0 ELSE 1 END, created_at ASC, id ASC
      LIMIT $2`,
-    [budget.maximumAttemptsPerDecision, Math.max(1, Math.min(5_000, budget.maximumProviderCalls))],
+    // A job that can no longer be graded, such as an old one for a withheld message, must not take a place in the batch.
+    [budget.maximumAttemptsPerDecision, Math.max(1, Math.min(5_000, budget.maximumProviderCalls)), [...cases.keys()]],
   );
   const decisionIds: string[] = [];
   let providerCalls = 0;

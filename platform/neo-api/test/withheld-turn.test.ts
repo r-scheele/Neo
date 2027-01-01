@@ -258,10 +258,16 @@ test("quality grading sends ordinary turns to its model and never a withheld one
       conversationPlanner: mockConversationPlanner,
     } as Parameters<typeof ingestWhatsAppWebhook>[1]);
   };
-  for (const [body] of WITHHELD) await send(body);
+  // Jobs queued before withheld turns were left out: first in line, one not tried yet and one failed.
+  for (const [index, [body]] of WITHHELD.entries()) {
+    const { message } = await send(body);
+    await db.execute(`INSERT INTO conversation_grading_jobs (id, decision_id, rubric_version, selection_reasons_json, risk_tier, status, attempt_count, provider_calls, estimated_cost_usd, created_at, updated_at)
+      SELECT $1, id, 'old', '[]', 'high', $2, 0, 0, 0, '2020-01-01', '2020-01-01' FROM conversation_decisions WHERE message_event_id = $3`, [randomUUID(), index ? "failed" : "queued", message.id]);
+  }
+  assert.equal((await db.query("SELECT id FROM conversation_grading_jobs")).length, WITHHELD.length);
   await send("Any tips for a long bus trip?");
   const reviewer = createOpenAiConversationQualityReviewer({ apiKey: "test", baseUrl: "https://model.invalid" });
-  await gradeConversationDecisions(db, reviewer, { policy: { ordinarySampleBasisPoints: 10_000 }, budget: { maximumProviderCalls: 10, maximumEstimatedCostUsd: 1, estimatedCostUsdPerReview: 0.01, maximumAttemptsPerDecision: 1 } });
+  await gradeConversationDecisions(db, reviewer, { policy: { ordinarySampleBasisPoints: 10_000 }, budget: { maximumProviderCalls: 1, maximumEstimatedCostUsd: 1, estimatedCostUsdPerReview: 0.01, maximumAttemptsPerDecision: 1 } });
   assert.equal(sent.length, 1);
   assert.match(sent[0]!, /long bus trip/);
   assert.doesNotMatch(sent[0]!, /REDACTED SECRET: message|canaryU1|482913/);
