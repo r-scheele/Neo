@@ -334,7 +334,8 @@ export async function dispatchNotification(db: AppDatabase, command: OutboxComma
       await failOutboxCommand(tx, command as OutboxCommand, new AmbiguousProviderError("Notification outcome requires a receipt.", result.providerReference), now);
     } else {
       await tx.execute("UPDATE neo_notification_attempts SET state = 'rejected', updated_at = $2 WHERE id = $1", [prepared.attemptId, now]);
-      const error = result.retry ? new TransientProviderError(result.reason ?? "provider_rejected") : new Error(result.reason);
+      // A clear refusal settles an attempt that an older worker marked unknown meanwhile, but does not earn it another try.
+      const error = result.retry && recorded.state === "started" ? new TransientProviderError(result.reason ?? "provider_rejected") : new Error(result.reason);
       const failed = await failOutboxCommand(tx, command as OutboxCommand, error, now);
       await updateDelivery(tx, delivery.id, failed.status === "retry" ? "deferred" : "failed", result.reason ?? null, now, true);
       // After this delivery is settled, so the opt-out suppresses only work still waiting.
