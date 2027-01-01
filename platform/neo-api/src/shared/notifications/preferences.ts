@@ -340,8 +340,9 @@ export type ApartmentAlertAgreement = { at?: string | null; eventId?: string | n
  * after it.
  *
  * A stop wins if it was sent after the agreement. Webhooks can arrive out of order, and WhatsApp times have whole
- * seconds, so a stop in the same second wins too. The narrower stops also win if only received after it. An agreement from the app is timed by our own clock: a stop sent
- * up to ten seconds before it wins, in case the clocks differ. STOP saves only when it was sent, in every version.
+ * seconds, so a stop in the same second wins too. The narrower stops also win if only received after it. STOP saves
+ * only when it was sent, in every version. An agreement from the app is timed by our own clock: a stop sent up to ten
+ * seconds before it wins, in case the clocks differ.
  */
 export async function apartmentAlertsStopped(db: AppDatabase, phone: string, agreement: ApartmentAlertAgreement): Promise<boolean> {
   return Boolean(await db.queryOne(

@@ -342,6 +342,20 @@ for (const [name, change] of [["a Commerce property watch", "commerce_watch_step
   }));
 }
 
+for (const [name, change, reply] of [
+  ["paused", "UPDATE homes_search_subscriptions SET status = 'paused'", /The search is paused/],
+  ["off in the app", "INSERT INTO homes_mobile_notification_preferences (tenant_id, participant_id, kind, enabled, updated_at) SELECT tenant_id, participant_id, 'match_alert', FALSE, updated_at FROM homes_search_subscriptions LIMIT 1", /off in your Homes app settings/],
+] as const) {
+  test(`when alerts are ${name}, turning them back on does not say they are on`, (t) => withHomes(t, async (f) => {
+    await f.receive("stop apartment alerts", true, ago(30_000));
+    await f.db.execute(change);
+    const answer = (await f.say("notify me"))!;
+    assert.equal(answer.outcome, "homes_search_alerts_on");
+    assert.match(answer.message!.body!, reply);
+    assert.doesNotMatch(answer.message!.body!, /Alerts are on/);
+  }));
+}
+
 test("with Homes matching off, a queued notice is not sent", (t) => withHomes(t, async (f) => {
   await f.queue("match alert");
   f.dependencies.homesMatchingEnabled = false;

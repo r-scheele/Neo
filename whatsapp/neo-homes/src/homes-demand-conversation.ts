@@ -22,6 +22,7 @@ import {
   type HomesSearchSubscription,
 } from "../../../platform/neo-api/src/homes/homes-searches";
 import { setHomesSearchAlertConsent } from "../../../platform/neo-api/src/homes/mobile-privacy-notifications/alert-consents";
+import { readHomesNotificationPreferences } from "../../../platform/neo-api/src/homes/mobile-privacy-notifications/notifications";
 import { apartmentAlertsStopped } from "../../../platform/neo-api/src/shared/notifications/preferences";
 import { evaluateHomesSearchMatches } from "../../../platform/neo-api/src/homes/homes-matching";
 import { findHomesRequestedListings } from "../../../platform/neo-api/src/homes/homes-matching";
@@ -316,7 +317,7 @@ async function stoppedSearches(db: AppDatabase, participant: HomesParticipant, t
 }
 
 /** A stop outlives START, so a saved search needs a new agreement before its alerts return. Each one names its search. */
-async function turnAlertsBackOn(db: AppDatabase, input: { tenantId: string; sourceEventId: string; traceId: string }, participant: HomesParticipant,
+async function turnAlertsBackOn(db: AppDatabase, input: { tenantId: string; sourceEventId: string; traceId: string; features?: { matching: boolean } }, participant: HomesParticipant,
   tap: RegExpMatchArray | null, now: string): Promise<HomesSupplyConversationResult | undefined> {
   const done = (await listHomesSearches(db, { tenantId: input.tenantId, participantId: participant.id }))
     .find((search) => search.notificationConsent && search.notificationConsentEventId === input.sourceEventId);
@@ -335,8 +336,13 @@ async function turnAlertsBackOn(db: AppDatabase, input: { tenantId: string; sour
   // A repeat of the same message finds its agreement saved, and only answers again.
   if (!done) await setHomesSearchAlertConsent(db, { tenantId: input.tenantId, participantId: participant.id, searchId: search.id,
     consent: true, sourceEventId: input.sourceEventId, traceId: input.traceId, now });
-  return response("homes_search_alerts_on", `Alerts are on again for this search: ${searchDetails(search)}.${search.status === "paused"
-    ? " The search is paused, so none will be sent until you reply “resume search”." : ""}`, done ? 0 : 1, search.id);
+  // Say alerts are on only when nothing else would hold them back.
+  const offInApp = (await readHomesNotificationPreferences(db, { tenantId: input.tenantId, participantId: participant.id })).some(({ kind, enabled }) => kind === "match_alert" && !enabled);
+  const waiting = search.status === "paused" ? "The search is paused, so none will be sent until you reply “resume search”."
+    : offInApp ? "Match alerts are off in your Homes app settings, so none will be sent until you turn them on there."
+    : input.features?.matching === false ? "Homes alerts are not running right now, so none will be sent yet." : "";
+  return response("homes_search_alerts_on", waiting ? `Neo saved that you want alerts for this search: ${searchDetails(search)}. ${waiting}`
+    : `Alerts are on again for this search: ${searchDetails(search)}.`, done ? 0 : 1, search.id);
 }
 
 async function requestedResults(db: AppDatabase, input: { tenantId: string; sourceEventId: string; traceId: string; event: WhatsAppInboundWebhookEvent }, search: HomesSearchSubscription, now: string, declined = false): Promise<HomesSupplyConversationResult> {
