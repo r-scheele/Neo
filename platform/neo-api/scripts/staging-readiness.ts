@@ -3,7 +3,7 @@ import { parseArgs, parseEnv } from "node:util";
 import { openDatabase, type AppDatabase } from "../src/shared/db";
 import { privateHomesRoute, readEnv, stagingCertificationEnvironment, stagingPropertyAlertEvidence, stagingReminderRecipient, type RuntimeEnv } from "../src/shared/env";
 import { estimateNotificationCost } from "../src/shared/notifications/cost";
-import { ownerTestPrice, ownerTestUnused } from "../src/shared/notifications/owner-test";
+import { ownerTestPrice, ownerTestUnstarted } from "../src/shared/notifications/owner-test";
 import { providerCertificationTargetsFromEnv, validProviderCertification } from "../src/shared/provider-certification";
 import { configuredStagingWhatsAppRoute, whatsappNumberRouteCertificationTarget } from "../src/shared/whatsapp-routing";
 
@@ -174,7 +174,7 @@ export async function checkDeliveryRecords(db: AppDatabase, env: RuntimeEnv, pro
       ...(profile === "reminder" ? [
         { id: "reminder-cost", ok: !rates.includes(null),
           detail: "The Nigerian service rate and a current dollar exchange rate must be on record, and the test's four messages must fit US$0.05." },
-        { id: "reminder-attempt", ok: await ownerTestUnused(tx), detail: "The one approved reminder attempt must be unused and its one-hour test not over." },
+        { id: "reminder-attempt", ok: await ownerTestUnstarted(tx), detail: "The one reminder attempt must be unused and its test not begun." },
       ] : [{ id: profile + "-cost", ok: rates.every(rate => rate === 0),
         detail: rates.includes(null) ? "The Nigerian service rate or conversion is unavailable."
           : "The Nigerian service estimate must be zero, regardless of free units." }]),

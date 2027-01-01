@@ -6,11 +6,11 @@ import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
 import type { RuntimeEnv } from "../../../platform/neo-api/src/shared/env";
 import { canonicalEntryFromVerifiedRoute, canonicalParticipantPhoneKeyOf, isCanonicalParticipantTenant, resolveCanonicalParticipant, type CanonicalParticipantContext } from "../../../platform/neo-api/src/shared/identity";
 import type { ChannelRoute } from "../../../platform/neo-api/src/shared/platform/channel-routing";
-import type { ReminderLinks, WhatsAppInboundWebhookEvent } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
+import type { WhatsAppInboundWebhookEvent } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
 import { presentPrivateReply, recordPrivateTurn, type PrivateReply, type PrivateWorkflow } from "./private-presentation";
 
 type Probe = { focus?: TurnFocus; inboundEventId?: string; tenantId: string; routeId: string; phone: string; now: string; userId?: string; text?: string; choiceId?: string; homesBrowseTenantId?: string };
-type Turn = Probe & { links?: ReminderLinks; registerWatch?: ReturnType<typeof simulatedWatchRegistration>; context: CanonicalParticipantContext; userId: string; eventId: string; deliveryAvailableAt?: (dueAt: string) => Promise<boolean>; deliveryAvailable?: boolean };
+type Turn = Probe & { registerWatch?: ReturnType<typeof simulatedWatchRegistration>; context: CanonicalParticipantContext; userId: string; eventId: string; deliveryAvailableAt?: (dueAt: string) => Promise<boolean>; deliveryAvailable?: boolean };
 type Handler = {
   accepts: (db: AppDatabase, input: Probe) => Promise<boolean>;
   reply: (tx: AppDatabase, input: Turn) => Promise<PrivateReply | undefined>;
@@ -108,10 +108,8 @@ export async function preparePrivateTurn(db: AppDatabase, event: WhatsAppInbound
       if (review) return presentPrivateReply("property", await reviewHomeFocus(tx,
         { ...probe, userId, focus }, review, !!registerWatch));
       const deliveryAvailableAt = async (dueAt: string) => await options.reminderDeliveryAvailable?.(route, phone, dueAt, tx) === true;
-      const links: ReminderLinks = { on: [], made: [] };
-      const reply = await handler.reply(tx, { ...probe, links, focus, userId, context, eventId: event.eventId, deliveryAvailable: !!registerWatch, registerWatch, deliveryAvailableAt });
-      const message = reply ? presentPrivateReply(workflow, reply) : expired(workflow);
-      return links.on.length || links.made.length ? { ...message, reminders: links } : message;
+      const reply = await handler.reply(tx, { ...probe, focus, userId, context, eventId: event.eventId, deliveryAvailable: !!registerWatch, registerWatch, deliveryAvailableAt });
+      return reply ? presentPrivateReply(workflow, reply) : expired(workflow);
     };
   }
   if (fixtureIntent(event)) {

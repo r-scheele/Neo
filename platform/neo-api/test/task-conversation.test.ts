@@ -58,38 +58,6 @@ test("an explicit reminder time does not depend on the next match kickoff", () =
   }
 });
 
-test("a reminder turn names the reminders it resolved to, and a general request names none", async () => {
-  const db = openTestDatabase();
-  try {
-    await runMigrations(db);
-    const phone = "+2348019700131";
-    await insertFixtureUser(db, "owner", phone);
-    const route = { ...alertRoute, tenantId: "neo" };
-    const context = canonicalEntryFromVerifiedRoute(route, phone)!;
-    const send = async (text?: string, choiceId?: string) => {
-      const links = { on: [] as string[], made: [] as string[] };
-      const reply = await db.transaction(tx => taskConversation(tx, { tenantId: route.tenantId, routeId: route.routeId, userId: "owner", context, now, eventId: randomUUID(), text, choiceId, links }));
-      return { reply: reply!, ...links };
-    };
-    const question = (reply: { choices?: { id: string }[] }) => reply.choices![0]!.id.split(":")[1]!;
-    const review = await send(water);
-    assert.deepEqual([review.on, review.made], [[], [question(review.reply)]]);
-    assert.deepEqual((await send("Show pending reminders")).on, review.made);
-    const saved = await send(undefined, review.reply.choices![0]!.id);
-    assert.deepEqual([saved.on, saved.made.length], [review.made, 1]);
-    const [id] = saved.made;
-    for (const text of ["Show my reminders", "Manage reminders", "Stop everything"]) assert.deepEqual((await send(text)).on, [], text);
-    assert.deepEqual((await send("Pause my reminder")).on, [id], "the only one there is");
-    const list = await send("Show my reminders");
-    assert.deepEqual((await send(undefined, list.reply.choices![0]!.id)).on, [question(list.reply), id, id]);
-    assert.deepEqual((await send("Change that reminder to five minutes")).on, [id]);
-    const second = await send("Remind me in ten minutes to call Mum.");
-    assert.deepEqual(second.on, [], "a new one is not about the one being changed");
-    await send("Confirm reminder");
-    assert.deepEqual((await send("Pause my reminder")).on, [], "two are saved, so nothing is resolved yet");
-  } finally { await db.close(); }
-});
-
 test("one-off weekdays use the next future local time, including across New Year", () => {
   const parse = (s: string) => reminderRequest(s, "2026-12-31T11:00:00.000Z", "Africa/Lagos");
   assert.deepEqual(parse("Remind me on Tuesday at 8pm to watch the match"), {

@@ -119,7 +119,7 @@ evidence covering the exact account, sender and Homes tenant. Each approval last
 
 The optional read-only transaction checks the Nigerian service cost. For rentals it also checks the configured
 Meta route, credential version and callback against the certification records, and any positive estimate fails. For
-reminders it prices the test's four messages now and two minutes ahead, and checks that the one attempt is unused.
+reminders it prices the test's four messages now and two minutes ahead, and checks that the one attempt is unused and no test has begun.
 Do not change a rate to make this pass. It reserves nothing.
 A pass cannot confirm a running worker, consent, STOP status, an open 24-hour window or delivery.
 

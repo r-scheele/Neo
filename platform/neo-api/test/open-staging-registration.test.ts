@@ -64,16 +64,14 @@ async function registrationTurn(t: TestContext, open: boolean, reminderTo?: stri
       const response = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/webhooks/whatsapp`, { method: "POST", body: raw,
         headers: { "x-hub-signature-256": `sha256=${createHmac("sha256", env.META_APP_SECRET!).update(raw).digest("hex")}` } });
       assert.equal(response.status, 200, await response.text());
-      let held: unknown[] = [];
       let command: { status: string; error_message: string | null; key: string } | undefined;
       for (let i = 0; i < 200; i++) {
         command = await db.queryOne(`SELECT status, error_message, idempotency_key AS key FROM outbox_commands WHERE domain=$1`, [NEO_REGISTRATION_DOMAIN]);
-        held = await db.query("SELECT 1 FROM audit_logs WHERE action = 'notification.reminder_test_held'");
-        if (held.length || command && !["pending", "processing"].includes(command.status)) break;
+        if (command && !["pending", "processing"].includes(command.status)) break;
         await delay(100);
       }
       const quoted = await db.queryOne<{ id: string }>("SELECT payload_json::jsonb ->> 'quotedMessageId' AS id FROM inbox_events WHERE domain = $1", [NEO_REGISTRATION_DOMAIN]);
-      return { sends, command, held: held.length, quoted: quoted?.id };
+      return { sends, command, quoted: quoted?.id };
     } finally {
       server.closeAllConnections();
       await new Promise<void>(resolve => server.close(() => resolve()));
@@ -95,10 +93,8 @@ test("closed staging keeps the registration number behind certification, even fo
   assert.deepEqual(sends, []);
 });
 
-// No price is on record here, so anything the test must pay for is refused.
-test("the reminder test holds its person's registration replies too, and nobody else's", async t => {
-  const person = await registrationTurn(t, true, PHONE);
-  assert.deepEqual([person.sends, person.held], [[], 1]);
-  const somebodyElse = await registrationTurn(t, true, "+2348100101499");
-  assert.deepEqual([somebodyElse.sends.length, somebodyElse.held, somebodyElse.command?.status], [1, 0, "completed"]);
+// What a reminder test does to these replies once it runs is in neo-reminder-four-messages.test.ts.
+test("naming a person for the reminder test holds none of their registration replies", async t => {
+  const { sends, command } = await registrationTurn(t, true, PHONE);
+  assert.deepEqual([sends.length, command?.status], [1, "completed"]);
 });

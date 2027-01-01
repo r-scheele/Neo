@@ -73,13 +73,12 @@ to use. Reading a rental does not activate alerts or change its criteria.
 
 ### Before connecting it to live replies
 
-The [one staging reminder](RUNBOOK.md#the-one-staging-reminder-517) counts every reply about its reminder toward US$0.05.
-The send guard knows such a reply by the ids in `reminders` on the queued message, which `taskConversation` fills through
-`links`. A reply reached through focus must fill them too, or it is not counted. In the change that connects the module:
+The [one staging reminder](RUNBOOK.md#the-one-staging-reminder-517) sends at most four messages. A reply reached through
+focus needs no extra marking for it. In the change that connects the module:
 
-- Put the id of every reminder or reminder question the reply settled on in `reminders.on`, and of every one it created in
-  `reminders.made`. Leave both empty for a general answer. The text copies already keep them. They are not sent to WhatsApp.
-- Keep creating the `reminder-chat` question for a new reminder. The one send is proved from that question and its two
-  signed messages.
+- Keep creating the `reminder-chat` question for a new reminder. The one send is proved from that question, the signed
+  message that asked for it and the signed tap on its button.
+- Read reminders through `listReminders`, which leaves out the test's reminder once the test is over. Do not settle on a
+  reminder kept in focus without finding it there again.
 - Test "what about that one?", "the second one", "pause it" and a reminder named by its words, each for the test's
   reminder and for another one, during and after the test.

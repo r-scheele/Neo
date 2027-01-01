@@ -4,6 +4,7 @@
  */
 import type { AppDatabase } from "../shared/db";
 import { resolveCanonicalParticipant, withCanonicalParticipantLock, type CanonicalParticipantContext } from "../shared/identity";
+import { REMINDER_TEST } from "../shared/notifications/owner-test";
 import { publishNotificationIntent } from "../shared/notifications/store";
 import {
   createNeoTask, NeoTaskError, settleNeoTask, transitionNeoTask, type NeoTaskActor,
@@ -299,6 +300,9 @@ export function listReminders(db: AppDatabase, actor: ReminderActor): Promise<Re
     `${SELECT} AND (t.state NOT IN ${TERMINAL} AND (w.status = 'active' OR t.state = 'paused')
        OR t.changed_at > $4::timestamptz - interval '1 day' OR r.created_at > $4::timestamptz - interval '1 day'
        OR EXISTS (SELECT 1 FROM neo_notification_intents i WHERE i.task_id = t.id AND i.created_at > $4::timestamptz - interval '1 day'))
+       -- The staging reminder test ends with its reminder (notifications/owner-test.ts).
+       AND NOT EXISTS (SELECT 1 FROM neo_task_events e JOIN audit_logs l ON l.entity_type = '${REMINDER_TEST}' AND l.entity_id = substr(e.event_key, 18)
+         WHERE e.task_id = t.id AND e.operation = 'create')
      ORDER BY w.next_due_at NULLS LAST, r.created_at DESC LIMIT 100`, [...me.scope, actor.now])).map(reminder));
 }
 

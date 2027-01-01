@@ -2,6 +2,7 @@ import { chatPhoto } from "../commerce/chat-photo";
 import { recordReplyCost, settleReplyCost } from "./costs/whatsapp-pricing";
 import { reminderFallbackText } from "../../../../whatsapp/neo-commerce/src/task-conversation";
 import { verifiedPrivateHomesRoute } from "../../../../whatsapp/neo-commerce/src/private-turn";
+import { ownerTestLeftover } from "./notifications/owner-test";
 import { applyNotificationIngressForEvent, applyVerifiedNotificationIngress, recordNotificationIngress, verifiedNotificationIngress, withLegacyNotificationPolicy, type VerifiedNotificationIngress } from "./notifications/preferences";
 import { claimRetentionSend, isCheckoutReminder, receiveVerifiedRetentionStatuses, releaseRetentionSend, retentionCallbackData, retentionSendUnproven } from "./retention-notifications";
 import { receiveVerifiedNotificationStatuses } from "./notifications/whatsapp";
@@ -546,8 +547,7 @@ async function enqueueWhatsAppFailureFallback(
     aggregateType: command.aggregateType,
     aggregateId: command.aggregateId,
     payload: {
-      // A text copy is about the same reminders as the reply it replaces.
-      message: { ...fallback, ...(command.payload.message.reminders ? { reminders: command.payload.message.reminders } : {}) },
+      message: fallback,
       sourceEventId: command.payload.sourceEventId,
       ...(command.payload.routeId ? { routeId: command.payload.routeId } : {}),
       ...(queuedMessage ? { chatSessionId: queuedMessage.chat_session_id } : {}),
@@ -1325,6 +1325,8 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
       // A claimed event can be erased before its handler runs; its claim copy still holds the
       // message, so it is never dispatched once the row is erased.
       if (await inboxEventPrivacyErased(db, event.id)) return { outcome: "privacy_erased" };
+      const staging = dependencies.closedBeta?.openStaging;
+      if (staging && await ownerTestLeftover(db, event, staging.reminderTo)) return { outcome: "reminder_test_over" };
       try {
         const result = await answerNotificationTap(db, dependencies, event) ?? await dispatchDomainInbox(db, queueDirectory, event);
         if (db.dialect === "postgres") await applyNotificationIngressForEvent(db, event.id).catch(() => undefined);
