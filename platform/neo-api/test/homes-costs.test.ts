@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import { homesCostBreakdown, homesCostDescription } from "../src/homes/homes-costs";
-import { extractHomesFollowUpDemandCriteria } from "../src/homes/homes-language";
+import { extractHomesFollowUpDemandCriteria, readHomesSearchEdit, type HomesSearchEdit } from "../src/homes/homes-language";
 
 test("Homes intake separates stated caps without inventing rent from move timing", () => {
   const now = "2026-08-03T12:00:00.000Z";
@@ -186,4 +186,37 @@ test("the area, the preference, the home type and the budget come apart in any o
   assert.equal(extractHomesFollowUpDemandCriteria("I prefer to pay ₦3m per year", "2027-01-01T12:00:00Z").criteria.preferences, "to pay ₦3m per year");
   // A dash or bracket before a price or a second name does not decide the area.
   for (const body of ["flat in Abuja (Karsana) for ₦3m", "House in Kano - ₦3m"]) assert.equal(read(body)[0], undefined, body);
+});
+
+test("the area is the place of the home asked for, without a date or a description of the home", () => {
+  const now = "2027-01-01T12:00:00Z";
+  for (const [message, area] of [
+    ["I stay in Kubwa. I need a flat in Gwarinpa", "Gwarinpa"],
+    ["i stay in kubwa, i need a flat in gwarinpa", "gwarinpa"],
+    ["My office is in Wuse, I'm looking for a 2 bedroom flat in Lekki Phase 1. My budget is ₦3m per year", "Lekki Phase 1"],
+    ["I don't want a flat in Kubwa, I need a flat in Gwarinpa", "Gwarinpa"],
+    ["I need a flat in Lekki, I do not want a house in Ajah", "Lekki"],
+    ["I need a flat in Gwarinpa, I work in Maitama", "Gwarinpa"],
+    ["I live in Kubwa but I need a flat in Gwarinpa for ₦3m per year", "Gwarinpa"],
+    ["I stay in Kubwa. I need a flat in Port Harcourt in a quiet area, ₦3m per year", undefined],
+    ["In Lekki. I need a flat in good condition", "Lekki"],
+    ["In Karsana, I need a flat in an estate", "Karsana"],
+    ["I need a flat in Lekki from March", "Lekki"],
+    ["I need a flat in Lekki from 10 March", "Lekki"],
+    ["I need a flat in Lekki in good condition", "Lekki"],
+    ["I need a flat in good condition in Lekki", "Lekki"],
+    ["I need a flat (in an estate) in lekki phase 1", "lekki phase 1"],
+    ["I need a flat in an estate in lekki phase 1", "lekki phase 1"],
+    ["I need a flat (in a quiet area) in good condition", undefined],
+  ] as const) for (const areaKnown of [false, true]) assert.equal(extractHomesFollowUpDemandCriteria(message, now, { areaKnown }).criteria.areaLabel, area, message);
+});
+
+test("a later sentence of an explicit change is read or named, never dropped", () => {
+  const read = (rest: string) => readHomesSearchEdit(`Change the area to Lekki, preferably in an estate. ${rest}`, "2027-01-01T12:00:00Z", { areaLabel: "Karsana", apartmentType: "2 bedroom flat" }) as HomesSearchEdit;
+  for (const rest of ["I can pay ₦5m per year", "I want to pay ₦5m per year", "Put my budget at ₦5m per year"]) assert.deepEqual([read(rest).criteria.maxRentMinorUnits, read(rest).unread], [500_000_000, []], rest);
+  for (const rest of ["I can move in on 10 May", "Move in 10 May"]) assert.deepEqual([read(rest).criteria.moveInStart, read(rest).unread], ["2027-05-10", []], rest);
+  for (const rest of ["I can pay monthly", "No limit", "My budget can be more", "Total package", "Move in between 10 May and 10 June", "I can pay ₦50k per month for parking"]) {
+    const { criteria, unread } = read(rest);
+    assert.deepEqual([criteria, unread], [{ areaLabel: "Lekki", preferences: "in an estate" }, [rest]], rest);
+  }
 });
