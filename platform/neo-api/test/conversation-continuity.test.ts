@@ -116,6 +116,20 @@ test("after a same-id replacement, an old rental quote and yesterday's rental bo
     state, candidates: [changed, listing], quotedMessageId: "old-home-card" }), { status: "stale" });
 });
 
+test("yesterday's rental resolves to the latest revision shown that day", () => {
+  const first = recordBoundOutcome({ ...binding, now: "2026-12-31T10:00:00Z" }, undefined,
+    { capability: "housing", outcome: "shown", target: home, messageId: "first-home-card" });
+  const changed = { ...home, revision: 2, updatedAt: "2026-12-31T11:00:00Z" };
+  const latest = recordBoundOutcome({ ...binding, now: changed.updatedAt }, first,
+    { capability: "housing", outcome: "changed", target: changed, messageId: "updated-home-card" });
+  const state = recordBoundOutcome(binding, latest, { capability: "selling", outcome: "switched", target: listing });
+  const earlier = { operation: "continue", reference: { type: "recent", kind: "home_search",
+    from: "2026-12-30T23:00:00Z", to: "2026-12-31T23:00:00Z" } } satisfies TurnGoal;
+  assert.deepEqual(resolveBoundTarget({ goal: earlier, state, candidates: [changed, listing] }), target(changed));
+  assert.deepEqual(resolveBoundTarget({ goal: { operation: "continue", reference: { type: "quoted" } },
+    state, candidates: [changed, listing], quotedMessageId: "first-home-card" }), { status: "stale" });
+});
+
 test("saved searches and reminders are resolved and rechecked against PostgreSQL ownership and versions", async t => {
   const db = openDatabase(testPostgresDatabaseUrl(), { schema: "neo_test_" + randomUUID().replaceAll("-", ""), dropSchemaOnClose: true });
   t.after(() => db.close());

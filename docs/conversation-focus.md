@@ -33,7 +33,7 @@ A customer can return to a rental, change the apartment budget and then cancel a
 | --- | --- |
 | Session and messages | `platform/neo-api/db/migrations/006_whatsapp_channel.sql:1` and `:17` |
 | Commerce checkpoints and result references | `platform/neo-api/src/shared/conversation-goals.ts:76` and `platform/neo-api/db/migrations/050_conversation_shadow_state.sql:53` |
-| Durable tasks and reminders | `platform/neo-api/src/neo-core/tasks.ts:224` and `platform/neo-api/src/neo-core/reminders.ts:288` |
+| Durable tasks and reminders | `platform/neo-api/src/neo-core/tasks.ts:224` and `platform/neo-api/src/neo-core/reminders.ts:297` |
 | Saved home searches and shopping requests | `platform/neo-api/src/homes/homes-searches.ts:167` and `platform/neo-api/src/neo-core/demand-requests.ts:245` |
 | Private sale drafts | `platform/neo-api/src/commerce/chat-item-draft.ts:42` |
 | Notification settings and workspace profile memory | `platform/neo-api/db/migrations/186_neo_notifications.sql:10` and `platform/neo-api/src/neo-core/profile-memory.ts:55` |
@@ -54,6 +54,9 @@ original list. Returning to a search can use its saved record independently of
 conversation focus. The activity overview labels a saved home search without consent
 separately from active monitoring, and a reminder scheduled for the future separately
 from delivery confirmed by the provider.
+
+For a date range, use the latest revision shown in that range. Replacing it after
+the date range makes that historical reference stale.
 
 Run `node --test --test-concurrency=1 --import tsx test/conversation-continuity.test.ts test/activity-turn.test.ts`
 from `platform/neo-api` with the isolated PostgreSQL test URL. These checks cover the

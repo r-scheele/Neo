@@ -144,7 +144,9 @@ export function resolveBoundTarget(input: {
     const historical = frames.filter(frame => from <= Date.parse(frame.at) && Date.parse(frame.at) < to)
       .flatMap(frame => frame.target ? [frame.target] : frame.targets)
       .filter(ref => !reference.kind || reference.kind === ref.kind);
-    if (historical.some(ref => !candidates.some(candidate => sameVersion(ref, candidate)))) return { status: "stale" };
+    // A later turn within the same window can supersede an earlier revision of the same record.
+    const latest = historical.filter((ref, index) => historical.findIndex(prior => same(prior, ref)) === index);
+    if (latest.some(ref => !candidates.some(candidate => sameVersion(ref, candidate)))) return { status: "stale" };
     const dated = candidates.map(candidate => {
       const observed = frames.filter(frame => frame.target ? sameVersion(frame.target, candidate)
         : frame.targets.some(ref => sameVersion(ref, candidate))).map(frame => Date.parse(frame.at));
