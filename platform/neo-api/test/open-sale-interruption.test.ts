@@ -74,6 +74,17 @@ for (const between of [...TALK, ...OTHER]) test(`the preview can still be saved 
   assert.deepEqual(await drafts(phone), [{ price: 35000000, state: "draft" }]);
 });
 
+test("a removed message leaves the sale as it was", async () => {
+  const phone = person();
+  const preview = await send(phone, SALE);
+  assert.match((await send(phone, "my password canaryU1")).text, /password or PIN/);
+  assert.match((await send(phone, "Actually make it ₦330k.")).text, /iPhone 13 .*330,000/);
+  assert.match((await send(phone, "my password canaryU2")).text, /password or PIN/);
+  // The newest preview was the last thing said, so a bare “yes” still answers it.
+  assert.match((await send(phone, "yes")).text, /iPhone 13 .*330,000/);
+  assert.match((await send(phone, preview.id("Save private draft"), { tap: true })).text, OUT_OF_DATE);
+});
+
 test("only an assistant answer that looked nothing up leaves the sale as the subject", async () => {
   const chat = { intent: "unknown", conversationalAct: "chat", needsClarification: false } as Partial<ConversationPlan>;
   for (const { toolsUsed, reaches } of [{ toolsUsed: [], reaches: true }, { toolsUsed: ["web_search" as const], reaches: false }]) {

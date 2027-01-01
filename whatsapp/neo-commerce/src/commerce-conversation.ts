@@ -3784,8 +3784,9 @@ export async function ingestWhatsAppWebhook(
     turnChoices.sessionId = undefined;
 
     // An open sale outlives an interruption. Only saving, cancelling, replacing or its expiry closes it.
+    // A removed message was never read, so it is not an interruption and the sale keeps waiting for whatever it asked.
     const openSale = storedMetadata.saleCancel;
-    if (openSale?.draft && openSale.expiresAt > Date.parse(now)
+    if (openSale?.draft && openSale.expiresAt > Date.parse(now) && !isWithheldMessage(event.body)
       && !cancelSale && !(followSale && draftEntry) && !startSale && privateReply?.prompt !== "private") {
       // Only a greeting, small talk, a reminder or asking what to cancel leaves the sale as the subject. After anything
       // else, including a question Neo asked, a loose change or a bare “cancel” may be about that instead.
