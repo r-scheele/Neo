@@ -33,9 +33,16 @@ export type ItemAlertBudget = {
  * The same decision for due reminders. It names no recipient: it covers anyone who confirmed a reminder on the route.
  * Reminders are free-form service messages, so no other billing category can be approved.
  */
-export type ReminderBudget = Omit<ItemAlertBudget, "recipients" | "categories"> & { categories: readonly ["service"] };
+export type ReminderBudget = Omit<ItemAlertBudget, "recipients" | "categories"> & {
+  categories: readonly ["service"];
+  /**
+   * Narrows the approval to one send attempt: the only one-time reminder this account confirms after `effectiveAt`.
+   * A second such reminder makes it ambiguous and nothing is held. A hold of any outcome uses it up.
+   */
+  once?: { recipient: string };
+};
 
-type Approval = Omit<ItemAlertBudget, "recipients"> & { recipients?: readonly string[] };
+type Approval = Omit<ItemAlertBudget, "recipients"> & { recipients?: readonly string[]; once?: { recipient: string } };
 /** What separates the two kinds of approval. Each has its own audit trail and its own limit rows. */
 type Kind = { entity: string; budgetCategory: string };
 const ITEM_ALERTS: Kind = { entity: "item_alert_budget", budgetCategory: "item_match_alerts" };
@@ -63,7 +70,8 @@ export function validItemAlertBudget(budget: ItemAlertBudget) {
 
 export function validReminderBudget(budget: ReminderBudget) {
   // A recipient list here would look like a restriction that nothing applies.
-  return validApproval(budget) && !("recipients" in budget) && budget.categories.length === 1 && budget.categories[0] === "service";
+  return validApproval(budget) && !("recipients" in budget) && budget.categories.length === 1 && budget.categories[0] === "service"
+    && (!("once" in budget) || /^\+[1-9]\d{7,14}$/.test(budget.once?.recipient ?? ""));
 }
 
 /**
@@ -71,14 +79,14 @@ export function validReminderBudget(budget: ReminderBudget) {
  * their account ids, never as numbers: after erasure the number resolves to nobody and the approval stops matching.
  */
 async function decisionDigest(tx: AppDatabase, budget: Approval) {
-  const phones = [...new Set(budget.recipients ?? [])];
+  const phones = [...new Set(budget.once ? [budget.once.recipient] : budget.recipients ?? [])];
   const people = await tx.query<{ id: string }>(
     "SELECT id FROM users WHERE phone_number = ANY($1::text[]) AND identity_state='active'", [phones]);
   if (people.length !== phones.length) return undefined;
   return createHash("sha256").update(JSON.stringify([budget.reference, budget.approvedByUserId, budget.payerWorkspaceId,
     budget.environment, budget.routeId, budget.routeBinding, people.map(person => person.id).sort(),
     [...new Set(budget.categories)].sort(), budget.period, budget.capMinor, new Date(budget.effectiveAt).toISOString(),
-    new Date(budget.expiresAt).toISOString()])).digest("hex");
+    new Date(budget.expiresAt).toISOString(), ...(budget.once ? ["once"] : [])])).digest("hex");
 }
 
 // The same permission that releases a held cost: managing the paying workspace's billing.
@@ -242,6 +250,8 @@ export function itemAlertBudgetPermission(budget: ItemAlertBudget): ItemAlertPer
 
 export type ReminderBudgetPermission = {
   routeId: string;
+  /** One send only. It is never combined with a zero-charge proof. */
+  once?: true;
   /** Must equal `notificationRouteBinding(route)`; the composition checks it. */
   routeBinding: string;
   /** For a last clock check that needs no query. */
@@ -264,18 +274,44 @@ export function reminderBudgetPermission(budget: ReminderBudget): ReminderBudget
     [budget.environment, budget.payerWorkspaceId, deliveryId, attemptId, REMINDERS.budgetCategory]);
     return row?.held == null ? null : Number(row.held);
   };
+  // Any other hold since the approval began, whatever became of it, used the one send. Money rows name nobody.
+  const unused = async (tx: AppDatabase, sameAttempt?: { deliveryId: string; attemptId: string }) => !await tx.queryOne(
+    `SELECT 1 FROM neo_cost_reservations
+     WHERE environment=$1 AND workspace_id=$2 AND budget_category=$3 AND reserved_at >= $4::timestamptz
+       AND NOT (source_operation_id=$5 AND attempt_id=$6) LIMIT 1`,
+    [budget.environment, budget.payerWorkspaceId, REMINDERS.budgetCategory, budget.effectiveAt,
+      sameAttempt?.deliveryId ?? "", sameAttempt?.attemptId ?? ""]);
+  // Exactly one candidate, cancelled ones included, so that whichever falls due first cannot take another's send.
+  const theReminder = async (tx: AppDatabase, send: NotificationReservation) => {
+    const [intent] = send.intents;
+    if (send.intents.length !== 1 || intent?.eventType !== "reminder") return false;
+    const confirmed = await tx.query<{ task: string; participant: string }>(
+      `SELECT r.task_id AS task, r.participant_id AS participant FROM neo_reminders r JOIN users u ON u.id = r.participant_id
+       WHERE u.phone_number = $1 AND u.identity_state = 'active' AND r.route_id = $2 AND r.snoozed_from IS NULL
+         AND r.created_at >= $3::timestamptz AND r.request #>> '{when,kind}' = 'once' LIMIT 2`,
+      [budget.once!.recipient, budget.routeId, budget.effectiveAt]);
+    return confirmed.length === 1 && confirmed[0]!.task === intent.taskId && confirmed[0]!.participant === intent.participantId;
+  };
   return {
     routeId: budget.routeId,
     routeBinding: budget.routeBinding,
     expiresAt: budget.expiresAt,
-    async allowsCost(tx, _phone, ngnMinor, dueAt) {
+    ...(budget.once ? { once: true as const } : {}),
+    async allowsCost(tx, phone, ngnMinor, dueAt) {
       const at = dueAt ?? new Date().toISOString();
+      if (budget.once && (phone !== budget.once.recipient || !await unused(tx))) return false;
       return Date.parse(at) < Date.parse(budget.expiresAt) && await allowed(tx, ngnMinor)
         && await fitsUnderCap(tx, REMINDERS, budget, ngnMinor, at);
     },
-    async reserve(tx, _phone, send) {
+    async reserve(tx, phone, send) {
       if (send.category !== "service" || !sameSend(budget, send) || send.estimatedMinor === null
         || !await allowed(tx, send.estimatedMinor)) return false;
+      if (budget.once) {
+        // The payer's row serialises two sends that both find the approval unused.
+        // NO KEY: other cost writers take a key share on this row while holding their own lock.
+        await tx.queryOne("SELECT id FROM neo_workspaces WHERE id=$1 FOR NO KEY UPDATE", [budget.payerWorkspaceId]);
+        if (phone !== budget.once.recipient || !await theReminder(tx, send) || !await unused(tx, send)) return false;
+      }
       const result = await hold(tx, REMINDERS, budget, send.deliveryId, send.attemptId, "service", send.estimatedMinor, send.at);
       if (result.kind === "reserved") return true;
       // A replay of a hold already released or settled holds no room any more.
@@ -283,7 +319,8 @@ export function reminderBudgetPermission(budget: ReminderBudget): ReminderBudget
       const held = await openHold(tx, send.deliveryId, send.attemptId);
       return held !== null && held >= send.estimatedMinor;
     },
-    async heldMinor(tx, _phone, deliveryId, attemptId) {
+    async heldMinor(tx, phone, deliveryId, attemptId) {
+      if (budget.once && phone !== budget.once.recipient) return null;
       return await live(tx, REMINDERS, budget) ? openHold(tx, deliveryId, attemptId) : null;
     },
   };
@@ -333,6 +370,7 @@ export function stagingReminderDelivery<Z extends { routeId: string }>(zero: Z |
   budget: ReminderBudgetPermission | undefined): Z | (Z & { budget: ReminderBudgetPermission })
   | { routeId: string; budget: ReminderBudgetPermission } | undefined {
   // Proof and approval for different routes cannot share one composition. The paid one is then left out.
+  if (budget?.once) return { routeId: budget.routeId, budget };
   if (!budget || (zero && zero.routeId !== budget.routeId)) return zero;
   return zero ? { ...zero, budget } : { routeId: budget.routeId, budget };
 }
