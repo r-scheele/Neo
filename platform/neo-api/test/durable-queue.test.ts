@@ -371,6 +371,33 @@ test("an aborted provider request is retried instead of dead-lettered on its fir
   }
 });
 
+for (const [commandType, aggregateType] of [
+  ["whatsapp_send", "conversation"], ["whatsapp_send", "retention_notification"], ["payout_transfer", "payout"], ["neo_notification", "neo_notification"],
+] as const) {
+  test(`a failed ${commandType} for a ${aggregateType} is ${commandType === "neo_notification" ? "recorded together with" : "saved before"} its follow-up step`, async () => {
+    const db = await queueDb();
+    try {
+      for (const [error, status] of [[new TransientProviderError("Fixture timeout"), "retry"], [new Error("Fixture refusal"), "dead_letter"]] as const) {
+        const { command } = await enqueueOutboxCommand(db, { provider: "meta", commandType, aggregateType, aggregateId: status, orderingSequence: 1,
+          idempotencyKey: `${commandType}-${status}`, payload: {} });
+        const seen: unknown[] = [];
+        const run = (followUp: () => Promise<unknown>) => runDurableWorkerOnce(db, {
+          inbox: () => ({}), notificationsEnabled: true, outbox: () => { throw error; },
+          afterOutboxFailure: async (failed, cause) => { seen.push([failed.id, failed.status, cause]); await followUp(); },
+        });
+        // `requireTopLevel` refuses to run inside another transaction.
+        const ownTransaction = () => db.transaction(async () => { throw new Error("Fixture follow-up failure"); }, { requireTopLevel: true });
+        const together = commandType === "neo_notification";
+        await assert.rejects(run(ownTransaction), together ? /requires a committed transaction/ : /Fixture follow-up failure/);
+        assert.deepEqual(seen, [[command.id, status, error]]);
+        assert.equal((await getOutboxCommand(db, command.id)).status, together ? "processing" : status);
+      }
+    } finally {
+      await db.close();
+    }
+  });
+}
+
 test("a dead-lettered WhatsApp send does not freeze later replies while consequential commands stay ordered", async () => {
   const db = await queueDb();
   try {
