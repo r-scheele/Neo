@@ -168,6 +168,11 @@ test("the area, the preference, the home type and the budget come apart in any o
     assert.equal(wishes(`one bedroom apartment in karsana, preferably in an estate, ${price}`)[0], "karsana", price);
     assert.equal(wishes(`Actually in Gwarinpa, ideally in an estate, ${price}`, known)[0], "Gwarinpa", price);
   }
+  // A line break, a condition or “it” also ends the area, whatever price follows.
+  for (const rest of ["\npreferably in an estate, ₦3m per year", "\n- ₦3m per year", "\n(₦3m per year)", ", preferably in an estate, it should be ₦3m per year", ", preferably in an estate if it is ₦3m per year"]) {
+    assert.equal(wishes(`one bedroom apartment in karsana${rest}`)[0], "karsana", rest);
+    assert.equal(wishes(`2 bedroom flat in Gwarinpa${rest}`, known)[0], "Gwarinpa", rest);
+  }
   for (const body of ["I need a flat in a good estate in january", "I need a flat in a quiet area in peace", "I will pay in a month in full"]) assert.equal(wishes(body, known)[0], undefined, body);
   assert.deepEqual(wishes("I need a flat in Karsana, must be secure and ideally located. Budget ₦3m per year"), ["Karsana", "secure and ideally located", undefined]);
   assert.deepEqual(wishes("I need a flat in Karsana, preferably with service charge (₦200k), and parking"), ["Karsana", undefined, "with service charge (₦200k), and parking"]);
