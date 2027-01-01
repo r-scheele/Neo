@@ -34,9 +34,10 @@ function parsePreferenceCommand(body: string | undefined): PreferenceCommand | u
 }
 
 const COMMAND = String.raw`(?:remember my reply (?:language|length)\s*:\s*(?:english|pidgin|brief|standard)|show my reply preferences|forget my reply (?:preferences|language|length))`;
-const JOIN = String.raw`(?:\s*[,.;]\s*(?:(?:and|then)\s+)?|\s+(?:and|then)\s+)`;
-const LEADING = new RegExp(`^\\s*(${COMMAND})${JOIN}(\\S[\\s\\S]*)$`, "i");
-const TRAILING = new RegExp(`^\\s*([\\s\\S]*\\S)${JOIN}(${COMMAND})[.!?\\s]*$`, "i");
+const LEADING = new RegExp(`^\\s*(${COMMAND})(?:\\s*[,.;!?]+\\s*(?:(?:and|then)\\s+)?|\\s+(?:and|then)\\s+|\\s*\\n\\s*)(\\S[\\s\\S]*)$`, "i");
+// After another request, a command counts only as its own sentence. "Remind me to call and remember my reply length:
+// brief" may all be the reminder, and a guess is not consent.
+const TRAILING = new RegExp(`^\\s*([\\s\\S]*\\S)(?<=[.!?])\\s+(${COMMAND})[.!?\\s]*$`, "i");
 
 /** A preference command, alone or joined to another request. `rest` is the other request in the person's own words. */
 export function splitPreferenceRequest(body: string | undefined): { command: string; rest?: string } | undefined {

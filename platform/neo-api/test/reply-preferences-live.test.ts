@@ -9,6 +9,7 @@ import type { ConversationPlanner } from "../src/shared/commerce-conversation-co
 import { openAiConversationalReplyPayload, type ConversationalReplyContext } from "../src/shared/conversation-about-neo";
 import { openTestDatabase, runMigrations } from "../src/shared/db";
 import { readEnv } from "../src/shared/env";
+import { getNotificationPreferences } from "../src/shared/notifications/preferences";
 import type { WhatsAppOutboundMessage } from "../src/shared/whatsapp-contracts";
 import { createMetaWhatsAppProviderFromEnv } from "../src/shared/whatsapp-provider";
 import { mockConversationPlanner } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
@@ -127,10 +128,10 @@ test("an expired reply preference is neither shown nor used", async (t) => {
   assert.match((await say("Show my reply preferences")).text, /no saved reply preferences/);
 });
 
-test("a preference and a reminder in one message both happen, in either order", async (t) => {
+test("a preference and a reminder in one message both happen", async (t) => {
   const { db, say, saved } = await neo(t);
   for (const [from, body] of [[ADA, "Remember my reply length: brief and remind me tomorrow at 9am to call the plumber"],
-    ["+2348100101203", "Remind me tomorrow at 9am to call the plumber, and remember my reply length: brief"]] as const) {
+    ["+2348100101203", "Remind me tomorrow at 9am to call the plumber. Remember my reply length: brief"]] as const) {
     const reply = await say(body, { from });
     assert.match(reply.text, /remember your reply length for 90 days/, body);
     assert.match(reply.text, /call the plumber/i, body);
@@ -139,10 +140,29 @@ test("a preference and a reminder in one message both happen, in either order", 
     assert.match(reply.interactive.body, /remember your reply length/);
   }
   assert.equal((await saved()).length, 2);
+  const shown = await say("Show my reply preferences? Then remind me tomorrow at 9am to water the plants");
+  assert.match(shown.text, /Reply length: brief[\s\S]*water the plants/);
   // What Neo cannot do with the rest is said, not dropped.
   const other = await say("Remember my reply length: standard and find me black shoes");
   assert.match(other.text, /remember your reply length[\s\S]*haven’t done the rest/);
   assert.equal(Number((await db.queryOne<{ n: string }>("SELECT count(*) AS n FROM neo_reminders"))!.n), 0, "nothing is set before the tap");
+});
+
+test("words that may belong to the reminder are kept in it and save nothing", async (t) => {
+  const { say, saved } = await neo(t);
+  const reply = await say("Remind me tomorrow at 9am to call the plumber and remember my reply length: brief");
+  assert.deepEqual(await saved(), []);
+  assert.match(reply.text, /call the plumber and remember my reply length: brief/i, "the review shows the whole reminder");
+  assert.equal(reply.interactive?.type, "button");
+});
+
+test("STOP beside a preference turns notifications off", async (t) => {
+  const { db, say, saved } = await neo(t);
+  const reply = await say("Remember my reply language: English and STOP");
+  assert.match(reply.text, /remember your reply language[\s\S]*Proactive notifications are off/);
+  assert.equal((await saved()).length, 1);
+  const user = await db.queryOne<{ id: string }>("SELECT id FROM users WHERE phone_number=$1", [ADA]);
+  assert.equal((await getNotificationPreferences(db, user!.id)).optedOut, true);
 });
 
 test("a signed Homes message cannot save, read or clear a reply preference", async (t) => {
@@ -161,6 +181,7 @@ test("a signed Homes message cannot save, read or clear a reply preference", asy
 test("only an exact command joined by a separator is split from the rest of a message", () => {
   assert.equal(splitPreferenceRequest("Remind me to remember my reply length: brief"), undefined);
   assert.equal(splitPreferenceRequest("Remember my reply to Tunde about the generator"), undefined);
+  for (const joined of [" and ", ", ", ", then ", "; ", "\n"]) assert.equal(splitPreferenceRequest(`Remind me at 5pm to eat${joined}forget my reply length`), undefined, joined);
   assert.deepEqual(splitPreferenceRequest("Forget my reply length. Remind me at 5pm to eat"), { command: "Forget my reply length", rest: "Remind me at 5pm to eat" });
   assert.deepEqual(splitPreferenceRequest("show my reply preferences?"), { command: "show my reply preferences?" });
 });
@@ -171,8 +192,11 @@ test("saved defaults reach both reply writers as wording only, and the current m
     (openAiConversationalReplyPayload("m", { ...context, replyPreferences }).input as Array<{ content: string }>)[0]!.content;
   assert.doesNotMatch(prompt(), /saved how they like replies/);
   assert.match(prompt(), /never Pidgin/);
+  // With a saved choice nothing in the prompt may overrule the language the current message asks for.
+  for (const chosen of [{ length: "brief" }, { language: "english" }] as const) assert.doesNotMatch(prompt(chosen), /never Pidgin/);
+  assert.match(prompt({ length: "brief" }), /Nigerian English unless their message asks for another language/);
   assert.match(prompt({ language: "pidgin", length: "brief" }), /write in Nigerian Pidgin and keep it to one or two short sentences.*do what the message asks/);
-  assert.doesNotMatch(prompt({ language: "pidgin" }), /never Pidgin/);
+  assert.doesNotMatch(prompt({ language: "pidgin" }), /never Pidgin|Nigerian English/);
   const instructions: string[] = [];
   const assist = createOpenAiAssistant({ apiKey: "k", model: "m", baseUrl: "http://model.invalid/v1", fetch: async (_url, init) => {
     instructions.push((JSON.parse(String(init?.body)) as { instructions: string }).instructions);

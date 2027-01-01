@@ -36,9 +36,13 @@ runs the command inside the turn's transaction, after the duplicate check. No mo
 | “Show my reply preferences” | Lists the saved choices. |
 | “Forget my reply length”, “Forget my reply language” or “Forget my reply preferences” | Deletes them. |
 
-One message can hold a command and another request, in either order: “Remember my reply length: brief and remind me
-tomorrow at 9am to call the plumber”. Neo saves the choice and the reminder still asks for its own confirmation. If Neo
-cannot do the other part this way, it says so and asks for it on its own. Forwarded messages save nothing.
+A message can start with a command and go on to another request: “Remember my reply length: brief and remind me tomorrow
+at 9am to call the plumber”. Neo saves the choice, and the reminder still asks for its own confirmation. STOP in the other
+part turns notifications off. If Neo cannot do the other part this way, it says so and asks for it on its own.
+
+After another request, a command counts only as its own sentence: “Remind me at 9am to call the plumber. Remember my reply
+length: brief”. Joined with “and” or a comma it may be part of the reminder, so nothing is saved and the reminder review
+shows the full text. Forwarded messages save nothing.
 
 Saved choices are given to the two writers of free replies: ordinary chat and the assistant that uses tools. They change
 wording only. A different request in the current message comes first. Fixed replies, such as order cards, reminders and

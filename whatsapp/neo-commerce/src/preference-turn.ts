@@ -1,6 +1,7 @@
 import { assistantPreferenceReply, readAssistantPreferences, splitPreferenceRequest, type AssistantReplyPreferences } from "../../../platform/neo-api/src/neo-core/assistant-preferences";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
 import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant } from "../../../platform/neo-api/src/shared/identity";
+import { applyNotificationCommand, parseNotificationCommand } from "../../../platform/neo-api/src/shared/notifications/preferences";
 import type { WhatsAppInboundWebhookEvent } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
 import type { preparePrivateTurn } from "./private-turn";
 
@@ -16,7 +17,10 @@ export async function preparePreferenceTurn(event: WhatsAppInboundWebhookEvent, 
   const route = event.channelRoute;
   const request = event.messageType === "text" ? splitPreferenceRequest(event.body) : undefined;
   if (!route || !request) return;
-  const rest = request.rest ? await prepareRest({ ...event, body: request.rest }) : undefined;
+  const stop = request.rest ? parseNotificationCommand(request.rest) : undefined;
+  const rest: PrivateTurn | undefined = stop && ["stop_all", "stop_marketing", "stop_purpose"].includes(stop.kind)
+    ? async (tx, userId) => ({ messageType: "text", body: await applyNotificationCommand(tx, userId, stop, now) })
+    : request.rest ? await prepareRest({ ...event, body: request.rest }) : undefined;
   return async (tx, userId, focus) => {
     const context = canonicalEntryFromVerifiedRoute(route, event.fromPhoneNumber, inboxEventId);
     const saved = context && (await resolveCanonicalParticipant(tx, context))?.userId === userId
