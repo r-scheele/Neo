@@ -399,7 +399,15 @@ test("a saved area changes only after an explicit answer, and alerts stay as the
     assert.match(await send(reviewed, answer), answer === "Confirm change" ? /updated your search/i : /kept your search/i);
     assert.deepEqual(await saved(reviewed), { ...before, ...(answer === "Confirm change" ? { area: edit.split(" to ")[1] } : {}) });
   }
-  assert.match(await tap(reviewed, "Notify me"), /when would you like to move in/i);
+  // A budget for something else is not the rent, even while “Edit search” waits for details.
+  await tap(reviewed, "Edit search"); await send(reviewed, "I want to buy an iPhone 13");
+  assert.doesNotMatch(await send(reviewed, "Change my budget to ₦200k"), /₦200,000|Confirm rent/i);
+  await send(reviewed, "Change my apartment area to Lekki"); await send(reviewed, "Keep old search");
+  assert.match(await send(reviewed, "Notify me"), /when would you like to move in/i);
+  // The move-in question stays open after a rent change, with a button that works.
+  await send(reviewed, "Change my budget to ₦5m per year");
+  assert.match(await send(reviewed, "Confirm rent"), /updated your rent limit.*₦5,000,000.*when would you like to move in/is);
+  assert.match(await tap(reviewed, "Flexible"), /₦5,000,000.*allow alerts/is);
   assert.doesNotMatch(await send(reviewed, "Change my move-in date to soon"), /which area/i);
   // An active search keeps its consent and alerts. A paused one stays paused.
   const active = "+2348019700603";
