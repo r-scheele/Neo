@@ -231,6 +231,14 @@ These are application events, not delivery receipts or a count of unique users.
 Run the named tests with the reminder, property and delivery modules installed,
 mock providers and an isolated test database.
 
+### Due reminder actions
+
+Tap Done, Snooze 15 mins or Reschedule. To use text, type “Show my reminders”,
+then select the matching number (for example, “Reminder 1”) and type the action.
+For Reschedule, send the new time and type “Confirm reminder”. The signed tests
+in `reminder-acceptance.test.ts` check both paths and replay all three old buttons
+after each completed change. Old buttons must leave the reminder unchanged.
+
 ### Photo follow-up
 
 With image download and assistant tools available, a photo without a caption offers
