@@ -343,6 +343,9 @@ test("a stated preference is saved apart from the area and survives follow-ups",
       const again = await say(asked, message);
       assert.equal(again.saved?.area_label, null, message); assert.match(again.reply, words); assert.match(again.reply, /Which area do you want\?/);
     }
+    // A budget question in the same reply does not hide the place Neo could not read.
+    const both = await say("+2348000000191", "i stay in kubwa. i need a flat in gwarinpa, budget 5m");
+    assert.equal(both.saved?.area_label, null); assert.match(both.reply, /not sure “gwarinpa” is an area.*₦5m/is);
     assert.equal((await say(asked, "Ideally Karsana")).saved?.area_label, "Karsana");
     const { criteria } = await homesCanonicalSearchPlanner.capture({ text: "I’m looking for a one-bedroom apartment in Karsana, preferably in an estate. My budget is ₦3 million per year.", now: "2027-01-01T12:00:00Z", search: {} as HomesSearchSubscription, missingFields: [] });
     assert.deepEqual([criteria.areaLabel, criteria.preferences, criteria.apartmentType, criteria.maxRentMinorUnits], ["Karsana", "in an estate", "one-bedroom apartment", 300_000_000], "the app reads it the same way");

@@ -339,7 +339,7 @@ async function rentalContext(db: AppDatabase, input: Intent, row: Awaited<Return
   if (/^nearby areas$/i.test(body) || updates.test(body) || pause.test(body) || resume.test(body)
       || (row.step === "watching" && /^(?:confirm watch|allow alerts)$/i.test(body))
       || (row.step === "move" && /^notify me[.!?]?$/i.test(body))
-      || (row.step === "details" && /^edit search$/i.test(body))
+      || (row.step === "details" && (/^edit search$/i.test(body) || (isHousing(body) && !supply(body))))
       || (row.step === "review" && follows("move", body))) return true;
   if (begins(body) && !supply(body)) return true;
   // Recheck the preceding answer against its own Nearby prompt, including the original time and route.
@@ -692,8 +692,9 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
     await completeDomainConfirmation(db, rentChange, { tenantId, id: claimed.id, now: input.now, result: { version: search.version } });
     remember();
     const back = await backToResults(["review", "details"]);
-    return { body: "I updated your rent limit. " + summary(search) + (search.status === "paused" ? wasActive ? " Alerts are now paused." : " Alerts remain paused." : back ? " No alerts are active." : ""),
-      choices: back ? resultChoices() : undefined };
+    return { body: "I updated your rent limit. " + summary(search) + (search.status === "paused" ? wasActive ? " Alerts are now paused." : " Alerts remain paused." : back ? " No alerts are active."
+        : row?.step === "move" ? " When would you like to move in? Send YYYY-MM-DD or choose Flexible." : ""),
+      choices: back ? resultChoices() : row?.step === "move" ? buttons(search, "move") : undefined };
   }
   if (input.choiceId?.startsWith("pw:edit:") || (!input.choiceId && editAnswer.test(text))) {
     const pending = await findOpenDomainConfirmation(db, searchChange, { ...rentScope, actionType: "change_search" });
@@ -853,7 +854,8 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
       idempotencyKey: "property-edit:" + search.id + ":" + input.eventId });
     return { body, choices: editButtons(pending.token) };
   }
-  const amountText = editRent.exec(homeBudget(text) ?? text)?.[1];
+  // “Change my budget to ₦200k” is the rent only while the chat is still about the home.
+  const amountText = editRent.exec((editing && homeBudget(text)) || text)?.[1];
   if (amountText && search.maxRentMinorUnits) {
     // A reminder menu only competes with an unnamed correction, not an explicit rental budget.
     const competing = /^actually\b/i.test(text) ? await db.queryOne(`SELECT id FROM platform_pending_confirmations WHERE domain='reminder-chat'

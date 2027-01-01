@@ -403,12 +403,13 @@ const livesOrWorks = new RegExp(String.raw`^\s*(?:(?:hi|hello|hey|neo|good\s+\w+
 const notWanted = new RegExp(String.raw`(?:(?:\b(?:not|no|no\s+longer)|n['’]?t)\s+(?:(?:really|ever)\s+)?(?:want|need|looking\s+for)\s+(?:(?:to\s+(?:live|stay|be|rent)|(?:(?:an?|any|another)\s+)?(?:${dwelling.source}|accommodation|property|place|anything))\s+)|^\s*(?:please\s+)?(?:not|no\s+(?:flat|house|apartment|place))\s+)$`, "i");
 const requestWord = /\b(?:need|want|find|looking|searching|like|prefer|you)\b/i;
 const homeInPlace = new RegExp(String.raw`${dwelling.source}\s+(?:in|around)\s`, "i");
+const homeNearPlace = new RegExp(String.raw`(?:${dwelling.source}|\b(?:accommodation|property|flats|rooms|houses|apartments)\b)[^.!?;\n]*\b(?:close|near|nearby)\b`, "i");
 // “Around here”, “around me”, “in two weeks”, “in quiet environment”, “around 3m” and “in First Avenue” name no other area, so the first place stays.
 const noNewPlace = new RegExp(String.raw`^(?:here|there|th(?:is|at|ese|ose|e)|same|such|next|me|us|it|work|his|her|their|very|quiet|calm|safe|secure|peaceful|nice|clean|gated|tarred|estates?|hurry|Christmas|Easter|early|mid|late|Jan|Feb|Mar|Apr|Jun|Jul|Aug|Sept?|Oct|Nov|Dec|(?:(?:one|two|three|four|five|six|a\s+few|few)\s+)?(?:days?|weeks?|months?|years?)`
   + String.raw`|[₦n#]?\d[\d,.]*\s?(?:k|m|million|thousand|st|nd|rd|th|days?|weeks?|months?|years?)|\d{1,3}|(?:phase|zone|block|sector|cluster|gate)\s+\w{1,5}$|(?:first|second|third|fourth|fifth|sixth|seventh)\s+(?:avenue|gate|street|road))\b`, "i");
 // The later place replaces the first only when it is written as a name. “Gwarinpa”, “Lekki phase 1” and “Life camp” are. “me”, “gated estate” and “Yaba can call me” are not.
 const writtenAsName = /^(?!.*\s[A-Z]$)[A-Z][\w'’-]*(?:(?:,|,? (?:or|and|&))? (?:[A-Z][\w'’-]*|\d{1,2}|(?:phase|zone|harcourt|island|camp|estate|extension|layout|town|city|area|axis|junction|market|one|two|three)\b))*$/;
-const afterName = /(?:[\s,]+(?:please|pls|abeg|urgently|asap|now|thanks|thank\s+you|(?:with|for)\s.*))+$/i;
+const afterName = /(?:[\s,]+(?:please|pls|abeg|sir|ma|urgently|asap|soon|(?:right\s+)?now|thanks|thank\s+you|(?:with|for)(?:\s.*)?))+$/i;
 const requestedHome = new RegExp(String.raw`\b(?:need|want|would\s+like|dey\s+find|(?<!\bup\s+)trying|(?:find|get)\s+me|(?<=(?:^|[.!?;,\n]|\b(?:please|pls|abeg|you|help(?:\s+me)?|and|but|so)\b)\s*)(?:find|get)|(?:looking|searching)\s+for)\s+(?:(?:to\s+(?:find|get|rent|see)|an?|another|some|mini|newly|built|spacious|standard|luxury|new|nice|clean|cheap|affordable|decent|good|small|big|furnished|unfurnished|serviced|modern)\s+)*(?:${dwelling.source}(?:\s+terrace)?|accommodation|property|(?:(?:one|two|three|four|five|\d+)\s+)?(?:flats|rooms|houses|apartments))(?:\s+(?:for|to)\s+(?:rent|let|lease))?\s+(?=(?:in|around)\s)`, "gi");
 
 /**
@@ -427,11 +428,11 @@ function requestedLocation(body: string): { match: RegExpMatchArray | null; pric
   const at = request.index + request[0].length, place = /^\w+\s+([^,.;!?\n₦]*)/.exec(body.slice(at))![1]!.replace(descriptionTail, "").trim();
   if (!place || notAPlace.test(place.split(" ")[0]!) || /^an?\s/i.test(place) || noNewPlace.test(place)) return refused ? { match: null } : undefined;
   // “I need a 2 bedroom close to my place. I want to find a place in Ajah for my mum” asks for two homes.
-  if (/\b(?:close|near|nearby)\b/i.test(body.slice(first, request.index))) return { match: null, unread: place.replace(afterName, "") };
+  if (homeNearPlace.test(body.slice(first, request.index))) return { match: null, unread: place.replace(afterName, "") };
   const found = body.slice(at).match(directLocation), match = found?.index === 0 ? Object.assign(found, { index: at }) : null;
   const label = locationSpan(match)?.label.replace(descriptionTail, "").replace(/[\s,-]+$/, "");
   // “Gwarinpa please” and “Gwarinpa for my family” name Gwarinpa. In a message all in capitals, capitals mark no name.
-  const name = label?.replace(afterName, ""), isName = !!name && writtenAsName.test(name) && /[a-z]/.test(body);
+  const name = label?.replace(afterName, ""), isName = !!name && writtenAsName.test(name) && /[a-z]/.test(body.replace(/\d\w*(?:\s+(?:thousand|million))?/g, ""));
   // A lowercase place that the ordinary reading also finds is read as before.
   if (label && !isName && body.match(directLocation)?.index === at) return undefined;
   if (label && isName && name !== label) { const span = locationSpan(match)!; return { match: null, priced: { label: name!, start: span.start, end: span.end - (span.label.length - name!.length) } }; }

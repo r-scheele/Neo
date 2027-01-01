@@ -370,6 +370,8 @@ Neo shows the new search and asks for “Confirm change” or “Keep old search
 home type, rent limit and preference stay unless the message changed them. Neo names any part it did not use.
 A draft stays without alerts, an active search keeps its alerts only while permission and delivery still hold, and a paused one stays paused.
 A confirmed change ends an open alert question about the old search; choose “Notify me” again. The change also works after “Edit search”.
+“Change my budget to ₦200k” after another subject, such as a phone, is not about the rent, even after “Edit search”.
+If you change the rent while Neo is asking for the move-in date, Neo asks for the date again.
 The answer expires after 15 minutes. After another topic, name the home (“Change my apartment area to Lekki”).
 Must-haves and move-in dates cannot be changed this way on the Commerce number yet.
 

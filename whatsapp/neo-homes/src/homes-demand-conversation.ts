@@ -182,10 +182,11 @@ export async function processHomesDemandConversation(
       draft = await updateHomesSearch(db, { ...searchScope(input, participant, draft), expectedVersion: draft.version, ...extracted, sourceEventId: `${input.sourceEventId}:criteria`, traceId: input.traceId, now });
     }
     const clarification = clarificationPrompt(extraction);
-    if (clarification) return response("homes_search_clarification_needed", clarification, 1, draft.id);
+    const areaNote = homesAreaUnreadNote(extraction.areaUnread) ?? "";
+    if (clarification) return response("homes_search_clarification_needed", withNote(areaNote, { messageType: "text", body: clarification }), 1, draft.id);
     const missing = await homesSearchMissingFields(db, searchScope(input, participant, draft));
     if (missing.every(field => field === "notification consent")) return { ...await requestedResults(db, input, draft, now), writes: 1 };
-    return response("homes_search_started", withNote(homesAreaUnreadNote(extraction.areaUnread) ?? "", await renderDemandPrompt(db, input, participant, draft, missing[0], now)), 1, draft.id);
+    return response("homes_search_started", withNote(areaNote, await renderDemandPrompt(db, input, participant, draft, missing[0], now)), 1, draft.id);
   }
 
   const scope = searchScope(input, participant!, draft);
