@@ -23,6 +23,7 @@ import { createChannelRouteDirectory, defineChannelRoute } from "../src/shared/p
 import { createRuntimeWorkerHandlers, receiveWhatsAppCallback } from "../src/shared/provider-runtime";
 import type { WhatsAppInboundWebhookEvent, WhatsAppOutboundMessage } from "../src/shared/whatsapp-contracts";
 import { createMetaWhatsAppProvider, mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
+import "./support/block-network";
 
 const start = "2026-12-22T11:30:00.000Z";
 const minute = 60_000;

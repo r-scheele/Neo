@@ -345,6 +345,24 @@ A stop arriving during the write stays queued for the next permission check befo
 If a message arrives after this check but before the send attempt is recorded, the worker defers the reminder
 until it processes the new message. The “just before the reminder attempt” cases verify that a STOP then blocks the send.
 
+### STOP just before a send
+
+Every notice sent by `dispatchNotification` checks STOP, consent, pauses and a cancelled task in one last read, after the
+send guard and right before the provider call. To check it, with the test database running, from `platform/neo-api`:
+
+```bash
+NEO_TEST_POSTGRES_URL=postgresql://neo:neo@127.0.0.1:5432/neo_test \
+node --test --import tsx test/neo-notification-stop-before-send.test.ts test/block-network.test.ts
+```
+
+Each STOP case prints when the STOP was saved and how many provider calls followed. A STOP saved while the guard reads
+must show 0. A notice held as `send_refused` was refused by the send guard, usually because the provider certification
+has lapsed: nothing was sent and no money stays held. It is not retried.
+
+Test files that build a notification sender import `test/support/block-network.ts`. It refuses any connection that
+leaves this machine, in CI and locally, and fails the file even when the code under test hides the error. Import it in
+a new test that uses a real provider client. It does not cover separate processes, such as a browser.
+
 To see what happened to one occurrence use `reminderDeliveryStatus`. `accepted` means the provider took the message,
 not that the phone received it. `unknown` (a timeout) is never resent.
 
