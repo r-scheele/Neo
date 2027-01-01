@@ -809,17 +809,19 @@ export async function ingestWhatsAppWebhook(
   const canRoutePrivateTurn = personalRoute && !activityTurn && !command && !interestTurn && !deliveryTurn
     && !activeShopNameChange && !requestedPostPurchaseOperation && !savedRequestControl
     && categoryResolution.kind === "none" && boundChoice.kind === "none";
-  // While another step waits for its answer, such as a checkout address, a current sale button does not act.
+  // While another step waits for an answer, a form or a payment, a current sale button does not act. Text belongs to a step
+  // that takes typed answers, but the offers form takes none, so there a button’s exact label waits as well.
   const storedSale = existingSession && readChatMetadata(existingSession).saleCancel;
-  const heldSale = existingSession && saleControl && event.messageType === "interactive" && storedSale?.draft && storedSale.expiresAt > Date.parse(now)
-    && (storedSale.id === event.body || Boolean(saleAction(event, storedSale, now)))
-    && (existingSession.state === "buyer_order_payment_pending" || awaitsTypedStepAnswer(existingSession, readChatMetadata(existingSession), now));
+  const saleButton = storedSale?.draft && storedSale.expiresAt > Date.parse(now) && !event.forwarded && (saleAction(event, storedSale, now)
+    || (event.messageType === "interactive" ? storedSale.id === event.body : event.messageType === "text" && CANCEL_LISTING.test(event.body?.trim() ?? "")));
+  const heldSale = existingSession && saleButton && (existingSession.state === "buyer_checkout_discovery_flow_pending"
+    || (event.messageType === "interactive" && (existingSession.state === "buyer_order_payment_pending" || awaitsTypedStepAnswer(existingSession, readChatMetadata(existingSession), now))));
   const listingControl = event.body?.trim().startsWith("listing:");
   const ownListing = canRoutePrivateTurn && privateEnabled && ownListingIntent(event);
   // Retired controls must never answer the next question in another workflow.
-  if (commerceEnabled && ((listingControl && !ownListing) || (saleControl && !saleTap && !draftTap) || (!activityTurn && event.messageType === "interactive" && event.body?.startsWith("activity:")))) {
+  if (commerceEnabled && ((listingControl && !ownListing) || heldSale || (saleControl && !saleTap && !draftTap) || (!activityTurn && event.messageType === "interactive" && event.body?.startsWith("activity:")))) {
     return answerTapWithoutTurn(db, {
-      event: { ...event, body: saleControl || listingControl ? "An earlier listing option" : "An earlier activity option" }, provider, now, routeConversationIdentity,
+      event: { ...event, body: heldSale || saleControl || listingControl ? "An earlier listing option" : "An earlier activity option" }, provider, now, routeConversationIdentity,
       inboxEvent: input.lateEvent ? undefined : input.inboxEvent,
       respond: async (tx, session) => conversationSupportHold || input.lateEvent
         ? { supersedes: false }

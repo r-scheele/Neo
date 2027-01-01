@@ -27,7 +27,7 @@ const OUT_OF_DATE = /out of date/;
 const photos: string[] = [];
 let receiptOrder = 0;
 
-async function send(phone: string, body: string, options: { tap?: boolean; image?: boolean; signIn?: boolean; queued?: boolean; event?: Partial<WhatsAppInboundWebhookEvent>; plan?: Partial<ConversationPlan>; assist?: ConversationPlanner["assist"] } = {}) {
+async function send(phone: string, body: string, options: { tap?: boolean; image?: boolean; signIn?: boolean; queued?: boolean; form?: boolean; event?: Partial<WhatsAppInboundWebhookEvent>; plan?: Partial<ConversationPlan>; assist?: ConversationPlanner["assist"] } = {}) {
   const eventId = randomUUID();
   const planner: ConversationPlanner = { ...mockConversationPlanner, ...(options.plan
     ? { plan: input => ({ ...(mockConversationPlanner.plan(input) as ConversationPlan), ...options.plan }) } : {}), ...(options.assist ? { assist: options.assist } : {}) };
@@ -41,6 +41,7 @@ async function send(phone: string, body: string, options: { tap?: boolean; image
     conversationPlanner: planner, assistantToolsEnabled: Boolean(options.assist), privateTurnsEnabled: true, savedRequestsEnabled: true, homesBrowseTenantId: "neo-homes",
     reminderDeliveryAvailable: async () => true, ownerEntry: async () => options.signIn === false ? undefined : "https://example.test/sell",
     identityHashSecret: "test-only-replay-key-of-enough-length", metaCatalogId: "catalog-1", addressFlowId: "flow-address", paymentFlowId: "flow-payment",
+    ...(options.form ? { buyerCheckoutFlowEnabled: true, buyerCheckoutFlowId: "flow-checkout" } : {}),
     paymentProvider: { ...mockPaymentProvider, name: "paystack" }, logisticsProvider: mockLogisticsProvider, appUrl: "https://example.test",
   });
   const payload = result.outboundMessage?.rawPayload as WhatsAppOutboundMessagePayload;
@@ -259,16 +260,45 @@ test("a sale button does not act while a checkout step waits, and the order can 
   await tapChangesNothing();
 });
 
+/** The queued reply is really sent, not dropped for a newer one. */
+async function arrives(reply: Awaited<ReturnType<typeof send>>) {
+  const command = await getOutboxCommand<WhatsAppSendCommandPayload>(db, reply.sent!.providerMessageId!.replace(/^outbox:/, ""));
+  assert.doesNotMatch((await deliverWhatsAppOutboxCommand(db, command, mockWhatsAppProvider)).providerReference, /^superseded:/);
+}
+
 test("a sale button tapped before the checkout question went out does not replace it", async () => {
   const phone = person();
   const preview = await send(phone, SALE);
   const cart = await startCheckout(phone, true);
   assert.equal((await send(phone, preview.id("Save private draft"), { tap: true, queued: true })).sent, undefined);
-  const command = await getOutboxCommand<WhatsAppSendCommandPayload>(db, cart.sent!.providerMessageId!.replace(/^outbox:/, ""));
-  assert.doesNotMatch((await deliverWhatsAppOutboxCommand(db, command, mockWhatsAppProvider)).providerReference, /^superseded:/);
+  await arrives(cart);
   // Once it has arrived, the same tap says why it does not act.
   assert.match((await send(phone, preview.id("Save private draft"), { tap: true, queued: true })).text, HELD);
   assert.deepEqual(await drafts(phone), []);
+});
+
+test("a sale button waits for the offers form, whether it is still queued or has arrived", async () => {
+  const phone = person();
+  const preview = await send(phone, SALE);
+  await (shoes ??= createShoes());
+  await send(phone, "Black loafer size 42", { plan: { ...SEARCH, extractedEntities: { productQuery: "black loafer" } } });
+  const offers = await send(phone, "Compare offers", { form: true, queued: true });
+  assert.equal(offers.session.state, "buyer_checkout_discovery_flow_pending");
+  const before = await checkoutState(offers.session.id);
+  assert.equal((await send(phone, preview.id("Save private draft"), { tap: true, form: true, queued: true })).sent, undefined);
+  await arrives(offers);
+  const labels = ["Save private draft", "Cancel listing"];
+  for (const [body, tap] of [...labels.map(title => [preview.id(title), true] as const), ...labels.map(title => [title, false] as const)]) {
+    const held = await send(phone, body, { tap, form: true, queued: true });
+    assert.match(held.text, HELD);
+    await arrives(held);
+  }
+  assert.deepEqual(await checkoutState(offers.session.id), before);
+  assert.deepEqual(await drafts(phone), []);
+  // “Cancel” leaves the form, and then the sale can be saved.
+  await send(phone, "Cancel", { form: true });
+  await send(phone, preview.id("Save private draft"), { tap: true, form: true });
+  assert.deepEqual(await drafts(phone), [{ price: 35000000, state: "draft" }]);
 });
 
 test("a bare cancel at a checkout step leaves the sale and the reminder alone", async () => {
