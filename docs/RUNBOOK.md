@@ -416,7 +416,7 @@ Limits to know:
   damaged by redaction before Neo reads it. If that is the tap on "Confirm reminder", no reminder is saved and the test
   is used up. If a reminder does not appear after a tap, look for the damage before anything else:
   `SELECT id, created_at FROM inbox_events WHERE payload_json LIKE '%[REDACTED SECRET]%' ORDER BY created_at DESC LIMIT 5;`
-- A second message sent at the same moment as the one that ended the test gets no answer. Neither does one written during the
+- A second message sent in the same second as the end of the test, or before it, gets no answer. Neither does one written during the
   test that arrives after it. The person has to write again.
 - Typing "Confirm reminder" saves the reminder, and the reply says so, but it is never sent. On the reminder itself,
   "Snooze" is answered but sends nothing later, and "Reschedule" ends the test without an answer.

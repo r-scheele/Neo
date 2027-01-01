@@ -83,7 +83,8 @@ async function open(db: AppDatabase, { cents = "0.67" }: { cents?: string | null
   async function settle() {
     for (let quiet = 0, tries = 0; quiet < 3; tries++) {
       assert.ok(tries < 200, "the worker did not finish");
-      mock.timers.tick(400);
+      // More than a second in all: WhatsApp gives whole seconds, so the next message is later than this one.
+      mock.timers.tick(600);
       await delay(100);
       const busy = await db.queryOne(`SELECT 1 FROM inbox_events WHERE status IN ('pending', 'retry', 'processing') UNION ALL
         SELECT 1 FROM outbox_commands WHERE status = 'processing' OR status IN ('pending', 'retry') AND next_attempt_at <= $1 AND ($2 OR command_type <> 'neo_notification') UNION ALL
