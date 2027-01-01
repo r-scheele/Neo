@@ -178,10 +178,7 @@ test("a remote host must be HTTPS and named on purpose", async () => {
   await assert.rejects(smokeStaging("https://staging-app.example.test"), /--allow-host/);
 });
 
-const now = Date.now();
-const approval = (start: number, end: number) => JSON.stringify({ routeId: "commerce-primary", accountId: "10002",
-  phoneNumberId: "20002", verifiedAt: new Date(start).toISOString(), expiresAt: new Date(end).toISOString() });
-const reminder = { ...good, STAGING_REMINDER_ZERO_CHARGE: approval(now - 1000, now + 3600000), HOMES_ENABLED: "false",
+const reminder = { ...good, STAGING_REMINDER_SENDS: "1:+2348000000001", NEO_WHATSAPP_ACCOUNT_TIMEZONE: "Africa/Lagos", HOMES_ENABLED: "false",
   NEO_TASK_WAKE_PRODUCTION_ENABLED: "true", PROCESS_ROLE: "all", STAGING_PRIVATE_TURNS_ENABLED: "true" };
 const reminderFailed = (source: Record<string, string>) =>
   checkStagingConfig(source, () => [], "reminder").filter((check) => !check.ok).map((check) => check.id);
@@ -251,11 +248,11 @@ test("public replies need the outbox and do not require checkout writes", () => 
   assert.deepEqual(reminderFailed({ ...reminder, WHATSAPP_DELIVERY_MODE: "direct" }), ["reply-outbox"]);
 });
 
-test("reminder readiness requires no-charge evidence through the two-minute test", () => {
-  for (const value of ["", "invalid", approval(now - 10000, now), approval(now + 60000, now + 3600000),
-    approval(now - 1000, now + 60000), approval(now - 1000, now + 8 * 86400000)]) {
-    assert.deepEqual(reminderFailed({ ...reminder, STAGING_REMINDER_ZERO_CHARGE: value }), ["reminder-charge"]);
+test("reminder readiness requires one named number and the billing time zone", () => {
+  for (const value of ["", "1:*", "2:+2348000000001", "1:+2348000000001,+2348000000002"]) {
+    assert.deepEqual(reminderFailed({ ...reminder, STAGING_REMINDER_SENDS: value }), ["reminder-recipient"]);
   }
+  assert.deepEqual(reminderFailed({ ...reminder, NEO_WHATSAPP_ACCOUNT_TIMEZONE: "" }), ["account-timezone"]);
 });
 
 test("the CLI rejects missing or blank values before contacting the server", async (t) => {
@@ -333,10 +330,16 @@ test("delivery diagnostics distinguish missing rates, paid rates and exact route
   assert.deepEqual(await failures("reminder"), ["reminder-cost"]);
   await loadProviderPricing(db, [zeroRate]);
   assert.deepEqual(await failures("rental"), []);
+  assert.deepEqual(await failures("reminder"), ["reminder-cost"], "no exchange rate yet");
+  await db.execute(`INSERT INTO neo_cost_fx_rates (id,currency,effective_on,ngn_minor_per_minor,source_url,verified_on,confidence)
+    VALUES ('fx','USD','2026-08-01','1500','https://example.com/fx','2026-08-01','verified')`);
   assert.deepEqual(await failures("reminder"), []);
   assert.deepEqual(await failures("rental", { ...env, META_CREDENTIAL_VERSION: "rotated" }), ["rental-certification"]);
   await loadProviderPricing(db, [{ ...zeroRate, unitPrice: "1", effectiveFrom: "2026-08-04", verifiedOn: "2026-08-04" }]);
   t.mock.timers.tick(86400000);
-  assert.deepEqual(await failures("reminder"), ["reminder-cost"]);
   assert.deepEqual(await failures("rental"), ["rental-cost"]);
+  assert.deepEqual(await failures("reminder"), [], "a small price is allowed for the one reminder");
+  await db.execute(`INSERT INTO audit_logs (id, actor_type, actor_id, action, entity_type, entity_id, created_at)
+    VALUES ('used', 'system', 'neo-notifications', 'notification.reminder_reserved', 'neo_notification_attempt', 'a', $1)`, [at]);
+  assert.deepEqual(await failures("reminder"), ["reminder-attempt"]);
 });

@@ -116,16 +116,12 @@ export type RuntimeEnv = {
   STAGING_SAVED_REQUESTS_ENABLED?: boolean;
   STAGING_PRIVATE_TURNS_ENABLED?: boolean;
   STAGING_PRIVATE_HOMES_ROUTE?: string;
-  STAGING_REMINDER_ZERO_CHARGE?: string;
+  STAGING_REMINDER_SENDS?: string;
   STAGING_PROPERTY_ALERT_ZERO_CHARGE?: string;
   /** Owner sign-in, review and item pages on staging. */
   STAGING_PERSONAL_ITEMS_ENABLED?: boolean;
   /** Staging only: the one account that may review personal items without being a super admin. */
   STAGING_PERSONAL_REVIEWER_USER_ID?: string;
-  /** Staging only: the one account that may approve the one-time paid reminder test from its own session. */
-  STAGING_REMINDER_TEST_OWNER_USER_ID?: string;
-  /** Staging only: the exact kobo the operator expects that approval to hold. Any other price is refused. */
-  STAGING_REMINDER_TEST_CAP_KOBO?: string;
   /** An approved WhatsApp authentication template, as name:language. */
   STAGING_OWNER_AUTH_TEMPLATE?: string;
   STAGING_ACKNOWLEDGED_SHARED_WABA_ID?: string;
@@ -215,12 +211,10 @@ const OPTIONAL_STRING_FIELDS = [
   "HOMES_INSPECTION_SANDBOX_SECRET",
   "STAGING_ACKNOWLEDGED_SHARED_WABA_ID",
   "STAGING_PRIVATE_HOMES_ROUTE",
-  "STAGING_REMINDER_ZERO_CHARGE",
+  "STAGING_REMINDER_SENDS",
   "STAGING_PROPERTY_ALERT_ZERO_CHARGE",
   "STAGING_OWNER_AUTH_TEMPLATE",
   "STAGING_PERSONAL_REVIEWER_USER_ID",
-  "STAGING_REMINDER_TEST_OWNER_USER_ID",
-  "STAGING_REMINDER_TEST_CAP_KOBO",
   "NEO_DOCUMENT_SCANNER_PATH",
   "NEO_PUBLIC_REGISTRATION_COPY",
   "UPLOAD_PROVIDER",
@@ -771,12 +765,10 @@ export function hasStagingEnvironmentMarkers(source: EnvSource): boolean {
     || source.STAGING_OPEN_ACCESS_ENABLED?.trim().toLowerCase() === "true"
     || source.STAGING_PERSONAL_ITEMS_ENABLED?.trim().toLowerCase() === "true"
     || source.STAGING_PRIVATE_HOMES_ROUTE?.trim()
-    || source.STAGING_REMINDER_ZERO_CHARGE?.trim()
+    || source.STAGING_REMINDER_SENDS?.trim()
     || source.STAGING_PROPERTY_ALERT_ZERO_CHARGE?.trim()
     || source.STAGING_OWNER_AUTH_TEMPLATE?.trim()
-    || source.STAGING_PERSONAL_REVIEWER_USER_ID?.trim()
-    || source.STAGING_REMINDER_TEST_OWNER_USER_ID?.trim()
-    || source.STAGING_REMINDER_TEST_CAP_KOBO?.trim()) return true;
+    || source.STAGING_PERSONAL_REVIEWER_USER_ID?.trim()) return true;
   try {
     const routes: unknown = JSON.parse(source.WHATSAPP_NUMBER_ROUTES ?? "null");
     return Array.isArray(routes) && routes.some((route) => route?.environment === "staging");
@@ -833,21 +825,12 @@ function isUtcTimestamp(value: unknown): value is string {
     && new Date(value).toISOString() === value.replace(/(T\d{2}:\d{2}:\d{2})Z$/, "$1.000Z");
 }
 
-export function stagingReminderPermission(env: RuntimeEnv) {
-  if (!env.STAGING_REMINDER_ZERO_CHARGE) return;
-  try {
-    const evidence = JSON.parse(env.STAGING_REMINDER_ZERO_CHARGE);
-    if (!evidence || Object.keys(evidence).length !== 5) return;
-    const route = privateStagingRoutes(env, evidence.routeId)?.commerce;
-    const { verifiedAt, expiresAt } = evidence;
-    if (!route || route.businessAccountId !== evidence.accountId || route.phoneNumberId !== evidence.phoneNumberId
-      || !isUtcTimestamp(verifiedAt) || !isUtcTimestamp(expiresAt) || Date.parse(verifiedAt) >= Date.parse(expiresAt)) return;
-    // Expiry and the maximum lifetime are enforced at delivery, so expiry cannot take the server down.
-    return { routeId: route.routeId, zeroCharge: {
-      use: "due_reminder_service_message" as const, routeId: route.routeId, addressId: route.phoneNumberId,
-      accountId: route.businessAccountId, verifiedAt, expiresAt,
-    } };
-  } catch { return undefined; }
+/**
+ * The one number staging may send its one reminder to. STAGING_REMINDER_SENDS is written "1:+2348000000001"; any
+ * other count, a list or "*" is refused at startup. Empty means no reminder is sent.
+ */
+export function stagingReminderRecipient(env: RuntimeEnv): string | undefined {
+  return env.APP_ENV === "staging" ? /^1:(\+234\d{10})$/.exec(env.STAGING_REMINDER_SENDS?.trim() ?? "")?.[1] : undefined;
 }
 
 /**
@@ -880,7 +863,7 @@ export function stagingCertificationEnvironment(env: RuntimeEnv) {
 
 export function validateEnvironmentIsolation(env: RuntimeEnv): string[] {
   const issues = new Set<string>();
-  if (env.STAGING_REMINDER_ZERO_CHARGE && !stagingReminderPermission(env)) issues.add("STAGING_REMINDER_ZERO_CHARGE");
+  if (env.STAGING_REMINDER_SENDS && !stagingReminderRecipient(env)) issues.add("STAGING_REMINDER_SENDS");
   if (env.STAGING_PRIVATE_HOMES_ROUTE && !privateHomesRoute(env)) issues.add("STAGING_PRIVATE_HOMES_ROUTE");
   if (env.STAGING_PROPERTY_ALERT_ZERO_CHARGE && !stagingPropertyAlertEvidence(env)) issues.add("STAGING_PROPERTY_ALERT_ZERO_CHARGE");
   if (env.APP_ENV !== "staging") {
@@ -892,8 +875,6 @@ export function validateEnvironmentIsolation(env: RuntimeEnv): string[] {
     if (env.STAGING_PERSONAL_ITEMS_ENABLED) issues.add("STAGING_PERSONAL_ITEMS_ENABLED");
     if (env.STAGING_OWNER_AUTH_TEMPLATE) issues.add("STAGING_OWNER_AUTH_TEMPLATE");
     if (env.STAGING_PERSONAL_REVIEWER_USER_ID) issues.add("STAGING_PERSONAL_REVIEWER_USER_ID");
-    if (env.STAGING_REMINDER_TEST_OWNER_USER_ID) issues.add("STAGING_REMINDER_TEST_OWNER_USER_ID");
-    if (env.STAGING_REMINDER_TEST_CAP_KOBO) issues.add("STAGING_REMINDER_TEST_CAP_KOBO");
     if (isProductionEnv(env)) {
       for (const field of BOOLEAN_FIELDS) if (env[field]) issues.add(field);
       if (env.HOMES_ACCESS_SANDBOX_SECRET) issues.add("HOMES_ACCESS_SANDBOX_SECRET");

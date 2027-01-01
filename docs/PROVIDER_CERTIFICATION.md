@@ -67,6 +67,9 @@ Each check needs a safe observation timestamp and a concise result, trace ID, pr
 
 The abbreviated example is not recordable: the evidence file must contain every check returned by `plan`. Its top-level `capability` and complete `target` must exactly match the recorder's currently derived environment, provider, adapter version, credential version, and callback URL. The recorder never relabels evidence for a different deployment. A failed drill should still record every check, marking the failed checks as `failed`; failed runs never receive an expiry and cannot enable a capability.
 
+One exception, on staging only: the [one owner-confirmed reminder](RUNBOOK.md#the-one-staging-reminder-517) is checked
+against its own signed request and confirmation instead. It records no certification and covers no other send.
+
 ## Provider drill matrix
 
 | Capability | Controlled live action | Required recovery evidence |

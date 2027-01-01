@@ -9,6 +9,7 @@ import { pendingCreatorSignInChallengeId } from "./creator-auth";
 import { canonicalParticipantPhoneKeyOf } from "./identity";
 import { apiUrl, isRemoteDeployedEnv, type RuntimeEnv } from "./env";
 import { isClosedBetaPhoneAuthorized, type ClosedBetaPolicy } from "./closed-beta";
+import { isOwnerTestReminder } from "./notifications/owner-test";
 import type { PaymentProvider } from "./payments";
 import type { PayoutProvider } from "./payout-provider";
 import type { LogisticsProvider } from "./shipments";
@@ -464,7 +465,8 @@ export function createCertifiedWhatsAppProvider(db: AppDatabase, provider: Whats
     const open = closedBeta?.openStaging;
     if (!authorized || (open && !await isPublicStagingReply(db, message)
         && !await isSignInReply?.(message)
-        && !(open.signIn && await isSignInDelivery(db, message, open.signIn)))) {
+        && !(open.signIn && await isSignInDelivery(db, message, open.signIn))
+        && !(open.reminderTo && await isOwnerTestReminder(db, message, open.reminderTo)))) {
       await assertProviderCertification(db, gate);
     }
     return provider.prepareMessageSend ? await provider.prepareMessageSend(message) : () => provider.sendMessage(message);

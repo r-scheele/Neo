@@ -30,13 +30,14 @@ Native buttons on replies to a customer message need neither the dispatch flag n
 | Sandbox checkout | Requires both `CLOSED_BETA_PROVIDER_WRITES_ENABLED` and `AUTOMATED_COMMERCE_WRITES_ENABLED` | Both enabled on 686b09db | Test separately from chat | Sandbox only | Unverified |
 | Open access | `STAGING_OPEN_ACCESS_ENABLED=true`: anyone may message staging, with no signup or tester list (owner direction, 2026-12-31, #1012). Staff permissions, moderation, consent and budgets are unchanged | Open access on (coordinator, earlier on 2026-12-31) | Keep on | Config check `open-access`; URL check `public-access` | Unverified |
 | Sender isolation | A named staging `META_WHATSAPP_PHONE_NUMBER_ID`, with production numbers in `PRODUCTION_FORBIDDEN_PHONE_NUMBER_IDS`. Leave both tester lists empty | Not rechecked | Confirm both on the server | `sender-isolation`, `env-valid` | Unverified |
-| Reminder cost | Verify zero charge for the exact account, number and reminder use before setting STAGING_REMINDER_ZERO_CHARGE | The check requires coverage past the two-minute test and at most seven days of validity | Verify the actual service rate at the due time and dispatch separately. The [recorded Nigerian rate](neo-core/0517-provider-pricing.md) blocks delivery even with unused free units | `reminder-charge` checks the approval interval only, not the rate database | Blocked |
+| One reminder | `STAGING_REMINDER_SENDS=1:<the owner's +234 number>`, once the owner approves the send | Unset (coordinator, 2027-01-01) | Set it last, after the rows below | `reminder-recipient`, `account-timezone`; the database check `reminder-attempt` | Missing |
+| Reminder cost | The Nigerian service rate and a verified exchange rate on record | Neither is on record (coordinator, 2027-01-01) | [Import both](neo-core/0517-provider-pricing.md#load-whatsapp-costs-on-staging) from a checked source | Database check `reminder-cost` | Missing |
 | Conversation controls | `COMMERCE_WHATSAPP_ENABLED=true` (default) and `STAGING_PRIVATE_TURNS_ENABLED=true` | Open access works in local tests | Verify with an unlisted sender | `commerce-whatsapp`, `private-turns`, `env-valid` | Pending deployment |
 | Task wakes | `NEO_TASK_WAKE_PRODUCTION_ENABLED=true` | Not in `staging.env.example`; defaults off | Set it on staging after R1 and R2 | `task-wakes` | Missing |
 | Worker | `PROCESS_ROLE` `all` or `worker` (unset means `all`), one process sweeping | Template uses `all` | Confirm on the server | `worker-role`; a due wake runs after a restart | Unverified |
-| Send certification | A proactive send accepted by the provider guard | Replies reached listed testers without certification (notes, 2026-12-21). Not established for reminders | Notification owner to prove which gate applies | Test with the guarded provider | Unknown |
+| Send certification | Not needed for the one reminder, which has [its own signed check](RUNBOOK.md#the-one-staging-reminder-517). Every other proactive send needs it | None on record (coordinator, 2027-01-01) | None for the reminder test | `test/neo-reminder-delivery.test.ts` | Not required |
 | Template | Approved by Meta for any send outside the 24 hour window | None known | Prepare and submit if needed; a 2 minute test stays inside the window | Template status in Meta | Missing |
-| Spending | A recorded decision and limit for paid sends | None; no default exists | #711 owner to ask once for an amount | Budget refuses without a decision | Missing |
+| Spending | One reminder attempt, US$0.05 for the whole test | Enforced in code, which refuses without a price | Lead's go-ahead before the real send | Refusal tests in `test/neo-reminder-delivery.test.ts` | Waiting for go-ahead |
 
 ## 3. Isolation
 
@@ -99,10 +100,10 @@ items and a valid public WhatsApp number. An owner authentication template is un
   that does not report that field fails it.
 - The legacy retention flags must stay off, alone or together.
 
-## Check free reminders and rental alerts separately
+## Check the one reminder and rental alerts separately
 
 From `platform/neo-api`, use an approved staging settings file with read-only database credentials.
-Omit `--check-database` for offline settings checks. Certification and cost then remain unverified.
+Omit `--check-database` for offline settings checks. The database records then remain unverified.
 
 ```bash
 node --import tsx -- scripts/staging-readiness.ts --profile reminder --env-file /path/to/staging.env --check-database
@@ -111,15 +112,15 @@ node --import tsx -- scripts/staging-readiness.ts --profile rental --env-file /p
 
 Both profiles fail `commerce-whatsapp` when `COMMERCE_WHATSAPP_ENABLED` is off, even if private turns
 are enabled. Leaving it unset keeps Commerce WhatsApp on. Both need private turns, an all or worker
-process and general dispatch off. Reminders need task wakes
-and reminder evidence through the two-minute test. Rentals use their own sweep. Check `rental-route`
+process and general dispatch off. Reminders need task wakes,
+the named number and the billing time zone. Rentals use their own sweep. Check `rental-route`
 for the private Homes mapping and `rental-charge` for current `STAGING_PROPERTY_ALERT_ZERO_CHARGE`
 evidence covering the exact account, sender and Homes tenant. Each approval lasts at most seven days.
 
-The optional read-only transaction checks the configured Meta route, credential version and callback
-against the certification records. It checks the Nigerian service cost now and, for reminders, also
-two minutes ahead. Missing rates, missing conversions and positive estimates fail the free path.
-Do not change a rate to make this pass. This check neither evaluates paid budgets nor reserves funds.
+The optional read-only transaction checks the Nigerian service cost. For rentals it also checks the configured
+Meta route, credential version and callback against the certification records, and any positive estimate fails. For
+reminders it prices the test's four messages now and two minutes ahead, and checks that the one attempt is unused.
+Do not change a rate to make this pass. It reserves nothing.
 A pass cannot confirm a running worker, consent, STOP status, an open 24-hour window or delivery.
 
 ## Before the manual reminder test

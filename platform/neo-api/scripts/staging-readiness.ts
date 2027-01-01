@@ -1,8 +1,9 @@
 import { readFileSync } from "node:fs";
 import { parseArgs, parseEnv } from "node:util";
 import { openDatabase, type AppDatabase } from "../src/shared/db";
-import { privateHomesRoute, readEnv, stagingCertificationEnvironment, stagingPropertyAlertEvidence, type RuntimeEnv } from "../src/shared/env";
+import { privateHomesRoute, readEnv, stagingCertificationEnvironment, stagingPropertyAlertEvidence, stagingReminderRecipient, type RuntimeEnv } from "../src/shared/env";
 import { estimateNotificationCost } from "../src/shared/notifications/cost";
+import { ownerTestPrice, ownerTestUnused } from "../src/shared/notifications/owner-test";
 import { providerCertificationTargetsFromEnv, validProviderCertification } from "../src/shared/provider-certification";
 import { configuredStagingWhatsAppRoute, whatsappNumberRouteCertificationTarget } from "../src/shared/whatsapp-routing";
 
@@ -38,10 +39,6 @@ export function checkStagingConfig(source: Source, issues: (source: Source) => s
   const productionSenders = list("PRODUCTION_FORBIDDEN_PHONE_NUMBER_IDS");
   const paystack = source.PAYSTACK_SECRET_KEY?.trim();
   const invalid = issues(source);
-  // readEnv validates the route and timestamp format. This rehearsal also needs time to deliver.
-  const proof = json(source.STAGING_REMINDER_ZERO_CHARGE ?? "");
-  const start = Date.parse(String(proof.verifiedAt));
-  const end = Date.parse(String(proof.expiresAt));
   const now = Date.now();
   const rental = profile === "rental" && !invalid.length ? readEnv(source) : undefined;
   const evidence = rental && stagingPropertyAlertEvidence(rental);
@@ -76,8 +73,10 @@ export function checkStagingConfig(source: Source, issues: (source: Source) => s
             "STAGING_PROPERTY_ALERT_ZERO_CHARGE must be current for that route and Homes tenant, for at most seven days."),
         ] : [
           check("task-wakes", is("NEO_TASK_WAKE_PRODUCTION_ENABLED"), "NEO_TASK_WAKE_PRODUCTION_ENABLED must be true, or no wake is swept."),
-          check("reminder-charge", start <= now && now + 120_000 < end && end - start <= 7 * 86_400_000,
-            "STAGING_REMINDER_ZERO_CHARGE must cover the two-minute test and last at most seven days."),
+          check("reminder-recipient", !!stagingReminderRecipient(source as unknown as RuntimeEnv),
+            "STAGING_REMINDER_SENDS must be 1: followed by the one +234 number approved for the one reminder."),
+          check("account-timezone", !!source.NEO_WHATSAPP_ACCOUNT_TIMEZONE?.trim(),
+            "NEO_WHATSAPP_ACCOUNT_TIMEZONE must be set, or a charged reminder cannot be priced."),
         ]),
         check("commerce-whatsapp", !source.COMMERCE_WHATSAPP_ENABLED?.trim() || is("COMMERCE_WHATSAPP_ENABLED"),
           "COMMERCE_WHATSAPP_ENABLED must be on (default) for private conversations."),
@@ -151,7 +150,7 @@ export async function smokeStaging(base: string, allowedHost?: string,
   return checks;
 }
 
-/** Only the Nigerian zero-charge path. No recipient lookup, allowance assumption or budget reservation. */
+/** Nigerian prices only. No recipient lookup, allowance assumption or reservation. */
 export async function checkDeliveryRecords(db: AppDatabase, env: RuntimeEnv, profile: "reminder" | "rental"): Promise<Check[]> {
   if (env.APP_ENV !== "staging" || env.MOCK_WHATSAPP_PROVIDER) throw new Error("Expected staging Meta settings.");
   const route = configuredStagingWhatsAppRoute(env);
@@ -166,13 +165,19 @@ export async function checkDeliveryRecords(db: AppDatabase, env: RuntimeEnv, pro
     const rates = [];
     for (const time of times) {
       // The cost service uses only the country prefix to select a market.
-      rates.push(await estimateNotificationCost(tx, { provider: route.provider, phone: "+234", category: "service", occurredAt: new Date(time) }));
+      rates.push(profile === "reminder" ? await ownerTestPrice(tx, "+234", new Date(time), 4)
+        : await estimateNotificationCost(tx, { provider: route.provider, phone: "+234", category: "service", occurredAt: new Date(time) }));
     }
     return [
-      { id: profile + "-certification", ok: !!certified, detail: "Require current WhatsApp certification for the exact route, callback and credential version through the check time." },
-      { id: profile + "-cost", ok: rates.every(rate => rate === 0),
+      // The one approved reminder has its own signed check and needs no certification.
+      ...(profile === "reminder" ? [] : [{ id: profile + "-certification", ok: !!certified, detail: "Require current WhatsApp certification for the exact route, callback and credential version through the check time." }]),
+      ...(profile === "reminder" ? [
+        { id: "reminder-cost", ok: !rates.includes(null),
+          detail: "The Nigerian service rate and a current dollar exchange rate must be on record, and the test's four messages must fit US$0.05." },
+        { id: "reminder-attempt", ok: await ownerTestUnused(tx), detail: "The one approved reminder attempt must be unused." },
+      ] : [{ id: profile + "-cost", ok: rates.every(rate => rate === 0),
         detail: rates.includes(null) ? "The Nigerian service rate or conversion is unavailable."
-          : "The Nigerian service estimate must be zero, regardless of free units." },
+          : "The Nigerian service estimate must be zero, regardless of free units." }]),
     ];
   });
 }
@@ -186,7 +191,7 @@ async function databaseChecks(source: Source, profile: "reminder" | "rental"): P
     finally { await db.close(); }
   } catch {
     // Connection and parser errors may include credentials or private target details.
-    return ["certification", "cost"].map(gate => ({ id: profile + "-" + gate, ok: false,
+    return ["cost", profile === "reminder" ? "attempt" : "certification"].map(gate => ({ id: profile + "-" + gate, ok: false,
       detail: "Could not verify. Check staging configuration, route and read-only database access." }));
   }
 }
@@ -213,7 +218,7 @@ async function main(args: string[]) {
     ...(base ? await smokeStaging(base, values["allow-host"], { profile, expectCommit: values["expect-commit"] }) : []),
   ];
   for (const check of checks) console.log(`${check.ok ? "PASS" : "FAIL"} ${check.id}: ${check.detail}`);
-  if (profile !== "journey" && !values["check-database"]) console.log("NOT VERIFIED: certification and service cost. See docs/STAGING_READINESS.md.");
+  if (profile !== "journey" && !values["check-database"]) console.log("NOT VERIFIED: database records (service cost, and certification or the unused attempt). See docs/STAGING_READINESS.md.");
   if (checks.some((check) => !check.ok)) process.exitCode = 1;
 }
 

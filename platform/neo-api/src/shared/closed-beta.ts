@@ -3,7 +3,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { insertAuditLogAsync } from "./audit";
 import type { AppDatabase } from "./db";
 import { createSortableId } from "./domain";
-import { applicationUrl, isRemoteDeployedEnv, type RuntimeEnv } from "./env";
+import { applicationUrl, isRemoteDeployedEnv, stagingReminderRecipient, type RuntimeEnv } from "./env";
 import { normalizeNigerianWhatsAppPhone } from "./phone";
 
 export type ClosedBetaPolicy = {
@@ -15,7 +15,8 @@ export type ClosedBetaPolicy = {
   sandboxPayoutsEnabled: boolean;
   allowDurableEnrollments?: boolean;
   allowAnyPhone?: boolean;
-  openStaging?: { signIn?: { origin: string; phoneNumberId: string } };
+  /** `reminderTo` is the one number the owner approved one reminder for. */
+  openStaging?: { signIn?: { origin: string; phoneNumberId: string }; reminderTo?: string };
 };
 
 export type ClosedBetaInbound = {
@@ -48,6 +49,7 @@ export function commerceWhatsAppAccessPolicy(env: RuntimeEnv): ClosedBetaPolicy 
     openStaging: providerBeta.allowAnyPhone ? {
       signIn: env.META_WHATSAPP_PHONE_NUMBER_ID
         ? { origin: new URL(applicationUrl(env)).origin, phoneNumberId: env.META_WHATSAPP_PHONE_NUMBER_ID } : undefined,
+      reminderTo: stagingReminderRecipient(env),
     } : undefined,
     allowDurableEnrollments: openBeta ? false : providerBeta.allowDurableEnrollments,
   };

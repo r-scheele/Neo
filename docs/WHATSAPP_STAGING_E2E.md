@@ -290,7 +290,7 @@ A shared WABA requires the exact `STAGING_ACKNOWLEDGED_SHARED_WABA_ID`. The stag
 
 ### Customer conversation controls
 
-Keep `STAGING_PRIVATE_TURNS_ENABLED=false` until isolation is verified. This switch is independent of private shopping saves. Enable it on Neo Test with `STAGING_OPEN_ACCESS_ENABLED=true` and both tester lists empty. Only closed staging needs a common tester on both lists. It grants no notification consent, provider access or spending permission. Verify startup refusal with `node --import tsx --test test/staging-env.test.ts` in the API workspace. To roll back private turns, set `STAGING_PRIVATE_TURNS_ENABLED=false` and unset both `STAGING_PRIVATE_HOMES_ROUTE` and `STAGING_REMINDER_ZERO_CHARGE` before restarting. Leaving either value set prevents startup. Keep public access enabled.
+Keep `STAGING_PRIVATE_TURNS_ENABLED=false` until isolation is verified. This switch is independent of private shopping saves. Enable it on Neo Test with `STAGING_OPEN_ACCESS_ENABLED=true` and both tester lists empty. Only closed staging needs a common tester on both lists. It grants no notification consent, provider access or spending permission. Verify startup refusal with `node --import tsx --test test/staging-env.test.ts` in the API workspace. To roll back private turns, set `STAGING_PRIVATE_TURNS_ENABLED=false` and unset `STAGING_PRIVATE_HOMES_ROUTE` before restarting. Leaving that value set prevents startup. Keep public access enabled.
 
 ### Check a reminder change from activity
 
@@ -390,32 +390,11 @@ rental search. Check “Wuse 2, Abuja” against the same limits and exclude “
 Ask for updates again to verify the original area,
 bedrooms, yearly budget and preferences. A draft stays a draft and no alerts start.
 
-Leave both `STAGING_REMINDER_ZERO_CHARGE` and `STAGING_REMINDER_BUDGET_APPROVAL` empty to keep reminder delivery off. Only after confirming zero cost for
-the account and permitted use, record the exact `routeId`, `accountId`, `phoneNumberId`, `verifiedAt` and
-`expiresAt` as a JSON object. Use UTC timestamps with seconds or milliseconds ending in Z, at most seven days apart. The enabled primary
-Commerce route must match. Clear the setting and restart web and worker to withdraw approval. It cannot add
-recipients, enable paid templates or override consent, certification or the customer service window.
+Leave `STAGING_REMINDER_SENDS` empty to keep reminder delivery off. Staging can send one reminder, once, to the one
+number named there, after that person asks for it and confirms it in this chat. Public access alone never authorizes
+spending. The conditions, the US$0.05 limit and the setup are in the RUNBOOK,
+[the one staging reminder](RUNBOOK.md#the-one-staging-reminder-517).
 
-Reminder delivery requires private turns, task wakes, certification, the customer’s permission and an open
-24-hour service window. Public access alone never authorizes spending. Closed staging also requires both
-tester lists for paid reminders.
-
-The zero-charge path requires a current service rate of zero at preparation and again before transport.
-A paid approval cannot substitute for zero-charge verification. Paid reminders require a positive price
-at preview, reservation and the final check. If the price falls to zero after reservation, the worker
-releases the unused hold without sending. If item alerts and reminders use different routes, reminders
-stay off and ordinary chat and item alerts keep their own settings.
-
-For paid service messages only, set `NEO_WHATSAPP_ACCOUNT_TIMEZONE` and supply the exact staging approval
-already recorded by the paying workspace’s billing manager through `recordReminderBudget`. Configuration
-alone grants nothing. No cap or payer is assumed. This does not permit a paid template outside the window.
-
-The availability check reserves nothing. The worker reserves the estimated kobo once per delivery attempt,
-then checks the current rate, live approval and open hold again. Missing prices, prices above the hold and
-withdrawn or expired approvals prevent sending. A confirmed unused hold is released. An accepted message
-or a lost reply keeps the hold pending reconciliation. Do not retry an uncertain send or refund its hold
-based on a timeout alone. Use `revokeReminderBudget` to withdraw approval for future sends.
-
-One last check follows that read. A STOP, a pause or a cancelled reminder committed meanwhile stops the send. Any
+A last check runs before the send. A STOP, a pause or a cancelled reminder committed meanwhile stops the send. Any
 message still waiting to be processed, even an ordinary one, delays the reminder until it has been processed. What
 arrives after that check can still be overtaken by the send. See the reminder cost row in [`STAGING_READINESS.md`](STAGING_READINESS.md).

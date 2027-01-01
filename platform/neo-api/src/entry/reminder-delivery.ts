@@ -1,30 +1,27 @@
+import { insertAuditLogAsync } from "../shared/audit";
 import type { AppDatabase } from "../shared/db";
-import { stagingCertificationEnvironment, type RuntimeEnv } from "../shared/env";
+import { stagingReminderRecipient, type RuntimeEnv } from "../shared/env";
 import { canonicalParticipantPhoneKeyOf } from "../shared/identity";
-import type { ReminderBudgetPermission } from "./item-alert-budget";
-import type { NotificationReservation, NotificationRuntime } from "../shared/notifications/dispatch";
-import { estimateNotificationCost } from "../shared/notifications/cost";
+import type { NotificationRuntime } from "../shared/notifications/dispatch";
+import { ownerReminderPrice, ownerTestOpen, takeOwnerTest, ownerTestUnused, type OwnerTest } from "../shared/notifications/owner-test";
 import { getNotificationPreferences, notificationParticipant, notificationRouteBinding } from "../shared/notifications/preferences";
 import { createNotificationWhatsAppAdapter } from "../shared/notifications/whatsapp";
 import type { ChannelRoute } from "../shared/platform/channel-routing";
-import { validProviderCertification, type ProviderCertificationTarget } from "../shared/provider-certification";
 import type { ItemAlertScope } from "../shared/durable-queue";
 import type { WhatsAppProvider } from "../shared/whatsapp-contracts";
+import { configuredStagingWhatsAppRoute } from "../shared/whatsapp-routing";
 
 /** WhatsApp takes free-form messages for 24 hours after the person last wrote. */
 const SERVICE_WINDOW_MS = 24 * 60 * 60 * 1000;
-/** A zero-charge verification is good for at most a week. */
-const ZERO_CHARGE_MAX_MS = 7 * SERVICE_WINDOW_MS;
 
-export type ReminderDeliveryPermission = {
-  routeId: string;
-  budget?: ReminderBudgetPermission;
-  /** Operator verification for this account and reminder use. A zero service rate is also required. */
-  zeroCharge?: {
-    use: "due_reminder_service_message"; routeId: string; accountId: string; addressId: string;
-    verifiedAt: string; expiresAt: string;
-  };
-};
+/** `recipient` is the one number staging may send its one reminder to. Only the local and test mock may go without. */
+export type ReminderDeliveryPermission = { routeId: string; recipient?: string };
+
+/** The staging server's one reminder, on the route of its own number. Undefined while STAGING_REMINDER_SENDS is empty. */
+export function stagingReminderDelivery(env: RuntimeEnv): ReminderDeliveryPermission | undefined {
+  const recipient = env.MOCK_WHATSAPP_PROVIDER ? undefined : stagingReminderRecipient(env);
+  return recipient ? { routeId: configuredStagingWhatsAppRoute(env).routeId, recipient } : undefined;
+}
 
 type ItemAlerts = { runtime: NotificationRuntime; scope: ItemAlertScope };
 
@@ -33,8 +30,7 @@ type ItemAlerts = { runtime: NotificationRuntime; scope: ItemAlertScope };
  * Undefined means reminders cannot be delivered here.
  */
 export function composeReminderDelivery(db: AppDatabase, env: RuntimeEnv, routes: ReadonlyMap<string, ChannelRoute>,
-  providers: ReadonlyMap<string, WhatsAppProvider>, targets: ReadonlyMap<string, ProviderCertificationTarget>,
-  permission?: ReminderDeliveryPermission, itemAlerts?: ItemAlerts) {
+  providers: ReadonlyMap<string, WhatsAppProvider>, permission?: ReminderDeliveryPermission, itemAlerts?: ItemAlerts) {
   if (!permission) return;
   const route = routes.get(permission.routeId);
   const provider = providers.get(permission.routeId);
@@ -42,26 +38,14 @@ export function composeReminderDelivery(db: AppDatabase, env: RuntimeEnv, routes
     || route.provider !== "meta" || route.channel !== "whatsapp") return;
   if (itemAlerts && itemAlerts.scope.routeId !== route.routeId) return;
   const fixture = (env.APP_ENV === "local" || env.APP_ENV === "test") && env.MOCK_WHATSAPP_PROVIDER === true && provider.name === "mock";
-  const target = targets.get(route.routeId);
-  const charge = permission.zeroCharge;
-  const noCharge = (at: number) => fixture || Boolean(charge && charge.use === "due_reminder_service_message"
-    && charge.routeId === route.routeId && charge.addressId === route.addressId && charge.accountId === route.accountId
-    && Date.parse(charge.verifiedAt) <= at && at < Date.parse(charge.expiresAt)
-    && Date.parse(charge.expiresAt) - Date.parse(charge.verifiedAt) <= ZERO_CHARGE_MAX_MS);
-  const budget = env.APP_ENV === "staging" && env.NEO_WHATSAPP_ACCOUNT_TIMEZONE
-    && permission.budget?.routeId === route.routeId && permission.budget.routeBinding === notificationRouteBinding(route)
-    ? permission.budget : undefined;
-  const paid = (at: number) => budget && at < Date.parse(budget.expiresAt);
-  const positive = (minor: number | null): minor is number => minor !== null && Number.isSafeInteger(minor) && minor > 0;
-  const free = (minor: number | null, at: number) => (minor === 0 || (fixture && minor === null)) && noCharge(at);
-  // Keep the approval selected at reservation. An expired free send cannot switch to paid without a hold.
-  const needsHold = (send: NotificationReservation) => !free(send.estimatedMinor, Date.parse(send.at));
-  if (!fixture && !(env.APP_ENV === "staging" && env.NEO_TASK_WAKE_PRODUCTION_ENABLED && !env.MOCK_WHATSAPP_PROVIDER && provider.name === "meta"
-    && target?.provider === "meta" && target.capability === "whatsapp" && target.environment === stagingCertificationEnvironment(env)
-    && target.credentialVersion === route.operationalProfile.credentialVersion
+  const { recipient } = permission;
+  // Open access keeps every reply in the outbox, where the test's cost is counted, and names this number to the send guard.
+  if (!fixture && !(env.APP_ENV === "staging" && env.STAGING_OPEN_ACCESS_ENABLED && env.NEO_TASK_WAKE_PRODUCTION_ENABLED
+    && env.NEO_WHATSAPP_ACCOUNT_TIMEZONE && !env.MOCK_WHATSAPP_PROVIDER && provider.name === "meta"
+    && recipient && recipient === stagingReminderRecipient(env)
     && route.addressId === env.META_WHATSAPP_PHONE_NUMBER_ID && route.accountId === env.META_WHATSAPP_BUSINESS_ACCOUNT_ID
-    && !env.PRODUCTION_FORBIDDEN_PHONE_NUMBER_IDS?.includes(route.addressId) && (noCharge(Date.now()) || paid(Date.now())))) return;
-  const qualified = async (tx: AppDatabase) => fixture || Boolean(target && await validProviderCertification(tx, target));
+    && !env.PRODUCTION_FORBIDDEN_PHONE_NUMBER_IDS?.includes(route.addressId))) return;
+  const test: OwnerTest = { recipient: recipient ?? "", routeId: route.routeId, accountId: route.accountId, addressId: route.addressId };
   const items = itemAlerts?.runtime;
   const runtime: NotificationRuntime = {
     ...items,
@@ -73,28 +57,21 @@ export function composeReminderDelivery(db: AppDatabase, env: RuntimeEnv, routes
     async reserve(tx, send) {
       const first = send.intents[0];
       if (first?.eventType !== "reminder") return await items?.reserve?.(tx, send) ?? true;
-      if (!needsHold(send)) return true;
-      if (!budget || !positive(send.estimatedMinor) || !paid(Date.parse(send.at)) || send.category !== "service") return false;
-      const person = await notificationParticipant(tx, first.participantId);
-      return !!person && await budget.reserve(tx, person.phone, send) === true;
+      if (fixture) return true;
+      if (send.category !== "service" || send.estimatedMinor === null) return false;
+      return await takeOwnerTest(tx, (action) => insertAuditLogAsync(tx, {
+        actor: { actorType: "system", actorId: "neo-notifications" }, action, entityType: "neo_notification_attempt",
+        entityId: send.attemptId, before: null, after: { routeId: route.routeId, estimatedMinor: send.estimatedMinor },
+      }));
     },
-    stillAuthorised(intents, at, send) {
-      if (intents[0]?.eventType !== "reminder") return items?.stillAuthorised?.(intents, at, send) ?? true;
-      return send && needsHold(send) ? positive(send.estimatedMinor) && !!paid(Date.parse(at)) : noCharge(Date.parse(at));
-    },
+    stillAuthorised: (intents, at, send) => intents[0]?.eventType === "reminder" || (items?.stillAuthorised?.(intents, at, send) ?? true),
     async sendStillFree(held, intents, at, send) {
       const [first] = intents;
       if (first?.eventType !== "reminder") return await items?.sendStillFree?.(held, intents, at, send) ?? false;
       return await held.transaction(async (tx) => {
-        const person = await notificationParticipant(tx, first.participantId);
-        if (!person || !await qualified(tx)) return false;
-        const rate = await estimateNotificationCost(tx, {
-          provider: route.provider, phone: person.phone, category: "service", occurredAt: new Date(at),
-        });
-        if (!send || !needsHold(send)) return free(rate, Date.parse(at));
-        if (!budget || !positive(rate) || !paid(Date.parse(at))) return false;
-        const reserved = await budget.heldMinor(tx, person.phone, send.deliveryId, send.attemptId);
-        return reserved !== null && reserved === send.estimatedMinor && rate <= reserved;
+        if (fixture) return !!await notificationParticipant(tx, first.participantId);
+        const price = await ownerReminderPrice(tx, test, intents, new Date(at), send?.attemptId);
+        return price !== null && !!send && send.estimatedMinor !== null && price <= send.estimatedMinor;
       });
     },
     async hasBudget(tx, intents, cost, now) {
@@ -102,12 +79,10 @@ export function composeReminderDelivery(db: AppDatabase, env: RuntimeEnv, routes
       if (first?.eventType !== "reminder") return await items?.hasBudget?.(tx, intents, cost, now) ?? false;
       if (!intents.every((intent) => intent.eventType === "reminder" && intent.routeId === route.routeId
         && intent.participantId === first.participantId)) return false;
-      if (cost.currency !== "NGN") return false;
-      const person = await notificationParticipant(tx, first.participantId);
-      if (!person || !await qualified(tx)) return false;
-      if (free(cost.estimatedMinor, Date.parse(now))) return true;
-      return !!budget && !!paid(Date.parse(now)) && positive(cost.estimatedMinor)
-        && await budget.allowsCost(tx, person.phone, cost.estimatedMinor) === true;
+      if (fixture) return !!await notificationParticipant(tx, first.participantId);
+      const price = await ownerReminderPrice(tx, test, intents, new Date(now));
+      return price !== null && cost.currency === "NGN" && cost.estimatedMinor !== null && cost.estimatedMinor <= price
+        && await ownerTestUnused(tx);
     },
   };
   return {
@@ -118,22 +93,13 @@ export function composeReminderDelivery(db: AppDatabase, env: RuntimeEnv, routes
      * inside one, so the check reads what the turn reads and takes no second connection.
      */
     async available(candidate: ChannelRoute, sender: string, dueAt?: string, held?: AppDatabase): Promise<boolean> {
-      const now = Date.now();
-      const due = dueAt === undefined ? now : Date.parse(dueAt);
-      const at = Math.max(now, due);
+      const due = Math.max(Date.now(), dueAt === undefined ? 0 : Date.parse(dueAt));
       const phone = canonicalParticipantPhoneKeyOf(sender);
-      if (!phone || !candidate.enabled || candidate.channel !== "whatsapp"
+      if (!phone || !fixture && phone !== recipient || !candidate.enabled || candidate.channel !== "whatsapp"
         || candidate.routeId !== route.routeId || notificationRouteBinding(candidate) !== notificationRouteBinding(route)
-        || !(due - now < SERVICE_WINDOW_MS) || (!noCharge(at) && !paid(at))) return false;
+        || !(due - Date.now() < SERVICE_WINDOW_MS)) return false;
       return await (held ?? db).transaction(async (tx) => {
-        if (!await qualified(tx)) return false;
-        if (!fixture) {
-          const rate = await estimateNotificationCost(tx, {
-            provider: route.provider, phone, category: "service", occurredAt: new Date(at),
-          });
-          if (!free(rate, at) && (!positive(rate) || !budget || !paid(at)
-            || !await budget.allowsCost(tx, phone, rate, new Date(at).toISOString()))) return false;
-        }
+        if (!fixture && !await ownerTestOpen(tx, test, new Date(due))) return false;
         const user = await tx.queryOne<{ id: string }>("SELECT id FROM users WHERE phone_number = $1", [phone]);
         return !user || !(await getNotificationPreferences(tx, user.id)).optedOut;
       }).catch(() => false);
