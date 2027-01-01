@@ -17,6 +17,12 @@ const now = "2026-12-31T09:00:21.000Z";
 const water = "Remind me in 2 minutes to drink water.";
 test("relative times use receipt, local calendar dates and explicit repeat cadence", () => {
   const parse = (s: string) => reminderRequest(s, now, "Africa/Lagos");
+  for (const text of ["on 2027-01-12 at 5pm to pay rent", "to pay rent on 2027-01-12 at 5pm"]) {
+    assert.deepEqual(parse("Remind me " + text), { text: "pay rent", date: "2027-01-12", when: { kind: "once", at: "2027-01-12T16:00:00.000Z" } });
+  }
+  for (const text of ["in 2 minutes to call May", "to call May in 2 minutes"]) {
+    assert.deepEqual(parse("Remind me " + text), { text: "call May", when: { kind: "once", at: "2026-12-31T09:02:21.000Z" } });
+  }
   assert.deepEqual(parse(water), { text: "drink water", when: { kind: "once", at: "2026-12-31T09:02:21.000Z" } });
   assert.deepEqual(parse("Remind me to call my landlord in five minutes."), { text: "call my landlord", when: { kind: "once", at: "2026-12-31T09:05:21.000Z" } });
   assert.deepEqual(parse("Remind me tomorrow at 10am to pay my electricity bill."), { text: "pay my electricity bill", date: "tomorrow", when: { kind: "once", at: "2027-01-01T09:00:00.000Z" } });
@@ -80,6 +86,18 @@ test("a private review binds user, route, time and permission before one durable
     db.transaction(tx => taskConversation(tx, { ...actor, eventId: randomUUID(), userId, text, choiceId }));
   assert.equal(await taskConversationIntent(db, { ...actor, text: "buy milk" }), false);
   const granted = async () => (await getNotificationPermission(db, "owner", "purpose", "task_updates"))?.granted;
+  for (const message of ["Remind me to pay rent on 12 January at 5pm", "Remind me on January 12 at 5pm to pay rent",
+    "Remind me to pay rent on the twelfth of January at 5pm", "Remind me on January the twelfth at 5pm to pay rent",
+    "Remind me January twelfth at 5pm to pay rent", "Remind me to pay rent twelfth January at 5pm",
+    "Remind me on 12/01 at 5pm to pay rent", "Remind me on the 12th at 5pm to pay rent"]) {
+    const reply = await send(message);
+    assert.match(reply!.body, /date/i);
+    assert.equal(reply!.choices, undefined);
+  }
+  const withdrawn = await send("Remind me to call mum at 5pm. Never mind");
+  assert.equal(withdrawn!.choices, undefined);
+  assert.match(withdrawn!.body, /nothing was saved/i);
+  assert.match((await send("Pending reminders"))!.body, /No reminder is waiting/);
   assert.match((await send("Remind me on Tuesday to watch the match"))!.body, /What time/);
   const weekday = await send("at 8pm");
   assert.match(weekday!.body, /^watch the match\n2027-01-05 at 20:00 .*\nOne-time reminder/);
@@ -91,6 +109,8 @@ test("a private review binds user, route, time and permission before one durable
   const review = await send(water);
   assert.deepEqual(review?.choices?.map(c => c.title), ["Confirm reminder", "Change time", "Cancel"]);
   assert.match(review!.body, /10:02/);
+  await send("Remind me to call mum at 5pm. Never mind");
+  assert.equal((await send("Pending reminders"))!.body, review!.body);
   const confirm = review!.choices![0].id;
   await send(undefined, confirm, "other");
   await send(undefined, review!.choices![1].id);

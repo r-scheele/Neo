@@ -26,6 +26,7 @@ const registration = defineDomainConfirmationRegistration<"reminder-chat", "revi
       throw new NeoTaskError("invalid", "Invalid reminder review");
   } } },
 });
+const askDate = { body: "Which date? Send the reminder again with a future date in YYYY-MM-DD format and a time, like 5pm." };
 const stale = { outcome: "expired" as const, body: "That reminder option is no longer available. Type Show my reminders to check." };
 const discard: Option = { action: "discard", title: "Cancel" };
 // “Can you remind me” opens a reminder only when a time follows; “…when Arsenal play” is a question.
@@ -145,9 +146,11 @@ export async function taskConversation(db: AppDatabase, input: Input): Promise<R
     const d = c?.payload;
     const due = choiceId?.match(/^rt:due:(done|snooze|reschedule):([^:]+):(\d+)$/);
     if (!choiceId && start.test(s)) {
+      if (/[.!?,;]\s*never\s*mind$/i.test(s)) return { body: "Nothing was saved." };
       if (unsafe.test(text)) return { body: "Leave out passwords, codes and card numbers. Nothing was saved." };
       if (/\bbefore\b.*\b(match|game|kickoff)\b/i.test(s)) return { body: "I need a verified kickoff time before I can schedule that. No reminder was saved." };
       const request = reminderRequest(text.replace(polite, "").replace(/^(please|abeg) /i, "").replace(/^remember to ask me/i, "remind me"), now, zone);
+      if (request.needsDate) return askDate;
       if (!request.text && request.date && d?.text && !d.target) request.text = d.text;
       return await review({ ...request, zone });
     }
@@ -181,6 +184,7 @@ export async function taskConversation(db: AppDatabase, input: Input): Promise<R
       if (!d.text && /^to /i.test(text)) return await review({ ...d, text: text.slice(3).trim() });
       if (d.text && !d.when && timeReply.test(s)) {
         const parsed = reminderRequest((d.date && /^(?:at |\d{1,2}\s*(?::|am|pm))/i.test(text) ? d.date + " " : "") + text, now, d.zone);
+        if (parsed.needsDate) return askDate;
         if (parsed.text) return { body: "Please send just the new time, for example “tomorrow at 10am”." };
         return await review({ ...d, when: parsed.when, date: parsed.when ? parsed.date : parsed.date ?? d.date });
       }
