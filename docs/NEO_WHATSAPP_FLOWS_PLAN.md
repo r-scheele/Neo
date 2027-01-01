@@ -4,6 +4,8 @@
 **Date:** 18 July 2026
 **Objective:** Make short, structured buyer and seller tasks Flow-first while retaining web for persistent workspaces, shareable pages, desktop use, complex operations, and protected provider-hosted steps.
 
+In buyer checkout, a password, PIN or security code in delivery details prompts the buyer to re-enter the address before a courier quote. A sensitive submission from an older review stops checkout and asks the buyer to reopen it. Neo discards the sensitive text and never places an order with substituted details. Address checks recognize place descriptions such as “PWD Bus Stop” and “PW Estate, Kubwa” without changing the address sent for a quote or shown on the next checkout. Capitalization or a comma alone cannot identify a place. If the wording is ambiguous, add the street or landmark type. To check this locally, run the buyer checkout Flow tests with mock providers and verify that a corrected numbered address gets a quote and an altered reviewed address is rejected.
+
 This plan changes the channel mix, not Neo's commerce authority. A WhatsApp Flow may collect or display structured data, but it must not bypass backend ownership checks, live-data revalidation, pending-action confirmation, idempotency, provider gates, audit records, or the existing domain tool contracts.
 
 This plan and every currently named Flow asset belong to the Commerce number's Flow profile. A future Homes number has a separate route and Flow profile. It cannot launch a Commerce Flow ID or reuse Commerce Flow sessions, tokens, templates, credentials, or qualification evidence. No Homes Flow asset is configured, published, or implied by the shared webhook endpoint.

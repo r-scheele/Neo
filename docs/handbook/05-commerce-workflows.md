@@ -712,3 +712,9 @@ Each section names at most five records and says how many more there are. The re
 does not cover orders, shop stock or support cases. The sender must be the active canonical
 participant on an enabled Commerce WhatsApp route. To check it, run
 `node --import tsx --test test/activity-turn.test.ts test/personal-whatsapp-entry.test.ts` from `platform/neo-api` with a test database.
+
+## Typed secrets
+
+A message that names a PIN, password, passcode, card code or similar, and holds a number or any word outside a short everyday list, is withheld whole: it is stored and sent on as `[REDACTED SECRET: …]`, the person is asked to send the request again without it, and nothing is done with the altered text. Questions and plain descriptions such as “my password is wrong” pass unchanged. Pasted JSON fields, links and card numbers are cut precisely (`platform/neo-api/src/shared/secret-redaction.ts`).
+
+This errs toward withholding: a product name or price beside the word “password” can be withheld too. It still misses a secret sent on its own in a later message, one named by a word the list does not cover, and one that is itself an everyday word. Photos are not read, and rows stored before this rule are not rewritten.
