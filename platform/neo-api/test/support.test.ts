@@ -205,6 +205,13 @@ test("support automation scope escalates safely without blocking unrelated work"
 });
 
 const ASKS_FOR_A_PERSON = [
+  "I want to talk to the Neo team",
+  "How can I reach a person on the Neo team?",
+  "I need a person about my order",
+  "Get me a human, this is urgent",
+  "Send me to customer care",
+  "Let me talk to someone because this is not working",
+  "I need customer care because my order never came",
   "Show me the customer care number",
   "Please let me speak to human support",
   "Transfer to live support",
@@ -262,6 +269,20 @@ const ASKS_FOR_A_PERSON = [
   "abeg give me una customer care number",
 ];
 const ONLY_MENTIONS_ONE = [
+  "They let me talk to your manager",
+  "I no longer want to talk to a person",
+  "I might need to talk to support",
+  "How did I reach customer care?",
+  "I need a real person because my maid left",
+  "I need a human to help with my generator",
+  "I need a real person here in Ilorin to wash clothes",
+  "Connect me to someone so I can finish my film",
+  "I want to talk to a person I can marry",
+  "I managed to speak to a real person",
+  "I finally got to talk to someone today",
+  "Yesterday I was able to speak to a human at last",
+  "I need a real agent to help me rent a flat in Lekki",
+  "I need a real person to help me sell my house",
   "What is the customer care number for GTBank?",
   "Save the support number of my internet provider",
   "I need proper support for my back",

@@ -3,6 +3,9 @@ import type { HumanSupportActionFact, OrderStatusToolFact, PrivacyDeletionAction
 import type { SellerCustomerFollowUpActionFact, SellerOrderFulfilmentActionFact, SellerProductPublicationActionFact, SellerProtectedHandoffActionFact, SellerRegistrationActionFact } from "../commerce/seller-conversation-actions";
 import { composeDomainResponse, defineDomainResponseRegistration } from "./platform/domain-response";
 
+/** For replies that cannot tell whether a person was asked for. The quoted words open a case without a model. */
+export const REACH_A_PERSON = "To reach a person on the Neo team, send \"talk to support\".";
+
 export const GROUNDED_RESPONSE_COMPOSER_VERSION = "neo-grounded-response-v5" as const;
 
 export type GroundedResponsePurpose =
@@ -935,8 +938,8 @@ function composeGroundedBuyerDiscoveryResponseImpl(input:
     nextStep: retryTarget === "product_search" ? "retry_search" : "retry_request",
     surface: "text",
     body: retryTarget === "product_search"
-      ? "I couldn't interpret that reliably just now, so I made no commerce changes. Please send the product search again. To reach a person on the Neo team, send \"talk to support\"."
-      : "I couldn't interpret that reliably just now, so I made no commerce changes. Please send your request again. To reach a person on the Neo team, send \"talk to support\".",
+      ? `I couldn't interpret that reliably just now, so I made no commerce changes. Please send the product search again. ${REACH_A_PERSON}`
+      : `I couldn't interpret that reliably just now, so I made no commerce changes. Please send your request again. ${REACH_A_PERSON}`,
   };
 }
 

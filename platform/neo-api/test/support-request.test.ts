@@ -37,7 +37,7 @@ async function send(phone: string, body: string, plan: () => Plan) {
   const result = await ingestWhatsAppWebhook(db, {
     verifiedEvent: { eventId, providerMessageId: eventId, fromPhoneNumber: phone, channelRoute: alertRoute, messageType: "text", body, rawPayload: {} },
     conversationPlanner: { ...mockConversationPlanner, plan: () => { planned += 1; return plan(); } },
-    assistantDialoguePolicyEnabled: true, assistantGroundedResponseEnabled: true, identityHashSecret: "support-request-test-secret-0123456789", privateTurnsEnabled: true,
+    assistantDialoguePolicyEnabled: true, assistantGroundedResponseEnabled: true, identityHashSecret: "support-request-test-secret-0123456789", privateTurnsEnabled: true, savedRequestsEnabled: true,
   });
   return { planned, reply: result.outboundMessage?.body ?? "", supportCase: result.supportCase, session: result.session };
 }
@@ -135,6 +135,33 @@ test("a shop name is still a name, unless the owner asks for a person", async ()
   }
   // Whatever else the planner makes of a name, and when it is down, the name is taken as typed.
   for (const plan of [() => chat, down]) assert.match((await send(phone, "Human Hair by Ada", plan)).reply, /to Human Hair by Ada/);
+});
+
+test("a saved request waiting for details uses no model, so its reply says how to reach a person", async () => {
+  const phone = newPhone();
+  const waiting = (turn: Awaited<ReturnType<typeof send>>) => Boolean((turn.session.metadata as { savedRequestPrompt?: string }).savedRequestPrompt);
+  assert.ok(waiting(await send(phone, "Save request: shoes", down)));
+  // Twice: the first answer leaves the request waiting in another state, which has to say it too.
+  for (let times = 0; times < 2; times += 1) {
+    const unread = await send(phone, "Abeg who fit settle this matter for me?", () => asksForSupport);
+    assert.equal(unread.planned, 0);
+    assert.ok(waiting(unread));
+    assert.match(unread.reply, /send "talk to support"/);
+    assert.deepEqual(await cases(phone), []);
+  }
+  assert.match((await send(phone, "talk to support", down)).reply, /NEO-SUP/);
+
+  // A first message with a condition Neo cannot save waits with no request behind it.
+  const other = newPhone();
+  assert.ok(waiting(await send(other, "Save request: shoes, with red laces", down)));
+  assert.match((await send(other, "Abeg who fit settle this matter for me?", () => asksForSupport)).reply, /send "talk to support"/);
+
+  // The waiting question ran out.
+  const late = newPhone();
+  const { session } = await send(late, "Save request: shoes", down);
+  await db.execute("DELETE FROM neo_demand_reviews WHERE id = $1", [(session.metadata as { savedRequestPrompt?: string }).savedRequestPrompt]);
+  const closed = await send(late, "Abeg who fit settle this matter for me?", () => asksForSupport);
+  assert.match(closed.reply, /That prompt has closed.*send "talk to support"/);
 });
 
 test("a chat held for staff stays held", async () => {

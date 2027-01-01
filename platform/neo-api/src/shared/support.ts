@@ -130,39 +130,56 @@ const SLA_MS: Record<SupportCaseSeverity, number> = {
 // Asking for a human is an act aimed at somebody who answers for Neo; a word such as "person" alone is not one. This small grammar
 // joins who is asked for with the ways of asking. Anything doubtful is left to the planner, which reads any wording and language.
 // Every repeat is bounded, so a long message of repeated words stays cheap to check.
-const YOUR = "(?:your|ur|una|neo|neo's)";
+const YOUR = "(?:your|ur|una|(?:the )?neo(?:'s)?)";
 const DESK = "(?:(?:(?:customer|technical|tech) (?:care|service|support)|support|help ?desk)(?: (?:department|desk|unit))?)";
 const WORKER = "(?:human(?: being)?|person|agent|rep|representative|operator|officer|advis[eo]r|staff|team|colleague|worker|member|people)s?";
 const REAL = "(?:(?:real|live|actual|proper|human|customer care|customer service|customer support|support|technical support) ){1,3}";
 /** Where one of Neo's people is: "at Neo", "in your office", "on this chat". Any other place means somebody else. */
 const AT_NEO = `(?:at|in|into|from|for|of|on|with) (?:${YOUR}|(?:the )?(?:neo|${DESK}|other end)|(?:this|the) (?:chat|app|conversation))\\b`;
-/** Plainly one of Neo's people, whatever the verb: "a real person", "customer care", "your supervisor", "someone from your team". */
-const NEO_PERSON = `(?:(?:(?:an?|any|one|some|the|${YOUR}) ){0,3}(?:${REAL}${WORKER}|(?:live|human) support|human being|human|customer (?:care|service|support)|(?:someone|somebody|anyone|anybody|one|member|person|colleague) (?:${AT_NEO}(?: ${DESK})?(?: ${WORKER})?|of yours))|${YOUR} (?:${DESK} )?(?:${WORKER}|manager|supervisor|boss)|neo support)`;
+/** A human, whoever they work for: "a real person", "a live agent". */
+const HUMAN = `(?:(?:(?:an?|any|one|some|the) ){0,2}(?:${REAL}${WORKER}|human being|human))`;
+/** Plainly one of Neo's people: "customer care", "your supervisor", "someone from your team". */
+const NEO_STAFF = `(?:(?:(?:an?|any|one|some|the|${YOUR}) ){0,3}(?:customer (?:care|service|support)(?: ${WORKER})?|(?:live|human) support|(?:someone|somebody|anyone|anybody|one|member|person|colleague) (?:${AT_NEO}(?: ${DESK})?(?: ${WORKER})?|of yours))|${YOUR} (?:${REAL})?(?:${DESK} )?(?:${WORKER}|manager|supervisor|boss)|neo support)`;
+const NEO_PERSON = `(?:${NEO_STAFF}|${HUMAN})`;
 /** Enough once the act is talking: "a person", "someone", "an agent", "support". */
 const ANYBODY = `(?:${NEO_PERSON}|(?:an? |any |one )?(?:person|(?:agent|representative|rep|operator)(?! about))|someone|somebody|anyone|anybody|(?:(?:the|${YOUR}) ){0,2}${DESK})`;
 const POLITE = "(?: (?:please|pls|plz|abeg|biko|jare|now|o+)){0,4}";
 /** Somebody who can help or talk, and nothing more: "who can help me", not "who can fix my sink". */
 const WHO_HELPS = "(?:(?:who|that|wey) )?(?:i )?(?:can|could|will|fit|go) (?:(?:follow|really) )?(?:help|assist|answer|attend to|talk|speak|chat|yarn)(?: (?:to|with))?(?: (?:me|us))?(?= ?(?:$|[^a-z0-9 ']|(?:please|pls|abeg|now|right|directly|here|today|instead)\\b))";
-/** What may follow. Anything else makes it a thing ("human hair") or another person ("someone at the bank", "a person I like"). */
-const END = `(?= ?(?:$|[^a-z0-9 ']|${AT_NEO}|${WHO_HELPS}|(?:who|that|wey) (?:dey )?works? (?:for|at) (?:neo|una)|in (?:english|hausa|igbo|yoruba|pidgin)|(?:please|pls|plz|abeg|biko|jare|jor|o+|sir|ma|now|right now|(?:in |on )?here|there|today|directly|immediately|urgently|instead|asap|available|about|regarding|because|so|before|and|or|not|i|make|by|talk|yarn|chat|for (?:this|help|goodness|god|my (?:order|issue|account|refund|payment|complaint))|to (?:help|take over|talk|speak|chat|call|attend|contact|assist|look|sort|resolve|answer|reply|message))\\b))(?! i (?!have|am|was|need|want|paid|can|fit)\\w+)`;
+/** What it is about, when that is Neo's to settle: "this", "my order". */
+const ABOUT = "(?:this|it|my (?:order|issue|account|refund|payment|complaint|delivery|problem|case))\\b";
+/** What the somebody is wanted for, and nothing more: "to help me", "to call me now", not "to help me rent a flat". */
+const TO_HELP = `to (?:help|assist|attend to|take over|talk|speak|chat|call|ring|message|contact|answer|reply|respond|look into|sort|resolve)(?: (?:to|with))?(?: (?:me|us|this|it))?(?= ?(?:$|[^a-z0-9 ']|(?:please|pls|abeg|now|here|today|instead|asap|out|because|and)\\b|(?:with|about|for) ${ABOUT}))`;
+/** What may follow somebody asked for. Anything else makes it a thing ("human hair") or another person ("a person I like"). */
+const AFTER = `$|[^a-z0-9 ']|${AT_NEO}|${WHO_HELPS}|${TO_HELP}|(?:who|that|wey) (?:dey )?works? (?:for|at) (?:neo|una)|in (?:english|hausa|igbo|yoruba|pidgin)|(?:please|pls|plz|abeg|biko|jare|jor|o+|sir|ma|now|right now|(?:in |on )?here|there|today|directly|immediately|urgently|instead|asap)\\b(?! (?:to|in|for|now)\\b)|(?:available|not|urgent|this is|it'?s|it is|talk|yarn|chat|because (?:you|neo))\\b|for (?:help|goodness|god)\\b|(?:about|regarding|for|on) ${ABOUT}`;
+/** Enough for "I need a human": a longer reason may be about other work, as in "because my maid left". */
+const HUMAN_END = `(?= ?(?:${AFTER}))`;
+const END = `(?= ?(?:${AFTER}|(?:about|regarding|because|so|before|and|or|i|make|by)\\b))(?! i (?!have|am|was|need|want|paid)\\w+)`;
 const ASK_FOR = "(?:(?:send|give|show|share|drop)(?: me| us)?|need|nid|want|what(?:'s|s| is| be)|wetin (?:be|is|na)|(?:may|can|could) i (?:have|get))";
-const CONTACT = "(?:phone|number|numba|line|e-?mail|contact)s?";
+const CONTACT = "(?:phone|number|numba|line|e-?mail|contact)s?(?: address| details)?";
 const NOT_ELSEWHERE = "(?! (?:at|in|from|for|of|on) (?!neo\\b))";
+const CONTACT_END = "(?= ?(?:$|[^a-z0-9 ']|(?:please|pls|abeg|now|here|so|to|for|i|and|or|on|o+)\\b))";
 const CALL = "(?:call|ring|phone|flash|message|contact|reach|reply|respond|answer|attend|take|handle|review|speak|talk|chat|join|enter|get back|pick up)";
 const MATTER = "(?:chat|conversation|matter|issue|case|complaint|problem|question|enquiry)";
+/** What comes before an act when it is asked for: a new sentence, "please", "let me", "can I", "I want to". Also a question about the way
+ *  there: "is there a number to". Past events have none of these. */
+const START = "(?:^|[^a-z0-9' ] ?|\\b(?:and|but|so|then|just|please|pls|abeg|biko|kindly|now|neo|ok|okay|hi|hello|or|oya) )";
+const ASKED = `(?<=${START}|\\b(?:let|make) (?:me|i|us|we|una) |\\bi fit |\\b(?:can|could|may|might|shall|will|would|do|fit|won't|can't) (?:i|you|u|we|una|neo)(?: (?:get to|go|fit|even|just|please|kindly))? |\\b(?:want|wan|wanna|need|prefer|like|love|possible|trying|demand|rather|wish|way|mind|help me|chance i could)(?: (?:you|una|u))?(?: to)? |\\b(?:where|how(?! many| long| much| often)|which|is there|(?:give|send) me|(?:may|can|could) i (?:have|get)|i fit get)\\b[^.!?;]{0,60} )`;
+const I_WANT = `(?<=${START}|\\b(?:i|we|i'd|i'll|really|still|only) )(?:want|wan|need|prefer|mean|asked for|dey find)(?: help from)?`;
 const SUPPORT_REQUESTS = [
   // Talk to them, or be handed to them.
-  `\\b(?:(?:speak|talk|chat|yarn|discuss|complain|explain|deal|continue|get through)(?: (?:it|this|that|through|directly|privately)){0,2}|(?:get|connect|connecting|transfer|forward|escalate|pass|hand|put|switch|link|take|carry|give|report)(?: (?:me|us|(?:my|this|the) ${MATTER}))(?: (?:over|through|directly|go|in touch)){0,2}) (?:to|with|meet) ${ANYBODY}\\b${END}`,
-  `\\b(?:connect|transfer|forward|escalate|pass|hand|put|take|report|get)(?: (?:it|this|that|over|through|directly|in touch)){0,3} to (?:${NEO_PERSON}|support)\\b${END}`,
+  `${ASKED}(?:speak|talk|chat|yarn|discuss|complain|explain|deal|continue|get through)(?: (?:it|this|that|through|directly|privately)){0,2} (?:to|with) ${ANYBODY}\\b${END}`,
+  `${ASKED}(?:get|connect|connecting|transfer|forward|escalate|pass|hand|put|switch|link|take|carry|give|report|send) (?:me|us|(?:my|this|the) ${MATTER})(?: (?:over|through|directly|go|in touch)){0,2} (?:to|with|meet) (?:(?:${NEO_STAFF}|(?:(?:the|${YOUR}) ){0,2}${DESK})\\b${END}|${ANYBODY}\\b${HUMAN_END})`,
+  `${ASKED}(?:connect|transfer|forward|escalate|pass|hand|put|take|report|get)(?: (?:it|this|that|over|through|directly|in touch)){0,3} to (?:${NEO_PERSON}|support)\\b${END}`,
   `\\b(?:follow ${ANYBODY} (?:talk|yarn|chat)|na ${NEO_PERSON} i (?:wan|want|need))\\b`,
   // Get, want or look for them.
-  `(?<!\\b(?:you|he|she|they|it|who|people|customers|buyers|sellers|users) )\\b(?:want|wan|need|prefer|get|get me|give me|bring|put|find|send me|asked for|ask for|contact|reach|call|see|meet|una get|help from) ${NEO_PERSON}\\b${END}`,
+  `(?:${I_WANT}|una get|${ASKED}(?:get|get me|give me|bring|put|find|send me|ask for|contact|reach|call|see|meet)) (?:${NEO_STAFF}\\b${END}|${HUMAN}\\b${HUMAN_END})`,
   `\\b(?:is there|are there|any|do you have) (?:no )?${NEO_PERSON} (?:available|there|here|around|on duty|${WHO_HELPS}|to (?:talk|speak|help|chat))`,
-  `\\b(?:i|abeg|please) (?:just )?(?:want|wan|need|mean) (?:a )?person${POLITE}(?= ?(?:$|[^a-z0-9 ',]|, not))|\\b(?:get|give) me (?:a )?person${POLITE}(?= ?(?:$|[^a-z0-9 ',]))`,
+  `(?:${I_WANT}|${ASKED}(?:get me|give me|contact|reach)) (?:a )?person\\b${HUMAN_END}(?! ?, (?!not\\b))`,
   // Have them call, answer or take over.
-  `\\b(?:let|make|can|could|may|ask|tell|get|have|want|need|would|for) ${NEO_PERSON} (?:${AT_NEO} )?(?:to |make (?:dem|them) |please |kindly )?${CALL}(?: (?:out|back|over|up|to|with|into|in)){0,2} (?:me|us|this|here|instead|my ${MATTER})\\b`,
+  `\\b(?:let|make|can|could|may|ask|tell|get|have|want|need|would|(?:arrange|possible|like) for) ${NEO_PERSON} (?:${AT_NEO} )?(?:to |make (?:dem|them) |please |kindly )?${CALL}(?: (?:out|back|over|up|to|with|into|in)){0,2} (?:me|us|this|here|instead|my ${MATTER})\\b`,
   // Ask for their number or address.
-  `\\b${ASK_FOR} (?:(?:the|a|${YOUR}) ){0,2}${DESK} (?:${WORKER} )?${CONTACT}\\b${NOT_ELSEWHERE}`,
+  `\\b${ASK_FOR} (?:(?:the|a|${YOUR}) ){0,2}${DESK} (?:${WORKER} )?${CONTACT}\\b${NOT_ELSEWHERE}${CONTACT_END}`,
   `\\b${ASK_FOR} (?:(?:the|a|any) )?(?:\\w+ )?${CONTACT} (?:for|of|to reach) (?:${YOUR} |the ){1,2}(?:${DESK}|${WORKER})\\b${NOT_ELSEWHERE}`,
   // Or the words alone: "customer care please", "Real person. Not bot." With a question mark they may ask what Neo is.
   `(?:^|[.!?] )(?:(?:hi|hello|please|pls|abeg|neo|an?) ){0,3}(?:(?:${REAL}${WORKER}|human being)${POLITE}|(?:operator|representative) (?:please|pls|abeg))(?= ?(?:$|[^a-z0-9 ',?]|, not))`,
@@ -172,7 +189,8 @@ const SUPPORT_REQUESTS = [
  *  "remind me to", "my brother asked to". Words after a colon or an opening quote may be quoted, so the planner reads those. */
 const NOT_ASKED = new RegExp([
   `[:"\u201c\u2018]|(?:^| )'`,
-  `\\b(?:remind|already|told|if|when|whenever|unless)\\b`,
+  `\\b(?:how|why|where|which|what|who)\\b.* did\\b|^ ?so i (?:can|could) `,
+  `\\b(?:remind|already|told|if|when|whenever|unless|might|no longer|(?:he|she|they|who|that) (?:let|made|helped) (?:me|us))\\b`,
   `\\b(?:am i|are we|(?<!how )do i|should i|i will|i'll|had to|did you|stop|takes? to|better to|asking (?!to\\b).*) $`,
   `\\b(?:(?:don|didn|doesn|wouldn|needn)'?t|do not|did not|does not|never|not|no|without)(?: (?:want|wan|need|think|say|i|ask|asking|trying|like|have|having|going|to|let|your|for)){0,5} $`,
   `\\b(?:don'?t|do not)\\b.* (?:or|and) $`,

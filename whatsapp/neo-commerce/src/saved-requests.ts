@@ -16,6 +16,7 @@ import {
   getNotificationPermission, getNotificationPreferences, setNotificationPause, setNotificationPreferences, setNotificationWeekendsOnly,
 } from "../../../platform/neo-api/src/shared/notifications/preferences";
 import { hasForeignPrice, parseNigerianPriceConstraint, PRICE_AMOUNT } from "../../../platform/neo-api/src/commerce/commerce-language";
+import { REACH_A_PERSON } from "../../../platform/neo-api/src/shared/conversation-response";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
 
 export type SavedRequestControl = { id: string; title: string };
@@ -507,9 +508,9 @@ const openRequests = async (tx: AppDatabase, turn: Turn, now: number) =>
 
 async function answer(tx: AppDatabase, turn: Turn, now: number): Promise<SavedRequestReply> {
   const held: DemandReview | undefined = await getDemandReview(tx, turn.participantId, turn.prompt!, turn.routeBinding, now);
-  if (!held) return reply("That prompt has closed, so nothing changed. Send “my requests” to see your requests.");
+  if (!held) return reply(`That prompt has closed, so nothing changed. Send “my requests” to see your requests. ${REACH_A_PERSON}`);
   if (!held.requestId) {
-    return reply("Nothing was saved. Send the whole request again, starting with “Save request:”.",
+    return reply(`Nothing was saved. Send the whole request again, starting with “Save request:”. ${REACH_A_PERSON}`,
       [control("discard", held.id, "Discard")], held.id);
   }
   const request = await getDemandRequest(tx, turn.participantId, held.requestId, now);
@@ -522,7 +523,7 @@ async function answer(tx: AppDatabase, turn: Turn, now: number): Promise<SavedRe
     const paused = await openDemandReview(tx, turn.participantId, {
       ...scope(turn), action: "incomplete", requestId: request.id, expectedVersion: request.version, requirements: base, unsupported,
     }, now);
-    return reply(`I can’t save these conditions yet: ${unsupported.join("; ")}.\nNothing changed. Send only details I listed, or tap Discard.`,
+    return reply(`I can’t save these conditions yet: ${unsupported.join("; ")}.\nNothing changed. Send only details I listed, or tap Discard. ${REACH_A_PERSON}`,
       [control("discard", paused.id, "Discard")], paused.id);
   }
   const next = { ...base, ...requirements };
