@@ -55,6 +55,8 @@ or “Cancel that reminder” opens the list. Choose the reminder and then the a
 “Cancel only my reminder” also opens the list, even after a restart.
 A saved reminder only changes time when you confirm the new time.
 **Forget this** discards the open reminder review without cancelling saved tasks.
+When a question offers **Cancel**, it still works if the reminder changed while the question was open.
+It closes the question and changes no reminder. **Confirm reminder** and **Change time** stay out of date.
 **My activity** includes reminders only on eligible routes. These commands do not
 grant permanent profile memory or cancel unrelated searches.
 
