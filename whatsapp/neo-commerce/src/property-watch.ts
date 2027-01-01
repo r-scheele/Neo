@@ -349,6 +349,13 @@ export function propertyActivityChoices(search: { id: string; version: number; s
   return titles.map(title => ({ title, id: "pw:activity:" + hash(search.id, String(search.version), search.status, search.step!, title).slice(0, 32) }));
 }
 
+export async function propertyAlertsPaused(db: AppDatabase, userId: string, now: string): Promise<boolean> {
+  const prefs = await getNotificationPreferences(db, userId);
+  const permission = await getNotificationPermission(db, userId, "purpose", "apartment_match_alerts");
+  return prefs.optedOut || prefs.marketingOptedOut || permission?.granted === false
+    || [prefs.pausedUntil, permission?.pausedUntil].some(until => Boolean(until && Date.parse(until) > Date.parse(now)));
+}
+
 // A planner hint can display the existing versioned control, never press it or advance a step.
 export async function reviewHomeFocus(db: AppDatabase, input: Intent & { userId: string; now: string },
   purpose: "resume_home" | "request_home_alert", available: boolean, target?: HomeTarget & { check?: boolean }): Promise<Reply> {
@@ -374,10 +381,7 @@ export async function reviewHomeFocus(db: AppDatabase, input: Intent & { userId:
   }
   focus.next = focus.current;
   if (row.status !== "draft" || row.step !== "results") return { body: body + " Nothing changed." };
-  const prefs = await getNotificationPreferences(db, userId);
-  const permission = await getNotificationPermission(db, userId, "purpose", "apartment_match_alerts");
-  if (!available || prefs.optedOut || prefs.marketingOptedOut || permission?.granted === false
-      || [prefs.pausedUntil, permission?.pausedUntil].some(until => until && Date.parse(until) > Date.parse(now)))
+  if (!available || await propertyAlertsPaused(db, userId, now))
     return { body: body + " WhatsApp alerts are unavailable right now. Nothing changed." };
   return { body: body + " Choose Notify me to review alerts. Alerts are still off.",
     choices: buttons(search, "results").filter(b => b.title === "Notify me") };

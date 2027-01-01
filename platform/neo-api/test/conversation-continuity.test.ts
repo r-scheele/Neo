@@ -8,6 +8,8 @@ import {
 } from "../src/shared/conversation-continuity";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl } from "../src/shared/db";
 import { saveChatDraft } from "../src/commerce/chat-item-draft";
+import { createMerchant, createStore } from "../src/commerce/commerce";
+import { createProduct, createProductVariant, publishProduct, publishedCatalogueVariant } from "../src/commerce/catalog";
 import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant } from "../src/shared/identity";
 import { cancelReminder, createReminder, listReminders } from "../src/neo-core/reminders";
 import { insertFixtureHomesParticipant, insertFixtureUser } from "./canonical-participant-fixture";
@@ -78,6 +80,9 @@ test("ordinal in a quoted photo result uses original order after changing topics
   const input = { goal, state: switched, candidates, quotedMessageId: "photo-results" };
   assert.deepEqual(resolveBoundTarget(input), target(shoes[1]!));
   assert.deepEqual(resolveBoundTarget({ ...input, candidates: candidates.filter(value => value !== shoes[1]) }), { status: "stale" });
+  const afterClose = recordBoundOutcome(binding, results, { capability: "shopping", outcome: "closed", target: shoes[0] });
+  assert.deepEqual(resolveBoundTarget({ goal, state: afterClose, candidates: candidates.filter(value => value !== shoes[0]) }),
+    target(shoes[1]!));
 });
 
 test("return to a saved search from yesterday and reject state copied to another owner, tenant, route or session", () => {
@@ -178,6 +183,20 @@ test("saved searches and reminders are resolved and rechecked against PostgreSQL
     operation: "continue", reference: { type: "recent", kind: "home_search", from: since, to: until },
   });
   assert.deepEqual(nextDay, search);
+  const merchant = await createMerchant(db, { ownerUserId: "other", businessName: "Fixture Footwear", category: "general",
+    whatsappNumber: other, status: "active" });
+  const store = await createStore(db, { merchantId: merchant.id, name: "Fixture Footwear", slug: "fixture-footwear", status: "active" });
+  const product = await createProduct(db, { storeId: store.id, title: "Canvas sneakers", category: "general", basePrice: 812_000 });
+  const variant = await createProductVariant(db, { productId: product.id, sku: "SNEAKERS-42", name: "Size 42", price: 812_000, initialStock: 1 });
+  await publishProduct(db, product.id);
+  const catalogue = await publishedCatalogueVariant(db, variant.id, tomorrow);
+  assert.ok(catalogue);
+  const productTarget = { kind: "product_variant" as const, id: variant.id, revision: catalogue.variant.updatedAt };
+  const purchased = recordTurnOutcome(scope, stored.state, { capability: "shopping", outcome: "shown", target: productTarget });
+  const focusedHome = recordTurnOutcome({ ...scope, now: tomorrow }, purchased, { capability: "housing", outcome: "switched", target: search.target });
+  assert.deepEqual(await resolveTurnTarget(db, { ...scope, now: tomorrow, state: focusedHome },
+    { operation: "continue", reference: { type: "recent", kind: "product_variant", from: since, to: until } }),
+  { status: "resolved", target: productTarget });
   const watch = { ...alertRoute, userId: "person", phone, homesBrowseTenantId: homesTenantId, now: tomorrow,
     focus: { sessionId: "chat" } };
   const rental = { id: search.target.id, version: Number(search.target.revision), check: true };

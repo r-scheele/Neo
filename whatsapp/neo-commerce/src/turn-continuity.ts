@@ -56,7 +56,7 @@ async function readCandidates(db: AppDatabase, scope: TurnContinuityScope, goal?
   const include = (candidate: TurnCandidate["kind"]) => !kind || kind === candidate;
   const homes = homesTenantId && include("home_search") ? await readHomeSearchActivity(db, {
     userId, now, homesTenantId, tenantId: context.tenantId, routeId: context.routeId, phone: participant.canonicalPhone,
-    mappedOnly: true, limit: RESOLUTION_LIMIT + 1,
+    commerceOnly: true, limit: RESOLUTION_LIMIT + 1,
   }) : [];
   const reminders = include("reminder") ? await listReminders(db, { context, routeId: context.routeId, now }) : [];
   const requests = include("item_request") ? await listDemandRequests(db, userId, Date.parse(now)) : [];
@@ -65,23 +65,27 @@ async function readCandidates(db: AppDatabase, scope: TurnContinuityScope, goal?
   const focusedFrame = scope.quotedMessageId
     ? state.recent.find(frame => frame.messageId === scope.quotedMessageId)
     : state.focus;
-  const productPointers = !reference || reference.type === "named" ? pointers
+  const productPointers = !reference || reference.type === "named" || reference.type === "recent" ? pointers
     : reference?.type === "selected" ? [reference.target]
     : focusedFrame ? [...focusedFrame.targets, ...(focusedFrame.target ? [focusedFrame.target] : [])] : [];
   const productIds = new Set(include("product_variant")
     ? productPointers.filter(ref => ref.kind === "product_variant").map(ref => ref.id) : []);
   const listingLimit = goal && include("listing") ? RESOLUTION_LIMIT + 1 : PROMPT_LIMIT_PER_KIND;
   const selectedListing = reference?.type === "selected" && reference.target.kind === "listing" ? reference.target.id : null;
-  const listingRows = include("listing") ? await db.query<{ reference: string; name: string | null; revision: number; created_at: string }>(
-    `SELECT s.reference, i.facts->>'name' AS name, s.revision, s.created_at::text
-     FROM personal_web_submissions s JOIN neo_personal_items i ON i.reference=s.reference
-     WHERE s.tenant_id=$1 AND s.user_id=$2 AND i.participant_id=$2 AND i.state='draft' AND s.creation_key LIKE 'chat:%'
-       AND s.draft_until>clock_timestamp() AND ($3::text IS NULL OR s.reference=$3)
-     ORDER BY s.created_at DESC, s.reference LIMIT $4`, [context.tenantId, userId, selectedListing, listingLimit],
+  const listingRows = include("listing") ? await db.query<{
+    reference: string; name: string | null; revision: number; created_at: string | null; state: string;
+  }>(
+    `SELECT i.reference, COALESCE(i.web_facts,i.facts)->>'name' AS name, COALESCE(s.revision,i.version) AS revision,
+       s.created_at::text, i.state
+     FROM neo_personal_items i LEFT JOIN personal_web_submissions s ON s.reference=i.reference AND s.user_id=$2
+     WHERE i.participant_id=$2 AND ($3::text IS NULL OR i.reference=$3)
+       AND ((s.tenant_id=$1 AND i.state='draft' AND s.creation_key LIKE 'chat:%' AND s.draft_until>clock_timestamp())
+         OR ((s.tenant_id=$1 OR s.id IS NULL) AND i.state IN ('published','paused') AND i.expires_at>$5))
+     ORDER BY s.created_at DESC NULLS LAST, i.reference LIMIT $4`, [context.tenantId, userId, selectedListing, listingLimit, now],
   ) : [];
   const listings: TurnCandidate[] = listingRows.slice(0, RESOLUTION_LIMIT).map(row => ({ kind: "listing", id: row.reference,
-    revision: row.revision, label: shortLabel(row.name, "Listing draft"), state: "draft", updatedAt: row.created_at }));
-  if (selectedListing && listings.length) {
+    revision: row.revision, label: shortLabel(row.name, "Listing"), state: row.state, updatedAt: row.created_at ?? undefined }));
+  if (selectedListing && listings[0]?.state === "draft") {
     const draft = await readChatDraft(db, userId, selectedListing);
     if (!draft) listings.length = 0;
     else listings[0]!.revision = draft.version;
@@ -96,13 +100,14 @@ async function readCandidates(db: AppDatabase, scope: TurnContinuityScope, goal?
   if (homes.length > RESOLUTION_LIMIT) overflow.add("home_search");
   // Existing readers cap at 100. At that boundary a singleton match is not proof of uniqueness.
   if (listingRows.length > RESOLUTION_LIMIT) overflow.add("listing");
-  if (reminders.length >= RESOLUTION_LIMIT && goal?.operation !== "pause" && goal?.operation !== "cancel") overflow.add("reminder");
+  if (reminders.length >= RESOLUTION_LIMIT && goal?.operation !== "pause") overflow.add("reminder");
   const canChangeReminder = goal?.operation === "pause" || goal?.operation === "cancel";
   const candidates: TurnCandidate[] = [
     ...homes.slice(0, RESOLUTION_LIMIT).map(row => ({ kind: "home_search" as const, id: row.id, revision: row.version,
       state: row.activityStatus,
       label: shortLabel([row.apartment_type, row.area_label].filter(Boolean).join(" in "), "Home search"), updatedAt: row.updated_at })),
     ...reminders.filter(row => canChangeReminder ? row.state === "scheduled" || row.state === "paused"
+      || (goal?.operation === "cancel" && row.state === "sending")
       : row.state !== "cancelled" && row.state !== "done").map(row => ({
       kind: "reminder" as const, id: row.id, revision: row.version, state: reminderActivityStatus(row), label: shortLabel(row.text, "Reminder"),
     })),

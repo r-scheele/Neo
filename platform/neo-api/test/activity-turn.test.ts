@@ -166,6 +166,12 @@ test("activity shows a mapped saved rental once, only for the verified conversat
   const summary = await ask(tenant);
   assert.doesNotMatch(summary, /Private Estate/);
   assert.match(summary, /Home searches \(1\):\n• .*Karsana: saved search, no active alerts/);
+  await db.execute(`UPDATE homes_search_subscriptions SET status='active', commerce_watch_step='watching', notification_consent=TRUE,
+    notification_consent_at=$2, notification_consent_event_id='consent' WHERE participant_id=$1 AND commerce_watch_step IS NOT NULL`, [owner!.id, now]);
+  assert.match(await ask(tenant), /Karsana: monitoring active/);
+  await db.execute(`INSERT INTO homes_mobile_notification_preferences(tenant_id,participant_id,kind,enabled,updated_at)
+    VALUES ($1,$2,'match_alert',FALSE,$3)`, [tenant, owner!.id, now]);
+  assert.match(await ask(tenant), /Karsana: saved search, no active alerts/);
   assert.doesNotMatch(await ask(), /Karsana/);
   assert.doesNotMatch(await ask("other"), /Karsana/);
   assert.doesNotMatch(await ask(tenant, "bola", BOLA), /Karsana/);

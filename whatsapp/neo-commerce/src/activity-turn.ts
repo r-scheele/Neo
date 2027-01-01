@@ -3,11 +3,10 @@ import { describe as describeReminder } from "./task-conversation";
 import type { PrivateReply } from "./private-presentation";
 import { listReminders, type Reminder } from "../../../platform/neo-api/src/neo-core/reminders";
 import { getPublicPersonalItem, eligibleOwner } from "../../../platform/neo-api/src/commerce/personal-items";
-import { propertyActivityChoices, propertyWatchIdentity } from "./property-watch";
+import { propertyActivityChoices, propertyAlertsPaused, propertyWatchIdentity } from "./property-watch";
 import { listDemandRequests } from "../../../platform/neo-api/src/neo-core/demand-requests";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
 import { canonicalEntryFromVerifiedRoute, canonicalParticipantPhoneKeyOf, resolveCanonicalParticipant } from "../../../platform/neo-api/src/shared/identity";
-import { getNotificationPermission, getNotificationPreferences } from "../../../platform/neo-api/src/shared/notifications/preferences";
 import type { WhatsAppInboundWebhookEvent } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
 
 // Whole messages only, so a sentence that merely mentions activity stays with its own workflow.
@@ -51,7 +50,7 @@ function homeSearchActivityStatus(status: string, alertsOn: boolean, isSaved: bo
 
 export async function readHomeSearchActivity(tx: AppDatabase, input: {
   userId: string; now: string; homesTenantId?: string; tenantId: string; routeId: string;
-  phone: string | undefined; mappedOnly?: boolean; limit?: number;
+  phone: string | undefined; commerceOnly?: boolean; limit?: number;
 }) {
   const { userId, now, homesTenantId, routeId, phone } = input;
   const rows = await tx.query<{
@@ -65,22 +64,17 @@ export async function readHomeSearchActivity(tx: AppDatabase, input: {
          WHERE mp.tenant_id=s.tenant_id AND mp.participant_id=s.participant_id AND mp.kind='match_alert' AND NOT mp.enabled) AS app_alerts_off
      FROM homes_search_subscriptions s JOIN homes_participants p ON p.id=s.participant_id AND p.tenant_id=s.tenant_id
      WHERE s.status IN ('draft','active','paused') AND (s.expires_at IS NULL OR s.expires_at>$2)
-       AND ((s.commerce_watch_step IS NULL AND p.user_id=$1 AND (NOT $7 OR s.tenant_id=$3))
+       AND ((s.commerce_watch_step IS NULL AND p.user_id=$1 AND NOT $7)
          OR (s.commerce_watch_step IS NOT NULL AND s.tenant_id=$3 AND s.source_route_id=$4
            AND s.conversation_identity=$5 AND p.canonical_phone=$6 AND (p.user_id IS NULL OR p.user_id=$1)))
      ORDER BY s.updated_at DESC, s.id DESC LIMIT $8`,
     [userId, now, homesTenantId ?? null, routeId, propertyWatchIdentity(input, userId), phone ?? null,
-      input.mappedOnly ?? false, input.limit ?? null],
+      input.commerceOnly ?? false, input.limit ?? null],
   );
-  let alertsPaused = false;
-  if (rows.some(row => row.status === "active" && row.notification_consent)) {
-    const prefs = await getNotificationPreferences(tx, userId);
-    const permission = await getNotificationPermission(tx, userId, "purpose", "apartment_match_alerts");
-    alertsPaused = prefs.optedOut || prefs.marketingOptedOut || permission?.granted === false
-      || [prefs.pausedUntil, permission?.pausedUntil].some(until => Boolean(until && Date.parse(until) > Date.parse(now)));
-  }
+  const alertsPaused = rows.some(row => row.status === "active" && row.notification_consent)
+    && await propertyAlertsPaused(tx, userId, now);
   return rows.map(row => ({ ...row, activityStatus: homeSearchActivityStatus(row.status,
-    row.notification_consent && !alertsPaused && (Boolean(row.step) || !row.app_alerts_off), Boolean(row.step)) }));
+    row.notification_consent && !alertsPaused && !row.app_alerts_off, Boolean(row.step)) }));
 }
 
 export function reminderActivityStatus(reminder: Pick<Reminder, "state" | "lastSend">) {

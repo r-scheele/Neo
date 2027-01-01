@@ -38,7 +38,7 @@ A customer can return to a rental, change the apartment budget and then cancel a
 | Private sale drafts | `platform/neo-api/src/commerce/chat-item-draft.ts:42` |
 | Notification settings and workspace profile memory | `platform/neo-api/db/migrations/186_neo_notifications.sql:10` and `platform/neo-api/src/neo-core/profile-memory.ts:55` |
 
-The continuity handler keeps up to eight recent reference frames for three days in the
+When the neutral router connects the continuity handler, it can keep up to eight recent reference frames for three days in the
 existing session metadata. A frame holds record pointers, an optional message ID, and
 its original result order. It retains the displayed revision where a changed record
 would invalidate the reference. A sale draft only keeps its reference and is re-read
@@ -62,7 +62,7 @@ against the branch that connects the continuity hooks.
 Continuity resolves existing participants only. The same canonical identity checks
 apply, and looking up a new sender cannot create a user or link a Homes account.
 
-A read of a specific saved rental uses its ID and current version even when the
+A targeted read of a saved WhatsApp rental uses its ID and current version even when the
 same person has another search. Asking for an update checks the current catalogue
 for that search. If its version has changed before the read, Neo asks which search
 to use. Reading a rental does not activate alerts or change its criteria.
