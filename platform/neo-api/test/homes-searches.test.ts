@@ -377,6 +377,11 @@ test("an explicit change to a saved search is applied and named, and anything el
       ["Change the area to Lekki and the budget to ₦5m per year", { ...area, ...rent }, /area from Karsana to Lekki and rent limit/],
       ["Change my budget to ₦5m per year", rent, /I changed your rent limit from ₦3,000,000 a year to ₦5,000,000 a year\. Your area is still Karsana\./],
       ["Change my move-in date to 2027-05-10", { move_in_start: "2027-05-10" }, /move-in date from 2027-03-10 to 2027-05-10/],
+      ["Change the area to Lekki, preferably in an estate", { ...area, preferences: "in an estate" }, /area from Karsana to Lekki and preference from “parking” to “in an estate”\./],
+      ["Change the area to Lekki\nPreferably in an estate", { ...area, preferences: "in an estate" }, /preference from “parking” to “in an estate”/],
+      ["Change my search to a flat in Lekki, preferably with a balcony, for ₦5m per year", { ...area, ...rent, preferences: "with a balcony" }, /area from Karsana to Lekki, rent limit from .* to ₦5,000,000 a year, and preference from/],
+      ["Change my search to a flat in Lekki for ₦5m per year, must have a gate", { ...area, ...rent, hard_requirements: "a gate" }, /must-have from “.*borehole” to “a gate”/],
+      ["Change the area to Lekki and I prefer a place close to Shoprite", { ...area, preferences: "a place close to Shoprite" }, /area from Karsana to Lekki and preference from/],
     ];
     for (const step of ["date", "consent", "active"] as const) {
       for (const [body, change, says] of applied) {
@@ -389,7 +394,8 @@ test("an explicit change to a saved search is applied and named, and anything el
       }
       for (const body of ["Change the area", "Change the area to somewhere cheaper", "Change the area to March 10", "Change the area to Lagos or Abuja", "Change the area to Lagos or Abuja for ₦5m per year",
         "Change my area from Yaba to Lekki", "Change the area to Lekki, my friend lives there", "Change my search to a flat in Lagos or Abuja for ₦5m per year", "Change my move-in date to whenever",
-        "change area to lekki o", "Abeg change the area to Lekki abi Yaba", "Change the area to Lekki 2 bedroom flat", "Change the area to immediately", "Change the area to Lekki instead of Karsana", "Change the area to Lekki max 5m", "CHANGE THE AREA TO LEKKI NOW", "Change my search to Lekki"]) {
+        "change area to lekki o", "Abeg change the area to Lekki abi Yaba", "Change the area to Lekki 2 bedroom flat", "Change the area to immediately", "Change the area to Lekki instead of Karsana", "Change the area to Lekki max 5m", "CHANGE THE AREA TO LEKKI NOW", "Change my search to Lekki",
+        "Change the area to Lekki, I prefer it", "Change the area to Lekki but I would prefer Gwarinpa", "Change the area to somewhere quiet, preferably in an estate", "Change my search to a flat in Lekki for ₦5m per year, preferably in an estate, budget ₦6m per year"]) {
         const { phone, before } = await open(step);
         const { saved, reply } = await turn(phone, body);
         assert.deepEqual(saved, before, `${step}: ${body}`);
@@ -398,7 +404,7 @@ test("an explicit change to a saved search is applied and named, and anything el
     }
     // A name Neo is not sure of is offered as one tap, and only that tap (or the same words in quotation marks) saves it.
     for (const step of ["date", "consent", "active"] as const) {
-      for (const [body, offered, change] of [["change area to lekki", "lekki", {}], ["Change the area to Lekki sir", "Lekki", {}], ["Change the area to Garki Area 11", "Garki Area 11", {}], ["Change my search to a flat in new karu for ₦5m per year", "new karu", rent]] as const) {
+      for (const [body, offered, change] of [["change area to lekki", "lekki", {}], ["Change the area to Lekki sir", "Lekki", {}], ["Change the area to Garki Area 11", "Garki Area 11", {}], ["Change the area to an estate in Lekki", "Lekki", {}], ["Change my search to a flat in new karu for ₦5m per year", "new karu", rent]] as const) {
         const { phone, before } = await open(step);
         const asked = await turn(phone, body);
         assert.deepEqual(asked.saved, before, `${step}: ${body}`);

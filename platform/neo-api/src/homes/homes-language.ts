@@ -89,11 +89,13 @@ export function extractHomesFollowUpDemandCriteria(body: string, now: string | u
 }
 
 const editLead = /^(?:(?:please|pls|abeg|actually|ok|okay)[\s,]+){0,3}(?:(?:(?:i|we) (?:want|need|would like) to|i['’]d like to|can you|could you|let['’]?s)\s+(?:please\s+)?)?(?:change|switch|update|set)\s+(?:(?:my|the|this|our)\s+)?(?:(?:home|homes|apartment|flat|house|rental|property|saved)\s+)?/i;
-const editPlace = /^(?:search\s+)?(?:area|location|neighbou?rhood)(?:\s+from\s+(\S.{0,39}?))?\s+to\s+(\S.*)$/i;
-const editSearch = /^search\s+to\s+(?:an?\s+)?([^,₦]{3,40}?)\s+in\s+(\S.*)$/i;
+const editPlace = /^(?:search\s+)?(?:area|location|neighbou?rhood)(?:\s+from\s+(\S.{0,39}?))?\s+to\s+(\S[\s\S]*)$/i;
+const editSearch = /^search\s+to\s+(?:an?\s+)?([^,₦]{3,40}?)\s+in\s+(\S[\s\S]*)$/i;
 const editMoveIn = /^move[- ]?in(?:\s+(?:date|day|month))?(?:\s+from\s+\S.{0,39}?)?\s+to\s+(\S.*)$/i;
 const editBudget = /^(.+?)(?:\s*,\s*|\s+)(?:(?:and|for|with|at)\s+)?(?:(?:change|set)\s+)?(?:(?:my|the|a)\s+)?(?:(?:budget|rent|limit)\s+)?(?:(?:to|of|is|under|up to)\s+)?((?:(?:₦|NGN|N)\s?\d[\d,.]*(?:\s?(?:k|m|million|thousand))?|\d[\d,.]*\s?(?:k|m|million|thousand))(?:\s+naira)?(?:\s*(?:\/|per|an?|every)?\s*(?:year|yr|annum|month|yearly|annually|monthly))?)$/i;
 const quotedArea = /^[“"]([^“”"]*\p{L}[^“”"]*)[”"]$/u;
+// “Lekki, preferably in an estate”: the area, then a wish that `extractHomesFollowUpDemandCriteria` reads. “I prefer it” is a remark.
+const editWish = /^([“"][^“”"]+[”"]|[^“”"]+?)(?:\s*[,.;(–—]\s*|\s+-\s+|\s+)(?:(?:and|with)\s+)?((?:(?:(?:i|we)(?:['’]d)?\s+(?:would\s+)?)?prefer(?:ably)?|ideally|(?:(?:i|we|it)\s+)?must\s+(?:have|be)|(?:i|we)\s+require)\b(?!\s+(?:it|that|this|there|them)\b).*)$/is;
 const nameWord = /^(?:\p{Lu}[\p{L}'’.-]*|\d[\p{L}\d]*),?$/u;
 
 /** A change Neo could not read safely. `area` and `request` are what to offer when one name may have been meant. */
@@ -119,8 +121,9 @@ export function readHomesSearchEdit(body: string, now: string | undefined, saved
   const whole = place || search ? null : /^search\s+to\s+(\S.*)$/i.exec(request);
   const named = place?.[2] ?? search?.[2] ?? whole?.[1];
   if (!named) return /^(?:search\s+)?(?:area|location|neighbou?rhood)\b/i.test(request) ? { unclear: true } : undefined;
-  const budget = editBudget.exec(named);
-  const label = (budget ? budget[1] : named).trim();
+  const wish = whole ? null : editWish.exec(named), stated = wish ? wish[1] : named;
+  const budget = editBudget.exec(stated);
+  const label = (budget ? budget[1] : stated).trim();
   const quoted = quotedArea.exec(label)?.[1].trim();
   const ordinary = !/[A-Z]/.test((lead[0] + request.slice(0, request.length - named.length)).replace(place?.[1] ?? "", "").replace(ordinaryCapitals, ""));
   const isName = (value: string) => ordinary && namedPlace.test(value) && !readsAsDateOrHome(value, now);
@@ -135,7 +138,12 @@ export function readHomesSearchEdit(body: string, now: string | undefined, saved
   const wrongStart = place?.[1] && saved.areaLabel && !saved.areaLabel.toLowerCase().includes(place[1].toLowerCase());
   if (wrongStart || !(quoted || areaLabel === saved.areaLabel || isName(label))) return unclear(likelyAreaName(areaLabel, saved.areaLabel, isName, now));
   const rent = budget ? extractHomesFollowUpDemandCriteria(`budget ${budget[2]}`, now) : undefined;
-  return { ...rent, criteria: { ...rent?.criteria, ...(type ? { apartmentType: changedHomeType(saved.apartmentType, type) } : {}), areaLabel } };
+  // “Close to Shoprite” is saved as the preference. Asking for that location here would hold back the review of an active search.
+  const { criteria: { apartmentType: _wishedType, ...wished }, proximityReference: _landmark, ...questions }: HomesDemandCriteriaExtraction = wish ? extractHomesFollowUpDemandCriteria(`Change it to a home in ${areaLabel}, ${wish[2]}`, now) : { criteria: {} };
+  // The wish names another area, a second price, or nothing Neo can save.
+  if (wish && (wished.areaLabel !== areaLabel || !(wished.preferences || wished.hardRequirements)
+    || rent && (questions.budgetQuestion || wished.maxRentMinorUnits || wished.maxUpfrontMinorUnits))) return unclear(areaLabel);
+  return { ...questions, ...rent, criteria: { ...wished, ...rent?.criteria, ...(type ? { apartmentType: changedHomeType(saved.apartmentType, type) } : {}), areaLabel } };
 }
 
 function readsAsDateOrHome(value: string, now: string | undefined): boolean {
@@ -145,6 +153,10 @@ function readsAsDateOrHome(value: string, now: string | undefined): boolean {
 
 /** The name to offer: all of it when it could be one name, else a clear name at the start when no second name follows. */
 function likelyAreaName(label: string, savedArea: string | undefined, isName: (value: string) => boolean, now: string | undefined): string | undefined {
+  label = label.replace(/\s+/g, " ");
+  // “An estate in Lekki” describes the home. Lekki may be the area.
+  const described = /^(an?\s.+?\s)(?:in|around)\s+(\S.*)$/i.exec(label);
+  if (described && describedPlace.test(`in ${described[1]}`) && isName(described[2])) return described[2];
   const words = label.split(/\s+/), name = (count: number) => words.slice(0, count).join(" ").replace(/,$/, "");
   if (words.length <= 4 && words.every(word => nameWord.test(word)) && !readsAsDateOrHome(label, now)) return label;
   for (let count = words.length - 1; count > 0; count--) if (isName(name(count)) && !/^bed/i.test(words[count]!))

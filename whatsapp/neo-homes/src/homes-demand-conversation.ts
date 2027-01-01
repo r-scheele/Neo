@@ -375,13 +375,15 @@ const rentLimit = (search: HomesSearchSubscription) => search.maxRentMinorUnits 
 const packageLimit = (search: HomesSearchSubscription) => search.maxUpfrontMinorUnits ? `${formatNaira(search.maxUpfrontMinorUnits)} Total package` : undefined;
 const moveWindow = (search: HomesSearchSubscription) => search.moveInStart && `${search.moveInStart}${search.moveInEnd ? ` (until ${search.moveInEnd})` : ""}`;
 
+const quote = (text: string | undefined) => text && `“${text}”`;
+
 /** What a message replaced, read from the records before and after it, so a reply never claims a change that was not saved. */
 function changedSearch(before: HomesSearchSubscription, after: HomesSearchSubscription): string {
   const switched = !!rentLimit(before) !== !!rentLimit(after) || !!packageLimit(before) !== !!packageLimit(after);
   const budget = (search: HomesSearchSubscription) => [rentLimit(search) && `${rentLimit(search)} rent`, packageLimit(search)].filter(Boolean).join(" and ") || undefined;
   const changes = ([["area", before.areaLabel, after.areaLabel], ["home type", before.apartmentType, after.apartmentType],
     ...(switched ? [["budget", budget(before), budget(after)]] : [["rent limit", rentLimit(before), rentLimit(after)], ["budget", packageLimit(before), packageLimit(after)]]),
-    ["move-in date", moveWindow(before), moveWindow(after)]] as [string, string | undefined, string | undefined][]).filter(([, old, value]) => old && value && old !== value);
+    ["move-in date", moveWindow(before), moveWindow(after)], ["must-have", quote(before.hardRequirements), quote(after.hardRequirements)], ["preference", quote(before.preferences), quote(after.preferences)]] as [string, string | undefined, string | undefined][]).filter(([, old, value]) => old && value && old !== value);
   const pinned = before.referenceLatitude !== undefined, moved = after.areaLabel !== before.areaLabel;
   const limits = before.maxDistanceKm || before.desiredTravelMinutes ? " and the distance or travel limit measured from it" : "";
   const pin = pinned && after.referenceLatitude === undefined ? `I removed the location pin you shared${limits}, so I now search by area.` : pinned && moved ? "I still search around the location pin you shared." : "";
