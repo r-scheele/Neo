@@ -420,6 +420,9 @@ test("MV-L5 review is exact, a stale confirmation is refused, and publishing hap
       encodeURIComponent("I need a 2 bedroom flat in Gwarinpa, my salary is 90k monthly"));
     assert.equal(browse.status, 200);
     assert.ok(browse.body.listings.some((listing: { id: string }) => listing.id === draft.id));
+    // A place Neo could not read never turns into homes from anywhere.
+    const unread = await callRouteWithoutSession(db, "GET", "/api/homes/listings/browse?text=" + encodeURIComponent("i stay in kubwa. i need a flat in gwarinpa"));
+    assert.deepEqual(unread.body.listings, []); assert.match(unread.body.clarification, /not sure “gwarinpa” is an area/);
     assert.equal(view.status, "published");
     assert.equal(view.media.length, 2);
     assert.equal("latitude" in view, false);
