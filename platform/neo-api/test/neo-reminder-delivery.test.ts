@@ -1,3 +1,4 @@
+import type { NotificationRuntime } from "../src/shared/notifications/dispatch";
 import assert from "node:assert/strict";
 import { AsyncResource } from "node:async_hooks";
 import { randomUUID } from "node:crypto";
@@ -720,3 +721,96 @@ for (const [kind, type, billable, settled] of [["free", "free_customer_service",
     assert.equal(staged.sends.length, 1);
   }));
 }
+
+/** The real cost check runs, but its database connection drops the first `times` reads. */
+function dropConnection(staged: { delivery: { runtime: NotificationRuntime } }, times: number) {
+  const read = staged.delivery.runtime.sendStillFree!;
+  const seen = { reads: 0 };
+  staged.delivery.runtime.sendStillFree = (db, intents, at, send) => {
+    if (++seen.reads > times) return read(db, intents, at, send);
+    const broken = Object.create(db) as AppDatabase;
+    broken.transaction = async () => { throw Object.assign(new Error("Connection terminated unexpectedly"), { code: "57P01" }); };
+    return read(broken, intents, at, send);
+  };
+  return seen;
+}
+
+test("one dropped connection during the last cost check does not lose the reminder", () => withDb(async (f) => {
+  const staged = await pricedStaging(f);
+  const seen = dropConnection(staged, 1);
+  const { occurrenceId } = await f.publish();
+  await staged.tick();
+  assert.equal(seen.reads, 2);
+  assert.equal(staged.sends.length, 1);
+  assert.equal((await f.status(occurrenceId))?.state, "accepted");
+  assert.deepEqual(await f.db.query("SELECT state FROM neo_notification_attempts"), [{ state: "accepted" }]);
+}));
+
+test("a paid reminder rides out a dropped connection on the same hold", () => withDb(async (f) => {
+  const staged = await paidReminder(f);
+  dropConnection(staged, 2);
+  await f.publish();
+  await staged.tick();
+  assert.equal(staged.sends.length, 1);
+  assert.deepEqual(await staged.holds(), [{ amount: 7, released: null, open: true }]);
+}));
+
+test("a cost check that stays unreadable sends nothing and is tried again later", () => withDb(async (f) => {
+  const staged = await pricedStaging(f);
+  dropConnection(staged, 3);
+  const { occurrenceId } = await f.publish();
+  await staged.tick();
+  assert.equal(staged.sends.length, 0);
+  assert.deepEqual(await f.status(occurrenceId), { state: "deferred", reasonCode: "check_unavailable" });
+  await staged.tick();
+  assert.equal(staged.sends.length, 0, "not retried at once");
+  await staged.tick(new Date(Date.now() + 60_000).toISOString());
+  assert.equal(staged.sends.length, 1);
+  assert.equal((await f.status(occurrenceId))?.state, "accepted");
+}));
+
+for (const [when, drops, committed] of [["several times", 5, false], ["after the write was saved", 1, true]] as const) {
+  test(`a connection dropped ${when} while an unsent reminder is put back does not make it an unknown send`, () => withDb(async (f) => {
+    const staged = await pricedStaging(f);
+    const seen = dropConnection(staged, 3);
+    const { occurrenceId } = await f.publish();
+    // The write that puts the reminder back is the first to lock after the third failed read.
+    const lock = f.db.withAdvisoryLock.bind(f.db);
+    let dropped = 0;
+    f.db.withAdvisoryLock = (async (...args: Parameters<typeof lock>) => {
+      if (seen.reads !== 3 || dropped === drops) return await lock(...args);
+      dropped += 1;
+      if (committed) await lock(...args);
+      throw Object.assign(new Error("Connection terminated unexpectedly"), { code: "57P01" });
+    }) as typeof f.db.withAdvisoryLock;
+    await staged.tick();
+    assert.equal(dropped, drops);
+    assert.equal(staged.sends.length, 0);
+    assert.deepEqual(await f.status(occurrenceId), { state: "deferred", reasonCode: "check_unavailable" });
+    await staged.tick(new Date(Date.now() + 60_000).toISOString());
+    assert.equal(staged.sends.length, 1);
+    assert.equal((await f.status(occurrenceId))?.state, "accepted");
+  }));
+}
+
+test("a STOP check that cannot be read sends nothing and waits before trying again", () => withDb(async (f) => {
+  const staged = await pricedStaging(f);
+  const { occurrenceId } = await f.publish();
+  const read = f.db.queryOne.bind(f.db);
+  let dropped = false;
+  f.db.queryOne = async <T extends Record<string, unknown>>(sql: string, params?: unknown[]) => {
+    if (!dropped && sql.startsWith("SELECT 1 WHERE EXISTS (SELECT 1 FROM neo_notification_ingress")) {
+      dropped = true;
+      throw Object.assign(new Error("Connection terminated unexpectedly"), { code: "57P01" });
+    }
+    return read<T>(sql, params);
+  };
+  await staged.tick();
+  assert.equal(dropped, true);
+  assert.equal(staged.sends.length, 0);
+  assert.deepEqual(await f.status(occurrenceId), { state: "deferred", reasonCode: "check_unavailable" });
+  await staged.tick();
+  assert.equal(staged.sends.length, 0, "not retried at once");
+  await staged.tick(new Date(Date.now() + 60_000).toISOString());
+  assert.equal(staged.sends.length, 1);
+}));

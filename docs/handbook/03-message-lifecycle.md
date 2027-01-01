@@ -70,6 +70,8 @@ A due reminder is a proactive notice, not a reply. It carries the person's own w
 Snooze 15 mins and Reschedule buttons whose ids (`rt:due:...`) are checked again by the reminder conversation. See the
 RUNBOOK, "Due reminders", for when it is sent or held.
 
+Just before a notification goes out, Neo reads once more whether it is still covered and whether the person has stopped it. A dropped or busy database connection is not a refusal: the cost read is tried up to three times on the same attempt, and a check that stays unreadable puts the notice back with `check_unavailable`, to be decided again after 30 seconds. Putting it back is retried for about 20 seconds. If the database stays away longer than that, the attempt reads as unknown and is never resent, because Neo can no longer tell whether it went out. A clear refusal, or any other error in the cost read, holds the notice.
+
 ## 4. Restore current context
 
 Neo loads the durable chat session and relevant Commerce state:
