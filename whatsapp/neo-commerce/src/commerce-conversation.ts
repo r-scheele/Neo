@@ -77,6 +77,7 @@ import { reminderReviewCancel } from "./task-conversation";
 import { presentPrivateReply } from "./private-presentation";
 import { referencedPhoto } from "./shopping-photo-reference";
 import { expired as expiredPrivateReply, preparePrivateTurn, privateRouteAllowed, verifiedPrivateHomesRoute, type PrivateTurnOptions } from "./private-turn";
+import { preparePreferenceTurn, replyPreferencesFor } from "./preference-turn";
 import { activityIntent, activityView } from "./activity-turn";
 import { itemDeliveryIntent, itemDeliveryTurn } from "./item-delivery-turn";
 import { itemInterestIntent, itemInterestReply, type InterestDestination } from "./item-interest-turn";
@@ -823,9 +824,12 @@ export async function ingestWhatsAppWebhook(
     });
   }
   const canStartPrivateTurn = canRoutePrivateTurn && privateEnabled;
-  let privateTurn = canStartPrivateTurn && !cancelSale && !ownListing ? await preparePrivateTurn(db, event, now, {
+  const ordinaryPrivateTurn = (turn: WhatsAppInboundWebhookEvent) => preparePrivateTurn(db, turn, now, {
     ...input, focus: existingSession && { sessionId: existingSession.id, current: sale?.commerceState?.focus },
-  }) : undefined;
+  });
+  let privateTurn = canStartPrivateTurn && !cancelSale && !ownListing
+    ? await preparePreferenceTurn(event, now, input.inboxEvent?.id, ordinaryPrivateTurn) ?? await ordinaryPrivateTurn(event) : undefined;
+  const replyPreferences = privateTenant ? await replyPreferencesFor(db, event, now) : undefined;
   if (ownListing && channel) {
     const entry = await input.ownerEntry?.(channel);
     privateTurn = async (tx, userId) => {
@@ -912,7 +916,7 @@ export async function ingestWhatsAppWebhook(
       && pending.expiresAt > Date.parse(now) && input.assistantToolsEnabled && conversationPlanner.assist;
     const image = allowed ? await downloadPhoto(provider, { id: pending.mediaId, kind: "image" }) : undefined;
     const answer = image && conversationPlanner.assist && await answerWithAssistant(db, conversationPlanner.assist, {
-      event: { ...event, body: photoChoice }, commerceEnabled, now, chatSessionId: existingSession?.id, image,
+      event: { ...event, body: photoChoice }, commerceEnabled, now, replyPreferences, chatSessionId: existingSession?.id, image,
       webLookupProvider: photoChoice === "Find similar" && webLookupLive ? input.webLookupProvider : undefined,
     });
     privateReply = { body: answer?.reply ?? "I can’t read that photo now. Send it again with your question." };
@@ -1154,7 +1158,7 @@ export async function ingestWhatsAppWebhook(
           || (!input.supplyComparisonEnabled
             && !(await searchPublishedProducts(db, plan.extractedEntities.productQuery.trim(), 1, now)).length))))
     ? await answerWithAssistant(db, conversationPlanner.assist, {
-        event, commerceEnabled, now,
+        event, commerceEnabled, now, replyPreferences,
         chatSessionId: existingSession?.id,
         webLookupProvider: webLookupLive ? input.webLookupProvider : undefined,
         image: shownPhoto ? await downloadPhoto(provider, { id: shownPhoto, kind: "image" }) : undefined,
@@ -1172,7 +1176,7 @@ export async function ingestWhatsAppWebhook(
   const photo = photoCandidate && event.media ? await downloadPhoto(provider, event.media) : undefined;
   const photoTurn = photo && conversationPlanner.assist
     ? await answerWithAssistant(db, conversationPlanner.assist, {
-        event, commerceEnabled, now,
+        event, commerceEnabled, now, replyPreferences,
         chatSessionId: existingSession?.id,
         webLookupProvider: webLookupLive ? input.webLookupProvider : undefined,
         image: photo,
@@ -1271,7 +1275,7 @@ export async function ingestWhatsAppWebhook(
     ? { kind: "about_neo", knownHelpPhrase: true, source: "fallback",
         body: fallbackConversationalReply({ kind: "about_neo", body: helpText, capabilities: chatCapabilities }) }
     : conversationalTurn
-    ? await prepareConversationalReply(conversationPlanner, { kind: conversationalTurn.kind, body: event.body ?? "", capabilities: chatCapabilities, history: conversationHistory, ...(conversationalTurn.alongsideTask ? { alongsideTask: true } : {}) }, conversationalTurn.knownHelpPhrase)
+    ? await prepareConversationalReply(conversationPlanner, { kind: conversationalTurn.kind, body: event.body ?? "", capabilities: chatCapabilities, history: conversationHistory, ...(replyPreferences ? { replyPreferences } : {}), ...(conversationalTurn.alongsideTask ? { alongsideTask: true } : {}) }, conversationalTurn.knownHelpPhrase)
     : undefined;
   // A question asked alongside a shopping request keeps the request: it is searched, then the question is answered.
   if (preparedConversationalReply && !preparedConversationalReply.knownHelpPhrase && !preparedConversationalReply.alongsideTask) {
@@ -9762,6 +9766,7 @@ async function answerWithAssistant(db: AppDatabase, assist: AssistantTurnRunner,
   chatSessionId?: string;
   webLookupProvider?: WebLookupProvider;
   image?: AssistantTurnInput["image"];
+  replyPreferences?: AssistantTurnInput["replyPreferences"];
 }): Promise<AssistantTurnResult | undefined> {
   const message = turn.event.body?.trim() ?? "";
   if ((!message && !turn.image) || message.length > 1_000) return undefined;
@@ -9809,7 +9814,7 @@ async function answerWithAssistant(db: AppDatabase, assist: AssistantTurnRunner,
       },
     }] : []),
   ];
-  const answer = await assist({ message, history, tools, now: turn.now, ...(turn.image ? { image: turn.image } : {}) });
+  const answer = await assist({ message, history, tools, now: turn.now, ...(turn.image ? { image: turn.image } : {}), ...(turn.replyPreferences ? { replyPreferences: turn.replyPreferences } : {}) });
   return answer && claimsFollowUp(answer.reply) ? { ...answer, reply: UNSAVED_FOLLOW_UP, sourceUrls: [] } : answer;
 }
 

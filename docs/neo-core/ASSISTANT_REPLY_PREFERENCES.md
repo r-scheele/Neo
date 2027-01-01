@@ -23,8 +23,26 @@ the preference handler and retain the migration 219 compatibility build with
 working expiry and erasure. An earlier image cannot erase these rows and cannot run
 alone while the store contains saved preferences.
 
-In a conversation that has the preference handler enabled, send “Remember my reply
-length: brief” or “Remember my reply language: Pidgin”. To inspect the saved choices,
-send “Show my reply preferences”. Use the same remember command to correct a choice,
-or send “Forget my reply length”, “Forget my reply language” or “Forget my reply preferences”.
-The preference affects reply defaults. A different request in the current turn takes precedence.
+## In a conversation
+
+The Commerce WhatsApp conversation handles these commands wherever private turns are on: locally, in tests and on
+staging. Production does not enable private turns, so nothing changes there. `whatsapp/neo-commerce/src/preference-turn.ts`
+runs the command inside the turn's transaction, after the duplicate check. No model sees the command.
+
+| Send | Result |
+| --- | --- |
+| “Remember my reply length: brief” or “standard” | Saved for 90 days. Replaces the earlier length. |
+| “Remember my reply language: Pidgin” or “English” | Saved for 90 days. Replaces the earlier language. |
+| “Show my reply preferences” | Lists the saved choices. |
+| “Forget my reply length”, “Forget my reply language” or “Forget my reply preferences” | Deletes them. |
+
+One message can hold a command and another request, in either order: “Remember my reply length: brief and remind me
+tomorrow at 9am to call the plumber”. Neo saves the choice and the reminder still asks for its own confirmation. If Neo
+cannot do the other part this way, it says so and asks for it on its own. Forwarded messages save nothing.
+
+Saved choices are given to the two writers of free replies: ordinary chat and the assistant that uses tools. They change
+wording only. A different request in the current message comes first. Fixed replies, such as order cards, reminders and
+confirmations, keep their wording.
+
+Test: `platform/neo-api/test/reply-preferences-live.test.ts` sends signed messages on a Commerce and a Homes number. It
+checks what the writers are told. It does not measure how well a live model follows it.

@@ -11,7 +11,7 @@ const options = {
 } as const;
 type Kind = keyof typeof options;
 type Value = typeof options[Kind][number];
-type Preferences = { [K in Kind]?: typeof options[K][number] };
+export type AssistantReplyPreferences = { [K in Kind]?: typeof options[K][number] };
 type PreferenceCommand =
   | { action: "unsupported" }
   | { action: "show" }
@@ -31,6 +31,20 @@ function parsePreferenceCommand(body: string | undefined): PreferenceCommand | u
   const value = options[kind].find(option => option === remember[2]);
   if (value) return { action: "remember", kind, value };
   return { action: "unsupported" };
+}
+
+const COMMAND = String.raw`(?:remember my reply (?:language|length)\s*:\s*(?:english|pidgin|brief|standard)|show my reply preferences|forget my reply (?:preferences|language|length))`;
+const JOIN = String.raw`(?:\s*[,.;]\s*(?:(?:and|then)\s+)?|\s+(?:and|then)\s+)`;
+const LEADING = new RegExp(`^\\s*(${COMMAND})${JOIN}(\\S[\\s\\S]*)$`, "i");
+const TRAILING = new RegExp(`^\\s*([\\s\\S]*\\S)${JOIN}(${COMMAND})[.!?\\s]*$`, "i");
+
+/** A preference command, alone or joined to another request. `rest` is the other request in the person's own words. */
+export function splitPreferenceRequest(body: string | undefined): { command: string; rest?: string } | undefined {
+  const leading = LEADING.exec(body ?? "");
+  if (leading) return { command: leading[1]!, rest: leading[2]! };
+  const trailing = TRAILING.exec(body ?? "");
+  if (trailing) return { command: trailing[2]!, rest: trailing[1]! };
+  return parsePreferenceCommand(body) ? { command: body! } : undefined;
 }
 
 async function owner(db: AppDatabase, context: CanonicalParticipantContext, write = false) {
@@ -59,7 +73,7 @@ async function matchesOwnedInbox(db: AppDatabase, context: CanonicalParticipantC
   }
 }
 
-async function read(db: AppDatabase, scope: readonly [string, string, string], now: string): Promise<Preferences> {
+async function read(db: AppDatabase, scope: readonly [string, string, string], now: string): Promise<AssistantReplyPreferences> {
   const rows = await db.query<{ kind: Kind; value: Value }>(
     `SELECT kind, value FROM neo_assistant_preferences
      WHERE tenant_id=$1 AND participant_id=$2 AND purpose=$3 AND expires_at>$4 ORDER BY kind`,
@@ -81,7 +95,7 @@ export async function assistantPreferenceReply(db: AppDatabase, context: Canonic
   body?: string; forwarded: boolean; messageType: string; now: string;
 }): Promise<string | undefined> {
   if (input.forwarded !== false || input.messageType !== "text") return;
-  const command = parsePreferenceCommand(input.body);
+  const command = parsePreferenceCommand(splitPreferenceRequest(input.body)?.command);
   if (!command) return;
   if (context.domain !== "commerce") return "Your reply preferences are unavailable here.";
   if (command.action === "unsupported") return "Choose English or Pidgin, or a brief or standard reply length. Nothing was saved.";
