@@ -9767,10 +9767,12 @@ async function readConversationHistory(db: AppDatabase, chatSessionId: string, p
   if (!owner) return undefined;
   // A first contact's message is stamped just before its account row is written.
   const since = new Date(Math.max(Date.parse(owner.created_at) - 60_000, Date.parse(now) - CONVERSATION_HISTORY_MAX_AGE_MS)).toISOString();
-  // History goes to a model, so a withheld message is left out together with Neo's reply to it, which carries the same timestamp.
+  // History goes to a model, so a withheld message is left out together with Neo's reply to it. A reply carries its message's
+  // timestamp and a later id, so it belongs to the last message before it even when two turns share a millisecond.
   const withheld = [WITHHELD_MESSAGE, WITHHELD_IDENTITY_MESSAGE];
-  const notWithheld = `NOT EXISTS (SELECT 1 FROM message_events withheld WHERE withheld.chat_session_id = message_events.chat_session_id
-         AND withheld.created_at = message_events.created_at AND withheld.direction = 'inbound' AND withheld.body = ANY($3::text[]))`;
+  const notWithheld = `COALESCE((SELECT said.body FROM message_events said WHERE said.chat_session_id = message_events.chat_session_id
+         AND said.created_at = message_events.created_at AND said.direction = 'inbound' AND said.id <= message_events.id
+         ORDER BY said.id DESC LIMIT 1), '') <> ALL($3::text[])`;
   const [first, latest, named] = await Promise.all([
     db.queryOne<{ body: string }>(
       `SELECT body FROM message_events

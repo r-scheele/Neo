@@ -7,6 +7,7 @@ import {
 } from "../commerce/commerce-conversation-tools";
 import { validFocus, type ConversationFocus } from "./conversation-focus";
 import type { AppDatabase } from "./db";
+import { WITHHELD_IDENTITY_MESSAGE, WITHHELD_MESSAGE } from "./secret-redaction";
 import type { GroundedBuyerDiscoveryResponse } from "./conversation-response";
 import {
   applyDomainPlannerDecision,
@@ -635,10 +636,12 @@ async function conversationReviewCases(db: AppDatabase, limit: number, failuresO
      JOIN message_events AS messages ON messages.id = decisions.message_event_id
      LEFT JOIN conversation_quality_reviews AS reviews ON reviews.decision_id = decisions.id
      WHERE reviews.id IS NULL
+       AND COALESCE(messages.body, '') NOT IN ($2, $3)
        ${failuresOnly ? "AND decisions.failure_flags_json <> '[]'" : ""}
      ORDER BY decisions.created_at ASC
      LIMIT $1`,
-    [Math.max(1, Math.min(500, Math.trunc(limit)))],
+    // These cases are graded by a model, so a withheld message is never one of them.
+    [Math.max(1, Math.min(500, Math.trunc(limit))), WITHHELD_MESSAGE, WITHHELD_IDENTITY_MESSAGE],
   );
 
   return rows.map((row) => ({

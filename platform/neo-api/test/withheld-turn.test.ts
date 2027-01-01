@@ -6,6 +6,7 @@ import test from "node:test";
 import { createOpenAiConversationPlanner, ingestWhatsAppWebhook, mockConversationPlanner } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
 import { createOpenAiAssistant } from "../src/shared/assistant-turn";
 import type { ConversationPlan, ConversationPlanner } from "../src/shared/commerce-conversation-contracts";
+import { createOpenAiConversationQualityReviewer, gradeConversationDecisions } from "../src/shared/conversation-review";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 import { WITHHELD_IDENTITY_MESSAGE, WITHHELD_MESSAGE } from "../src/shared/secret-redaction";
 import { getInboxEvent } from "../src/shared/durable-queue";
@@ -226,7 +227,9 @@ test("no later model request mentions a withheld message or Neo's reply to it", 
   // Withheld messages come first, so they would also be the chat's remembered first message.
   for (const [body, marker] of WITHHELD) assert.match((await send(body)).outboundMessage?.body ?? "", NOTICE[marker]);
   assert.equal(sent.length, 0);
-  await send("Any tips for a long bus trip?");
+  const ordinary = await send("Any tips for a long bus trip?");
+  // All three turns in one millisecond: each reply must still be told apart by the message it answers.
+  await db.execute("UPDATE message_events SET created_at = $2 WHERE chat_session_id = $1", [ordinary.session.id, ordinary.message.createdAt]);
   await send("And what about food?");
   await send("What music is good for it?");
   const assistant = sent.filter((request) => request.assistant).at(-1)?.text ?? "";
@@ -236,9 +239,32 @@ test("no later model request mentions a withheld message or Neo's reply to it", 
   for (const request of [assistant, writer]) {
     // The control: both sides of the ordinary chat are still there.
     assert.match(request, /Any tips for a long bus trip/);
+    assert.ok(request.includes(JSON.stringify(JSON.stringify(ordinary.outboundMessage!.body!).slice(1, -1)).slice(1, -1)), "the reply in the shared millisecond");
     assert.match(request, /Bring water/);
     assert.doesNotMatch(request, /REDACTED|canaryU1|482913|I removed|password or PIN|identity number/);
   }
+});
+
+test("quality grading sends ordinary turns to its model and never a withheld one", async (t) => {
+  const db = openTestDatabase();
+  t.after(() => db.close());
+  await runMigrations(db);
+  const sent: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: unknown, init: { body: string }) => { sent.push(init.body); return Response.json({}, { status: 500 }); });
+  const send = (body: string) => {
+    const eventId = randomUUID();
+    return ingestWhatsAppWebhook(db, {
+      verifiedEvent: { eventId, providerMessageId: eventId, fromPhoneNumber: "+2348022277081", body, messageType: "text", rawPayload: { text: { body } } },
+      conversationPlanner: mockConversationPlanner,
+    } as Parameters<typeof ingestWhatsAppWebhook>[1]);
+  };
+  for (const [body] of WITHHELD) await send(body);
+  await send("Any tips for a long bus trip?");
+  const reviewer = createOpenAiConversationQualityReviewer({ apiKey: "test", baseUrl: "https://model.invalid" });
+  await gradeConversationDecisions(db, reviewer, { policy: { ordinarySampleBasisPoints: 10_000 }, budget: { maximumProviderCalls: 10, maximumEstimatedCostUsd: 1, estimatedCostUsdPerReview: 0.01, maximumAttemptsPerDecision: 1 } });
+  assert.equal(sent.length, 1);
+  assert.match(sent[0]!, /long bus trip/);
+  assert.doesNotMatch(sent[0]!, /REDACTED SECRET: message|canaryU1|482913/);
 });
 
 test("a secret in a tapped title, file name or place name is not stored in the inbox", async (t) => {
