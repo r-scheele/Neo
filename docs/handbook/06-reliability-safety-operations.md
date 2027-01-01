@@ -267,6 +267,7 @@ Authenticated state-changing web requests use session-bound CSRF tokens. Sensiti
 - Seller NIN may enter only through the signed, encrypted, specifically approved Flow and is purged after terminal processing.
 - Private evidence remains in protected object storage and is never echoed into WhatsApp.
 - Replay, logs, health, and public docs are redacted.
+- The secret-redaction integration test scans model requests and stored rows for synthetic secrets. Its mock delivery IDs are deterministic so a random ID cannot match a short fixture PIN.
 
 ## Provider certification
 
