@@ -429,6 +429,10 @@ Limits to know:
 - The provider canary sends outside this guard, so it refuses to send while the setting is on. Leave the setting on until
   the hour is over. A canary after that is its own spend, with its own go-ahead.
 - "Once ever" is per database. The server cannot tell whose number it was given. Nigerian numbers only.
+- **Before the continuity module (#1056) answers live messages, this check must change.** It is not connected today. Once it
+  is, "what about that one?" after the test could be answered about the test's reminder with no button, quote, open question
+  or the word "reminder", so the reply would not count toward the US$0.05. See
+  [what to do first](conversation-focus.md#before-connecting-it-to-live-replies).
 
 To see what was spent: `SELECT created_at, after_snapshot FROM audit_logs WHERE action = 'notification.reminder_test_sent' ORDER BY created_at;`
 

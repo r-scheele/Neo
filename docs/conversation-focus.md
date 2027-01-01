@@ -70,3 +70,16 @@ A targeted read of a saved WhatsApp rental uses its ID and current version even 
 same person has another search. Asking for an update checks the current catalogue
 for that search. If its version has changed before the read, Neo asks which search
 to use. Reading a rental does not activate alerts or change its criteria.
+
+### Before connecting it to live replies
+
+The [one staging reminder](RUNBOOK.md#the-one-staging-reminder-517) counts every reply about its reminder toward US$0.05.
+`belongsToTest` in `src/shared/notifications/owner-test.ts` knows such a reply by a button, a quote, a `reminder-chat`
+question or wording. A reply reached through focus can have none of these. In the change that connects the module:
+
+- Keep the id of the resolved reminder with the queued reply and its fallback copies. It is not sent to WhatsApp.
+- Make `belongsToTest` count a reply that carries the id of the test's reminder.
+- Keep creating the `reminder-chat` question for a new reminder. The one send is proved from that question and its two
+  signed messages.
+- Test "what about that one?", "the second one", "pause it" and a reminder named by its words, each for the test's
+  reminder and for another one, during and after the test.
