@@ -57,6 +57,7 @@ A saved reminder only changes time when you confirm the new time.
 **Forget this** discards the open reminder review without cancelling saved tasks.
 When a question offers **Cancel**, it still works if the reminder changed while the question was open.
 It closes the question and changes no reminder. **Confirm reminder** and **Change time** stay out of date.
+If the reminder changes after you choose **Reschedule**, Neo says so when you send a new time, does not save it, and offers **Show my reminders**.
 **My activity** includes reminders only on eligible routes. These commands do not
 grant permanent profile memory or cancel unrelated searches.
 
@@ -721,5 +722,7 @@ participant on an enabled Commerce WhatsApp route. To check it, run
 ## Typed secrets
 
 A message that names a PIN, password, passcode, card code or similar, and holds a number or any word outside a short everyday list, is withheld whole: it is stored and sent on as `[REDACTED SECRET: …]`, the person is asked to send the request again without it, and nothing is done with the altered text. Questions and plain descriptions such as “my password is wrong” pass unchanged. Neo’s own button ids (property watch, reminder, notification, checkout, order acceptance and dispatch) are kept exactly, including digits that resemble a card number, only when the current reply itself carries them as its id. A reply label is never read as a button id, and a typed checkout, acceptance or dispatch id is removed. Pasted JSON fields, links and card numbers are cut precisely (`platform/neo-api/src/shared/secret-redaction.ts`).
+
+A withheld message reaches no model: not the planner, the reply writer, the checker, the assistant or offline replay, and not later as chat history, where Neo’s reply to it is left out as well. Offline quality grading skips these turns too. An attachment sent with it is never downloaded, even when a sale draft, product, return, receipt or Homes listing is waiting for one. A button title, file name or place name is cleaned the same way before the message is stored. `platform/neo-api/test/withheld-turn.test.ts` and `chat-photo.test.ts` check this beside ordinary messages and photos. Homes uses no model and answers a withheld message itself: nothing is saved and its current question stays open (`whatsapp/neo-homes/test/homes-conversation.test.ts`).
 
 This errs toward withholding: a product name or price beside the word “password” can be withheld too. It still misses a secret sent on its own in a later message, one named by a word the list does not cover, and one that is itself an everyday word. Photos are not read, and rows stored before this rule are not rewritten.

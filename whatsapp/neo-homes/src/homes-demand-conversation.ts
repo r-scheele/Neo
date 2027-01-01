@@ -206,7 +206,7 @@ export async function processHomesDemandConversation(
     }
     try {
       const extracted = extractHomesFollowUpDemandCriteria(body, sourceTime, { allowBareBudget: missing === "maximum rent",
-        budgetKnown: !!(draft.maxRentMinorUnits || draft.maxUpfrontMinorUnits), pendingBudget: await homesPendingBudget(db, draft) });
+        budgetKnown: !!(draft.maxRentMinorUnits || draft.maxUpfrontMinorUnits), areaKnown: !!draft.areaLabel || draft.referenceLatitude !== undefined, pendingBudget: await homesPendingBudget(db, draft) });
       const captured = Object.keys(extracted.criteria).length > 0;
       if (captured) {
         draft = await updateHomesSearch(db, {

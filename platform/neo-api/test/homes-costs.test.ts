@@ -55,3 +55,37 @@ test("Homes Total package counts every rent period and refundable deposits while
   assert.equal(homesCostBreakdown(listing, [{ ...recurring, periodsDueUpfront: 3 }]).knownUpfrontMinorUnits, 560_000_000);
   assert.throws(() => homesCostBreakdown({ ...listing, rentMinorUnits: Number.MAX_SAFE_INTEGER }, []), /safe minor units/);
 });
+
+test("an area before a naira sign is read only when the whole message asks for one home in one named place", () => {
+  const area = (request: string) => extractHomesFollowUpDemandCriteria(request, "2027-01-01T09:00:00Z").criteria.areaLabel;
+  for (const [request, expected] of [
+    ["Find me a one-bedroom apartment in Karsana for ₦3 million per year.", "Karsana"], ["I need a flat in Karsana, ₦3m per year", "Karsana"],
+    ["abeg find me one bedroom flat in Karsana ₦3m per year", "Karsana"], ["Good morning Neo, I'm looking for a clean self-contain in Tanke for about ₦500k yearly, thanks", "Tanke"],
+    ["I need a 2 bedroom flat in Wuse 2 for ₦4,000,000 a year", "Wuse 2"], ["a flat for rent in Lekki Phase 1 at ₦2m - ₦4m a year", "Lekki Phase 1"],
+    ["a flat in Port Harcourt for ₦4m a year", "Port Harcourt"], ["I want a house in Ado-Ekiti with ₦2m per year", "Ado-Ekiti"], ["a flat in Ikeja GRA (₦3m per year)", "Ikeja GRA"],
+    ["Good morning. Find me a flat in Karsana For ₦3M per year", "Karsana"], ["Flat in Karsana ₦3m", "Karsana"],
+    // An area read another way is kept.
+    ["a flat near Wuse Market, in Abuja for ₦3m per year", "Wuse Market"], ["a flat near Lekki, available in Feb, ₦3m per year", "Lekki"],
+  ]) assert.equal(area(request!), expected, request);
+  for (const request of [
+    // Payment, refusals, questions and remarks about another home. A later message like these must leave a saved area alone.
+    "I will pay in installments of ₦500k", "I have savings in GTBank ₦3m", "I live in Kubwa for ₦500k per year", "I cannot afford a flat in Lekki for ₦5m per year",
+    "I no wan flat in Yaba for ₦500k per year", "I need a flat in Lekki for ₦5m, no", "the flat in Yaba for ₦2m is a scam", "The flat in Yaba for ₦2m per year was too small",
+    "a flat in Lekki for ₦5m is too much", "a flat in Lekki for ₦5m? God forbid", "2 bedroom flat in Yaba for ₦2m is what my friend pays", "House in Kano for ₦3m belongs to my uncle",
+    "I want a flat in Lekki for ₦5m but I can't afford it, keep Karsana", "I need a flat in Lekki for ₦5m per year someday, for now use Karsana", "I sold my flat in Kano for ₦3m",
+    // More than one place or home.
+    "I need a flat in Lagos, Abuja for ₦3m per year", "flat in Karsana, Gwarinpa, ₦3m per year", "a flat in Lagos or Abuja for ₦3m per year", "I need a flat in Karsana Or Lugbe for ₦3m per year",
+    "I need a flat in Lagos or a flat in Abuja for ₦3m per year", "flat in Karsana for ₦2m or Kubwa for ₦3m per year", "2 bedroom flat in Ilorin for ₦500k per year, Tanke only",
+    // Words that are not a name, or that run on into something else.
+    "a flat in good condition for ₦3m per year", "a flat in Good Condition for ₦3m per year", "2 Bedroom Flat in Good Condition For ₦3m per year", "a flat in any area for ₦3m per year",
+    "a flat in Feb for ₦3m per year", "a flat in Mid-March for ₦3m per year", "I need a flat in March 10 for ₦3m per year", "I need a flat around March 10 for ₦3m per year",
+    "I need a flat around Christmas for ₦3m per year", "I need a flat in Lagos-Abuja for ₦3m per year", "a flat in Gated Estate for ₦3m per year",
+    // Title case says nothing about names.
+    "Find Me A Flat in Most ₦3m Per Year", "Flat In Between ₦2m - ₦3m Per Year", "2 Bedroom Flat in Karsana For ₦3m per year", "a flat in 2 weeks for ₦3m per year", "a flat in Karsana with parking ₦3m per year", "a flat in Karsana Parking ₦3m",
+    "a flat in Karsana From ₦3m per year", "a flat in Karsana Price ₦3m", "a flat in Karsana Urgent ₦3m per year", "a flat in Karsana over ₦3m per year", "flat in Karsana wey go cost ₦3m per year",
+    "2 bedroom flat in Lugbe Service Charge ₦300k", "a flat with built in wardrobe ₦3m per year",
+  ]) assert.equal(area(request), undefined, request);
+  const replacing = (request: string) => extractHomesFollowUpDemandCriteria(request, "2027-01-01T09:00:00Z", { areaKnown: true }).criteria.areaLabel;
+  for (const request of ["I need a flat in Lekki for ₦5m per year", "abeg find me a flat in Lekki for ₦5m", "Looking for a flat in Lekki, ₦5m per year"]) assert.equal(replacing(request), "Lekki", request);
+  for (const request of ["House in Kano for ₦3m", "2 bedroom flat in Yaba for ₦2m per year", "₦5m per year", "my budget is now ₦5m per year"]) assert.equal(replacing(request), undefined, request);
+});

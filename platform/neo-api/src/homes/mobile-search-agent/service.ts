@@ -74,10 +74,12 @@ export type HomesSearchPlanner = {
 export const homesCanonicalSearchPlanner: HomesSearchPlanner = {
   name: "homes_canonical_capture",
   async capture(input) {
-    const extraction = input.budgetReplies ? extractHomesBrowseBudget(input.text, input.now, input.budgetReplies).extraction : extractHomesFollowUpDemandCriteria(input.text, input.now, {
+    const areaKnown = !!input.search?.areaLabel || input.search?.referenceLatitude !== undefined;
+    const extraction = input.budgetReplies ? extractHomesBrowseBudget(input.text, input.now, input.budgetReplies, areaKnown).extraction : extractHomesFollowUpDemandCriteria(input.text, input.now, {
       allowBareBudget: input.missingFields[0] === "maximum rent",
       budgetKnown: !!(input.search?.maxRentMinorUnits || input.search?.maxUpfrontMinorUnits),
       pendingBudget: input.pendingBudget,
+      areaKnown,
     });
     const questions: string[] = [];
     const localValueQuestion = homesLocalValueClarification(extraction);

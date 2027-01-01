@@ -255,6 +255,7 @@ test("Cancel closes a question about a reminder that has since changed, and its 
     const list = await send("Show my reminders");
     await send(undefined, list!.choices![0].id);
     await send("Reschedule");
+    const review = await send("tomorrow at 11am");
     // The reminder moves on while the question is open, as when it comes due.
     const [before] = await reminders();
     await db.transaction(tx => before.state === "paused"
@@ -262,13 +263,50 @@ test("Cancel closes a question about a reminder that has since changed, and its 
       : pauseReminder(tx, actor, { requestId: randomUUID(), reminderId: before.id, expectedVersion: before.version }));
     const [moved] = await reminders();
     assert.notEqual(moved.version, before.version);
-    const review = await send("tomorrow at 11am");
     for (const other of ["Confirm reminder", "Change time"]) assert.equal((await send(other))?.outcome, "expired", other);
     const closed = close === "typed" ? await send("Cancel") : await send(undefined, review!.choices!.find(option => option.title === "Cancel")!.id);
     assert.match(closed!.body, /No reminder was changed/, close);
     assert.deepEqual(await reminders(), [moved]);
     assert.match((await send("Show pending reminders"))!.body, /No reminder is waiting/);
   }
+});
+
+test("a new time for a reminder that changed meanwhile says so instead of asking to confirm it", async t => {
+  const db = openTestDatabase();
+  t.after(() => db.close());
+  await runMigrations(db);
+  const phone = "+2348019600010";
+  await insertFixtureUser(db, "tolu", phone);
+  const route = { ...alertRoute, domain: "commerce" as const };
+  const actor = { tenantId: route.tenantId, routeId: route.routeId, userId: "tolu", context: canonicalEntryFromVerifiedRoute(route, phone)!, now };
+  const send = (text?: string, choiceId?: string) => db.transaction(tx =>
+    taskConversation(tx, { ...actor, eventId: randomUUID(), text, choiceId }));
+  const reminders = () => db.transaction(tx => listReminders(tx, actor));
+  const reschedule = async () => {
+    const list = await send("Show my reminders");
+    await send(undefined, list!.choices![0].id);
+    await send("Reschedule");
+  };
+  await send("Remind me tomorrow at 10am to pay my electricity bill.");
+  await send("Confirm reminder");
+  await reschedule();
+  // Paused elsewhere while Neo waits for the new time.
+  const [before] = await reminders();
+  await db.transaction(tx => pauseReminder(tx, actor, { requestId: randomUUID(), reminderId: before.id, expectedVersion: before.version }));
+  const paused = await reminders();
+  for (const time of ["tomorrow at 11am", "in 5 minutes"]) {
+    const reply = await send(time);
+    assert.equal(reply?.outcome, "expired", time);
+    assert.match(reply!.body, /reminder changed after you opened it, so your new time was not saved/, time);
+    assert.equal(reply!.choices, undefined, "nothing is offered to confirm");
+  }
+  assert.deepEqual(await reminders(), paused);
+  assert.match((await send("Cancel"))!.body, /No reminder was changed/);
+  // Choosing it again works on the current version.
+  await reschedule();
+  assert.match((await send("tomorrow at 11am"))!.body, /11:00/);
+  assert.match((await send("Confirm reminder"))!.body, /Reminder saved/);
+  assert.equal((await reminders())[0].version, paused[0].version + 1);
 });
 
 test("review and consent check the exact due time again after edits and fail closed", async t => {
