@@ -291,3 +291,32 @@ test("a secret in a tapped title, file name or place name is not stored in the i
   ]) assert.doesNotMatch(await receive(message), new RegExp(CANARY), message.type);
   assert.deepEqual(await storedCopies(db, CANARY), []);
 });
+
+test("a genuine tap keeps its card-shaped id while a secret or button id in its label is removed", async (t) => {
+  const db = openTestDatabase();
+  t.after(() => db.close());
+  await runMigrations(db);
+  const provider = createMetaWhatsAppProvider({ accessToken: "test", appSecret: "test-secret", phoneNumberId: alertRoute.addressId });
+  const id = "confirm_acceptance:6c2b2013-3717-4008-8fda-07ea5f4547be", other = "confirm_dispatch:d36abe04-0586-4693-9874-5d910b005fb5";
+  const stored = async (reply: Record<string, string>) => {
+    const rawBody = JSON.stringify({ object: "whatsapp_business_account", entry: [{ id: alertRoute.accountId, changes: [{ field: "messages", value: {
+      messaging_product: "whatsapp", metadata: { phone_number_id: alertRoute.addressId },
+      messages: [{ id: `wamid.${randomUUID()}`, from: "2348022277071", timestamp: String(Math.floor(Date.now() / 1000)), type: "interactive",
+        interactive: { type: "button_reply", button_reply: reply } }] } }] }] });
+    const receipt = await receiveWhatsAppCallback(db, { provider, rawBody, environment: "test", channelRoutes: createChannelRouteDirectory(alertRoute),
+      signature: `sha256=${createHmac("sha256", "test-secret").update(rawBody).digest("hex")}` });
+    return receipt.event.payload as { body?: string; buttonText?: string };
+  };
+  const ordinary = await stored({ id, title: "Confirm" });
+  assert.deepEqual([ordinary.body, ordinary.buttonText], [id, "Confirm"]);
+  const secret = await stored({ id, title: `my password ${CANARY}` });
+  assert.deepEqual([secret.body, secret.buttonText], [id, WITHHELD_MESSAGE]);
+  // An id in the label neither becomes the choice nor is stored.
+  const labelled = await stored({ id, title: other });
+  assert.deepEqual([labelled.body, labelled.buttonText], [id, "[BUTTON CODE REMOVED]"]);
+  const unbound = await stored({ title: other });
+  assert.deepEqual([unbound.body, unbound.buttonText], [undefined, "[BUTTON CODE REMOVED]"]);
+  const upper = await stored({ title: other.toUpperCase() });
+  assert.deepEqual([upper.body, upper.buttonText], [undefined, "[BUTTON CODE REMOVED]"]);
+  for (const value of [CANARY, other, other.toUpperCase(), "0586-4693-9874"]) assert.deepEqual(await storedCopies(db, value), [], value);
+});

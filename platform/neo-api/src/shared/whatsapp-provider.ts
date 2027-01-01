@@ -374,24 +374,60 @@ export function isSensitiveIdentityMessage(body: string | undefined): boolean {
   return /\b(?:nin|bvn|account\s*(?:number|no\.?|#)|otp|one[- ]time\s+(?:password|code)|provider\s+token|verification\s+token)\b/i.test(body ?? "");
 }
 
-// Neo's own property-watch button ids. “pw:” would otherwise read as “password”; only the id actually tapped is kept,
-// in the body and in the raw button or list reply field it came from.
-const PROPERTY_WATCH_CHOICE = /^pw:(?:(?:rent|replace|activity|allow):)?[0-9a-f]{32}$/;
-
-// A generated checkout UUID can contain four groups of digits that look like a card number.
-const ACTION_UUID = "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}";
-const CHECKOUT_CHOICE = new RegExp(`^(?:confirm_order:${ACTION_UUID}:[0-9a-f]{64}|dismiss_checkout:${ACTION_UUID})$`);
+// Neo's own button ids. “pw:” would otherwise read as “password”, and a generated UUID can hold four groups of
+// digits that look like a card number. Only an id the current reply really carries is kept.
+const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+const DIGEST = "[0-9a-f]{64}";
+const CONSENT_ID = `confirm_order:${UUID}:${DIGEST}|(?:dismiss_checkout|(?:confirm|cancel)_(?:acceptance|dispatch)):${UUID}`;
+// Every shape Neo emits as a button or list id. Add a new one here; a UUID alone earns no exemption.
+const ACTION_ID = new RegExp(`^(?:${[
+  CONSENT_ID,
+  "pw:(?:(?:rent|replace|activity|allow):)?[0-9a-f]{32}",
+  `rt:(?:due:(?:done|snooze|reschedule):)?${UUID}:\\d+`,
+  `neo-notification:${UUID}:\\d`,
+  `confirm_(?:cancel_order|refund_request|group_deal|privacy_request):${UUID}:${DIGEST}`,
+  `(?:cancel_privacy_request|edit_checkout|confirm_shop_name|continue_shop|listing):${UUID}`,
+  `(?:confirm|cancel)_publish:${UUID}`,
+  `(?:confirm|edit|cancel)_follow_up:${UUID}`,
+  `sale:(?:save|review|photo|discard|keep|cancel):(?:\\d+:)?${UUID}`,
+  `delivery:(?:status|cancel):${UUID}`,
+  `saved-request:(?:offer|confirm|discard|allow):${UUID}`,
+  `saved-request:(?:show|edit|pause|resume|fulfil|silence|cancel|each|daily|budget:\\d+):${UUID}:\\d+`,
+  `homes:(?:interest|decline|withdraw-interest|lister-decline|connection:not-now|lister-consent(?::${UUID})?):${UUID}`,
+  `homes:(?:actions|costs|detail|details|note|note:menu|note:view|save|remove|visit|question|support|visitstatus):${UUID}`,
+  `homes:visit:(?:cancel|reschedule|outcome):${UUID}:\\d+`,
+  `homes:outcome:${UUID}:\\d+:(?:interested|rejected|needs_answers|unavailable|found_home|no_show)`,
+  `homes:media:(?:(?:photos|resend):${UUID}:[a-z0-9_-]+|tour:${UUID}|replay:${UUID}:${UUID}:\\d+)`,
+  `homes:listing-relationship:${UUID}:[a-z_]+(?::confirmed)?`,
+  `homes:search:(?:confirm|keep):${UUID}(?::${DIGEST})?`,
+  `confirm:homes:(?:publish_listing|permit_matched_media|permit_matched_videos|accept_self_visit):${UUID}:${DIGEST}`,
+  `cancel:confirm:homes:publish_listing:${UUID}:${DIGEST}`,
+].join("|")})$`);
+// Handlers read some ids in any letter case, so anything being refused is matched that way too.
+const ANY_CASE_ACTION_ID = new RegExp(ACTION_ID.source, "i");
+// These act on their text alone. Reminder, property-watch and notification ids already need a tap.
+const TYPED_CONSENT_ID = new RegExp(`^(?:${CONSENT_ID})$`, "i");
+const REMOVED_BUTTON_CODE = "[BUTTON CODE REMOVED]";
 
 export function redactSensitiveIdentityEvent(event: WhatsAppInboundWebhookEvent): WhatsAppInboundWebhookEvent {
-  const tappedId = event.messageType === "interactive" && event.body && (PROPERTY_WATCH_CHOICE.test(event.body) || CHECKOUT_CHOICE.test(event.body)) ? event.body : undefined;
-  const redact = (value: string) => redactSecrets(value)
+  const isTap = event.messageType === "interactive" || event.messageType === "template";
+  const tappedField = isTap && event.body && ACTION_ID.test(event.body) ? currentReplyField(event.rawPayload, event.body) : undefined;
+  const tappedId = tappedField && event.body;
+  // A button id that was typed, or arrived without being the reply's own id, must not act.
+  const unboundId = !tappedId && event.body && (isTap ? ANY_CASE_ACTION_ID : TYPED_CONSENT_ID).test(event.body.trim()) ? event.body.trim() : undefined;
+  const dropUnbound = (value: string) => unboundId && value.trim() === unboundId ? REMOVED_BUTTON_CODE : value;
+  // Outside the reply's own id field, a string that is only a button id is removed from the stored payload.
+  const dropButtonId = (value: string) => ANY_CASE_ACTION_ID.test(value.trim()) ? REMOVED_BUTTON_CODE : value;
+  const redact = (value: string) => dropUnbound(redactSecrets(value)
     .replace(/(\b(?:provider\s+|verification\s+)?token\s*(?:is|:|=)?\s*)[A-Za-z0-9._-]{4,}/gi, "$1[REDACTED SECRET]")
     .replace(/\b(?:Bearer\s+)?(?:tok|sk|pk|access|refresh|provider|verification)[_-](?:live|test)?[_-]?[A-Za-z0-9._-]{4,}\b/gi, "[REDACTED SECRET]")
-    .replace(/\b\d{4,12}\b/g, "[REDACTED SECRET]");
+    .replace(/\b\d{4,12}\b/g, "[REDACTED SECRET]"));
 
   const clean = (text: string | undefined) => text && (isSensitiveIdentityMessage(text)
     ? redactSecrets(text) === WITHHELD_MESSAGE ? WITHHELD_IDENTITY_MESSAGE : redact(text)
-    : redactSecrets(text));
+    : dropUnbound(redactSecrets(text)));
+  // A display label is never a choice, so one that is only a button id is removed like the raw copy of it.
+  const label = (text: string) => clean(dropButtonId(text));
 
   const buyerCheckoutFlowResponse = isBuyerCheckoutFlowKey(event.flowResponse?.flow_type)
     || isBuyerCheckoutFlowKey(event.flowResponse?.flow_key);
@@ -412,28 +448,48 @@ export function redactSensitiveIdentityEvent(event: WhatsAppInboundWebhookEvent)
     ...event,
     body: event.body && (tappedId ?? clean(event.body)),
     // The body can be a copy of any of these, and the whole event is stored.
-    ...(event.buttonText ? { buttonText: clean(event.buttonText) } : {}),
-    ...(event.media?.fileName ? { media: { ...event.media, fileName: clean(event.media.fileName) } } : {}),
+    ...(event.buttonText ? { buttonText: label(event.buttonText) } : {}),
+    ...(event.media?.fileName ? { media: { ...event.media, fileName: label(event.media.fileName) } } : {}),
     ...(event.location ? { location: { ...event.location,
-      ...(event.location.name ? { name: clean(event.location.name) } : {}),
-      ...(event.location.address ? { address: clean(event.location.address) } : {}) } } : {}),
+      ...(event.location.name ? { name: label(event.location.name) } : {}),
+      ...(event.location.address ? { address: label(event.location.address) } : {}) } } : {}),
     flowResponse: redactedFlowResponse,
     // The original nfm_reply also carries an encoded copy of the address.
-    rawPayload: blocked.length ? {} : keepTappedId(event.rawPayload, redactSensitivePayload(event.rawPayload, redact), tappedId),
+    rawPayload: blocked.length ? {} : keepTappedId(event.rawPayload,
+      redactSensitivePayload(event.rawPayload, (value) => dropButtonId(redact(value))), tappedField),
   };
 }
 
-// Puts the tapped id back where the provider carried it, and nowhere else.
-function keepTappedId(original: unknown, redacted: unknown, tappedId: string | undefined, parent?: string, key?: string): unknown {
-  if (!tappedId) return redacted;
-  if (typeof original === "string") {
-    const replyId = (key === "id" && (parent === "button_reply" || parent === "list_reply")) || (key === "payload" && parent === "button");
-    return replyId && original === tappedId ? original : redacted;
-  }
-  if (Array.isArray(original) && Array.isArray(redacted)) return original.map((item, index) => keepTappedId(item, redacted[index], tappedId, parent, key));
+// The one reply the message declares. Two replies, or a kind that disagrees with its type, is neither.
+function interactiveReply(interactive: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+  const button = recordValue(interactive?.button_reply), list = recordValue(interactive?.list_reply);
+  const type = stringValue(interactive?.type);
+  if ((button && list) || (type && type !== (button ? "button_reply" : "list_reply"))) return undefined;
+  return button ?? list;
+}
+
+type ReplyField = { holder: Record<string, unknown> | undefined; key: string; id: string };
+
+// The field that carries the current message's own id. Normalized events have no provider reply to compare with.
+function currentReplyField(raw: unknown, id: string): ReplyField | undefined {
+  const root = recordValue(raw);
+  const message = firstMetaMessage(raw) ?? root;
+  // A mock event is its own raw payload, so its tapped id sits in the top-level body.
+  if (!message?.interactive && !message?.button && !root?.entry) return { holder: root, key: "body", id };
+  const isTemplate = message?.type === "button" || !message?.interactive;
+  const holder = isTemplate ? recordValue(message?.button) : interactiveReply(recordValue(message?.interactive));
+  const key = isTemplate ? "payload" : "id";
+  return holder?.[key] === id ? { holder, key, id } : undefined;
+}
+
+// Puts the tapped id back in the one field that carried it.
+function keepTappedId(original: unknown, redacted: unknown, field: ReplyField | undefined): unknown {
+  if (!field) return redacted;
+  if (Array.isArray(original) && Array.isArray(redacted)) return original.map((item, index) => keepTappedId(item, redacted[index], field));
   const from = recordValue(original), to = recordValue(redacted);
   if (!from || !to) return redacted;
-  return Object.fromEntries(Object.entries(to).map(([childKey, item]) => [childKey, keepTappedId(from[childKey], item, tappedId, key, childKey)]));
+  return Object.fromEntries(Object.entries(to).map(([key, item]) =>
+    [key, from === field.holder && key === field.key && from[key] === field.id ? from[key] : keepTappedId(from[key], item, field)]));
 }
 
 function redactSensitivePayload(value: unknown, redact: (value: string) => string, key?: string): unknown {
@@ -831,17 +887,15 @@ function metaMessageBody(message: Record<string, unknown>): string | undefined {
 
   if (messageType === "interactive") {
     const interactive = recordValue(message.interactive);
-    const buttonReply = recordValue(interactive?.button_reply);
-    const listReply = recordValue(interactive?.list_reply);
-
+    const reply = interactiveReply(interactive);
     const flow = recordValue(interactive?.nfm_reply);
-    return stringValue(buttonReply?.id) ?? stringValue(listReply?.id) ?? stringValue(buttonReply?.title) ?? stringValue(listReply?.title) ?? (flow ? "flow completed" : undefined);
+    return stringValue(reply?.id) ?? replyLabel(reply?.title) ?? (flow ? "flow completed" : undefined);
   }
 
   if (messageType === "button") {
     // Template quick reply: the control id arrives in button.payload; text is a display-only fallback.
     const button = recordValue(message.button);
-    return stringValue(button?.payload) ?? stringValue(button?.text);
+    return stringValue(button?.payload) ?? replyLabel(button?.text);
   }
 
   if (messageType === "order") {
@@ -849,6 +903,12 @@ function metaMessageBody(message: Record<string, unknown>): string | undefined {
   }
 
   return undefined;
+}
+
+// A label stands in for a missing id, but one shaped like a button id is not a choice.
+function replyLabel(value: unknown): string | undefined {
+  const label = stringValue(value);
+  return label && ANY_CASE_ACTION_ID.test(label.trim()) ? undefined : label;
 }
 
 /** The visible label of a tapped template quick reply or interactive reply title. */
