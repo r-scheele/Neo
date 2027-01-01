@@ -60,6 +60,9 @@ test("signed sale offers photos before an image arrives and saves only the reque
   const request = await draft.tap("Add photos");
   assert.match(request.text, /Send one photo/);
   assert.deepEqual(downloads, []);
+  // A withheld caption: nothing is downloaded, the person gets the notice, and the draft still waits for its photo.
+  assert.match((await send("my password canaryU1", "image")).text, /password or PIN/);
+  assert.deepEqual(downloads, []);
   assert.match((await send("", "image")).text, /1 photo/);
   assert.deepEqual(downloads, ["listing-image"]);
   const listings = await send("Show me my listings.");

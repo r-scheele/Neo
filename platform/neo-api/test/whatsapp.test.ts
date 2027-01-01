@@ -3248,6 +3248,11 @@ test("seller product photos are privately stored, explicitly chosen, removable, 
       },
     };
     const media = { id: "meta-product-photo-1", kind: "image" as const, mimeType: "image/jpeg", fileName: "blue-tote.jpg" };
+    // A caption that may hold a password: no photo is fetched and the draft stays as it was.
+    const withheld = await ingestMockWhatsApp(db, "wa-event-product-private-photo-withheld", "my password canaryU1", "+2348011111111", { messageType: "image", media, provider, uploadStorage });
+    assert.match(withheld.outboundMessage?.body ?? "", /^I removed that message/);
+    assert.equal(withheld.session.state, "product_creation_confirm");
+    assert.equal(stored.size, 0);
     const pending = await ingestMockWhatsApp(db, "wa-event-product-private-photo-2", "", "+2348011111111", {
       messageType: "image",
       media,
@@ -6379,10 +6384,12 @@ test("buyer opens a return case with private evidence entirely in WhatsApp", asy
     const provider: WhatsAppProvider = {
       ...mockWhatsAppProvider,
       async downloadMedia(media) {
+        downloads += 1;
         assert.equal(media.kind, "image");
         return { data: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]), contentType: "image/jpeg", fileName: "damaged-plates.jpg" };
       },
     };
+    let downloads = 0;
     const evidenceOptions = {
       intent: "order_tracking" as const,
       roleContext: "buyer" as const,
@@ -6392,7 +6399,13 @@ test("buyer opens a return case with private evidence entirely in WhatsApp", asy
       provider,
       uploadStorage,
     };
+    // A caption that may hold a password: the file is left alone and the return still waits for one.
+    const withheld = await ingestMockWhatsApp(db, "wa-event-return-withheld", "my password canaryU1", "+2348022222222", evidenceOptions);
+    assert.match(withheld.outboundMessage?.body ?? "", /^I removed that message/);
+    assert.equal(withheld.session.state, "buyer_return_evidence_pending");
+    assert.equal(downloads, 0);
     const submitted = await ingestMockWhatsApp(db, "wa-event-return-evidence", "damaged-plates.jpg", "+2348022222222", evidenceOptions);
+    assert.equal(downloads, 1);
     assert.equal(submitted.session.state, "buyer_return_submitted");
     assert.match(submitted.outboundMessage?.body ?? "", /Return case .* is open/i);
     assert.match(submitted.outboundMessage?.body ?? "", /received privately/i);
