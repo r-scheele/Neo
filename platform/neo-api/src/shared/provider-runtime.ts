@@ -2,6 +2,7 @@ import { chatPhoto } from "../commerce/chat-photo";
 import { recordReplyCost, settleReplyCost } from "./costs/whatsapp-pricing";
 import { reminderFallbackText } from "../../../../whatsapp/neo-commerce/src/task-conversation";
 import { verifiedPrivateHomesRoute } from "../../../../whatsapp/neo-commerce/src/private-turn";
+import { ownerTestIntake } from "./notifications/owner-test";
 import { applyNotificationIngressForEvent, applyVerifiedNotificationIngress, recordNotificationIngress, verifiedNotificationIngress, withLegacyNotificationPolicy, type VerifiedNotificationIngress } from "./notifications/preferences";
 import { claimRetentionSend, isCheckoutReminder, receiveVerifiedRetentionStatuses, releaseRetentionSend, retentionCallbackData, retentionSendUnproven } from "./retention-notifications";
 import { receiveVerifiedNotificationStatuses } from "./notifications/whatsapp";
@@ -15,6 +16,7 @@ import { NEO_REGISTRATION_DOMAIN, NEO_REGISTRATION_EVENTS, registrationAcceptanc
 
 import type { AuditActor } from "./audit";
 import { operationErrorMetadata } from "../neo-core/operation-telemetry";
+import { cancelUnsentReminder } from "../neo-core/reminders";
 import { authorizeClosedBetaInbound, prepareClosedBetaInbound, type ClosedBetaPolicy } from "./closed-beta";
 import { COMMERCE_CONVERSATION_DOMAIN_REGISTRATION } from "../commerce/commerce-conversation-domain";
 import { bindReservedConnection, type AppDatabase } from "./db";
@@ -1324,6 +1326,10 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
       // A claimed event can be erased before its handler runs; its claim copy still holds the
       // message, so it is never dispatched once the row is erased.
       if (await inboxEventPrivacyErased(db, event.id)) return { outcome: "privacy_erased" };
+      const staging = dependencies.closedBeta?.openStaging;
+      const test = staging && await ownerTestIntake(db, event, staging.reminderTo);
+      if (test?.cancel) await cancelUnsentReminder(db, test.cancel, `reminder-test:${event.id}`, new Date().toISOString());
+      if (test?.drop) return { outcome: "reminder_test_over" };
       try {
         const result = await answerNotificationTap(db, dependencies, event) ?? await dispatchDomainInbox(db, queueDirectory, event);
         if (db.dialect === "postgres") await applyNotificationIngressForEvent(db, event.id).catch(() => undefined);

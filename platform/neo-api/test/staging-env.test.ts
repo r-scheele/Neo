@@ -6,7 +6,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { privateHomesRoute, readEnv, stagingPropertyAlertEvidence, stagingReminderPermission, validateEnvironmentIsolation, type AppEnv, type RuntimeEnv } from "../src/shared/env";
+import { privateHomesRoute, readEnv, stagingPropertyAlertEvidence, stagingReminderRecipient, validateEnvironmentIsolation, type AppEnv, type RuntimeEnv } from "../src/shared/env";
 
 const mocks = [
   "MOCK_WHATSAPP_PROVIDER", "MOCK_PAYMENT_PROVIDER", "MOCK_LOGISTICS_PROVIDER",
@@ -193,24 +193,16 @@ function stagingRoutes() {
   return { routes, staging, withToken };
 }
 
-test("staging reminders require a private route and exact no-charge evidence", () => {
+test("the staging reminder setting names one Nigerian number and one attempt, and nothing else", () => {
   const { withToken } = stagingRoutes();
-  const settings = { ...withToken, STAGING_PRIVATE_TURNS_ENABLED: "true", CLOSED_BETA_PHONE_NUMBERS: source.STAGING_ALLOWED_RECIPIENT_PHONES };
-  const evidence = { routeId: "commerce-primary", accountId: "10002", phoneNumberId: "20002",
-    verifiedAt: "2026-12-31T09:00:00Z", expiresAt: "2026-12-31T12:00:00Z" };
-  const configured = { ...settings, STAGING_REMINDER_ZERO_CHARGE: JSON.stringify(evidence) };
-  for (const change of [{ routeId: "homes-primary" }, { accountId: "other" }, { phoneNumberId: "other" },
-    { verifiedAt: "yesterday" }, { verifiedAt: "2026-02-30T09:00:00Z" }, { verifiedAt: "2026-12-31Z" }, { expiresAt: evidence.verifiedAt }, { recipients: ["+2348000000002"] }]) {
-    assert.throws(() => readEnv({ ...settings, STAGING_REMINDER_ZERO_CHARGE: JSON.stringify({ ...evidence, ...change }) }),
-      /STAGING_REMINDER_ZERO_CHARGE/);
+  const named = (STAGING_REMINDER_SENDS: string) => stagingReminderRecipient(readEnv({ ...withToken, STAGING_REMINDER_SENDS }));
+  assert.equal(named("1:+2348000000001"), "+2348000000001");
+  assert.equal(named(""), undefined);
+  for (const value of ["1:*", "*", "2:+2348000000001", "0:+2348000000001", "11:+2348000000001", "1:+2348000000001,+2348000000002",
+    "+2348000000001", "1:2348000000001", "1:+447700900123", "1:+23480000000011", "1:", "yes"]) {
+    assert.throws(() => named(value), /STAGING_REMINDER_SENDS/, value);
   }
-  assert.throws(() => readEnv({ ...configured, STAGING_PRIVATE_TURNS_ENABLED: "false" }), /STAGING_REMINDER_ZERO_CHARGE/);
-  const open = { ...configured, STAGING_OPEN_ACCESS_ENABLED: "true", STAGING_ALLOWED_RECIPIENT_PHONES: "", CLOSED_BETA_PHONE_NUMBERS: "" };
-  assert.deepEqual(stagingReminderPermission(readEnv(open)), stagingReminderPermission(readEnv(configured)));
-  assert.deepEqual(stagingReminderPermission(readEnv(configured))?.zeroCharge, {
-    use: "due_reminder_service_message", routeId: evidence.routeId, addressId: evidence.phoneNumberId,
-    accountId: evidence.accountId, verifiedAt: evidence.verifiedAt, expiresAt: evidence.expiresAt,
-  });
+  assert.throws(() => readEnv({ ...source, STAGING_REMINDER_SENDS: "1:+2348000000001" }), /staging/, "a staging marker");
 });
 
 test("apartment alert evidence names the exact private route and Homes tenant, and grants nothing else", () => {
@@ -223,7 +215,7 @@ test("apartment alert evidence names the exact private route and Homes tenant, a
     verifiedAt: "2026-12-31T09:00:00Z", expiresAt: "2026-12-31T12:00:00Z" };
   const configured = readEnv({ ...base, STAGING_PROPERTY_ALERT_ZERO_CHARGE: JSON.stringify(evidence) });
   assert.equal(stagingPropertyAlertEvidence(configured)?.homesTenantId, "homes-test");
-  assert.equal(stagingReminderPermission(configured), undefined);
+  assert.equal(stagingReminderRecipient(configured), undefined);
   assert.equal(stagingPropertyAlertEvidence(readEnv(base)), undefined);
   for (const change of [{ routeId: "homes-primary" }, { accountId: "other" }, { phoneNumberId: "other" }, { homesTenantId: "other" },
     { verifiedAt: "yesterday" }, { expiresAt: evidence.verifiedAt }, { expiresAt: "2027-01-07T09:00:01Z" }, { extra: true }]) {

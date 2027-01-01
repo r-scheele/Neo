@@ -70,7 +70,7 @@ A notification kind can register its own reply where the runtime worker is compo
 
 A due reminder is a proactive notice, not a reply. It carries the person's own words to that person only, with Done,
 Snooze 15 mins and Reschedule buttons whose ids (`rt:due:...`) are checked again by the reminder conversation. See the
-RUNBOOK, "Due reminders", for when it is sent or held.
+RUNBOOK, "Due reminders", for when it is sent or held. Staging can send one, once, to one named number.
 
 Just before a notification goes out, Neo reads once more whether it is still covered and whether the person has stopped it. A dropped or busy database connection is not a refusal: the cost read is tried up to three times on the same attempt, and a check that stays unreadable puts the notice back with `check_unavailable`, to be decided again after 30 seconds. Putting it back is retried for about 20 seconds. If the database stays away longer than that, the attempt reads as unknown and is never resent, because Neo can no longer tell whether it went out. A clear refusal, or any other error in the cost read, holds the notice.
 

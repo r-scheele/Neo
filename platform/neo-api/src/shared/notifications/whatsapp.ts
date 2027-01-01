@@ -2,18 +2,15 @@ import type { AppDatabase } from "../db";
 import { getOutboxCommand, ProviderResponseError, resolveOutboxReconciliation } from "../durable-queue";
 import { withCanonicalParticipantLock } from "../identity";
 import type { ChannelRouteDirectory } from "../platform/channel-routing";
+import { ProviderCertificationRequiredError } from "../provider-certification";
 import type { WhatsAppOutboundMessage, WhatsAppProvider } from "../whatsapp-contracts";
 import type { MetaWhatsAppStatusReceipt } from "../whatsapp-provider";
 import { recordNotificationCost } from "./cost";
-import { reminderId } from "./contract";
-import { notificationBody, REMINDER_DUE } from "./disclosure";
+import { notificationBody, REMINDER_DUE, reminderActions } from "./disclosure";
 import { NotificationRejectedError, updateDelivery, type NotificationAdapter } from "./dispatch";
 import { notificationParticipant, recordProviderMarketingOptOut } from "./preferences";
 
 const callbackPrefix = "neo-notification:";
-
-/** Handled by the reminder conversation, which checks the owner and the version again. Titles fit WhatsApp's 20 characters. */
-const REMINDER_ACTIONS = [["done", "Done"], ["snooze", "Snooze 15 mins"], ["reschedule", "Reschedule"]] as const;
 
 export function createNotificationWhatsAppAdapter(provider: WhatsAppProvider): NotificationAdapter {
   return {
@@ -21,15 +18,12 @@ export function createNotificationWhatsAppAdapter(provider: WhatsAppProvider): N
       const [first] = intents;
       const template = eligibility.mode === "template" ? eligibility.template : undefined;
       const body = template && first?.eventType === "reminder" ? REMINDER_DUE : notificationBody(intents, report);
-      const reminder = first?.eventType === "reminder" && intents.length === 1 ? { id: reminderId(first), version: first.data.version } : undefined;
-      const action = (key: string) => reminder && REMINDER_ACTIONS.some(([name]) => name === key)
-        ? `rt:due:${key}:${reminder.id}:${reminder.version}` : undefined;
+      const actions = first && intents.length === 1 ? reminderActions(first) : [];
       const choices = template?.quickReplies.map((reply) => ({
-        ...reply, id: action(reply.choiceKey) ?? `${callbackPrefix}${attemptId}:${reply.index}`,
+        ...reply, id: actions.find(({ key }) => key === reply.choiceKey)?.id ?? `${callbackPrefix}${attemptId}:${reply.index}`,
       })) ?? [];
-      const interactive = reminder && !template ? {
-        type: "button" as const, body,
-        buttons: REMINDER_ACTIONS.map(([name, title]) => ({ id: action(name)!, title })),
+      const interactive = actions.length && !template ? {
+        type: "button" as const, body, buttons: actions.map(({ id, title }) => ({ id, title })),
       } : undefined;
       const components: Array<Record<string, unknown>> = [];
       if (template?.bodyParameters.length) {
@@ -72,6 +66,8 @@ export function createNotificationWhatsAppAdapter(provider: WhatsAppProvider): N
                 throw new NotificationRejectedError("provider_rejected", error.status === 429);
               }
             }
+            // The send guard stopped it before WhatsApp saw it, so the outcome is known.
+            if (first?.eventType === "reminder" && error instanceof ProviderCertificationRequiredError) throw new NotificationRejectedError("send_refused");
             throw error;
           }
         },

@@ -1,4 +1,4 @@
-import type { WhatsAppOutboundMessage } from "../src/shared/whatsapp-contracts";
+import type { WhatsAppOutboundMessage, WhatsAppProvider } from "../src/shared/whatsapp-contracts";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -25,6 +25,7 @@ import {
   revokeProviderCertification,
   validProviderCertification,
   type ProviderCertificationCheck,
+  type ProviderCertificationGate,
   type ProviderCertificationTarget,
 } from "../src/shared/provider-certification";
 
@@ -396,4 +397,16 @@ test("open staging keeps chat files only in isolated staging storage, and only o
     await assert.rejects(async () => await createCertifiedUploadStorage(db, memory, gate, undefined).put("k", file), /disabled because/);
     assert.equal(stored.length, 2);
   });
+});
+
+test("one prepared WhatsApp message is one send, however often it is called", async () => {
+  const sends: WhatsAppOutboundMessage[] = [];
+  const provider = createCertifiedWhatsAppProvider({} as AppDatabase, { name: "meta", sendMessage(message: WhatsAppOutboundMessage) {
+    sends.push(message);
+    return { providerMessageId: "wamid.fixture" };
+  } } as unknown as WhatsAppProvider, { required: false } as ProviderCertificationGate);
+  const send = await provider.prepareMessageSend!({ toPhoneNumber: "+2348000000001", messageType: "text", body: "Hello" });
+  await send();
+  await assert.rejects(async () => { await send(); }, /already sent once/);
+  assert.equal(sends.length, 1);
 });

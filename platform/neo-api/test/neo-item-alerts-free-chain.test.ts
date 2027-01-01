@@ -62,7 +62,7 @@ const composed = composeItemAlerts(db, env, { origin: "https://shop.example.test
     },
   })!;
 // Composed with reminder delivery, as a server with both does.
-const both = composeReminderDelivery(db, env, new Map([[route.routeId, route]]), new Map([[route.routeId, provider]]), new Map(),
+const both = composeReminderDelivery(db, env, new Map([[route.routeId, route]]), new Map([[route.routeId, provider]]),
   { routeId: route.routeId }, composed)!;
 // Lets a test change a listing after the alert is decided and before the last check.
 let beforeTransport: (() => Promise<unknown>) | undefined;

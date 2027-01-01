@@ -148,7 +148,7 @@ Open access in Neo does not lift Meta's own limits. A Meta test sender still del
 
 ### Rollback
 
-Stop the new worker first. Restore the previous public staging commit, image and release labels with their matching environment. Keep public access on and both tester lists empty. To roll back only the private conversation features, unset `STAGING_PRIVATE_HOMES_ROUTE`, `STAGING_PROPERTY_ALERT_ZERO_CHARGE` and `STAGING_REMINDER_ZERO_CHARGE` together with setting `STAGING_PRIVATE_TURNS_ENABLED=false` before restarting. Leaving either dependent setting populated prevents startup. Keep the database tables, consent records, delivery history and privacy handling. Do not reverse migrations.
+Stop the new worker first. Restore the previous public staging commit, image and release labels with their matching environment. Keep public access on and both tester lists empty. To roll back only the private conversation features, unset `STAGING_PRIVATE_HOMES_ROUTE` and `STAGING_PROPERTY_ALERT_ZERO_CHARGE` together with setting `STAGING_PRIVATE_TURNS_ENABLED=false` before restarting. Leaving either dependent setting populated prevents startup. To stop the one approved reminder, unset `STAGING_REMINDER_SENDS`. Keep the database tables, consent records, delivery history and privacy handling. Do not reverse migrations.
 
 **Replayed or reclaimed Homes codes.** Once a send has started, a command with no saved receipt returns to `reconciling` on every later attempt, including after the code has expired or a setting has changed. It is never sent again and is not reported as skipped. A command that never started a send is still skipped. Check with `node --import tsx --test test/homes-mobile-auth-delivery.test.ts`.
 
@@ -318,13 +318,9 @@ A reminder confirmed in WhatsApp is delivered through the notification records, 
 `platform/neo-api/src/entry/reminder-delivery.ts` decides whether this server can send it. Without that composition,
 nothing is sent. It does not switch `NEO_NOTIFICATION_DISPATCH_ENABLED` on.
 
-Who can be sent to is decided by each person's own records, not by a tester list (#1012): the permission given by
-confirming the reminder, no later STOP, an account, the route and the no-charge record. The reminder and item match
-alert compositions do not read `STAGING_ALLOWED_RECIPIENT_PHONES` or `CLOSED_BETA_PHONE_NUMBERS`, and open access does
-not turn them off. A composition without its approval (`reminderDeliveryPermission` or `itemAlertPermission`) still
-sends nothing. Item match alerts are still limited to the recipients named in their spending approval (below), so
-opening access does not make anyone else eligible for a paid alert. Startup checks and the staging provider's own
-recipient guard are separate: see [`WHATSAPP_STAGING_E2E.md`](WHATSAPP_STAGING_E2E.md).
+On staging this can send **one reminder, once, to one number** (#517). See
+[the one staging reminder](#the-one-staging-reminder-517). Everyone can still create, list and change reminders;
+without delivery the reply says so. Item match alerts keep their own spending approval and recipients (below).
 
 What is sent:
 
@@ -334,7 +330,7 @@ What is sent:
   `template_unavailable`. A deployment currently never uses a template for reminders.
 
 Quiet hours, the daily count, weekends-only and summary preferences do not delay a reminder, because the person chose the
-time. STOP, permission (given by confirming the reminder), a pause, the route and the no-charge check still apply.
+time. STOP, permission (given by confirming the reminder), a pause, the route and, on staging, the checks below still apply.
 
 Permission is granted with `grantReminderPermission`, naming the turn that carried the confirmation. A STOP, or a
 stop of task updates, received after that turn wins, even if a START follows (migration 217 keeps the stop's receipt
@@ -350,23 +346,120 @@ not that the phone received it. `unknown` (a timeout) is never resent.
 
 Local and test: give the server a `reminderDeliveryPermission` with the route; the mock provider sends.
 
-Staging needs all of the following, and sends nothing if any is missing:
+### The one staging reminder (#517)
 
-1. Enable `STAGING_PRIVATE_TURNS_ENABLED` for customer conversations. Neo Test accepts new WhatsApp senders
-   without a tester list. Each customer must still confirm their own reminder.
-2. The configured Meta number and business account, with a current provider certification.
-   Staging records that certification under `PROVIDER_CERTIFICATION_ENVIRONMENT`, a name such as `staging-lagos-1`.
-   Reminder and item alert delivery are composed only for that exact name; a certification recorded under another
-   name, including plain `staging`, does not count. Check with `test/neo-staging-certification-name.test.ts`.
-3. Choose a verified delivery path for this route. For paid service messages, follow
-   [paid reminder spending approval](#paid-reminder-spending-approval-517). No paid approval is currently recorded.
-   For free delivery, verify the business account and sending number incur no charge and set
-   `STAGING_REMINDER_ZERO_CHARGE` as described in [staging checks](WHATSAPP_STAGING_E2E.md).
-   The confirmation lasts at most seven days. The service rate for the recipient’s market must be zero
-   at the due time and at dispatch. The [recorded Nigerian service rate](neo-core/0517-provider-pricing.md)
-   is positive. Never enter a zero rate to represent unused allowance. Verify the actual account and
-   message category before importing any replacement rate.
-4. `NEO_TASK_WAKE_PRODUCTION_ENABLED` so that due times wake.
+`STAGING_REMINDER_SENDS=1:<the owner's +234 number>` lets staging send that person one reminder, ever. Any other
+count, a list or `*` stops the server at startup. Empty sends none. Widening it needs the owner's decision and a code
+change, not a setting. The code is `src/shared/notifications/owner-test.ts`. **It is off, and nobody has approved turning
+it on.** See the limits below first.
+
+**The test is four messages, each at most once, ever:**
+
+| Message | Leaves when |
+| --- | --- |
+| The question | Neo asks "Confirm reminder?" about a new one-time reminder due within five minutes. This starts the test |
+| "Reminder saved" | The person taps the question. A second "Confirm reminder" gets nothing. "Cancel" after it stops the reminder and gets the last reply |
+| The reminder | It is due, and everything below holds |
+| One last reply | The person does anything else. Neo answers it once, whatever it is, and the test is over |
+
+The test also ends by itself ten minutes after the question. Nothing before the question counts, and a sign-in does not
+start it. Once it is over, replies follow the usual rules at once: nobody waits for an answer, a sign-in link included.
+No reply in the test carries reminder buttons, so nothing new can grow out of it. A retry, a copy or a text version of a
+message that was already paid for is refused.
+
+Anything else the person says before the reminder has gone also cancels it, so their list and the saved reminder agree
+that it is not coming. The last reply can come from the shopping number or the Homes number. A message to a registration
+number ends the test too, but gets no answer that one time, because that number keeps nothing about what a message quotes
+and a later quote of its answer could not be recognised. Sending it again works.
+
+**What the reminder needs.** It does not need the 12-check provider certification and does not create one. Every other
+proactive send still does. The worker (before it takes the attempt, and again before it sends) and the send guard (last)
+each require all of this:
+
+- It is the reminder the test began with: one-time, unchanged, and no more than three minutes late.
+- The request is a stored, signature-checked WhatsApp message from that number to the staging number, and the
+  confirmation is a later tap on the question's own button. Both are within 24 hours by WhatsApp's own time. Typing
+  "Confirm reminder" is not enough, because words can be typed before the question arrives.
+- Task updates are allowed and there is no STOP. The send is never a template. The send guard also requires no pause, no
+  message waiting to be read, and exactly the reminder's text and three buttons.
+- At least 30 seconds of the test are left. The send guard reads permission last, then the clock, against the end of the
+  test, the three minutes and the 24 hours together. The reminder can only be sent at once, never prepared for later.
+- The attempt has not been used. It is used up as soon as it is taken, whatever follows: delivered, refused, rate
+  limited, timed out, or stopped by a later check. Nothing gives it back, including a restart, an erasure or a new setting.
+
+**Cost.** All four messages must fit in US$0.05 before the question may start the test. Each is the recorded list price
+plus 30%: US$0.0067 becomes US$0.00871, so four set aside US$0.03484. They count as if charged, whether or not Meta's free
+allowance covers them. There are no certification messages. The 30% is a reserve, not a tax rate: Meta's pricing page does
+not say whether tax is added, and nobody has read it from an invoice. Nigerian VAT is 7.5%, and the highest standard VAT
+anywhere is 27% (Hungary). Sources are in [`neo-core/0517-provider-pricing.md`](neo-core/0517-provider-pricing.md).
+Without a verified price and a verified exchange rate no test starts, and the question says the reminder will not be
+delivered. An estimate does not count. If the price rises during the test, the reminder needs room for itself and the last
+reply, and the last reply, such as a sign-in link, only for itself.
+
+Each message is paid for on its own line in `audit_logs`, committed before it leaves, so one that fails stays paid for.
+Lines are only added, under a lock, and hold random ids, never a name or number. To read the test:
+
+```sql
+SELECT created_at, action, after_snapshot FROM audit_logs WHERE entity_type = 'neo_reminder_test' ORDER BY created_at;
+```
+
+`notification.reminder_test_sent` is a message with its step and US cents. `notification.reminder_test_over` is the end.
+
+**After the test**, a tap on one of its reminder buttons, or a message that quotes it, does nothing and gets no answer.
+Neo drops it before acting on it, and the send guard checks again. Reminder questions still open from the test are closed,
+and its reminder leaves the person's list. A button on the last reply still works, because it belongs to what the person
+asked last, such as confirming a deletion request. STOP is applied as soon as it arrives, whatever it quotes.
+
+The test belongs to the person who asked, not to the setting. Emptying the setting, or naming someone else, only stops a
+reminder that has not gone yet. Once the person is erased, the setting says whose test it was, but not if the number it
+names has older messages still on record, because erasing somebody empties theirs. Nobody else's messages, reminders or
+questions are touched. After an erasure, one message that taps or quotes the exact id of a test message gets no answer,
+whoever sends it. Only the erased person has those messages.
+
+Limits to know:
+
+- **One message can still get out, so the test must stay off.** Erasure deletes the reminder's WhatsApp id and the
+  person's number. If the setting is emptied as well, Neo cannot tell that words quoting the reminder are about it, and
+  answers them as a new request at their own cost. The same is true of a quote of any test message whose id never came back,
+  and of a message written during the test that first arrives after both. `KNOWN LIMIT` in
+  `test/neo-reminder-four-messages.test.ts` shows it. While the setting is still there, Neo suppresses all of these, for
+  that person only: late messages by the time WhatsApp signed on them, and any quote it cannot place. So keep the setting
+  unchanged until the test is over and its messages have been answered. Do not name someone else after an erasure either:
+  the three kinds above then get out as if it were empty.
+- If the last reply was a sign-in link, its WhatsApp id is never kept. From then on a quote of any message Neo cannot place
+  gets no answer for that person. The same words unquoted do.
+- If the price rises so far that the last reply no longer fits, or the price or exchange rate expires during the test,
+  that one reply does not leave, even a sign-in link. The test is over, and the next message is answered as usual.
+- **Do not run the real test until the button fix (#1063) is on staging.** Since #1049, about 1 in 280 button taps is
+  damaged by redaction before Neo reads it. If that is the tap on "Confirm reminder", no reminder is saved and the test
+  is used up. If a reminder does not appear after a tap, look for the damage before anything else:
+  `SELECT id, created_at FROM inbox_events WHERE payload_json LIKE '%[REDACTED SECRET]%' ORDER BY created_at DESC LIMIT 5;`
+- A second message sent in the same second as the end of the test, or before it, gets no answer. Neither does one written during the
+  test that arrives after it. The person has to write again.
+- Typing "Confirm reminder" saves the reminder, and the reply says so, but it is never sent. On the reminder itself,
+  "Snooze" is answered but sends nothing later, and "Reschedule" ends the test without an answer.
+- Quoting a message of the test in any later request, even one to delete data, gets no answer. Sending it unquoted does.
+- The test runs once in a database. If it ends without a reminder, another try needs a new decision and a code change.
+  So turn on task wakes before the setting, or the question starts a test that cannot finish.
+- The provider canary sends outside this guard, so it refuses to send while the setting is on. A canary after that is its
+  own spend, with its own go-ahead.
+- "Once" means once in that database. The server cannot tell whose number it was given. Nigerian numbers only.
+
+Before setting it, the server also needs:
+
+1. `STAGING_OPEN_ACCESS_ENABLED`, `STAGING_PRIVATE_TURNS_ENABLED` and `NEO_WHATSAPP_ACCOUNT_TIMEZONE`.
+2. `NEO_TASK_WAKE_PRODUCTION_ENABLED`, so due times wake. It starts **every** kind of task wake, so first check what is
+   already overdue: `SELECT count(*), min(next_due_at) FROM neo_task_wake_rules WHERE status = 'active' AND next_due_at <= now();`
+3. The WhatsApp price and a verified exchange rate, loaded with the
+   [pricing import](neo-core/0517-provider-pricing.md#load-whatsapp-costs-on-staging). Never enter a guessed rate.
+
+No certification, paying workspace or approval page is needed. Check with
+[the readiness script](STAGING_READINESS.md#check-the-one-reminder-and-rental-alerts-separately). Whether the attempt is used:
+`SELECT created_at FROM audit_logs WHERE action = 'notification.reminder_reserved';`
+
+Run `node --import tsx --test test/neo-reminder-delivery.test.ts` for each refusal above, and
+`node --import tsx --test test/neo-reminder-four-messages.test.ts` for the whole test from the signed message to the send,
+with only Meta's own call replaced.
 
 ## WhatsApp pricing evidence
 
@@ -383,7 +476,7 @@ matches phone numbers, so it leaves these rows in place.
 The rows are not an amount or an invoice. They decide only whether a notification cost line and its budget hold
 are charged, free or still open (see [notification cost accounting](specs/DESIGN-SPEC-0515-notification-delivery.md#cost-accounting)
 and [ordinary reply costs](#ordinary-reply-costs)).
-They do not feed `STAGING_REMINDER_ZERO_CHARGE`, and a past receipt says nothing about the next message. The same message
+A past receipt says nothing about what the next message will cost. The [one staging reminder](#the-one-staging-reminder-517) does not use them. The same message
 appears once for each receipt that carried pricing, so count distinct references, not rows. Capture starts
 when this build runs; earlier pricing blocks were not kept. If a write fails, receipt handling carries on
 and the log shows `whatsapp.pricing_evidence.unrecorded`.
@@ -481,61 +574,6 @@ refuse it, and `replay-outbox` returns it to `reconciling` without sending. Afte
 `dead_letter`, and `replay-outbox` then makes one new attempt. A dead letter from before this change is brought
 back to `reconciling` with `replay-outbox`; it has no receipt token and stays there.
 Rules: [turning alerts on](neo-core/PRIVATE-DEMAND-REQUESTS.md#turning-alerts-on).
-
-### One-time staging reminder test approval (#517)
-
-Staging only, and off unless `STAGING_REMINDER_TEST_OWNER_USER_ID` names one account. Production, local and
-test refuse the setting. It needs the personal item pages (`STAGING_PERSONAL_ITEMS_ENABLED`), the imported
-WhatsApp price and a current USD quote.
-
-1. Read the account's user id from the staging database. Set `STAGING_REMINDER_TEST_OWNER_USER_ID` to it and
-   `STAGING_REMINDER_TEST_CAP_KOBO` to the expected price of one message in kobo (926 at USD 0.0067 and
-   NGN 1,381.51), then restart. Any other computed price is refused. Do not put the id in a ticket, a commit or a chat.
-2. That person opens `/sell` with their existing sign-in. A new sign-in makes Neo send a message, which counts
-   against the test budget, so do not start one without deciding that.
-3. They open `/sell/reminder-test` and press **Approve one reminder**. This creates one empty staging
-   workspace that they own and records one [one-time reminder approval](#paid-reminder-spending-approval-517)
-   in their name: one send, capped at one message's estimate (never above US$0.05), for at most two hours
-   inside one UTC day and the quote's life. The approval records the amount and expiry the page showed; a page
-   left open never extends them, and a changed price or setting refuses the press (reload to see current terms). No other account's page exists, nobody's role changes, and only
-   one approval can ever be recorded here.
-4. The page shows the approval. The operator sets it as `STAGING_REMINDER_BUDGET_APPROVAL` with
-   `NEO_WHATSAPP_ACCOUNT_TIMEZONE` and restarts. Confirm exactly one reminder afterwards. The page is headed "Staging test" and shows the same UTC minute that the operator and signed approval use. The cutoff rounds down before signing.
-
-**Withdraw approval** on the same page records a zero limit. Afterwards unset these settings. Check with
-`node --import tsx --test test/staging-reminder-test-approval.test.ts` from `platform/neo-api`.
-
-### Paid reminder spending approval (#517)
-
-A reminder with a price can only be sent inside a recorded approval (`ReminderBudget` in
-`platform/neo-api/src/entry/item-alert-budget.ts`). **None has been approved or recorded.** It follows the item alert
-rules below (billing manager, audit, cap, emergency stop, holds) with three differences: the billing category is
-`service` only, it names no recipient and so covers anyone who confirmed a reminder on the route, and its limit rows use
-the budget category `reminder_service_messages` with audit actions `reminder_budget.recorded` / `.revoked`.
-
-Record it with `recordReminderBudget(db, approval)` and stop it with `revokeReminderBudget(db, approval, userId)`; there
-is no command line for either. The staging server takes the recorded approval from `STAGING_REMINDER_BUDGET_APPROVAL`:
-one JSON object with `reference`, `approvedByUserId`, `payerWorkspaceId`, `environment` (`staging`), `routeId`,
-`routeBinding`, `categories` (`["service"]`), `period`, `capMinor`, `effectiveAt` and `expiresAt`. A `recipients` field
-is rejected. Unset or unreadable means no paid permission; an unreadable value logs `neo.reminders.approval_unreadable`.
-With open access off, a number must also be on both tester lists before money is offered or held. If a zero-charge
-confirmation names another route, the approval is left out. This setting only supplies the permission: the reminder
-composition decides whether and how to use it. Test with `test/neo-reminder-budget.test.ts`.
-
-**One-time reminder approval.** Add `"once": {"recipient": "+234…"}` to a reminder approval to narrow it to a single send attempt. Money is held only when that account has exactly one one-time reminder on the route confirmed after `effectiveAt` (cancelled ones count, snoozed and repeating ones do not) and it is the one falling due. Two or more are ambiguous: nothing is held until a new approval with a later `effectiveAt`. Chat can still offer a second reminder after the first is confirmed, and confirming it voids both, so confirm exactly one. Any hold uses the approval up, including one later released or with an unknown outcome. So if the last cost read fails three times in a row, the released hold has used the approval and that reminder is held. A new approval with a later `effectiveAt` allows one more attempt, so count each approval against the spending the owner allowed. While it is configured the zero-charge proof is ignored. Set `capMinor` to one message's estimate. It does not meter replies or certification messages, and it does not turn off item or property alerts: leave their approval and zero-charge variables unset. It does not replace the customer's consent either: confirming a reminder still grants ongoing task updates. Check with `node --import tsx --test test/neo-reminder-budget.test.ts`.
-
-The paid path also needs these on web and worker, then a restart:
-
-- `NEO_WHATSAPP_ACCOUNT_TIMEZONE`: the IANA time zone of the Meta account's billing month, as the account shows it.
-  While it is empty the paid approval is ignored without an error.
-- `NEO_TASK_WAKE_PRODUCTION_ENABLED=true`: without it no due reminder is picked up. The staging template leaves it
-  `false`. This setting starts all task wake sweeps. Check overdue tasks and upgrade every outbox consumer first.
-  Follow [the task wake rollout and rollback steps](neo-core/OPERATOR-RUNBOOK.md#recover-local-task-wakes)
-  to stop new work and drain pending commands before rolling back.
-
-Neither setting approves spending. A delivered reminder keeps its hold until Meta's signed receipt states the price:
-a free receipt settles it at zero, a charged one at the rate, and without either it stays held against the cap. Check
-with `node --import tsx --test --test-name-pattern="receipt settles" test/neo-reminder-delivery.test.ts`.
 
 ### Item match alert spending limit (#959)
 

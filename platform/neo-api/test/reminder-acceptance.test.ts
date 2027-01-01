@@ -206,7 +206,7 @@ for (const scenario of ["restart", "change time", "reschedule", "cancel saved", 
     } };
     const routeId = "commerce-primary";
     const routes = channelRoutesById(whatsappRouteDirectoryFromEnv(chat.env));
-    const delivery = composeReminderDelivery(db, chat.env, routes, new Map([[routeId, provider]]), new Map(),
+    const delivery = composeReminderDelivery(db, chat.env, routes, new Map([[routeId, provider]]),
       scenario === "route disabled" ? undefined : { routeId });
     const tick = (at = now) => runDurableWorkerOnce(db, {
       inbox: () => assert.fail("Unexpected inbound message"),

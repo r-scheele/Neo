@@ -101,7 +101,9 @@ export type WhatsAppOutboundMessagePayload = {
 export type WhatsAppOutboundMessage = WhatsAppOutboundMessagePayload & {
   toPhoneNumber: string;
   channelAddress?: { businessAccountId: string; phoneNumberId: string; routeId?: string };
-  commandContext?: { commandId: string; idempotencyKey: string; attempt: number; timeoutMs: number; traceId: string; statusCallbackData?: string };
+  commandContext?: { commandId: string; idempotencyKey: string; attempt: number; timeoutMs: number; traceId: string; statusCallbackData?: string;
+    /** What a reply that is never queued answers, for the send guard. It is not sent to the provider. */
+    inReplyTo?: { occurredAt?: string; quotedMessageId?: string } };
   deliveryFailureFallback?: WhatsAppOutboundMessagePayload;
 };
 
