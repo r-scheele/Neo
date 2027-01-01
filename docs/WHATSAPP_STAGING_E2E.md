@@ -376,7 +376,8 @@ If you change the rent while Neo is asking for the move-in date, Neo asks for th
 Reply to (quote) an older message to check that it never decides for a newer one. Ask for a ₦2.5m rent, then ₦2m, and send “Confirm rent” as a reply
 to the ₦2.5m question: nothing changes, and Neo shows the ₦2m question again. The same holds for “Confirm change”, “Replace search” and “Allow alerts”.
 After replacing a Karsana search with Jabi, “Change my apartment budget to ₦2.5m” as a reply to the old Karsana message gets “Which home search do you mean?”.
-Buttons, answers without a quote and replies to the open question work as before.
+This holds even when Neo asked the same question twice: only a reply to the newest one counts. “Cancel property watch”, pausing, resuming and “Notify me”
+as a reply to an older home message, or to a match alert, change nothing either. Buttons, messages without a quote, replies to the open question and STOP work as before.
 The answer expires after 15 minutes. After another topic, name the home (“Change my apartment area to Lekki”).
 Must-haves and move-in dates cannot be changed this way on the Commerce number yet.
 

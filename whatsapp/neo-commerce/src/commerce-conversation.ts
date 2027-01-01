@@ -2788,6 +2788,9 @@ export async function ingestWhatsAppWebhook(
       commerceState = previousCommerceState;
       outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider,
         await privateTurn(transaction, user.id, turnFocus), now);
+      // Delivery, retries and a text fallback keep this column, so a later quote can be matched to what the message showed.
+      if (turnFocus.shows?.length) await transaction.execute(
+        "UPDATE message_events SET parsed_intent=concat_ws(' ', parsed_intent, $2::text) WHERE id=$1", [outboundMessage.id, turnFocus.shows.join(" ")]);
       conversationalReplySent = true;
     } else if (isConversationalTurn && deliveryTurn) {
       currentIntent = chatIntentValue(session.currentIntent) ?? "unknown";
@@ -11215,7 +11218,8 @@ function mapMessageEvent(row: MessageEventRow): MessageEventRecord {
     messageType: row.message_type,
     body: row.body ?? undefined,
     mediaUrl: row.media_url ?? undefined,
-    parsedIntent: row.parsed_intent ?? undefined,
+    // On Neo's own messages the column lists markers, not an intent.
+    parsedIntent: row.direction === "inbound" ? row.parsed_intent ?? undefined : undefined,
     aiResponseId: row.ai_response_id ?? undefined,
     rawPayload: row.raw_payload ? (JSON.parse(row.raw_payload) as unknown) : undefined,
     createdAt: row.created_at,
