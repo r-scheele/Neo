@@ -331,6 +331,23 @@ export async function applyVerifiedNotificationIngress(db: AppDatabase, phone: s
   });
 }
 
+/**
+ * Whether this person ever stopped apartment alerts: STOP, "stop apartment alerts" or "stop promotions", applied or
+ * still waiting. One statement, so it can be the last read before a send. START does not undo it, and nothing does yet:
+ * Homes has no safe way to tell an agreement given after the stop from one given before it. Every version already saves
+ * what this reads.
+ */
+export async function apartmentAlertsStopped(db: AppDatabase, phone: string): Promise<boolean> {
+  return Boolean(await db.queryOne(
+    `SELECT 1 WHERE EXISTS (SELECT 1 FROM neo_notification_ingress WHERE phone = $1
+         AND (command IN ('stop_all', 'stop_marketing') OR command = 'stop_purpose' AND purpose = 'apartment_match_alerts'))
+       OR EXISTS (SELECT 1 FROM users person JOIN neo_notification_preferences choice ON choice.participant_id = person.id
+         WHERE person.phone_number = $1 AND (choice.opted_out OR choice.opted_out_at IS NOT NULL))
+       OR EXISTS (SELECT 1 FROM users person JOIN neo_notification_permissions permission ON permission.participant_id = person.id
+         WHERE person.phone_number = $1 AND permission.scope = 'purpose' AND permission.scope_key = 'apartment_match_alerts'
+           AND (NOT permission.granted OR permission.stopped_receipt_order IS NOT NULL))`, [phone]));
+}
+
 // A late turn may report the opt-out, but must never apply a pending command itself.
 export async function hasAppliedNotificationStop(db: AppDatabase, participantId: string, inboxEventId: string) {
   return Boolean(await db.queryOne(

@@ -105,7 +105,7 @@ test("publishing a listing to many matching searches", { timeout: 180_000 }, asy
       let started!: () => void, finish!: () => void;
       const sending = new Promise<void>((resolve) => { started = resolve; });
       const finished = new Promise<void>((resolve) => { finish = resolve; });
-      const sent = dispatchHomesMatchAlert(db, command, async () => { started(); await finished; return { providerMessageId: "sent", rawPayload: {} }; });
+      const sent = dispatchHomesMatchAlert(db, command, async () => async () => { started(); await finished; return { providerMessageId: "sent", rawPayload: {} }; });
       let waiting: NodeJS.Timeout | undefined;
       try {
         await Promise.race([sending, sent.then(() => { throw new Error("the alert was not sent"); })]);

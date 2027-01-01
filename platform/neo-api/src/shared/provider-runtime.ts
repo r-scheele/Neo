@@ -1305,6 +1305,10 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
               await requireAllowance();
               return await provider.sendMessage(message);
             },
+            async prepareMessageSend(message) {
+              await requireAllowance();
+              return await provider.prepareMessageSend?.(message) ?? (() => provider.sendMessage(message));
+            },
           }, dependencies.uploadStorage, { baseUrl: dependencies.appUrl ?? "", secret: dependencies.identityHashSecret ?? "" }, { urgencyAccessEnabled: dependencies.homesUrgencyAccessEnabled });
         } catch (error) {
           if (error instanceof HomesMatchAlertQuotaDenied && matchAlert) {

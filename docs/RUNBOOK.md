@@ -359,9 +359,26 @@ Each STOP case prints when the STOP was saved and how many provider calls follow
 must show 0. A notice held as `send_refused` was refused by the send guard, usually because the provider certification
 has lapsed: nothing was sent and no money stays held. It is not retried.
 
-Test files that build a notification sender import `test/support/block-network.ts`. It refuses any connection that
-leaves this machine, in CI and locally, and fails the file even when the code under test hides the error. Import it in
-a new test that uses a real provider client. It does not cover separate processes, such as a browser.
+Test files that build a notification sender import `test/support/block-network.ts`. It refuses a connection to
+any host name or address other than this machine, in CI and locally, and fails the file even when the code under test
+hides the error. Import it in a new test that uses a real provider client. It does not cover DNS lookups on their own,
+UDP, worker threads, separate processes such as a browser, or a custom lookup that points `localhost` elsewhere. Run
+the tests without another network blocker in `NODE_OPTIONS`: it can hide a call from this one.
+
+Homes alerts have their own sender and the same rule. Check it with `test/homes-alert-stop.test.ts`.
+
+#### Before Homes alerts are turned on
+
+Keep `HOMES_MATCHING_ENABLED=false` on every Neo application until all of these are true:
+
+- Every running application has the version that obeys a stop (#1073). Older versions send Homes alerts after a STOP.
+- A separate change lets someone who stopped agree again, and the Homes chat and app show when alerts are stopped. Until
+  then, anyone who ever sent **STOP**, **stop apartment alerts** or **stop promotions** gets no Homes alert, even after
+  START or a new agreement, and Neo does not tell them why.
+- The owner approves turning alerts on.
+
+With the setting off, a worker finishes a queued Homes notice without sending it. The stop check needs no migration and
+no step for a deploy or rollback: it reads what older versions already save, so a stop they handled counts.
 
 To see what happened to one occurrence use `reminderDeliveryStatus`. `accepted` means the provider took the message,
 not that the phone received it. `unknown` (a timeout) is never resent.
