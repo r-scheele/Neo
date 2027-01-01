@@ -16,9 +16,9 @@ after(async () => { await db.close(); });
 
 const WRITTEN = "Hey there! What do you need?";
 
-async function send(phone: string, body: string, messageType: "text" | "interactive" = "text") {
+async function send(phone: string, body: string, messageType: "text" | "interactive" = "text", on = db) {
   const eventId = randomUUID();
-  const result = await ingestWhatsAppWebhook(db, {
+  const result = await ingestWhatsAppWebhook(on, {
     verifiedEvent: { eventId, providerMessageId: eventId, fromPhoneNumber: phone, channelRoute: alertRoute, messageType, body, rawPayload: {} },
     conversationPlanner: { ...mockConversationPlanner, greet: async () => WRITTEN },
     privateTurnsEnabled: true, ownerEntry: async () => "https://example.test/sell",
@@ -73,6 +73,28 @@ test("hello still opens the workspace of someone who has a shop", async () => {
     assert.equal(await role(phone), "seller");
     assert.equal(await source(phone), undefined);
   }
+});
+
+test("the shop summary shows a change saved while the greeting was being prepared", async () => {
+  const phone = "+2348011119007";
+  await seedExistingSeller(db, phone);
+  await send(phone, "Hello");
+  let renamed = false;
+  // Another page saves right after the chat's first look at the shop, before the chat's own transaction.
+  const busy = new Proxy(db, { get(target, key) {
+    const value = Reflect.get(target, key);
+    if (typeof value !== "function") return value;
+    return async (...args: unknown[]) => {
+      const found = await value.apply(target, args);
+      if (!renamed && /FROM stores/i.test(String(args[0]))) {
+        renamed = true;
+        await db.execute("UPDATE stores SET name = 'Ada Phones' WHERE slug = 'shop-' || merchant_id AND name = 'WhatsApp Shop 9007'");
+      }
+      return found;
+    };
+  } });
+  assert.match((await send(phone, "Hello", "text", busy)).text, /^Welcome back to Ada Phones\./);
+  assert.ok(renamed);
 });
 
 test("a private seller can change the price and save, and hello does not send them to a shop", async () => {
