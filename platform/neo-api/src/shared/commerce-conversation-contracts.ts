@@ -8,7 +8,7 @@ import { type ConversationReadPlanResult } from "./conversation-plan";
 import { type SemanticTurnDelta } from "./conversation-policy";
 import { type SellerOrderActionIntent } from "../commerce/seller-orders";
 import { type CommerceSessionState, type ConversationEntities, type ConversationIntentDecision, type ConversationStateChange, type ConversationToolName } from "./conversation-state";
-import type { MessageType, WhatsAppOutboundMessagePayload, MaybePromise } from "./whatsapp-contracts";
+import type { MessageType, WhatsAppOutboundMessage, WhatsAppOutboundMessagePayload, MaybePromise } from "./whatsapp-contracts";
 import type { PresentationOffer } from "./presentation";
 import type { GreetingWriter } from "./conversation-greeting";
 import type { ConversationalAct, ConversationalReplyChecker, ConversationalReplyWriter } from "./conversation-about-neo";
@@ -234,6 +234,8 @@ export type ChatMetadata = {
   personalSalePrompt?: "intent" | "private";
   saleCancel?: {
     id: string; expiresAt: number;
+    /** Something else was started since, so a loose “make it 330k” may not be about this sale. Its buttons still work. */
+    paused?: boolean;
     draft?: {
       userId: string; tenantId: string; routeId: string; sources: string[]; actions: string[];
       reference?: string; version?: number; addingPhoto: boolean;
@@ -330,7 +332,7 @@ export type MessageEventRecord = {
   createdAt: string;
 };
 
-export type WhatsAppOutboundMessageContent = string | WhatsAppOutboundMessagePayload;
+export type WhatsAppOutboundMessageContent = string | (WhatsAppOutboundMessagePayload & Pick<WhatsAppOutboundMessage, "alongsideEventId">);
 
 export type ConversationReplyMode = "text" | "button" | "list" | "cta_url";
 

@@ -97,10 +97,14 @@ export function saleAction(event: Event, control: Control | undefined, now: stri
     : event.messageType === "text" && text.toLowerCase() === labels[action].toLowerCase()));
 }
 
-export function saleFollowUp(event: Event, control: Control | undefined, now: string) {
+// `asked` means the sale was the last thing said. A photo or a bare “yes” answers it only then.
+export function saleFollowUp(event: Event, control: Control | undefined, now: string, asked: boolean) {
   if (!control?.draft || event.forwarded || control.expiresAt <= Date.parse(now)) return false;
-  return event.messageType === "image" || !!saleAction(event, control, now) || (event.messageType === "text"
-    && (!!saleFields(event.body ?? "") || mainPhoto.test(event.body?.trim() ?? "") || /^(?:publish|confirm|yes|review listing|add photos)[.!]?$/i.test(event.body?.trim() ?? "")));
+  const text = event.body?.trim() ?? "";
+  if (saleAction(event, control, now)) return true;
+  if (event.messageType === "text" && !control.paused && (saleFields(text) || mainPhoto.test(text))) return true;
+  return asked && (event.messageType === "image"
+    || (event.messageType === "text" && /^(?:publish|confirm|yes|review listing|add photos)[.!]?$/i.test(text)));
 }
 
 type Result = { body: string; control?: Control; buttons?: { id: string; title: string }[] };
