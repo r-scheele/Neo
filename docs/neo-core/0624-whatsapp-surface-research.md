@@ -239,6 +239,14 @@ For Reschedule, send the new time and type “Confirm reminder”. The signed te
 in `reminder-acceptance.test.ts` check both paths and replay all three old buttons
 after each completed change. Old buttons must leave the reminder unchanged.
 
+If WhatsApp rejects a reminder menu as unsupported, Neo sends the choices you
+can type, such as “Reminder 1” and then “Pause reminder”. Neo checks the owner,
+route, review and reminder versions before including any private details.
+“Stop everything” still says “Nothing stopped yet” before listing reminders.
+An outdated menu asks you to reopen your reminders. This fallback only applies
+to conversation replies. An uncertain send or a due notification gets no second
+message. Check with `interactive-reply-fallback.test.ts`.
+
 ### Photo follow-up
 
 With image download and assistant tools available, a photo without a caption offers
