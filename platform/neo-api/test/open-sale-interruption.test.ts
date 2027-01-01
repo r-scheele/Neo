@@ -190,6 +190,16 @@ test(`a loose price, area or cancel is not taken for the sale after “${between
   assert.deepEqual(await drafts(phone), [{ price: 35000000, state: "draft" }]);
 });
 
+test("starting a sale ends a saved request that was still waiting for details", async () => {
+  const phone = person();
+  const waiting = (reply: Awaited<ReturnType<typeof send>>) => Boolean((reply.session.metadata as { savedRequestPrompt?: string }).savedRequestPrompt);
+  assert.equal(waiting(await send(phone, "Save request: shoes")), true);
+  const preview = await send(phone, SALE);
+  assert.equal(waiting(preview), false);
+  await send(phone, preview.id("Save private draft"), { tap: true });
+  assert.deepEqual(await drafts(phone), [{ price: 35000000, state: "draft" }]);
+});
+
 test("a saved request waiting for details and an open sale keep to their own answers", async () => {
   for (const tap of [true, false]) {
     const phone = person();
