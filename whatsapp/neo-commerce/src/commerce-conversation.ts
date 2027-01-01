@@ -1,4 +1,4 @@
-import { isWithheldMessage, WITHHELD_MESSAGE } from "../../../platform/neo-api/src/shared/secret-redaction";
+import { isWithheldMessage, WITHHELD_IDENTITY_MESSAGE, WITHHELD_MESSAGE } from "../../../platform/neo-api/src/shared/secret-redaction";
 import { jobMatchesReply, jobRequest, latestJobReportReply } from "./job-report-presentation";
 import { createOpenAiAssistant, type AssistantTool, type AssistantTurnInput, type AssistantTurnResult, type AssistantTurnRunner }from "../../../platform/neo-api/src/shared/assistant-turn";
 import { assertStagingCommerceWrite, stagingCommerceWriteRefusal } from "../../../platform/neo-api/src/commerce/staging-writes";
@@ -510,6 +510,8 @@ export async function ingestWhatsAppWebhook(
 
   const parsedEvent = input.verifiedEvent ?? verifyAndParseWhatsAppWebhook(provider, required(input.rawBody, "WhatsApp webhook body"), input.signature);
   let event = redactSensitiveIdentityEvent(parsedEvent);
+  // Without its media, no later step can download the photo, whichever one is waiting for a picture.
+  if (isWithheldMessage(event.body)) event = { ...event, media: undefined, mediaUrl: undefined };
   // A withheld message reaches no model: this planner has no way to call one, for the plan, the reply, its check or a photo.
   const conversationPlanner = isWithheldMessage(event.body) ? withheldTurnPlanner : input.conversationPlanner ?? mockConversationPlanner;
   const aiProvider = isWithheldMessage(event.body) ? mockCatalogueAiProvider : input.aiProvider ?? mockCatalogueAiProvider;
@@ -853,7 +855,7 @@ export async function ingestWhatsAppWebhook(
   const savedRequest = savedRequestsOpen && savedRequestOwned;
   const photoChoice = privateEnabled && boundChoice.kind === "matched" && boundChoice.reply.startsWith("photo:")
     ? boundChoice.reply.slice("photo:".length) : undefined;
-  const followSale = privateEnabled && !listingIntent && !navigation && saleFollowUp(event, currentSale, now);
+  const followSale = privateEnabled && !listingIntent && !navigation && !isWithheldMessage(event.body) && saleFollowUp(event, currentSale, now);
   let privateReply = followSale ? { body: draftTap === "save"
     ? "I couldn’t save this draft because sign-in is unavailable. Please try again later."
     : "I couldn’t open this draft. Please try again later." }
@@ -1948,7 +1950,7 @@ export async function ingestWhatsAppWebhook(
       delete metadata.saleCancel;
       delete metadata.personalSalePrompt;
     }
-    if (!privateTurn && !activityTurn && !clarifyCancel && (metadata.personalSalePrompt || metadata.savedRequestPrompt)) {
+    if (!privateTurn && !activityTurn && !clarifyCancel && !isWithheldMessage(event.body) && (metadata.personalSalePrompt || metadata.savedRequestPrompt)) {
       metadata = { ...metadata };
       delete metadata.personalSalePrompt;
       delete metadata.saleCancel;
@@ -9765,18 +9767,20 @@ async function readConversationHistory(db: AppDatabase, chatSessionId: string, p
   if (!owner) return undefined;
   // A first contact's message is stamped just before its account row is written.
   const since = new Date(Math.max(Date.parse(owner.created_at) - 60_000, Date.parse(now) - CONVERSATION_HISTORY_MAX_AGE_MS)).toISOString();
+  // History goes to a model, so a withheld message is left out rather than shown as its notice.
+  const withheld = [WITHHELD_MESSAGE, WITHHELD_IDENTITY_MESSAGE];
   const [first, latest, named] = await Promise.all([
     db.queryOne<{ body: string }>(
       `SELECT body FROM message_events
-       WHERE chat_session_id = $1 AND created_at >= $2 AND direction = 'inbound' AND body IS NOT NULL
+       WHERE chat_session_id = $1 AND created_at >= $2 AND direction = 'inbound' AND body IS NOT NULL AND body <> ALL($3::text[])
        ORDER BY created_at ASC, id ASC LIMIT 1`,
-      [chatSessionId, since],
+      [chatSessionId, since, withheld],
     ),
     db.query<{ direction: string; body: string }>(
       `SELECT direction, body FROM message_events
-       WHERE chat_session_id = $1 AND created_at >= $2 AND body IS NOT NULL
+       WHERE chat_session_id = $1 AND created_at >= $2 AND body IS NOT NULL AND body <> ALL($3::text[])
        ORDER BY created_at DESC, id DESC LIMIT 30`,
-      [chatSessionId, since],
+      [chatSessionId, since, withheld],
     ),
     db.query<{ body: string }>(
       `SELECT body FROM message_events
@@ -12556,7 +12560,7 @@ async function personalSaleGuidance(db: AppDatabase, event: WhatsAppInboundWebho
   intent: ReturnType<typeof personalListingIntent>, ownerEntry?: (route: { tenantId: string; routeId: string }) => Promise<string | undefined>):
   Promise<{ body: string; prompt?: ChatMetadata["personalSalePrompt"] } | undefined> {
   if (event.forwarded || event.flowResponse || event.catalogOrder || event.referredProduct || event.location
-    || hasSensitiveIdentityEvent(event) || !["text", "image", "audio"].includes(event.messageType)) return;
+    || hasSensitiveIdentityEvent(event) || isWithheldMessage(event.body) || !["text", "image", "audio"].includes(event.messageType)) return;
   const metadata = session && activeConversationMetadata(readChatMetadata(session), session.lastMessageAt, now);
   if (session && metadata && (session.state === "buyer_order_payment_pending" || awaitsTypedStepAnswer(session, metadata, now))) return;
 

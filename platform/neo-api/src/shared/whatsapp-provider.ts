@@ -389,6 +389,10 @@ export function redactSensitiveIdentityEvent(event: WhatsAppInboundWebhookEvent)
     .replace(/\b(?:Bearer\s+)?(?:tok|sk|pk|access|refresh|provider|verification)[_-](?:live|test)?[_-]?[A-Za-z0-9._-]{4,}\b/gi, "[REDACTED SECRET]")
     .replace(/\b\d{4,12}\b/g, "[REDACTED SECRET]");
 
+  const clean = (text: string | undefined) => text && (isSensitiveIdentityMessage(text)
+    ? redactSecrets(text) === WITHHELD_MESSAGE ? WITHHELD_IDENTITY_MESSAGE : redact(text)
+    : redactSecrets(text));
+
   const buyerCheckoutFlowResponse = isBuyerCheckoutFlowKey(event.flowResponse?.flow_type)
     || isBuyerCheckoutFlowKey(event.flowResponse?.flow_key);
   const blocked = buyerCheckoutFlowResponse && event.flowResponse ? sensitiveCheckoutFields(event.flowResponse) : [];
@@ -406,9 +410,13 @@ export function redactSensitiveIdentityEvent(event: WhatsAppInboundWebhookEvent)
 
   return {
     ...event,
-    body: event.body && (tappedId ?? (isSensitiveIdentityMessage(event.body)
-      ? redactSecrets(event.body) === WITHHELD_MESSAGE ? WITHHELD_IDENTITY_MESSAGE : redact(event.body)
-      : redactSecrets(event.body))),
+    body: event.body && (tappedId ?? clean(event.body)),
+    // The body can be a copy of any of these, and the whole event is stored.
+    ...(event.buttonText ? { buttonText: clean(event.buttonText) } : {}),
+    ...(event.media?.fileName ? { media: { ...event.media, fileName: clean(event.media.fileName) } } : {}),
+    ...(event.location ? { location: { ...event.location,
+      ...(event.location.name ? { name: clean(event.location.name) } : {}),
+      ...(event.location.address ? { address: clean(event.location.address) } : {}) } } : {}),
     flowResponse: redactedFlowResponse,
     // The original nfm_reply also carries an encoded copy of the address.
     rawPayload: blocked.length ? {} : keepTappedId(event.rawPayload, redactSensitivePayload(event.rawPayload, redact), tappedId),
