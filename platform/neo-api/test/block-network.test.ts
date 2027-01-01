@@ -29,6 +29,18 @@ for (const [client, code] of Object.entries({
   });
 }
 
+test("a hidden send by the real WhatsApp client is refused and fails the file", () => {
+  // The same reserved address stands in for Meta's, so nothing is contacted even if the guard breaks.
+  const result = run(`
+    import { createMetaWhatsAppProvider } from "./src/shared/whatsapp-provider.ts";
+    const meta = createMetaWhatsAppProvider({ appSecret: "fake", accessToken: "fake", phoneNumberId: "1", graphApiBaseUrl: "https://203.0.113.1" });
+    await meta.sendMessage({ toPhoneNumber: "+2348000000000", messageType: "text", body: "hidden" }).then(() => console.log("SENT"), () => console.log("HIDDEN"));
+  `);
+  assert.equal(result.stdout.trim(), "HIDDEN", result.stderr);
+  assert.equal(result.status, 1, result.stderr);
+  assert.match(result.stderr, /refused 1 connection\(s\): 203\.0\.113\.1/);
+});
+
 test("beside a clean file, a passing test that hides an outside fetch fails its own file", () => {
   const folder = mkdtempSync(join(tmpdir(), "neo-block-network-"));
   try {

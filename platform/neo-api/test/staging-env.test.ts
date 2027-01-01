@@ -28,6 +28,9 @@ const source = {
   STAGING_ALLOWED_RECIPIENT_PHONES: "+2348000000001",
 };
 
+// Commands started here hold a made-up Meta token, so each one gets the network guard too.
+const networkGuard = new URL("./support/block-network.ts", import.meta.url).href;
+
 test("staging configuration is explicit and staging markers cannot fall through to local", () => {
   for (const APP_ENV of [undefined, "", "local", "test", "production"]) {
     assert.throws(() => readEnv({ ...source, APP_ENV }), /APP_ENV.*staging/);
@@ -134,7 +137,7 @@ test("staging mutation commands and production-only canaries refuse before provi
   const cwd = mkdtempSync(join(tmpdir(), "neo-stage-commands-"));
   const noNetwork = 'data:text/javascript,globalThis.fetch=()=>{process.stderr.write("UNEXPECTED_PROVIDER_CALL");process.exit(93)}';
   function run(script: string, args: string[], APP_ENV?: string) {
-    return spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), "--import", noNetwork,
+    return spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), "--import", networkGuard, "--import", noNetwork,
       fileURLToPath(new URL(`../scripts/${script}.ts`, import.meta.url)), ...args], {
       cwd, encoding: "utf8", timeout: 8_000,
       env: { ...source, ...(APP_ENV !== undefined ? { APP_ENV } : {}), META_WHATSAPP_BUSINESS_ACCOUNT_ID: "10001",
@@ -269,7 +272,7 @@ test("staging startup refuses a missing enabled route token before PostgreSQL op
     'import {Worker} from "node:worker_threads"; const post = Worker.prototype.postMessage; Worker.prototype.postMessage = function(message, ...args) { if (message?.operation === "init" && message.databaseUrl) { process.stderr.write("UNEXPECTED_POSTGRES"); process.exit(93); } return post.call(this, message, ...args); };',
   );
   try {
-    const start = (env: typeof staging) => spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), "--import", postgresTrap,
+    const start = (env: typeof staging) => spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), "--import", networkGuard, "--import", postgresTrap,
       fileURLToPath(new URL("../src/entry/dev-server.ts", import.meta.url))], { cwd, env, encoding: "utf8", timeout: 8_000 });
     const invalid = start(staging);
     assert.equal(invalid.status, 1, invalid.stderr);
