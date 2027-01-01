@@ -205,7 +205,7 @@ export async function processHomesDemandConversation(
       return await requestedResults(db, input, draft, now, true);
     }
     try {
-      const extracted = extractHomesFollowUpDemandCriteria(body, sourceTime, { allowBareBudget: missing === "maximum rent",
+      const extracted = extractHomesFollowUpDemandCriteria(body, sourceTime, { allowBareBudget: missing === "maximum rent", areaAsked: missing === "desired area or reference location",
         budgetKnown: !!(draft.maxRentMinorUnits || draft.maxUpfrontMinorUnits), areaKnown: !!draft.areaLabel || draft.referenceLatitude !== undefined, pendingBudget: await homesPendingBudget(db, draft) });
       const captured = Object.keys(extracted.criteria).length > 0;
       if (captured) {
@@ -273,9 +273,8 @@ async function applyAnswer(db: AppDatabase, scope: HomesSearchScope, search: Hom
   }
   if (missing === "desired area or reference location") {
     // “In an estate” describes the home. It is not the name of an area.
-    const areaLabel = body.replace(/^\s*(?:ideally|preferably)[,\s]+/i, "");
-    if (/^\s*(?:(?:in|around)\s+)?an?\s/i.test(areaLabel)) return false;
-    await updateHomesSearch(db, { ...scope, expectedVersion: search.version, areaLabel, sourceEventId, traceId, now }); return true;
+    if (/^\s*(?:(?:in|around)\s+)?an?\s/i.test(body)) return false;
+    await updateHomesSearch(db, { ...scope, expectedVersion: search.version, areaLabel: body, sourceEventId, traceId, now }); return true;
   }
   if (missing === "move-in date") {
     const window = extractHomesInitialDemandCriteria(body, sourceTime);

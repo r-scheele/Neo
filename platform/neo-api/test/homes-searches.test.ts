@@ -327,6 +327,8 @@ test("a stated preference is saved apart from the area and survives follow-ups",
     assert.deepEqual((await say(phone, "I need a one-bedroom apartment in Karsana, must have a borehole, budget ₦3m per year, no shared compound. Preferably in an estate")).saved, kept);
     assert.equal((await say(phone, "House in Kano, in an estate for ₦3m")).saved?.area_label, "Karsana");
     assert.deepEqual((await say(phone, "Ideally next month")).saved, { ...kept, apartment_type: "House", move_in_start: "2027-02-01" });
+    assert.deepEqual((await say(phone, "Actually in Gwarinpa, preferably with a balcony, budget ₦4m per year")).saved,
+      { ...kept, apartment_type: "House", move_in_start: "2027-02-01", area_label: "Gwarinpa", preferences: "with a balcony", rent: 400_000_000 });
     // The area question takes a name, not a description of the home.
     const asked = "+2348000000098";
     await say(asked, "I need a one-bedroom apartment. Budget ₦3m per year");
