@@ -391,7 +391,8 @@ This covers match alerts, lister consent requests, introductions, match photos a
 - The mark is saved on its own connection. Match alerts and introductions are sent inside a transaction, and the mark
   stays when that transaction is lost.
 - A later worker that finds the mark does not send. The command becomes `reconciling`, also when Homes matching is
-  switched off meanwhile. It uses no second allowance.
+  switched off meanwhile or the later worker itself runs into an error. It uses no second allowance.
+- Saving the mark has a time limit of 10 seconds. After that nothing is sent and the usual retry rules apply.
 - After a timeout, a 408, 421 or 5xx answer, an answer that cannot be read, or a failure to save the delivery, the notice
   may have arrived. It stays `reconciling` and is never sent again. So a few people may miss a notice, for example when
   a worker dies between the mark and the call.
