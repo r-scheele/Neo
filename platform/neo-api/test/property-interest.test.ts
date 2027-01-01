@@ -23,13 +23,14 @@ async function setup(t: TestContext) {
       featureProfileId: "test", templateProfileId: "test", flowProfileId: "test", evidenceProfileId: "test" },
   });
   const offline = new Set(["+2348019700033"]);
-  const replies: string[] = [];
+  const replies: string[] = [], sent: string[] = [];
   const buttons: {id: string; title: string}[] = [];
   const handlers = createRuntimeWorkerHandlers(db, {
     whatsappProvider: { ...mockWhatsAppProvider, async sendMessage(message) {
       replies.push(message.body ?? "");
+      const providerMessageId = randomUUID(); sent.push(providerMessageId);
       buttons.splice(0, buttons.length, ...(message.interactive?.type === "button" ? message.interactive.buttons : []));
-      return { providerMessageId: randomUUID() };
+      return { providerMessageId };
     } },
     paymentProvider: mockPaymentProvider, logisticsProvider: mockLogisticsProvider, conversationPlanner: mockConversationPlanner,
     whatsappDeliveryMode: "direct", paymentDeliveryMode: "outbox", logisticsDeliveryMode: "outbox",
@@ -37,11 +38,11 @@ async function setup(t: TestContext) {
     reminderDeliveryAvailable: async () => true,
     homesBrowseTenantId: "neo-homes", propertyDeliveryAvailable: async (_, phone) => !offline.has(phone),
   });
-  async function send(phone: string, body: string, messageType = "text") {
+  async function send(phone: string, body: string, messageType = "text", quotedMessageId?: string) {
     t.mock.timers.tick(1000);
     const eventId = randomUUID();
     const rawBody = JSON.stringify({ eventId, providerMessageId: eventId, fromPhoneNumber: phone,
-      messageType, body, occurredAt: new Date().toISOString(),
+      messageType, body, quotedMessageId, occurredAt: new Date().toISOString(),
       channelAddress: { businessAccountId: route.accountId, phoneNumberId: route.addressId } });
     const receipt = await receiveWhatsAppCallback(db, {
       provider: mockWhatsAppProvider, rawBody, environment: "test", allowMockNotificationRoute: true,
@@ -56,7 +57,7 @@ async function setup(t: TestContext) {
     return replies.join(" ");
   }
   const question = "I’m looking for a one-bedroom apartment in Karsana, preferably an estate. My budget is like 3m per year.";
-  return { db, send, question, buttons, offline };
+  return { db, send, question, buttons, offline, sent };
 }
 
 test("signed interest follow-up describes the owned search and still requires explicit permission", async t => {
@@ -476,6 +477,66 @@ test("an area change never answers an old button, and never leaves alerts on wit
     assert.match(await send(phone, confirm, "interactive"), /updated your search.*Lekki.*alerts are now paused/is);
     assert.partialDeepStrictEqual(await saved(phone), { area: "Lekki", status: "paused" });
   }
+});
+
+test("a typed answer or change never applies to a search the quoted message does not show", async t => {
+  const { db, send, question, buttons, sent } = await setup(t);
+  const state = (phone: string) => db.queryOne(`SELECT s.area_label AS area, (s.max_rent_minor_units/100)::int AS rent, s.status, s.notification_consent AS consent, s.version::int AS version, s.commerce_watch_step AS step,
+      (SELECT string_agg(c.id, ',' ORDER BY c.id) FROM platform_pending_confirmations c WHERE c.subject_id=s.id AND c.status='awaiting_confirmation') AS open
+    FROM homes_search_subscriptions s JOIN homes_participants p ON p.id=s.participant_id WHERE p.canonical_phone=$1`, [phone]);
+  const say = async (phone: string, text: string, quote?: string) => ({ reply: await send(phone, text, "text", quote), id: sent.at(-1)! });
+  const refused = async (phone: string, text: string, quote: string, reply: RegExp) => {
+    const before = await state(phone);
+    assert.match((await say(phone, text, quote)).reply, reply, text);
+    assert.deepEqual(await state(phone), before, text);
+  };
+  const home = "+2348019700621";
+  const karsana = await say(home, question);
+  // Two reviews of the same kind: only the one that is still open can be answered, by its own message.
+  for (const [older, newer, answers, done, quoteIt] of [
+    ["Change my apartment budget to ₦2.5m", "Change my apartment budget to ₦2m", ["Keep old rent", "Confirm rent"], { area: "Karsana", rent: 2_000_000 }, true],
+    ["Change the area to Lekki", "Change the area to Wuse", ["Keep old search", "Confirm change"], { area: "Wuse", rent: 2_000_000 }, false],
+    ["I need a 2 bedroom flat in Jabi for ₦5m per year", "I need a 3 bedroom flat in Gwarinpa for ₦6m per year", ["Keep search", "Replace search"], { area: "Gwarinpa", rent: 6_000_000 }, false],
+  ] as const) {
+    const old = await say(home, older), open = await say(home, newer), shown = buttons.map(b => b.title);
+    for (const answer of answers) {
+      await refused(home, answer, old.id, /replied to an older message, so nothing changed.*open question/is);
+      assert.deepEqual(buttons.map(b => b.title), shown);
+      await refused(home, answer, karsana.id, /nothing changed/i);
+      await refused(home, answer, randomUUID(), /nothing changed/i);
+    }
+    // After a refusal the open question still takes a reply to its own message, or an answer that quotes nothing.
+    await say(home, answers[1], quoteIt ? open.id : undefined);
+    assert.partialDeepStrictEqual(await state(home), done, newer);
+  }
+  await say(home, "I need a 2 bedroom flat in Jabi for ₦5m per year"); const preview = sent.at(-1)!;
+  await say(home, "Tecno 12");
+  await refused(home, "Keep search", randomUUID(), /nothing changed/i);
+  assert.match((await say(home, "Keep search", preview)).reply, /kept your Gwarinpa search/i);
+  // A change that quotes the replaced search is not offered for the new one. One that quotes the current search is, whatever was said in between.
+  for (const change of ["Change my apartment budget to ₦2.5m", "Change my budget to ₦2.5m per year", "Actually make it ₦2.5m", "Change the area to Lekki", "Change my apartment area to Lekki"])
+    await refused(home, change, karsana.id, /which home search.*3 bedroom flat in Gwarinpa\. Nothing changed/is);
+  const current = await say(home, "Any update?");
+  const phone = await say(home, "I want to buy an iPhone 13");
+  await refused(home, "Change my budget to ₦200k", phone.id, /^(?!.*(?:apartment|Gwarinpa|rent)).*$/is);
+  await refused(home, "Change my apartment budget to ₦2.5m", phone.id, /which home search/i);
+  assert.match((await say(home, "Change the area to Lekki", current.id)).reply, /flat in Lekki.*from Gwarinpa to this one/is);
+  // A button and an answer without a quote work as before.
+  assert.match(await send(home, buttons.find(b => b.title === "Confirm change")!.id, "interactive", current.id), /updated your search.*Lekki/is);
+  await say(home, "Change my apartment budget to ₦4m"); await say(home, "Confirm rent");
+  assert.partialDeepStrictEqual(await state(home), { area: "Lekki", rent: 4_000_000 });
+  // Permission for alerts is given only for the search the message shows.
+  const alerts = "+2348019700622";
+  await say(alerts, question); await say(alerts, "Notify me"); const first = await say(alerts, "Flexible");
+  await say(alerts, "Change the area to Lekki"); await say(alerts, "Confirm change"); await say(alerts, "Notify me"); const second = await say(alerts, "Flexible");
+  await refused(alerts, "Allow alerts", first.id, /nothing changed.*Lekki.*allow apartment alerts/is);
+  assert.deepEqual(await db.query("SELECT 1 FROM neo_notification_permissions WHERE granted"), []);
+  await say(alerts, "Allow alerts", second.id);
+  assert.partialDeepStrictEqual(await state(alerts), { area: "Lekki", status: "active", consent: true });
+  // Nobody can point at a message from another chat.
+  await say(home, "Change my apartment budget to ₦3m"); const theirs = sent.at(-1)!;
+  await say(alerts, "Change my apartment budget to ₦2m");
+  await refused(alerts, "Confirm rent", theirs, /nothing changed/i);
 });
 
 test("an independent reminder can interrupt a rental preview without confirming either one", async t => {
