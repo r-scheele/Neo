@@ -1210,6 +1210,22 @@ for (const last of ["lets it go", "cannot be read", "refuses it"] as const) {
   }));
 }
 
+test("a notice marked unknown during its send is not retried when Meta clearly refuses it", () => withDb(async (f) => {
+  const staged = await paidReminder(f, "429");
+  const { occurrenceId } = await f.publish();
+  atHandover(f, async (save) => {
+    const handed = await save();
+    await f.db.execute("UPDATE neo_notification_attempts SET state = 'unknown'");
+    await f.db.execute("UPDATE neo_notification_deliveries SET state = 'unknown', reason_code = 'provider_outcome_unknown'");
+    return handed;
+  });
+  await staged.live();
+  for (const ms of [120_000, 240_000, 360_000]) await staged.live(ahead(ms));
+  assert.equal(staged.sends.length, 1);
+  assert.deepEqual(await f.status(occurrenceId), { state: "failed", reasonCode: "provider_rejected" });
+  assert.deepEqual((await staged.holds()).map((hold) => hold.open), [false], "the refusal proves that nothing was charged");
+}));
+
 test("an unknown notice whose worker then fails its last try still waits for an operator", () => withDb(async (f) => {
   const staged = await paidReminder(f);
   const { occurrenceId } = await f.publish();
