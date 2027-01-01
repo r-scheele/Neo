@@ -1,0 +1,104 @@
+// A button or list reply that Meta rejects as unsupported is answered once in plain text.
+import assert from "node:assert/strict";
+import test from "node:test";
+
+import { openTestDatabase, runMigrations } from "../src/shared/db";
+import { enqueueOutboxCommand, runDurableWorkerOnce } from "../src/shared/durable-queue";
+import { mockLogisticsProvider } from "../src/shared/shipments";
+import { mockPaymentProvider } from "../src/shared/payments";
+import { mockConversationPlanner } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
+import { createRuntimeWorkerHandlers, type WhatsAppSendCommandPayload } from "../src/shared/provider-runtime";
+import type { WhatsAppInteractiveMessage } from "../src/shared/whatsapp-contracts";
+import { createMetaWhatsAppProvider } from "../src/shared/whatsapp-provider";
+
+const phone = "+2348000000046";
+const buttons: WhatsAppInteractiveMessage = { type: "button", body: "Tap to confirm your reminder.",
+  buttons: [{ id: "Confirm reminder", title: "Confirm reminder" }, { id: "Cancel", title: "Cancel" }] };
+
+/** Sends one queued reply through the real Meta adapter. `answers` are the provider's responses in order. */
+async function send(interactive: WhatsAppInteractiveMessage, answers: Array<{ status: number; code?: number } | "timeout">,
+  { aggregateType = "conversation", sourceEventId = "source-event" } = {}) {
+  const db = openTestDatabase();
+  const original = globalThis.fetch;
+  const sent: Array<Record<string, any>> = [];
+  globalThis.fetch = (async (_url, init) => {
+    sent.push(JSON.parse(await new Response(init?.body).text()));
+    const answer = answers[sent.length - 1] ?? { status: 200 };
+    if (answer === "timeout") throw Object.assign(new Error("The operation timed out."), { name: "TimeoutError" });
+    return new Response(JSON.stringify(answer.status === 200 ? { messages: [{ id: `wamid.${sent.length}` }] }
+      : { error: { message: "Rejected", code: answer.code } }), { status: answer.status, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    await runMigrations(db);
+    const provider = createMetaWhatsAppProvider({ appSecret: "secret", accessToken: "token", phoneNumberId: "phone" });
+    await enqueueOutboxCommand<WhatsAppSendCommandPayload>(db, {
+      commandType: "whatsapp_send", aggregateType, aggregateId: phone,
+      payload: { sourceEventId,
+        message: { toPhoneNumber: phone, messageType: "interactive", body: interactive.body, interactive } },
+      idempotencyKey: "source-event:whatsapp_response:0", orderingSequence: 0, provider: provider.name,
+    });
+    const handlers = createRuntimeWorkerHandlers(db, { whatsappProvider: provider, paymentProvider: mockPaymentProvider,
+      logisticsProvider: mockLogisticsProvider, conversationPlanner: mockConversationPlanner,
+      whatsappDeliveryMode: "outbox", paymentDeliveryMode: "outbox", logisticsDeliveryMode: "outbox", automatedCommerceWritesEnabled: true });
+    for (let pass = 0; pass < 4; pass += 1) await runDurableWorkerOnce(db, handlers);
+    return sent;
+  } finally {
+    globalThis.fetch = original;
+    await db.close();
+  }
+}
+
+test("rejected buttons are answered once with the same words and choices, and no controls", async () => {
+  const sent = await send(buttons, [{ status: 400, code: 131009 }]);
+  assert.equal(sent.length, 2);
+  assert.equal(sent[1]!.type, "text");
+  assert.equal(sent[1]!.text.body, "I couldn't show tap options here.\n\nTap to confirm your reminder.\n\n"
+    + "Options:\n- Confirm reminder\n- Cancel\n\nTo choose, reply as shown.");
+});
+
+test("a rejected list keeps headings, descriptions and footer; a link keeps its address", async () => {
+  const list = await send({ type: "list", headerText: "Homes", body: "Pick one.", footerText: "Yearly rent", buttonText: "View",
+    sections: [{ title: "Karsana", rows: [{ id: "1 bedroom", title: "1 bedroom", description: "₦3,000,000" }] }] },
+  [{ status: 400, code: 131051 }]);
+  assert.match(list[1]!.text.body, /Homes\n\nPick one\.\n\nOptions:\nKarsana\n- 1 bedroom: ₦3,000,000\n\nYearly rent/);
+  const link = await send({ type: "cta_url", body: "Review your listing.", buttonText: "Review", url: "https://example.com/sell" },
+    [{ status: 400, code: 100 }]);
+  assert.match(link[1]!.text.body, /Review your listing\.\n\nReview: https:\/\/example\.com\/sell$/);
+});
+
+test("no fallback when the outcome is unknown or the rejection is not about the message shape", async () => {
+  for (const answer of ["timeout" as const, { status: 500, code: 131009 },
+    { status: 502, code: 131009 }, { status: 503, code: 131009 }, { status: 504, code: 131009 }, { status: 400, code: 131047 },
+    { status: 400, code: 131026 }, { status: 401, code: 190 }, { status: 429, code: 130429 }]) {
+    const sent = await send(buttons, Array.from({ length: 8 }, () => answer));
+    assert.deepEqual(sent.map((message) => message.type), sent.map(() => "interactive"), JSON.stringify(answer));
+  }
+});
+
+test("only a reply to a customer message falls back, and a rejected fallback is not repeated", async () => {
+  assert.equal((await send(buttons, [{ status: 400, code: 131009 }], { aggregateType: "notice" })).length, 1);
+  assert.equal((await send(buttons, [{ status: 400, code: 131009 }], { sourceEventId: "" })).length, 1);
+  assert.equal((await send(buttons, [{ status: 400, code: 131009 }, { status: 400, code: 131009 }])).length, 2);
+});
+
+test("a rejected product card is not retold, because its products cannot be named here", async () => {
+  assert.equal((await send({ type: "product", catalogId: "c", productRetailerId: "p" } as WhatsAppInteractiveMessage,
+    [{ status: 400, code: 131009 }])).length, 1);
+});
+
+test("only a choice that works when typed is listed", async () => {
+  const some = await send({ type: "button", body: "Review this.", buttons: [
+    { id: "confirm_publication:secret-token", title: "Confirm publish" }, { id: "Cancel", title: "Cancel" }] },
+  [{ status: 400, code: 131009 }]);
+  assert.match(some[1]!.text.body, /Options:\n- Cancel\n\nTo choose, reply as shown\. Some actions need a tap and are not listed\./);
+  assert.doesNotMatch(some[1]!.text.body, /Confirm publish|secret-token/);
+  const none = await send({ type: "button", body: "Review this.", buttons: [{ id: "publish:secret-token", title: "Publish" }] },
+    [{ status: 400, code: 131009 }]);
+  assert.match(none[1]!.text.body, /Those actions need a tap, so tell me in words/);
+  assert.doesNotMatch(none[1]!.text.body, /Options|secret-token/);
+});
+
+test("a fallback with an unknown outcome is not sent again", async () => {
+  const sent = await send(buttons, [{ status: 400, code: 131009 }, "timeout"]);
+  assert.deepEqual(sent.map((message) => message.type), ["interactive", "text"]);
+});

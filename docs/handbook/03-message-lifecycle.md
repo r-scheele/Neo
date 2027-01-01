@@ -164,6 +164,24 @@ If an external effect is needed, the same transaction writes an outbox command w
 
 Example: continuing to pay can create a payment-pending order, reserve inventory, and enqueue payment initialization. It must not claim that payment or the order is confirmed. Only verified payment evidence can do that later.
 
+### When a reply is rejected
+
+If Meta rejects a reply's buttons, list or link with HTTP 400 and code 100, 131008, 131009 or 131051, nothing was sent. The worker queues the same words once as plain text. It runs no action and takes no payment. A newer customer message still supersedes it. Once a reply has a Flow fallback or a text copy, replaying the rejected command sends nothing.
+
+**Unknown fallback outcome.** A Flow fallback or text copy that times out may have arrived. It stays `reconciling`: `queue:ops` refuses both replay and `reconcile-failed`, whatever note or reference is given, because Neo stores no receipt that could prove it did not arrive. `reconcile-succeeded` still records it as delivered when the provider shows it was. Unlike other unknown replies, it does not hold back later replies to the customer, since it will never be sent again.
+
+The text copy lists only choices that work when typed: a bound choice of the chat's current offer by its label (or its row number), and a control whose title is its id. Confirmation tokens, delivery and saved request controls need a tap, so they are left out and the text says so. The copy takes over the rejected reply's message record, so a typed label is still checked against the latest thing Neo said.
+
+No text copy is sent after a timeout or a server error, because the first message may have arrived. Other rejections, such as a closed service window, credentials or rate limits, get none either, nor do product cards, notifications or a failure Meta reports later by webhook.
+
+**Open staging.** The text copy of a customer reply, including one that follows a Flow's fallback, is sent without provider certification under the reply's own conditions: the queue is sending it, to the number whose signed message it answers, within 24 hours of that message. A rejected sign-in link's text copy still needs certification. Check with `node --import tsx --test test/interactive-reply-fallback-staging.test.ts`.
+
+**Server errors are separate from the text copy.** The queue itself retries the same interactive message after 502, 503 or 504, up to eight attempts, so it can arrive twice if Meta accepted it before failing. A 500 is not retried. In both cases no text copy follows.
+
+**Flows.** A Flow uses the fallback written for it, now only after a 4xx rejection other than 408. Before, it was also sent after a 500 or exhausted 502 to 504 retries. In those cases the customer now gets nothing further until they write again; the command stays in the dead letters for an operator. The Flow fallback also takes over the rejected message record, so its listed titles can be typed.
+
+Check with `node --import tsx --test test/interactive-reply-fallback.test.ts test/commerce-bound-choices.test.ts` from `platform/neo-api`.
+
 ## 10. Compose a grounded response
 
 The response composer receives goals, typed facts, blockers, policy results, and state transitions. It selects a response purpose and a surface.

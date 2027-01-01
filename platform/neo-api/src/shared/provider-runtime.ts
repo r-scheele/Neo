@@ -54,6 +54,9 @@ import {
 import { createPlatformCompositionRoot, defineDomainModule, executePlatformTurn } from "./platform/domain-module";
 import type { ChannelRoute, ChannelRouteDirectory } from "./platform/channel-routing";
 import { type PersonalShoppingOptions, ingestWhatsAppWebhook, ensureWhatsAppShipmentMilestone, processWhatsAppPaymentEvent } from "../../../../whatsapp/neo-commerce/src/commerce-conversation";
+import { isBoundControlId, typedLabel } from "../../../../whatsapp/neo-commerce/src/commerce-bound-choices";
+import type { ChatMetadata } from "./commerce-conversation-contracts";
+import { normalizeLabel } from "./presentation";
 import { isDirectMetaText, isMetaWhatsAppNonMessageWebhook, metaWhatsAppChannelAddress, metaWhatsAppEnvelopeAddresses, metaWhatsAppPricingEvidence, metaWhatsAppStatusReceipts, redactSensitiveIdentityEvent, type MetaWhatsAppStatusReceipt } from "./whatsapp-provider";
 import { type CatalogueAiProvider, type ConversationPlanner } from "./commerce-conversation-contracts";
 import type { WebLookupProvider } from "./conversation-web-lookup";
@@ -231,7 +234,11 @@ export async function deliverWhatsAppOutboxCommand(
     }
   }
 
-  if (await isSupersededConversationReply(db, command, queuedReference)) {
+  // A replayed reply that already has a Flow fallback or a text copy stays unsent, so the customer is not told twice.
+  const replaced = command.payload.message.interactive && await db.queryOne(
+    "SELECT id FROM outbox_commands WHERE idempotency_key IN ($1, $2)",
+    [`${command.idempotencyKey}:flow_failure_fallback`, `${command.idempotencyKey}:text_fallback`]);
+  if (replaced || await isSupersededConversationReply(db, command, queuedReference)) {
     const providerReference = `superseded:${command.id}`;
     const response = { superseded: true, sourceEventId: command.payload.sourceEventId };
     await db.execute(
@@ -426,23 +433,79 @@ async function requireHomesMatchAlertAllowance(db: AppDatabase, command: OutboxC
   if (quotaDenied) throw new HomesMatchAlertQuotaDenied();
 }
 
-async function enqueueWhatsAppFlowFailureFallback(
+/** Meta's codes for a message it will not take in this shape: 400 with one of these means nothing was sent. */
+const UNSUPPORTED_MESSAGE_CODES = new Set([100, 131008, 131009, 131051]);
+
+/**
+ * The same reply as plain text, for buttons, a list or a link that the provider rejected. It performs no action.
+ * Only choices that work when typed are listed: a bound control of the chat's current offer, by its label, or a
+ * control whose title is its id, which typing sends exactly as a tap would.
+ */
+async function textReplyFallback(db: AppDatabase, command: OutboxCommand<WhatsAppSendCommandPayload>, error: ProviderResponseError): Promise<WhatsAppOutboundMessage | undefined> {
+  const { message, sourceEventId } = command.payload;
+  const interactive = message?.interactive;
+  const code = (error.response as { error?: { code?: unknown } } | undefined)?.error?.code;
+  if (command.aggregateType !== "conversation" || !sourceEventId || error.status !== 400
+    || !UNSUPPORTED_MESSAGE_CODES.has(code as number)
+    || (interactive?.type !== "button" && interactive?.type !== "list" && interactive?.type !== "cta_url")) return;
+
+  const shown = await db.queryOne<{ id: string; metadata_json: string | null }>(
+    `SELECT message.id, session.metadata_json FROM message_events message
+     JOIN chat_sessions session ON session.id = message.chat_session_id
+     WHERE message.direction = 'outbound' AND message.provider_message_id = $1`, [`outbox:${command.id}`],
+  );
+  const presentation = shown?.metadata_json ? (JSON.parse(shown.metadata_json) as ChatMetadata).presentation : undefined;
+  const offer = presentation && presentation.choiceMessageId === shown!.id ? presentation.choiceOffer : undefined;
+  let listed = 0;
+  let total = 0;
+  const line = ({ id, title, description }: { id: string; title: string; description?: string }) => {
+    total += 1;
+    const typed = isBoundControlId(id) ? offer && typedLabel(offer, id) : normalizeLabel(id) === normalizeLabel(title) ? title : undefined;
+    if (!typed) return [];
+    listed += 1;
+    // A numbered row is chosen by its number, which is not its title.
+    return [`- ${title}${description ? `: ${description}` : ""}${normalizeLabel(typed) === normalizeLabel(title) ? "" : ` (reply ${typed})`}`];
+  };
+  const choices = interactive.type === "button" ? interactive.buttons.flatMap(line)
+    : interactive.type === "list" ? interactive.sections.flatMap((section) => {
+      const rows = section.rows.flatMap(line);
+      return rows.length && section.title ? [section.title, ...rows] : rows;
+    })
+    : [];
+  const next = interactive.type === "cta_url" ? `${interactive.buttonText}: ${interactive.url}`
+    : !listed ? "Those actions need a tap, so tell me in words what you'd like."
+      : listed < total ? "To choose, reply as shown. Some actions need a tap and are not listed." : "To choose, reply as shown.";
+  const body = [
+    "I couldn't show tap options here.",
+    interactive.headerText,
+    interactive.body,
+    choices.length ? ["Options:", ...choices].join("\n") : undefined,
+    interactive.footerText,
+    next,
+  ].filter(Boolean).join("\n\n");
+  return { toPhoneNumber: message.toPhoneNumber, ...(message.channelAddress ? { channelAddress: message.channelAddress } : {}),
+    messageType: "text", body };
+}
+
+async function enqueueWhatsAppFailureFallback(
   db: AppDatabase,
   command: OutboxCommand<WhatsAppSendCommandPayload>,
   error: unknown,
 ): Promise<void> {
-  const fallback = command.payload.failureFallback;
-  if (!(error instanceof ProviderResponseError)
-    || command.status !== "dead_letter"
-    || !fallback
-    || command.payload.message?.interactive?.type !== "flow") return;
+  // A timeout or server error may still have been delivered, so only an explicit client rejection falls back.
+  if (!(error instanceof ProviderResponseError) || command.status !== "dead_letter"
+    || error.status === undefined || error.status < 400 || error.status >= 500 || error.status === 408) return;
+  const flow = command.payload.message?.interactive?.type === "flow";
+  const fallback = flow ? command.payload.failureFallback : await textReplyFallback(db, command, error);
+  if (!fallback) return;
   const queuedMessage = command.payload.chatSessionId
     ? { chat_session_id: command.payload.chatSessionId }
     : await db.queryOne<{ chat_session_id: string }>(
         "SELECT chat_session_id FROM message_events WHERE direction = 'outbound' AND provider_message_id = $1",
         [`outbox:${command.id}`],
       );
-  await enqueueOutboxCommand<WhatsAppSendCommandPayload>(db, {
+  await db.transaction(async (transaction) => {
+    const { command: replacement } = await enqueueOutboxCommand<WhatsAppSendCommandPayload>(transaction, {
     tenantId: command.tenantId,
     domain: command.domain,
     commandContractVersion: command.commandContractVersion,
@@ -455,10 +518,18 @@ async function enqueueWhatsAppFlowFailureFallback(
       ...(command.payload.routeId ? { routeId: command.payload.routeId } : {}),
       ...(queuedMessage ? { chatSessionId: queuedMessage.chat_session_id } : {}),
     },
-    idempotencyKey: `${command.idempotencyKey}:flow_failure_fallback`,
+    idempotencyKey: `${command.idempotencyKey}:${flow ? "flow_failure_fallback" : "text_fallback"}`,
     orderingSequence: command.orderingSequence + 1,
     provider: command.provider,
     traceId: command.traceId,
+    });
+    // The fallback takes over the rejected reply's record. A new, newer record would make typed choices look out of date.
+    await transaction.execute(
+      `UPDATE message_events SET provider_message_id = $1, message_type = $2, body = $3, raw_payload = $4
+       WHERE direction = 'outbound' AND provider_message_id = $5`,
+      [`outbox:${replacement.id}`, fallback.messageType, fallback.body ?? fallback.interactive?.body ?? null,
+        JSON.stringify({ queued: true, commandId: replacement.id, idempotencyKey: replacement.idempotencyKey }), `outbox:${command.id}`],
+    );
   });
 }
 
@@ -1237,7 +1308,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
       await recordNotificationQueueFailure(db, command, command.updatedAt);
       if (command.commandType === "payout_transfer") await closeCancelledPayoutCommand(db, command.id);
       if (command.commandType === "whatsapp_send") {
-        await enqueueWhatsAppFlowFailureFallback(db, command as OutboxCommand<WhatsAppSendCommandPayload>, error);
+        await enqueueWhatsAppFailureFallback(db, command as OutboxCommand<WhatsAppSendCommandPayload>, error);
       }
     },
   };

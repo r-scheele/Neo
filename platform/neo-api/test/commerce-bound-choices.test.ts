@@ -7,7 +7,7 @@ import { createAddress, createMerchant, createStore, createUser } from "../src/c
 import { createOrderFromVariant, getOrder } from "../src/commerce/orders";
 import type { ChatIntent, ChatRoleContext } from "../src/shared/commerce-conversation-contracts";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
-import { runDurableWorkerOnce, TransientProviderError } from "../src/shared/durable-queue";
+import { ProviderResponseError, replayOutboxCommand, runDurableWorkerOnce, TransientProviderError } from "../src/shared/durable-queue";
 import { initiatePayment, mockPaymentProvider } from "../src/shared/payments";
 import { createRuntimeWorkerHandlers, receiveWhatsAppCallback } from "../src/shared/provider-runtime";
 import { mockLogisticsProvider } from "../src/shared/shipments";
@@ -15,7 +15,7 @@ import type { WhatsAppProvider } from "../src/shared/whatsapp-contracts";
 import { openSupportCase } from "../src/shared/support";
 import { createMockWhatsAppSignature, mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 import { getChatSession, ingestWhatsAppWebhook, mockConversationPlanner, processWhatsAppPaymentWebhook, sendWhatsAppMessage } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
-import { bindChoices } from "../../../whatsapp/neo-commerce/src/commerce-bound-choices";
+import { bindChoices, typedLabel } from "../../../whatsapp/neo-commerce/src/commerce-bound-choices";
 
 /**
  * #624: Commerce rows and buttons whose id names no record (a position, a bare verb) are sent with engine control
@@ -614,4 +614,95 @@ test("a second tap shows the order as it is now when only a line on its card cha
       assert.equal(bodyOf(await tap(db, button.id, SELLER)), bodyOf(again), change);
     });
   }
+});
+
+/** Worker pipeline whose provider refuses every button and list, as Meta does for a shape it will not take. */
+function rejectingPipeline(db: AppDatabase) {
+  const delivered: string[] = [];
+  let rejected = 0;
+  let sequence = 500;
+  const provider: WhatsAppProvider = {
+    ...mockWhatsAppProvider,
+    sendMessage(message) {
+      if (message.interactive) {
+        rejected += 1;
+        throw new ProviderResponseError("Unsupported message.", { error: { code: 131009 } }, 400);
+      }
+      delivered.push(message.body ?? "");
+      return { providerMessageId: `text-${delivered.length}`, rawPayload: { accepted: true } };
+    },
+  };
+  const handlers = createRuntimeWorkerHandlers(db, { whatsappProvider: provider, paymentProvider: mockPaymentProvider, logisticsProvider: mockLogisticsProvider, conversationPlanner: { ...mockConversationPlanner, plan: async (input) => {
+    const plan = await mockConversationPlanner.plan(input);
+    return input.body === "View customers" ? { ...plan, intent: "seller_customers", roleContext: "seller" } : plan;
+  } }, whatsappDeliveryMode: "outbox", paymentDeliveryMode: "outbox", logisticsDeliveryMode: "outbox", automatedCommerceWritesEnabled: true });
+  const pass = () => runDurableWorkerOnce(db, handlers);
+  const receive = async (text: string) => {
+    const eventId = randomUUID();
+    const rawBody = JSON.stringify({ eventId, providerMessageId: eventId, fromPhoneNumber: SELLER, messageType: "text", body: text, occurredAt: new Date().toISOString(), providerSequence: String(sequence++) });
+    await receiveWhatsAppCallback(db, { provider, rawBody, signature: createMockWhatsAppSignature(rawBody) });
+    await pass();
+  };
+  return {
+    delivered, pass, receive, rejected: () => rejected,
+    say: async (text: string) => { await receive(text); for (let index = 0; index < 4; index += 1) await pass(); return delivered.at(-1) ?? ""; },
+  };
+}
+
+test("after a list or card is rejected, the listed words still choose and act", async () => {
+  await withDb(async (db) => {
+    const { orderIds } = await seed(db, { paidOrders: true });
+    const { say, rejected } = rejectingPipeline(db);
+    const list = await say("View orders");
+    assert.match(list, /I couldn't show tap options here/);
+    assert.match(list, /\(reply 1\)/);
+    assert.match(await say("1"), /- Accept order/);
+    const review = await say("Accept order");
+    // The confirmation is bound to its button, so words alone cannot give it and it is not offered as words.
+    assert.match(review, /- Update handoff\n\nTo choose, reply as shown\. Some actions need a tap and are not listed\./);
+    assert.doesNotMatch(review, /- Confirm acceptance|- Not now/);
+    await say("Confirm acceptance");
+    assert.deepEqual(await statuses(db, orderIds), ["paid", "paid"]);
+    assert.ok(rejected() >= 3);
+  });
+});
+
+test("after a rejected list, a listed title typed back resolves the choice that was shown", async () => {
+  await withDb(async (db) => {
+    await seed(db, { paidOrders: true });
+    const { say } = rejectingPipeline(db);
+    assert.match(await say("View customers"), /I couldn't show tap options here[\s\S]*\(reply 1\)/);
+    assert.match(await say("1"), /- Thank-you note/);
+    // "Thank-you note" is the title of the control "thank_you": only the offer that was shown can read it.
+    await say("thank-you note");
+    const session = await db.queryOne<{ state: string }>("SELECT state FROM chat_sessions WHERE phone_number = $1", [SELLER]);
+    assert.equal(session?.state, "seller_customer_follow_up_confirmation");
+  });
+});
+
+test("a newer message supersedes a text copy still waiting, and a replay does not resend the rejected reply", async () => {
+  await withDb(async (db) => {
+    await seed(db, { paidOrders: true });
+    const { delivered, receive, pass, say, rejected } = rejectingPipeline(db);
+    await receive("View orders");
+    assert.equal(rejected(), 1);
+    assert.deepEqual(delivered, []);
+    await say("View orders");
+    assert.equal(delivered.length, 1, "only the newer reply's text copy arrives");
+
+    const before = rejected();
+    const original = await db.queryOne<{ id: string }>("SELECT id FROM outbox_commands WHERE status = 'dead_letter' ORDER BY created_at LIMIT 1");
+    await replayOutboxCommand(db, original!.id, { actorType: "admin", actorId: "fixture" });
+    for (let index = 0; index < 4; index += 1) await pass();
+    assert.equal(rejected(), before);
+    assert.equal(delivered.length, 1);
+  });
+});
+
+test("tap-only and unnamed controls have nothing to type", () => {
+  const bound = bindChoices({ messageType: "interactive", interactive: { type: "button", body: "Pick.", buttons: [
+    { id: "delivery:cancel:abc", title: "Cancel delivery" }, { id: "mark_ready", title: "Mark ready" }] } },
+  { sessionId: "s", seed: "e", now: new Date().toISOString(), ttlMs: 60_000 })!;
+  const ids = (bound.content.interactive as { buttons: Choice[] }).buttons.map((button) => button.id);
+  assert.deepEqual(ids.map((id) => typedLabel(bound.offer, id)), [undefined, "Mark ready"]);
 });

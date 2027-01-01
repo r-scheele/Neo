@@ -340,6 +340,15 @@ const RECIPIENT_PHONE = `CASE
 // OFFSET 0 keeps the lookup in one piece. Without it the query holds the whole lookup twice.
 const RECIPIENT = `(SELECT COALESCE(canonical_participant_phone_key(phone), phone) FROM (SELECT ${RECIPIENT_PHONE} AS phone OFFSET 0) recipient)`;
 const AGGREGATE = "command.aggregate_type || ':' || command.aggregate_id";
+
+/**
+ * A stand-in for a rejected WhatsApp reply: a Flow's fallback or a plain text copy. When its outcome is unknown it may
+ * have arrived, so only proof of success settles it. It is never sent again, and so it holds nothing back.
+ */
+const REPLACEMENT_KEY = ":(flow_failure_fallback|text_fallback)$";
+const isReplacementReply = (command: { commandType: string; idempotencyKey: string }) =>
+  command.commandType === "whatsapp_send" && new RegExp(REPLACEMENT_KEY).test(command.idempotencyKey);
+const UNKNOWN_REPLACEMENT = "This WhatsApp fallback may have arrived. It cannot be replayed or marked unsent without verified provider evidence.";
 /** What any process is sending at the moment, by aggregate and person. */
 const SENDING = `SELECT command.id, ${AGGREGATE} AS aggregate, ${RECIPIENT} AS person FROM outbox_commands command
   WHERE command.status = 'processing' AND command.lease_expires_at > $1`;
@@ -412,6 +421,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
                    AND COALESCE(earlier.error_type IN ('ProviderOutcomeClosedUnknown', 'ErasedAttemptClosedUnknown'), FALSE)
                  )))
                AND NOT (command.command_type = 'whatsapp_send' AND earlier.status = 'dead_letter')
+               AND NOT (earlier.command_type = 'whatsapp_send' AND earlier.status = 'reconciling' AND earlier.idempotency_key ~ '${REPLACEMENT_KEY}')
                AND NOT ${HELD_BY_ANOTHER_LANE_UNKNOWN}
            )`;
       const inOrder = "ORDER BY command.priority, command.created_at, command.ordering_sequence";
@@ -485,6 +495,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
            AND NOT (earlier.status = 'pending' AND earlier.next_attempt_at > $1)
            AND NOT (earlier.status = 'dead_letter' AND earlier.reconciliation_status = 'failed')
            AND NOT (command.command_type = 'whatsapp_send' AND earlier.status = 'dead_letter')
+           AND NOT (earlier.command_type = 'whatsapp_send' AND earlier.status = 'reconciling' AND earlier.idempotency_key ~ '${REPLACEMENT_KEY}')
            AND NOT ${HELD_BY_ANOTHER_LANE_UNKNOWN}
        )
        ORDER BY command.priority ASC, command.created_at ASC, command.ordering_sequence ASC LIMIT 1`,
@@ -1134,6 +1145,7 @@ export async function replayOutboxCommand(db: AppDatabase, id: string, actor: Au
     if (isRegistrationDelivery(before) && (before.status === "reconciling" || before.response)) {
       throw new Error("WhatsApp registration delivery requires verified provider evidence and cannot be replayed.");
     }
+    if (before.status === "reconciling" && isReplacementReply(before)) throw new Error(UNKNOWN_REPLACEMENT);
     if (!["dead_letter", "reconciling"].includes(before.status)) throw new Error("Only dead-letter or reconciling outbox commands can be replayed.");
     const changed = await transaction.execute(
       `UPDATE outbox_commands SET status = 'pending', attempts = 0, next_attempt_at = $1, reconciliation_status = 'none',
@@ -1334,6 +1346,8 @@ export async function resolveOutboxReconciliation(
   const lateMessageDelivery = input.outcome === "succeeded" && before.status === "dead_letter"
     && (before.commandType === NEO_APPLICATION_MESSAGE || before.commandType === NEO_NOTIFICATION);
   if (before.status !== "reconciling" && !lateMessageDelivery) throw new Error("Only reconciling outbox commands can be resolved.");
+  // No stored receipt ties a failure to one of these, so a note or a supplied reference cannot settle it as unsent.
+  if (input.outcome !== "succeeded" && isReplacementReply(before)) throw new Error(UNKNOWN_REPLACEMENT);
   // A saved search alert is settled only by its provider receipt, never by a supplied reference or note.
   if (before.aggregateType === "retention_notification" && !input.evidence?.verified && !await db.queryOne(
     "SELECT 1 FROM buyer_notification_deliveries WHERE outbox_command_id = $1 AND trigger_type = 'quote_expiry'", [id])) {
