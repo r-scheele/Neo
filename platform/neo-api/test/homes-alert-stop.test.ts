@@ -1,11 +1,15 @@
 import assert from "node:assert/strict";
 import { AsyncResource } from "node:async_hooks";
-import { randomUUID } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
+import { readFileSync } from "node:fs";
 import test, { type TestContext } from "node:test";
-import { confirmHomesInterest, evaluateHomesListingMatches, queueHomesRentalCostChangeNotifications, stageHomesInterest } from "../src/homes/homes-matching";
+import { createUser } from "../src/commerce/commerce";
+import { confirmAndQueueHomesIntroduction, confirmHomesInterest, evaluateHomesListingMatches, queueHomesListerConsentNotification, queueHomesMatchMediaNotifications, queueHomesRentalCostChangeNotifications, stageHomesInterest, stageHomesListerConsent } from "../src/homes/homes-matching";
 import { createOrResumeHomesListingDraft } from "../src/homes/homes-listings";
 import { createOrResumeHomesSearchDraft } from "../src/homes/homes-searches";
 import { setHomesSearchAlertConsent } from "../src/homes/mobile-privacy-notifications/alert-consents";
+import { createNeoWorkspaceBilling } from "../src/neo-core/workspace-billing";
+import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 import { claimNextOutboxCommand, getOutboxCommand, receiveInboxEvent, replayOutboxCommand, resolveOutboxReconciliation, runDurableWorkerOnce } from "../src/shared/durable-queue";
 import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant } from "../src/shared/identity";
@@ -15,16 +19,17 @@ import { createCertifiedWhatsAppProvider, recordProviderCertification, requiredC
 import { observeWhatsAppProvider } from "../src/shared/provider-operations";
 import { createRuntimeWorkerHandlers } from "../src/shared/provider-runtime";
 import { createMetaWhatsAppProvider, mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
+import { confirmTestBillingChange } from "./helpers/neo-billing";
 import "./support/block-network";
 
 // The real worker handler, Homes sender, send guard and Meta provider run. Only the HTTP call is replaced.
-const tenantId = "neo-homes";
+const homes = "neo-homes";
 const seeker = "+2348000000402";
 const hour = 3_600_000;
 const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
 const route = defineChannelRoute({
   schemaVersion: "neo-channel-route-v1", routeId: "homes-primary", channel: "whatsapp", provider: "meta",
-  accountId: "waba-homes", addressId: "phone-homes", tenantId, domain: "homes", environment: "test",
+  accountId: "waba-homes", addressId: "phone-homes", tenantId: homes, domain: "homes", environment: "test",
   eventContractVersion: "neo-homes-provider-events-v1", turnContractVersion: "neo-homes-whatsapp-turn-v1", enabled: true,
   operationalProfile: {
     displayAddress: "+2348019700002", credentialProfileId: "fake", credentialVersion: "v1", featureProfileId: "test",
@@ -32,19 +37,20 @@ const route = defineChannelRoute({
   },
 });
 const channelAddress = { businessAccountId: route.accountId, phoneNumberId: route.addressId };
-type Kind = "match alert" | "rental cost change";
+type Kind = "match alert" | "rental cost change" | "lister consent" | "introduction" | "match media";
+const photo = readFileSync(new URL("../assets/lab/sample-room.jpg", import.meta.url));
 
-async function withHomes(t: TestContext, action: (f: Awaited<ReturnType<typeof fixture>>) => Promise<void>) {
+async function withHomes(t: TestContext, action: (f: Awaited<ReturnType<typeof fixture>>) => Promise<void>, workspace?: (db: AppDatabase) => Promise<string>) {
   const db = openTestDatabase();
   try {
     await runMigrations(db);
-    await action(await fixture(t, db));
+    await action(await fixture(t, db, await workspace?.(db)));
   } finally {
     await db.close();
   }
 }
 
-async function fixture(t: TestContext, db: AppDatabase) {
+async function fixture(t: TestContext, db: AppDatabase, tenantId = homes) {
   const at = ago(2 * hour);
   const draft = { tenantId, sourceRouteId: route.routeId, now: at };
   const { listing } = await createOrResumeHomesListingDraft(db, { ...draft, actorId: "lister", phoneNumber: "+2348000000401", conversationIdentity: "homes:lister", sourceEventId: "listing", traceId: "listing" });
@@ -91,7 +97,8 @@ async function fixture(t: TestContext, db: AppDatabase) {
     appSecret: "fake", accessToken: "fake", phoneNumberId: route.addressId })), { required: true, target });
   const dependencies = {
     whatsappProvider: mockWhatsAppProvider, whatsappProvidersByRouteId: new Map([[route.routeId, provider]]),
-    homesEnabled: true, homesMatchingEnabled: true,
+    homesEnabled: true, homesMatchingEnabled: true, appUrl: "https://homes.test", identityHashSecret: "synthetic-homes-secret",
+    uploadStorage: { async get() { return photo; }, async put() {}, async remove() {} },
   } as unknown as Parameters<typeof createRuntimeWorkerHandlers>[1];
   const handlers = createRuntimeWorkerHandlers(db, dependencies);
 
@@ -117,7 +124,26 @@ async function fixture(t: TestContext, db: AppDatabase) {
     await db.execute("UPDATE outbox_commands SET status = 'cancelled' WHERE command_type = 'domain_notification'");
     const asked = { tenantId, seekerParticipantId: participant.id, actorId: seeker, conversationIdentity: "homes:seeker" };
     const review = await stageHomesInterest(db, { ...asked, matchId: eligible[0]!.id, sourceEventId: "review", traceId: "review", expiresAt: new Date(Date.now() + hour).toISOString() });
-    await confirmHomesInterest(db, { ...asked, interestId: review.interestId, token: review.token, confirmationEventId: "confirm", traceId: "confirm" });
+    const { listerParticipantId } = await confirmHomesInterest(db, { ...asked, interestId: review.interestId, token: review.token, confirmationEventId: "confirm", traceId: "confirm" });
+    const pair = { tenantId, matchId: eligible[0]!.id, interestId: review.interestId, listerParticipantId };
+    const sending = { routeId: route.routeId, channelAddress };
+    if (kind === "lister consent") return void await queueHomesListerConsentNotification(db, { ...pair, ...sending, sourceEventId, traceId: sourceEventId });
+    if (kind === "introduction") {
+      const lister = { ...pair, actorId: "lister", conversationIdentity: "homes:lister" };
+      const { token } = await stageHomesListerConsent(db, { ...lister, expiresAt: new Date(Date.now() + hour).toISOString() });
+      assert.ok((await confirmAndQueueHomesIntroduction(db, { ...lister, token, confirmationEventId: "consent", traceId: "consent" }, sending)).allowed);
+      // Both people get one. The seeker's is enough here.
+      return void await db.execute("UPDATE outbox_commands SET status = 'cancelled' WHERE idempotency_key = ANY(SELECT 'homes-introduction:' || id || ':' || $1 FROM homes_introductions)", [listerParticipantId]);
+    }
+    if (kind === "match media") {
+      await db.execute("UPDATE homes_listings SET matched_media_permission = TRUE WHERE id = $1", [listing.id]);
+      await db.execute(`INSERT INTO homes_listing_media (id, tenant_id, listing_id, owner_participant_id, classification, media_type, status, provider, provider_media_id,
+          provider_message_id, source_event_id, original_name, content_type, byte_size, content_sha256, storage_key, created_at, approved_at)
+        VALUES ('room', $1, $2, $3, 'interior', 'photo', 'approved', 'meta', 'room', 'room', 'room', 'room.jpg', 'image/jpeg', $4, $5, 'room', $6, $6)`,
+      [tenantId, listing.id, listerParticipantId, photo.byteLength, createHash("sha256").update(photo).digest("hex"), at]);
+      assert.equal((await queueHomesMatchMediaNotifications(db, { ...pair, ...sending, seekerParticipantId: participant.id, traceId: sourceEventId })).length, 1);
+      return;
+    }
     await queueHomesRentalCostChangeNotifications(db, { ...input, listingVersion: eligible[0]!.listingVersion } as never);
   };
   /** Runs what is due through the worker's own handler and returns what it recorded. */
@@ -134,14 +160,20 @@ async function fixture(t: TestContext, db: AppDatabase) {
     return outbox;
   };
   const notices = async () => await db.query<{ status: string }>(
-    "SELECT status FROM outbox_commands WHERE idempotency_key LIKE 'homes-cost-change:%' ORDER BY ordering_sequence");
+    "SELECT status FROM outbox_commands WHERE command_type = 'domain_notification' AND status <> 'cancelled' ORDER BY ordering_sequence");
+  /** Meta takes the notice and the process is gone before anything is saved: an open transaction is lost, the claim runs out. */
+  const dies = async () => {
+    during.call = async () => { throw new Error("the process is gone"); };
+    await assert.rejects(deliver());
+    assert.equal(seen.calls.length, 1);
+  };
   const alert = () => db.queryOne<{ status: string; error_code: string | null }>("SELECT status, error_code FROM homes_match_alerts ORDER BY created_at DESC LIMIT 1");
   /** The app's own agreement route. */
   const agreeInApp = (sourceEventId: string) => setHomesSearchAlertConsent(db, {
     tenantId, participantId: participant.id, searchId: subscription.id, consent: true, sourceEventId });
   const timing = () => `STOP committed ${(seen.stopped - seen.guard).toFixed(1)} ms after the guard read began, ${seen.calls.length} provider call(s)`
     + (seen.calls.length ? ` at ${seen.calls.map((call) => (call - seen.guard).toFixed(1)).join(", ")} ms` : "");
-  return { db, userId, listingId: listing.id, during, seen, receive, queue, deliver, tick, notices, alert, agreeInApp, dependencies, timing };
+  return { db, userId, listingId: listing.id, during, seen, receive, queue, deliver, tick, notices, dies, alert, agreeInApp, dependencies, timing };
 }
 
 for (const kind of ["match alert", "rental cost change"] as const) {
@@ -383,7 +415,7 @@ test(`${rental}: an unknown one cannot be replayed or marked unsent, and does no
   await assert.rejects(resolveOutboxReconciliation(f.db, unknown.id, { outcome: "failed", actor, note: "Looks unsent" }), /cannot be replayed/);
   await f.db.execute("UPDATE homes_listings SET version = version + 1 WHERE id = $1", [f.listingId]);
   const { version } = (await f.db.queryOne<{ version: number }>("SELECT version FROM homes_listings WHERE id = $1", [f.listingId]))!;
-  await queueHomesRentalCostChangeNotifications(f.db, { tenantId, listingId: f.listingId, listingVersion: version, routeId: route.routeId, channelAddress, traceId: "next" });
+  await queueHomesRentalCostChangeNotifications(f.db, { tenantId: homes, listingId: f.listingId, listingVersion: version, routeId: route.routeId, channelAddress, traceId: "next" });
   for (const ms of later) await f.tick(ms);
   assert.equal(f.seen.calls.length, 2, "one send for each change");
   assert.deepEqual(await f.notices(), [{ status: "reconciling" }, { status: "completed" }]);
@@ -414,7 +446,12 @@ test(`${rental}: two operators who replay a refused one at the same time do not 
     await f.tick();
   });
   const settled = Promise.allSettled([slow, fast]);
-  await Promise.race([fast.catch(() => undefined), new Promise((resolve) => setTimeout(resolve, 500))]);
+  // Go on only when the fast one is done, or is waiting for the slow one's lock.
+  let done = false;
+  void fast.catch(() => undefined).finally(() => { done = true; });
+  while (!done && !await f.db.queryOne("SELECT 1 FROM pg_stat_activity WHERE datname = current_database() AND wait_event_type = 'Lock' AND query LIKE '%outbox_commands%FOR UPDATE%'")) {
+    await new Promise((resolve) => setTimeout(resolve, 20));
+  }
   goOn();
   const results = await settled;
   f.during.call ??= async () => { throw Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" }); };
@@ -422,4 +459,95 @@ test(`${rental}: two operators who replay a refused one at the same time do not 
   assert.equal(results.filter(({ status }) => status === "fulfilled").length, 1, "only one replay counts");
   assert.equal(f.seen.calls.length, 2, "one refused, one that may have arrived");
   assert.deepEqual(await f.notices(), [{ status: "reconciling" }]);
+}));
+
+// The other Homes notices follow the same rule.
+for (const kind of ["match alert", "lister consent", "introduction", "match media"] as const) {
+  test(`${kind}: a worker that dies after Meta accepted it does not get it sent again`, (t) => withHomes(t, async (f) => {
+    await f.queue(kind);
+    await f.dies();
+    for (const ms of later) await f.tick(ms);
+    assert.equal(f.seen.calls.length, 1);
+    assert.deepEqual(await f.notices(), [{ status: "reconciling" }], "it stays visible as unknown");
+  }));
+
+  test(`${kind}: when Meta times out or saving its answer fails, it is not sent again`, (t) => withHomes(t, async (f) => {
+    await f.queue(kind);
+    f.during.call = async () => { throw Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" }); };
+    assert.equal((await f.tick())?.status, "reconciling");
+    for (const ms of later) await f.tick(ms);
+    assert.equal(f.seen.calls.length, 1);
+    await f.db.execute("UPDATE outbox_commands SET status = 'pending', response_json = NULL, attempts = 0, next_attempt_at = created_at WHERE status = 'reconciling'");
+    assert.equal((await f.tick(0, () => { throw new Error("Connection terminated unexpectedly: timeout"); }))?.status, "reconciling");
+    for (const ms of later) await f.tick(ms);
+    assert.equal(f.seen.calls.length, 2, "one for each of the two cases");
+  }));
+
+  test(`${kind}: one that was never sent or clearly refused is still sent once`, (t) => withHomes(t, async (f) => {
+    await f.queue(kind);
+    assert.ok(await claimNextOutboxCommand(f.db, "dies-at-once"));
+    f.during.call = async () => meta(429, { error: { message: "Rate limit hit", code: 130429 } });
+    assert.equal((await f.tick(60_000))?.status, "retry");
+    for (const ms of later.slice(1)) await f.tick(ms);
+    assert.equal(f.seen.calls.length, 2, "one refused, one accepted");
+    assert.deepEqual(await f.notices(), [{ status: "completed" }]);
+  }));
+}
+
+const delivery = (f: Awaited<ReturnType<typeof fixture>>) => f.db.query(
+  "SELECT status, error_code, delivered_at IS NOT NULL AS delivered, provider_reference_hash IS NOT NULL AS referenced FROM homes_match_alerts");
+
+test("match alert: after that crash its delivery record claims nothing, and the same home is not alerted again", (t) => withHomes(t, async (f) => {
+  await f.queue("match alert");
+  await f.dies();
+  for (const ms of later) await f.tick(ms);
+  assert.deepEqual(await delivery(f), [{ status: "pending", error_code: null, delivered: false, referenced: false }]);
+  await f.queue("match alert");
+  for (const ms of later) await f.tick(ms);
+  assert.equal(f.seen.calls.length, 1);
+  assert.equal((await delivery(f)).length, 1, "no second alert is created");
+}));
+
+test("match alert: a worker that dies once the delivery is saved leaves only the command to finish", (t) => withHomes(t, async (f) => {
+  await f.queue("match alert");
+  assert.match(await f.deliver(), /^wamid\./);
+  for (const ms of later) await f.tick(ms);
+  assert.equal(f.seen.calls.length, 1);
+  assert.deepEqual(await delivery(f), [{ status: "delivered", error_code: null, delivered: true, referenced: true }]);
+  assert.deepEqual(await f.notices(), [{ status: "completed" }]);
+}));
+
+test("match alert: the message allowance is used once, also after that crash", (t) => {
+  let workspaceId = "";
+  const usage = (f: Awaited<ReturnType<typeof fixture>>) => f.db.query<{ operation_id: string }>(
+    "SELECT operation_id FROM neo_billing_usage_events WHERE workspace_id = $1 AND metric = 'messages'", [workspaceId]);
+  return withHomes(t, async (f) => {
+    await f.queue("match alert");
+    await f.dies();
+    assert.equal((await usage(f)).length, 1, "Meta has it, so it counts");
+    for (const ms of later) await f.tick(ms);
+    assert.equal((await usage(f)).length, 1);
+    assert.equal(f.seen.calls.length, 1);
+  }, async (db) => {
+    const owner = await createUser(db, { phoneNumber: "+2348000000400", name: "Homes Workspace Owner", roles: ["merchant_owner"] });
+    workspaceId = (await createNeoWorkspace(db, { actorUserId: owner.id, name: "Homes Workspace", environment: "test" })).id;
+    await db.execute("INSERT INTO neo_billing_plan_versions (id, plan_key, version, display_name, limits) VALUES ('homes-v1', 'homes', 1, 'Homes', '{\"messages\":5}')");
+    await confirmTestBillingChange(createNeoWorkspaceBilling(db), { workspaceId, actorUserId: owner.id, operationId: "activate",
+      transition: { kind: "activate", planVersionId: "homes-v1", period: { startsAt: ago(hour), endsAt: new Date(Date.now() + 48 * hour).toISOString() } } });
+    return workspaceId;
+  });
+});
+
+test("lister consent: an unknown one does not hold back the introduction that follows", (t) => withHomes(t, async (f) => {
+  await f.queue("lister consent");
+  await f.dies();
+  await f.tick(60_000);
+  const { match_id, interest_id, lister_participant_id } = (await f.db.queryOne<{ match_id: string; interest_id: string; lister_participant_id: string }>(
+    "SELECT i.match_id, i.id AS interest_id, m.lister_participant_id FROM homes_interests i JOIN homes_matches m ON m.id = i.match_id"))!;
+  const lister = { tenantId: homes, matchId: match_id, interestId: interest_id, listerParticipantId: lister_participant_id, actorId: "lister", conversationIdentity: "homes:lister" };
+  const { token } = await stageHomesListerConsent(f.db, { ...lister, expiresAt: new Date(Date.now() + hour).toISOString() });
+  await confirmAndQueueHomesIntroduction(f.db, { ...lister, token, confirmationEventId: "consent", traceId: "consent" }, { routeId: route.routeId, channelAddress });
+  for (const ms of [...later, ...later]) await f.tick(ms);
+  assert.deepEqual(await f.notices(), [{ status: "reconciling" }, { status: "completed" }, { status: "completed" }]);
+  assert.equal(f.seen.calls.length, 3);
 }));
