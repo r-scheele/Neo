@@ -6,6 +6,7 @@ import { DOMAIN_CONFIRMATION_REGISTRATION_VERSION, PlatformDomainConfirmationErr
   verifyDomainConfirmationDigests } from "../../../platform/neo-api/src/shared/platform/domain-confirmation";
 import { getNotificationPermission, getNotificationPreferences, syncNotificationInbox } from "../../../platform/neo-api/src/shared/notifications/preferences";
 import { grantReminderPermission } from "../../../platform/neo-api/src/shared/notifications/reminders";
+import type { ReminderLinks } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
 import { NeoTaskError } from "../../../platform/neo-api/src/neo-core/tasks";
 import { DEFAULT_NEO_TASK_ZONE, resolveNeoTaskWallTime } from "../../../platform/neo-api/src/neo-core/task-wake-rules";
 import { createReminder, listReminders, rescheduleReminder, cancelReminder, pauseReminder, resumeReminder,
@@ -13,7 +14,9 @@ import { createReminder, listReminders, rescheduleReminder, cancelReminder, paus
 import { reminderRequest, localDay, type Timing } from "./reminder-request";
 
 type Turn = { tenantId: string; routeId: string; userId: string; now: string; text?: string; choiceId?: string };
-type Input = Turn & { context: CanonicalParticipantContext; eventId: string; timezone?: string; deliveryAvailableAt?: (dueAt: string) => Promise<boolean> };
+type Input = Turn & { context: CanonicalParticipantContext; eventId: string; timezone?: string; deliveryAvailableAt?: (dueAt: string) => Promise<boolean>;
+  /** Filled with the ids this turn resolved to, for the send guard. A general list or answer resolves to none. */
+  links?: ReminderLinks };
 type Reply = { outcome?: "completed" | "cancelled" | "expired"; body: string; choices?: { id: string; title: string; description?: string }[] };
 type Target = { reminderId: string; expectedVersion: number };
 type Action = "save" | "change" | "discard" | "select" | "cancel" | "pause" | "resume" | "done" | "snooze" | "next";
@@ -34,7 +37,8 @@ const polite = /^(?:(?:please|abeg) )?can you (?:please )?(?=remind me (?:in \w+
 const opening = /^(?:(?:please|abeg) )?(?:remind me\b|every .{1,70}remind me\b|daily.{0,30}remind me\b|remember to ask me\b)/i;
 const start = { test: (s: string) => opening.test(s.replace(polite, "")) };
 const changeTime = /^change that reminder to (?:in )?([a-z]+|\d{1,5}) (mins?|minutes?|hours?|days?|weeks?)$/i;
-const manage = /^(?:(?:show|list|manage|view)(?: me)? )?(?:my )?reminders?$|^(?:pause|resume|cancel|stop|reschedule|change|complete|snooze)(?: only)?(?: my| the| this| that)? reminder$/i;
+const manageOne = /^(?:pause|resume|cancel|stop|reschedule|change|complete|snooze)(?: only)?(?: my| the| this| that)? reminder$/i;
+const manage = { test: (s: string) => manageOne.test(s) || /^(?:(?:show|list|manage|view)(?: me)? )?(?:my )?reminders?$/i.test(s) };
 const pending = /^(?:what['’]s waiting for my approval|what is waiting for my approval|pending reminders?|show pending reminders?)$/i;
 const memory = /^(?:what do you remember about me|forget this|stop everything)$/i;
 const normal = (s?: string) => (s ?? "").trim().replace(/[.?!]+$/, "").toLowerCase();
@@ -119,6 +123,7 @@ export async function taskConversation(db: AppDatabase, input: Input): Promise<R
   const text = input.text?.trim() ?? "";
   const s = normal(text);
   const bound = scope(input);
+  const { on, made } = input.links ?? { on: [], made: [] };
   async function deliveryNote(at?: string) {
     if (preferences.optedOut) return "\nYou stopped notifications. This reminder cannot message you.";
     try {
@@ -135,6 +140,8 @@ export async function taskConversation(db: AppDatabase, input: Input): Promise<R
       ...bound, payload: draft, displayedSummary: body, now, expiresAt: new Date(Date.parse(now) + 15 * 60000).toISOString(),
       idempotencyKey: requestKey,
     });
+    made.push(confirmation.id);
+    if (draft.target) on.push(draft.target.reminderId);
     return render(body, draft, confirmation.id);
   }
   async function review(d: Omit<Draft, "options">, replacing = false): Promise<Reply> {
@@ -154,6 +161,8 @@ export async function taskConversation(db: AppDatabase, input: Input): Promise<R
     const all = rowsForEdit ?? (activeOnly ? await activeReminders() : await listReminders(db, actor));
     if (activeOnly && !all.length) return { body: "No active reminders to change." };
     const rows = all.slice(page * 9, page * 9 + 9);
+    // Asked to act on one reminder, and there is only this one.
+    if (all.length === 1 && !choiceId && (manageOne.test(s) || changeTime.test(s))) on.push(all[0].id);
     const notice = s === "stop everything" ? "Nothing stopped yet. Select a reminder to cancel. Other tasks and alerts are separate.\n" : "";
     if (!rows.length) return { body: notice + "No reminders here. Try “Remind me in 2 minutes to drink water”." };
     const options: Option[] = rows.map((r, i) => ({ title: "Reminder " + (i + 1), description: r.text.slice(0, 60), action: "select", target: targetOf(r) }));
@@ -172,12 +181,16 @@ export async function taskConversation(db: AppDatabase, input: Input): Promise<R
       if (/\bbefore\b.*\b(match|game|kickoff)\b/i.test(s)) return { body: "I need a verified kickoff time before I can schedule that. No reminder was saved." };
       const request = reminderRequest(text.replace(polite, "").replace(/^(please|abeg) /i, "").replace(/^remember to ask me/i, "remind me"), now, zone);
       if (request.needsDate) return askDate;
-      if (!request.text && request.date && d?.text && !d.target) request.text = d.text;
+      if (!request.text && request.date && d?.text && !d.target) {
+        request.text = d.text;
+        on.push(c!.id);
+      }
       return await review({ ...request, zone }, !!d?.text && !!d.when && !d.target);
     }
     const change = !choiceId && changeTime.exec(s);
     if (change) {
       if (d && d.page === undefined && !d.target) {
+        on.push(c!.id);
         return { body: "You have a new reminder in review. Finish it or type Cancel before changing a saved reminder." };
       }
       const active = await activeReminders();
@@ -188,7 +201,11 @@ export async function taskConversation(db: AppDatabase, input: Input): Promise<R
       return await review({ zone: r.zone, target: targetOf(r), text: r.text, when });
     }
     if (!choiceId && manage.test(s) && !(d && typed(d,s))) return await list();
-    if (!choiceId && pending.test(s)) return c && d && d.page === undefined && (d.text !== undefined || d.when || d.date) ? render(c.displayedSummary, d, c.id) : { body: "No reminder is waiting for confirmation." };
+    if (!choiceId && pending.test(s)) {
+      if (!c || !d || d.page !== undefined || (d.text === undefined && !d.when && !d.date)) return { body: "No reminder is waiting for confirmation." };
+      on.push(c.id);
+      return render(c.displayedSummary, d, c.id);
+    }
     if (!choiceId && memory.test(s) && !(s === "forget this" && c && d?.page === undefined && d?.options.some(o => o.action === "discard"))) {
       const reminders = (await listReminders(db, actor)).filter(r => r.state !== "done" && r.state !== "cancelled");
       if (s === "stop everything") return await list();
@@ -198,6 +215,8 @@ export async function taskConversation(db: AppDatabase, input: Input): Promise<R
     }
     const selected = choiceId ? d?.options.find((_, i) => choiceId === reviewChoiceId(c!.id, i)) : d && typed(d, s);
     const action = due ? (due[1] === "reschedule" ? "change" : due[1]) : !choiceId && s === "forget this" ? "discard" : selected?.action;
+    // Words left at this point answer the open question. A tap does only when the button is its own.
+    if (c && (selected || !choiceId)) on.push(c.id);
     if (!action && !choiceId && d) {
       if (!d.text && /^to /i.test(text)) return await review({ ...d, text: text.slice(3).trim() });
       if (d.text && !d.when && timeReply.test(s)) {
@@ -214,6 +233,7 @@ export async function taskConversation(db: AppDatabase, input: Input): Promise<R
         { ...d, when: undefined, options: [discard] });
     }
     const target = due ? { reminderId: due[2], expectedVersion: Number(due[3]) } : selected?.target ?? d?.target;
+    if (target) on.push(target.reminderId);
     const r = target && (await listReminders(db, actor)).find(x => x.id === target.reminderId && x.version === target.expectedVersion);
     // Closing a question changes no reminder, so it still works when the reminder it was about has moved on.
     if (target && !r && action !== "discard") return stale;
@@ -243,6 +263,7 @@ export async function taskConversation(db: AppDatabase, input: Input): Promise<R
         const note = await deliveryNote(d.when.kind === "once" ? d.when.at : resolveNeoTaskWallTime(d.when.local, d.zone));
         const saved = target ? await rescheduleReminder(tx, actor, { ...target, when: d.when })
           : await createReminder(tx, actor, { requestId, text: d.text, when: d.when, zone: d.zone });
+        if (!target) made.push(saved.id);
         const granted = await grantReminderPermission(tx, userId, { routeId, eventId });
         const acknowledgement = granted && !note && d.when.kind === "once" && saved.nextDueAt
           ? "Reminder saved for " + display(saved.nextDueAt, now, d.zone).replace(/^Today/, "today") + "."
@@ -255,6 +276,8 @@ export async function taskConversation(db: AppDatabase, input: Input): Promise<R
           : action === "done" ? await completeReminder(tx, actor, args)
           : action === "pause" ? await pauseReminder(tx, actor, args)
           : await resumeReminder(tx, actor, args);
+        // Snoozing a repeating reminder makes a copy.
+        if (changed.id !== target.reminderId) made.push(changed.id);
         let note = changed.nextDueAt ? await deliveryNote(changed.nextDueAt) : "";
         if (changed.nextDueAt && (action === "snooze" || action === "resume")) {
           while (!await syncNotificationInbox(tx, userId, context.phoneNumber));

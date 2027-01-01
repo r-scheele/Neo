@@ -385,31 +385,31 @@ Done). Sources and the open question are in [`neo-core/0517-provider-pricing.md`
 
 **When the test is over**, ordinary replies follow the usual rules again with nothing to switch off. No reminder is sent,
 even if the attempt was not used. What belongs to the test is still paid for from the same US$0.05, however late, and
-refused when that is spent. A message belongs to the test when it was queued during it, or when it answers a message that:
+refused when that is spent. Words decide nothing; what a message led to does. A reply belongs to the test when:
 
-- WhatsApp received during the test, by WhatsApp's own time, however late it reached Neo. One without that time counts;
-- quotes a message from the test, Neo's or the person's own, on any of the numbers. A quote Neo cannot place counts while
-  the id of any test message is unknown;
-- uses a button or option of a question from the test, of a question about its reminder, or of a later question that grew
-  out of one, also after that question was deleted with "Forget this";
-- is anything else, said while such a question is open (15 minutes), or is "Forget this" within 15 minutes of a test message;
-- leads to a list with only the test's reminder on it, or mentions "reminder" without leading anywhere while the test's
-  reminder is that person's newest, such as "Did my reminder go out?".
+- it was queued during the test, or answers a message WhatsApp received during it, by WhatsApp's own time. A message
+  without that time counts;
+- it answers a message that taps a button of the test, or quotes a message of the test, Neo's or the person's own, on the
+  number it was sent on. A quote Neo cannot place counts while the id of any test message is unknown;
+- it acted on, asked about or shows a button for a reminder or question of the test. That includes a reminder asked for
+  during the test and confirmed after it, a snoozed copy, and every later question that grew out of one;
+- it is the photo that follows a Homes interest confirmed during the test.
 
-These are ordinary when fresh and unquoted: the list ("Show my reminders"), even with the test's reminder on it; a new
-reminder for something else, and questions about one being set up ("Show pending reminders"); and managing reminders when
-the person has others saved. Choosing the test's reminder from any list is not.
+So "Pause my reminder" counts at any age when the test's reminder is the only one it can mean. Fresh, unquoted messages that
+settle on no test reminder are ordinary at once: "Show my reminders", "Manage reminders", "Stop everything", a new
+reminder, and everything unrelated. Choosing the test's reminder from a list is not.
 
-Each audit line also keeps the random ids of the message it answered and of the question or reminder its buttons act on.
-They name nobody. So after the person is erased, and even with the setting emptied too, the test's buttons and quotes
-are still recognised.
+Each reminder reply keeps the random ids of the reminders and questions it acted on and made, in `payload.message.reminders`
+of its queue row. WhatsApp never receives them. Each audit line keeps the ids it made and the id of the message it answered.
+They name nobody, so the test's buttons and quotes are still recognised after "Forget this" or after the person is erased.
+Nobody else is ever held, whatever they quote, while it is known whose test it is.
 
 During the test a missing price or exchange rate, a template, or a message no queue command names is refused. A recorded
 certification changes none of this. A reminder the guard refuses ends as `failed`, `send_refused`: it never reached WhatsApp.
 
 Emptying the setting, or naming another number, does not end the test or lift its limit for the person it was for. It only
-stops a reminder that has not gone yet. Do not erase the person and empty the setting within the same hour: new messages
-with no button or quote could then no longer be told from anyone else's.
+stops a reminder that has not gone yet. If the person is erased and the setting emptied within the same hour, only a button
+or quote of the test can still be told from anyone else's message. Leave the setting on until the hour is over.
 
 Limits to know:
 
@@ -429,9 +429,7 @@ Limits to know:
 - The provider canary sends outside this guard, so it refuses to send while the setting is on. Leave the setting on until
   the hour is over. A canary after that is its own spend, with its own go-ahead.
 - "Once ever" is per database. The server cannot tell whose number it was given. Nigerian numbers only.
-- **Before the continuity module (#1056) answers live messages, this check must change.** It is not connected today. Once it
-  is, "what about that one?" after the test could be answered about the test's reminder with no button, quote, open question
-  or the word "reminder", so the reply would not count toward the US$0.05. See
+- **The continuity module (#1056) must name the reminders it settles on** before it answers live messages. See
   [what to do first](conversation-focus.md#before-connecting-it-to-live-replies).
 
 To see what was spent: `SELECT created_at, after_snapshot FROM audit_logs WHERE action = 'notification.reminder_test_sent' ORDER BY created_at;`

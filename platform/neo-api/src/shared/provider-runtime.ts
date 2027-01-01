@@ -546,7 +546,8 @@ async function enqueueWhatsAppFailureFallback(
     aggregateType: command.aggregateType,
     aggregateId: command.aggregateId,
     payload: {
-      message: fallback,
+      // A text copy is about the same reminders as the reply it replaces.
+      message: { ...fallback, ...(command.payload.message.reminders ? { reminders: command.payload.message.reminders } : {}) },
       sourceEventId: command.payload.sourceEventId,
       ...(command.payload.routeId ? { routeId: command.payload.routeId } : {}),
       ...(queuedMessage ? { chatSessionId: queuedMessage.chat_session_id } : {}),

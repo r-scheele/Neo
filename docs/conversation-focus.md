@@ -74,11 +74,11 @@ to use. Reading a rental does not activate alerts or change its criteria.
 ### Before connecting it to live replies
 
 The [one staging reminder](RUNBOOK.md#the-one-staging-reminder-517) counts every reply about its reminder toward US$0.05.
-`belongsToTest` in `src/shared/notifications/owner-test.ts` knows such a reply by a button, a quote, a `reminder-chat`
-question or wording. A reply reached through focus can have none of these. In the change that connects the module:
+The send guard knows such a reply by the ids in `reminders` on the queued message, which `taskConversation` fills through
+`links`. A reply reached through focus must fill them too, or it is not counted. In the change that connects the module:
 
-- Keep the id of the resolved reminder with the queued reply and its fallback copies. It is not sent to WhatsApp.
-- Make `belongsToTest` count a reply that carries the id of the test's reminder.
+- Put the id of every reminder or reminder question the reply settled on in `reminders.on`, and of every one it created in
+  `reminders.made`. Leave both empty for a general answer. The text copies already keep them. They are not sent to WhatsApp.
 - Keep creating the `reminder-chat` question for a new reminder. The one send is proved from that question and its two
   signed messages.
 - Test "what about that one?", "the second one", "pause it" and a reminder named by its words, each for the test's
