@@ -27,3 +27,9 @@ order. Only the first pair should check Karsana. A fresh chat should ask for con
 with the same isolated database. In the WhatsApp payout tests, a vague money question interpreted
 as a payout requires an existing shop owner. Other customers get a clarification without an order
 lookup. An explicit personal debt does not open a payout summary.
+
+The cross-number replay in `provider-runtime.test.ts` expects the unanswered second message to
+receive one clarification on its original number. Both replies from the other number stay separate.
+For the PostgreSQL regression checks, the monthly report test follows both report command IDs
+even when earlier work is due. The Firecrawl cache test crosses a future UTC year boundary so
+PostgreSQL's real expiry check can store the simulated result.
