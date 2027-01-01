@@ -45,7 +45,7 @@ export type NotificationAdapter = {
 };
 
 export class NotificationRejectedError extends Error {
-  constructor(readonly reason: "provider_opt_out" | "provider_frequency_cap" | "provider_rejected", readonly retryable = false) {
+  constructor(readonly reason: "provider_opt_out" | "provider_frequency_cap" | "provider_rejected" | "send_refused", readonly retryable = false) {
     super(reason);
   }
 }

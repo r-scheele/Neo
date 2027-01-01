@@ -67,10 +67,19 @@ messages are free). The preliminary figures were checked and match the official 
 Authentication-international applies only to eligible businesses (>750,000 authentication messages
 outside customer-service windows in a moving 30-day period across all accounts) whose primary business
 location is outside the recipient market. Meta's pricing page also lists future 2027-01-01 updates
-(USD decreases for India/Indonesia; Colombia increases) and Meta Business Agent at `$2.00/1M tokens`;
+(USD decreases for India/Indonesia; Colombia increases). The USD card effective 2027-01-01, read on that date, keeps
+every Nigerian price above unchanged. It also lists Meta Business Agent at `$2.00/1M tokens`;
 Meta Business Agent has no code path in Neo. Source:
 [Meta pricing](https://developers.facebook.com/documentation/business-messaging/whatsapp/pricing) and
 its official USD rate-card/volume-tier CSV links (downloaded 2026-12-24).
+
+**Tax on these prices is not established (checked 2027-01-01).** Meta's pricing page does not mention tax or VAT, and its
+help pages could not be read. Nigerian VAT is [7.5%](https://stripe.com/resources/more/nigeria-vat-rate-explained), and
+in 2022 Meta was [reported](https://21stcenturychronicle.com/facebook-begins-vat-deductions-gives-nigerians-15-days-to-update-records/)
+to add it to Nigerian advertisers' bills, which is not evidence for WhatsApp messages. A paid invoice for the account
+would settle it. Until then the one staging reminder test sets aside 30% above the list price, more than the highest
+standard VAT anywhere ([27%, Hungary](https://taxfoundation.org/data/all/global/value-added-tax-vat/)). The 30% is a
+reserve for that test, not a price: the recorded rates stay exactly as Meta lists them.
 
 ## Other verified results
 

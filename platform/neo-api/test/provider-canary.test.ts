@@ -110,6 +110,10 @@ test("WhatsApp canary sends only to the exact configured recipient and hashes th
     sendWhatsAppMessage: true,
     confirmedRecipient: "+2348000000000",
   }, dependencies), /exactly match/);
+  // The staging reminder test could not count what this send costs.
+  await assert.rejects(() => runProviderCanary({ ...env(), STAGING_REMINDER_SENDS: "1:+2348111111111" }, {
+    capability: "whatsapp", confirmedEnvironment: "production-lagos-1", sendWhatsAppMessage: true, confirmedRecipient: "+2348111111111",
+  }, dependencies), /STAGING_REMINDER_SENDS/);
   assert.equal(sends.length, 0);
 
   const evidence = await runProviderCanary(env(), {

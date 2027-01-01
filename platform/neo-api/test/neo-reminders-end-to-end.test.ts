@@ -44,7 +44,7 @@ async function withDue(check: (db: AppDatabase, sends: WhatsAppOutboundMessage[]
       return { providerMessageId: `wamid.${randomUUID()}` };
     } } as unknown as WhatsAppProvider;
     const delivery = composeReminderDelivery(db, { APP_ENV: "test", MOCK_WHATSAPP_PROVIDER: true } as RuntimeEnv,
-      new Map([[route.routeId, route]]), new Map([[route.routeId, provider]]), new Map(),
+      new Map([[route.routeId, route]]), new Map([[route.routeId, provider]]),
       { routeId: route.routeId })!;
     const actor = () => ({ context, routeId: route.routeId, now: minutes(0) });
     await db.execute(

@@ -1,6 +1,6 @@
-import { stagingItemAlertPermission, stagingReminderBudgetPermission, stagingReminderDelivery } from "./item-alert-budget";
+import { stagingItemAlertPermission } from "./item-alert-budget";
 import { composeItemAlerts, type ItemAlertPermission } from "./item-alerts";
-import { composeReminderDelivery, type ReminderDeliveryPermission } from "./reminder-delivery";
+import { composeReminderDelivery, stagingReminderDelivery, type ReminderDeliveryPermission } from "./reminder-delivery";
 import { notificationQueue, type NotificationRuntime } from "../shared/notifications/dispatch";
 import { sweepNotificationDigests } from "../shared/notifications/store";
 import { composePropertyDelivery, stagingPropertyQualification, type PropertyDeliveryQualification } from "./property-delivery";
@@ -13,7 +13,7 @@ import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage } from "node:http";
 
 import { openDatabase, runMigrations, type AppDatabase } from "../shared/db";
-import { closedBetaPolicy, closedBetaPolicyForDomain, closedBetaTesterCount, commerceWhatsAppAccessPolicy, homesClosedBetaPolicy, isClosedBetaPhoneAuthorized } from "../shared/closed-beta";
+import { closedBetaPolicy, closedBetaPolicyForDomain, closedBetaTesterCount, commerceWhatsAppAccessPolicy, homesClosedBetaPolicy, isClosedBetaPhoneAuthorized, registrationStagingPolicy } from "../shared/closed-beta";
 import { capabilityHealthSnapshot, type CapabilityScenarioEvidence } from "../shared/capabilities";
 import { runtimeCapabilityTruth } from "../shared/capability-runtime";
 import { documentationResponseForPath } from "../shared/documentation";
@@ -64,7 +64,7 @@ import { createHomesMobileRouter } from "../homes/homes-mobile-router";
 import { HOMES_MOBILE_DEFAULT_ROUTE_ID, HOMES_MOBILE_DEFAULT_TENANT_ID } from "../homes/homes-mobile-auth";
 import { homesMobileDistanceRewardHandler } from "../homes/homes-mobile-distance-reward";
 import { createHomesRewardSandboxPaymentProvider } from "../homes/homes-mover-payments";
-import { apiUrl, applicationUrl, docsUrl, effectiveLogisticsDeliveryMode, effectivePaymentDeliveryMode, EnvError, isFullyMocked, isProductionEnv, isRemoteDeployedEnv, neoParentSiteUrl, privateHomesRoute, publicSiteUrl, readEnv, stagingReminderPermission, validateEnvironmentIsolation, type RuntimeEnv } from "../shared/env";
+import { apiUrl, applicationUrl, docsUrl, effectiveLogisticsDeliveryMode, effectivePaymentDeliveryMode, EnvError, isFullyMocked, isProductionEnv, isRemoteDeployedEnv, neoParentSiteUrl, privateHomesRoute, publicSiteUrl, readEnv, validateEnvironmentIsolation, type RuntimeEnv } from "../shared/env";
 import { createIdentityProviderFromEnv, type IdentityProvider } from "../shared/identity";
 import { createNinVerificationProviderFromEnv, stageMerchantNinFlowSubmission, type NinVerificationProvider } from "../shared/nin-verification";
 import { createObservability, httpTelemetryRoute, type Observability, type ProviderEventInput } from "../shared/observability";
@@ -305,9 +305,8 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
         observeWhatsAppProvider(provider),
         providerCertificationGate(env, whatsappCertificationTargetsByRouteId.get(routeId)!),
         closedBetaPolicyForDomain(route?.domain, { commerce: commerceAccessPolicy, homes: homesBetaPolicy })
-          // A registration number has no tester lane of its own. Open staging lets it answer whoever messaged it, and only that.
-          ?? (route?.domain === NEO_REGISTRATION_DOMAIN && route.enabled && route.environment === "staging" && commerceAccessPolicy.openStaging
-            ? { ...commerceAccessPolicy, openStaging: {} } : undefined),
+          ?? (route?.domain === NEO_REGISTRATION_DOMAIN && route.enabled && route.environment === "staging"
+            ? registrationStagingPolicy(commerceAccessPolicy) : undefined),
         env.APP_ENV === "staging" && env.STAGING_OPEN_ACCESS_ENABLED && env.STAGING_PERSONAL_ITEMS_ENABLED
           && route?.enabled && route.domain === "commerce" && route.environment === "staging"
           ? async message => message.channelAddress?.routeId === routeId && message.channelAddress.phoneNumberId === route.addressId
@@ -410,7 +409,7 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
   const privateTurnsEnabled = staging ? env.STAGING_PRIVATE_TURNS_ENABLED === true
     : fixtures && env.MOCK_WHATSAPP_PROVIDER === true && input.privateTurnsEnabled === true;
   const reminders = composeReminderDelivery(db, env, whatsappRoutesById, whatsappProvidersByRouteId,
-    whatsappCertificationTargetsByRouteId, staging && !privateTurnsEnabled ? undefined : input.reminderDeliveryPermission, itemAlerts);
+    staging && !privateTurnsEnabled ? undefined : input.reminderDeliveryPermission, itemAlerts);
   const baseNotifications: NotificationRuntime = itemAlerts?.runtime ?? {
     enabled: notificationsEnabled,
     environment: env.APP_ENV,
@@ -1074,7 +1073,8 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
                   await provider.sendMessage({
                     toPhoneNumber: reply.toPhoneNumber, messageType: "text", body: reply.text,
                     channelAddress: { businessAccountId: route.accountId, phoneNumberId: route.addressId, routeId: route.routeId },
-                    commandContext: { commandId: idempotencyKey, idempotencyKey, attempt: 1, timeoutMs: 10000, traceId: randomUUID() },
+                    commandContext: { commandId: idempotencyKey, idempotencyKey, attempt: 1, timeoutMs: 10000, traceId: randomUUID(),
+                      inReplyTo: { occurredAt: event.occurredAt, quotedMessageId: event.quotedMessageId } },
                   });
                 } catch {
                   // Never queue or log a private link. The customer can start again in the browser.
@@ -1436,8 +1436,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     }
   }
   catch (error) { await db.close(); throw error; }
-  const server = createAppServer({ db, env, reminderDeliveryPermission: stagingReminderDelivery(stagingReminderPermission(env),
-    stagingReminderBudgetPermission(env, process.env.STAGING_REMINDER_BUDGET_APPROVAL)),
+  const server = createAppServer({ db, env, reminderDeliveryPermission: stagingReminderDelivery(env),
     itemAlertPermission: stagingItemAlertPermission(env, process.env.STAGING_ITEM_ALERT_APPROVAL),
     propertyDeliveryQualification: stagingPropertyQualification(env) });
   server.once("close", () => { void db.close(); });

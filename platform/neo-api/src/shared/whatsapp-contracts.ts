@@ -96,12 +96,18 @@ export type WhatsAppOutboundMessagePayload = {
   fileName?: string;
   location?: { latitude: number; longitude: number; name?: string; address?: string };
   interactive?: WhatsAppInteractiveMessage;
+  /** The reminders and reminder questions a reply acted on or showed, and those it made. Kept with the queued reply, never sent. */
+  reminders?: ReminderLinks;
 };
+
+export type ReminderLinks = { on: string[]; made: string[] };
 
 export type WhatsAppOutboundMessage = WhatsAppOutboundMessagePayload & {
   toPhoneNumber: string;
   channelAddress?: { businessAccountId: string; phoneNumberId: string; routeId?: string };
-  commandContext?: { commandId: string; idempotencyKey: string; attempt: number; timeoutMs: number; traceId: string; statusCallbackData?: string };
+  commandContext?: { commandId: string; idempotencyKey: string; attempt: number; timeoutMs: number; traceId: string; statusCallbackData?: string;
+    /** What a reply that is never queued answers, for the send guard. It is not sent to the provider. */
+    inReplyTo?: { occurredAt?: string; quotedMessageId?: string } };
   deliveryFailureFallback?: WhatsAppOutboundMessagePayload;
 };
 

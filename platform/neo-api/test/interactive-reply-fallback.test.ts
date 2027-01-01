@@ -10,7 +10,7 @@ import { enqueueOutboxCommand, runDurableWorkerOnce } from "../src/shared/durabl
 import { mockLogisticsProvider } from "../src/shared/shipments";
 import { mockPaymentProvider } from "../src/shared/payments";
 import { ingestWhatsAppWebhook, mockConversationPlanner } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
-import { createRuntimeWorkerHandlers, type WhatsAppSendCommandPayload } from "../src/shared/provider-runtime";
+import { createOutboxWhatsAppProvider, createRuntimeWorkerHandlers, type WhatsAppSendCommandPayload } from "../src/shared/provider-runtime";
 import type { WhatsAppInteractiveMessage } from "../src/shared/whatsapp-contracts";
 import { createMetaWhatsAppProvider } from "../src/shared/whatsapp-provider";
 
@@ -165,5 +165,38 @@ test("rejected reminder menus list usable typed actions only for the current rem
       assert.match(body, /Show my reminders/);
       assert.doesNotMatch(body, /drink water|Pause reminder|Cancel reminder/i);
     }
+  }
+});
+
+test("a queued reminder reply and its text copy say which reminders they are about, and WhatsApp is never told", async () => {
+  const db = openTestDatabase();
+  const original = globalThis.fetch;
+  const sent: string[] = [];
+  globalThis.fetch = (async (_url, init) => {
+    sent.push(await new Response(init?.body).text());
+    return sent.length === 1 ? new Response(JSON.stringify({ error: { message: "Rejected", code: 131009 } }), { status: 400, headers: { "content-type": "application/json" } })
+      : new Response(JSON.stringify({ messages: [{ id: "wamid.1" }] }), { status: 200, headers: { "content-type": "application/json" } });
+  }) as typeof fetch;
+  try {
+    await runMigrations(db);
+    const provider = createMetaWhatsAppProvider({ appSecret: "secret", accessToken: "token", phoneNumberId: "phone" });
+    await ingestWhatsAppWebhook(db, {
+      verifiedEvent: { eventId: "request-1", providerMessageId: "request-1", fromPhoneNumber: phone, channelRoute: alertRoute,
+        body: "Remind me in ten minutes to drink water.", messageType: "text", rawPayload: {} },
+      privateTurnsEnabled: true, conversationPlanner: mockConversationPlanner, provider: createOutboxWhatsAppProvider(db, provider, { sourceEventId: "request-1", aggregateId: `${alertRoute.routeId}:${phone}`, traceId: "reminder-links" }),
+    });
+    const handlers = createRuntimeWorkerHandlers(db, { whatsappProvider: provider, paymentProvider: mockPaymentProvider,
+      logisticsProvider: mockLogisticsProvider, conversationPlanner: mockConversationPlanner,
+      whatsappDeliveryMode: "outbox", paymentDeliveryMode: "outbox", logisticsDeliveryMode: "outbox", automatedCommerceWritesEnabled: true });
+    for (let pass = 0; pass < 4; pass += 1) await runDurableWorkerOnce(db, handlers);
+    const question = (await db.queryOne<{ id: string }>("SELECT id FROM platform_pending_confirmations WHERE domain = 'reminder-chat'"))!.id;
+    const kept = await db.query<{ reminders: unknown }>(
+      "SELECT canonical_payload_json::jsonb #> '{message,reminders}' AS reminders FROM outbox_commands WHERE command_type = 'whatsapp_send' ORDER BY ordering_sequence");
+    assert.deepEqual(kept.map(({ reminders }) => reminders), [{ on: [], made: [question] }, { on: [], made: [question] }]);
+    assert.equal(sent.length, 2);
+    for (const body of sent) assert.doesNotMatch(body, /"(?:reminders|made)"/);
+  } finally {
+    globalThis.fetch = original;
+    await db.close();
   }
 });

@@ -1,6 +1,6 @@
 import type { AppDatabase } from "../db";
 import { guardOutboundDisclosure } from "../platform/outbound-disclosure";
-import type { NotificationIntent } from "./contract";
+import { reminderId, type NotificationIntent } from "./contract";
 import { isJobReportBody, isJobReportValue, type JobReportCopy } from "./job-report";
 
 // Everything a proactive notification may say. Any other string could carry personal data.
@@ -17,6 +17,15 @@ const PARAMETER = /^(?:\d{1,6}|started|completed|no_change|review|provide_input)
 
 /** What a template send is recorded as: the reminder's own words stay out of it. */
 export const REMINDER_DUE = COPY.reminderDue;
+
+/** Handled by the reminder conversation, which checks the owner and the version again. Titles fit WhatsApp's 20 characters. */
+const REMINDER_ACTIONS = [["done", "Done"], ["snooze", "Snooze 15 mins"], ["reschedule", "Reschedule"]] as const;
+
+/** The buttons on a due reminder, each naming that reminder and its version. */
+export function reminderActions(intent: NotificationIntent) {
+  return intent.eventType !== "reminder" ? []
+    : REMINDER_ACTIONS.map(([key, title]) => ({ key: key as string, title, id: `rt:due:${key}:${reminderId(intent)}:${intent.data.version}` }));
+}
 
 export function notificationBody(intents: readonly NotificationIntent[], report?: JobReportCopy) {
   const [first] = intents;

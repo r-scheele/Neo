@@ -66,6 +66,7 @@ export function sanitizeNeoRegistrationInbound(event: WhatsAppInboundWebhookEven
     eventId: event.eventId, providerMessageId: event.providerMessageId, fromPhoneNumber: event.fromPhoneNumber,
     messageType: event.messageType, body, channelAddress: event.channelAddress,
     channelRoute: event.channelRoute, occurredAt: event.occurredAt, providerSequence: event.providerSequence, rawPayload: null,
+    quotedMessageId: event.quotedMessageId,
   };
 }
 
