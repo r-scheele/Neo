@@ -205,6 +205,12 @@ test("support automation scope escalates safely without blocking unrelated work"
 });
 
 const ASKS_FOR_A_PERSON = [
+  "I want to escalate this to your duty manager",
+  "Please have someone from your office ring me about my account",
+  "Oga bot rest small, make human take over",
+  "Get a supervisor to call me. This is ridiculous.",
+  "Neo customer care, answer me please",
+  "Help me reach your team on WhatsApp right away",
   "I want to talk to the Neo team",
   "How can I reach a person on the Neo team?",
   "I need a person about my order",
@@ -269,6 +275,11 @@ const ASKS_FOR_A_PERSON = [
   "abeg give me una customer care number",
 ];
 const ONLY_MENTIONS_ONE = [
+  "I want to join the Neo support team",
+  "Neo staff come from where?",
+  "I would like a human to answer this riddle",
+  "Let a human take over the world",
+  "Call your house agent in Lekki",
   "They let me talk to your manager",
   "I no longer want to talk to a person",
   "I might need to talk to support",
