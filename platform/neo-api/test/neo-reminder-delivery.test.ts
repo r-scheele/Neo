@@ -6,7 +6,7 @@ import { randomUUID } from "node:crypto";
 import test from "node:test";
 import { composeReminderDelivery, type ReminderDeliveryPermission } from "../src/entry/reminder-delivery";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
-import { ProviderResponseError, receiveInboxEvent, runDurableWorkerOnce } from "../src/shared/durable-queue";
+import { ProviderResponseError, receiveInboxEvent, runDurableWorkerOnce, TransientProviderError, type OutboxCommand } from "../src/shared/durable-queue";
 import type { RuntimeEnv } from "../src/shared/env";
 import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant } from "../src/shared/identity";
 import type { NotificationIntent } from "../src/shared/notifications/contract";
@@ -457,10 +457,10 @@ async function pricedStaging(f: Fixture, budget?: ReminderDeliveryPermission["bu
     outbox: (command) => dispatchNotification(f.db, command, delivery.runtime),
   }, { now });
   /** As the live worker: a failed command is recorded before the error is reported. */
-  const live = (now?: string) => runDurableWorkerOnce(f.db, {
+  const live = (now?: string, record = (command: OutboxCommand) => recordNotificationQueueFailure(f.db, command, command.updatedAt)) => runDurableWorkerOnce(f.db, {
     inbox: () => ({}), notificationsEnabled: delivery.scope,
     outbox: (command) => dispatchNotification(f.db, command, delivery.runtime),
-    afterOutboxFailure: (command) => recordNotificationQueueFailure(f.db, command, command.updatedAt),
+    afterOutboxFailure: record,
   }, { now });
   return { delivery, sends, rate, tick, live, staging };
 }
@@ -1012,6 +1012,49 @@ for (const found of ["by the next worker", "as its own worker fails"] as const) 
     assert.deepEqual(await f.db.query("SELECT status FROM outbox_commands WHERE command_type = 'neo_notification'"), [{ status: "dead_letter" }]);
   }));
 }
+
+/** The last cost check stays unreadable, and putting the notice back fails too, so its worker reports a failed command. */
+function cannotPutBack(f: Fixture, staged: Paid) {
+  const seen = dropConnection(staged, 3);
+  const lock = f.db.withAdvisoryLock.bind(f.db);
+  let failed = false;
+  f.db.withAdvisoryLock = (async (...args: Parameters<typeof lock>) => {
+    if (failed || seen.reads < 3) return await lock(...args);
+    failed = true;
+    throw new TransientProviderError("Fixture failure to put the notice back");
+  }) as typeof f.db.withAdvisoryLock;
+}
+
+test("a worker that dies while it records its last failure leaves no money held", () => withDb(async (f) => {
+  const staged = await paidReminder(f);
+  const { occurrenceId } = await f.publish();
+  await f.db.execute("UPDATE outbox_commands SET attempts = max_attempts - 1 WHERE command_type = 'neo_notification'");
+  cannotPutBack(f, staged);
+  await assert.rejects(staged.live(undefined, async () => { throw droppedConnection(); }), /Connection terminated/);
+  await staged.live(ahead(120_000));
+  assert.equal(staged.sends.length, 0);
+  assert.deepEqual(await f.status(occurrenceId), { state: "failed", reasonCode: "dispatch_error" });
+  assert.deepEqual(await staged.holds(), [{ amount: 7, released: "not_sent", open: false }]);
+}));
+
+test("another worker that looks for work while a failure is recorded does not lose the notice", () => withDb(async (f) => {
+  const staged = await paidReminder(f);
+  const { occurrenceId } = await f.publish();
+  cannotPutBack(f, staged);
+  const execute = f.db.execute.bind(f.db);
+  const other = AsyncResource.bind(() => staged.tick(ahead(120_000)));
+  let looked = false;
+  f.db.execute = async (sql, params) => {
+    if (!looked && sql.startsWith("UPDATE neo_notification_attempts SET state = 'rejected'")) {
+      looked = true;
+      await other();
+    }
+    return await execute(sql, params);
+  };
+  await staged.live();
+  assert.equal(looked, true);
+  await goesOnceLater(f, staged, occurrenceId);
+}));
 
 test("a STOP check that cannot be read sends nothing and waits before trying again", () => withDb(async (f) => {
   const staged = await pricedStaging(f);
