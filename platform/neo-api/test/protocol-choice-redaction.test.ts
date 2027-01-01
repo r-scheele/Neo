@@ -35,3 +35,16 @@ test("only the tapped id field is kept, never notes or flow answers", () => {
   assert.equal(raw.button.payload, tapped);
   for (const value of [raw.interactive.notes, raw.list_reply.id, raw.notes.id]) assert.ok(value.startsWith("[REDACTED SECRET"));
 });
+
+test("a checkout tap survives card-shaped digits inside its action id, but typed digits stay hidden", () => {
+  const id = "abcd1234-5678-4321-9876-fbcecdefabcd";
+  const confirmation = `confirm_order:${id}:${hex}${hex}`;
+  for (const choice of [confirmation, `dismiss_checkout:${id}`]) {
+    const tapped = event("interactive", choice);
+    assert.equal(tapped.body, choice);
+    assert.ok(JSON.stringify(tapped.rawPayload).includes(choice));
+    for (const other of [event("text", choice), event("interactive", choice + " extra"), event("interactive", "1234-5678-4321-9876")]) {
+      assert.ok(!JSON.stringify(other).includes("1234-5678-4321-9876"));
+    }
+  }
+});

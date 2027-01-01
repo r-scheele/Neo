@@ -372,8 +372,12 @@ export function isSensitiveIdentityMessage(body: string | undefined): boolean {
 // in the body and in the raw button or list reply field it came from.
 const PROPERTY_WATCH_CHOICE = /^pw:(?:(?:rent|replace|activity|allow):)?[0-9a-f]{32}$/;
 
+// A generated checkout UUID can contain four groups of digits that look like a card number.
+const ACTION_UUID = "[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}";
+const CHECKOUT_CHOICE = new RegExp(`^(?:confirm_order:${ACTION_UUID}:[0-9a-f]{64}|dismiss_checkout:${ACTION_UUID})$`);
+
 export function redactSensitiveIdentityEvent(event: WhatsAppInboundWebhookEvent): WhatsAppInboundWebhookEvent {
-  const tappedId = event.messageType === "interactive" && event.body && PROPERTY_WATCH_CHOICE.test(event.body) ? event.body : undefined;
+  const tappedId = event.messageType === "interactive" && event.body && (PROPERTY_WATCH_CHOICE.test(event.body) || CHECKOUT_CHOICE.test(event.body)) ? event.body : undefined;
   const redact = (value: string) => redactSecrets(value)
     .replace(/(\b(?:provider\s+|verification\s+)?token\s*(?:is|:|=)?\s*)[A-Za-z0-9._-]{4,}/gi, "$1[REDACTED SECRET]")
     .replace(/\b(?:Bearer\s+)?(?:tok|sk|pk|access|refresh|provider|verification)[_-](?:live|test)?[_-]?[A-Za-z0-9._-]{4,}\b/gi, "[REDACTED SECRET]")
