@@ -457,15 +457,13 @@ test("edits again and again before a send lead to one alert, and none when the h
   const { sent, property, drain } = await delivering(db);
   await property.sweep(now);
   const [say, lower] = [saying(db, kept!), saying(db, lowered!)];
+  await setRent(lower, "₦2m");
   for (const amount of ["₦3.5m", "₦4m", "₦3m"]) {
     await setRent(say, amount);
     await drain();
     assert.deepEqual(sent, [], amount);
     assert.equal((await property.sweep(now)).captures, 1, amount);
   }
-  await setRent(lower, "₦2m");
-  await drain();
-  await property.sweep(now);
   await drain();
   assert.deepEqual(sent.map((message) => message.toPhoneNumber), [kept!.phone]);
 }));
