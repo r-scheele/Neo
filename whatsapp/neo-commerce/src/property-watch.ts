@@ -373,17 +373,21 @@ const namesSaved = (text: string) => [cancel, stopMonitoring, pause, resume, /^c
   || (editsHome(text) && !/^actually\b/i.test(text));
 /** Typed words that change the saved search, its alerts or its next step. Answers to an open question are matched to that question instead. */
 const changesSaved = (text: string, now: string | undefined) => namesSaved(text) || editRent.test(text) || editsSearch(text, now) || resumeWatch(text)
-  || interestIntent(text) === "request" || /^(?:(?:okay,? )?(?:can you )?(?:please )?watch out\b.*|let me know when it.s available|edit search|flexible|\d{4}-\d{2}-\d{2})[.!?]?$/i.test(text);
+  || findOne.test(text) || interestIntent(text) === "request" || /^(?:(?:okay,? )?(?:can you )?(?:please )?watch out\b.*|let me know when it.s available|edit search|flexible|\d{4}-\d{2}-\d{2})[.!?]?$/i.test(text);
+
+/** A marker counts only while the message, as delivered, still talks about the search. A generic failure text does not. */
+const showsSaved = (quoted: Quoted | undefined, row: { id: string; version: number }) => !!quoted?.marks.includes(homeMark(row))
+  && /\b(?:search|apartment|rent(?:als?)?|alerts?|watch(?:ing)?|move[ -]in)\b/i.test(quoted.body ?? "");
 
 /**
  * What a change is about when it quotes a message. `current`: nothing is quoted, or the message showed this version of the saved search.
  * `other`: an older version, another home or a message Neo cannot identify, so nothing may change. `elsewhere`: another subject.
  */
-async function quotedSearch(db: AppDatabase, input: Intent, row: Awaited<ReturnType<typeof current>>): Promise<"current" | "other" | "elsewhere"> {
+async function quotedSearch(db: AppDatabase, input: Intent, row: Awaited<ReturnType<typeof current>> | undefined): Promise<"current" | "other" | "elsewhere"> {
   const text = input.text?.trim() ?? "";
   if (input.choiceId || !row || row.ambiguous || row.step === "kind" || !changesSaved(text, input.now)) return "current";
   const quoted = await quotedMessage(db, input);
-  if (!quoted || quoted.marks.includes(homeMark(row))) return "current";
+  if (!quoted || showsSaved(quoted, row)) return "current";
   if (namesSaved(text) || quoted.marks.some(mark => /^(?:home|question):/.test(mark))) return "other";
   if (quoted.body === null) return follows(row.step, text) || await rentalContext(db, input, row) ? "other" : "elsewhere";
   return / in .+, up to ₦[\d,.]+ a year|\b(?:apartment|rentals?|home search|move in)\b/i.test(quoted.body) ? "other" : "elsewhere";
@@ -393,7 +397,7 @@ async function quotedSearch(db: AppDatabase, input: Intent, row: Awaited<ReturnT
 async function editsSaved(db: AppDatabase, input: Intent, row: Awaited<ReturnType<typeof current>>) {
   const text = input.text?.trim() ?? "";
   return !input.choiceId && !!row && row.step !== "kind" && (row.step !== "details" || row.complete) && editsSearch(text, input.now)
-    && (editsHome(text) || !!(await quotedMessage(db, input))?.marks.includes(homeMark(row)) || await rentalContext(db, input, row));
+    && (editsHome(text) || showsSaved(await quotedMessage(db, input), row) || await rentalContext(db, input, row));
 }
 
 function follows(step: Step, text: string) {
@@ -421,7 +425,10 @@ export async function propertyWatchIntent(db: AppDatabase, input: Intent): Promi
     const row = await current(db, input), about = await quotedSearch(db, input, row);
     return about === "other" || (about === "current" && await rentalContext(db, input, row));
   }
-  if (findOne.test(text)) return !!await afterRental(db, input);
+  if (findOne.test(text)) {
+    const about = await quotedSearch(db, input, input.userId && input.homesBrowseTenantId ? await current(db, input) : undefined);
+    return about === "other" || (about === "current" && !!await afterRental(db, input));
+  }
   if (supply(text) && isHousing(text)) return false;
   if (begins(text) || catalogue.test(text) || newRentalIntent(text)) return true;
   if (await nearbyAnswer(db, input)) return true;
@@ -583,8 +590,8 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
     `SELECT id, action_type, displayed_summary FROM platform_pending_confirmations
      WHERE tenant_id=$1 AND domain='homes' AND actor_id=$2 AND session_id=$3 AND status='awaiting_confirmation'`,
     [input.homesBrowseTenantId, input.userId, propertyWatchIdentity(input, input.userId)])).filter(q => reply.body.includes(q.displayed_summary));
-  // A preview of another home shows its question, not the saved search.
-  const person = shown.saved && !questions.some(q => q.action_type === "replace_search") && await notificationParticipant(db, input.userId);
+  // A preview of another home or area shows its question, not the saved search. An out-of-date reply shows neither.
+  const person = shown.saved && reply !== stale && !questions.some(q => ["replace_search", "change_search"].includes(q.action_type)) && await notificationParticipant(db, input.userId);
   const row = person ? await current(db, { ...input, phone: person.phone }) : undefined;
   input.focus.shows = [...(row && !row.ambiguous ? [homeMark(row)] : []), ...questions.map(q => questionMark(q.id))];
   return reply;
@@ -631,8 +638,8 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
   if (about === "elsewhere") return;
   if (about === "other") {
     shown.saved = true;
-    return { body: "Which home search do you mean? You replied to an older message, so nothing changed. Your current search is for a " + row!.home
-      + ". To change that one, send your request again without replying to an older message." };
+    return { body: "Which home search do you mean? The message you replied to doesn’t show your current search, so nothing changed. That search is for a " + row!.home
+      + ". To change that one, send your request again without replying to a message." };
   }
   if (stopping && !row) return { body: "I couldn’t find an apartment watch on this number. Nothing changed." };
   if (following) {
@@ -740,7 +747,7 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
   const quoted = await quotedMessage(db, owner);
   const otherQuestion = ({ confirmation }: { confirmation: { id: string; displayedSummary: string } }, choices: Reply["choices"]): Reply | undefined =>
     !quoted || (quoted.marks.includes(questionMark(confirmation.id)) && quoted.body?.includes(confirmation.displayedSummary)) ? undefined
-      : { body: "You replied to an older message, so nothing changed. This is the open question:\n" + confirmation.displayedSummary, choices };
+      : { body: "The message you replied to doesn’t show the open question, so nothing changed. This is the question:\n" + confirmation.displayedSummary, choices };
   const resultChoices = () => buttons(search, "results").filter(choice => delivery || choice.title !== "Notify me");
   const remember = () => {
     if (!input.focus) return;

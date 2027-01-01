@@ -509,7 +509,7 @@ test("a typed answer or change never applies to a search the quoted message does
   ] as const) {
     const old = await say(home, older), open = await say(home, newer), shown = buttons.map(b => b.title);
     for (const answer of answers) {
-      await refused(home, answer, old.id, /replied to an older message, so nothing changed.*open question/is);
+      await refused(home, answer, old.id, /doesn’t show the open question, so nothing changed/i);
       assert.deepEqual(buttons.map(b => b.title), shown);
       await refused(home, answer, karsana.id, /nothing changed/i);
       await refused(home, answer, randomUUID(), /nothing changed/i);
@@ -550,7 +550,7 @@ test("a typed answer or change never applies to a search the quoted message does
 
 test("the same words in an older question never answer the newer one", async t => {
   const { db, question, buttons, state, say, refused } = await quoting(t);
-  const older = /replied to an older message, so nothing changed.*open question/is;
+  const older = /doesn’t show the open question, so nothing changed/i;
   const phone = "+2348019700623";
   await say(phone, question);
   for (const [ask, between, answer, done] of [
@@ -589,7 +589,7 @@ test("a command that quotes an older home message never stops, resumes or moves 
   const { db, question, state, say, refused } = await quoting(t);
   const which = /which home search do you mean.*nothing changed.*flat in Jabi/is;
   const commands = ["Cancel property watch", "Stop looking for the apartment", "Stop monitoring the apartment", "Pause apartment alerts", "Resume apartment alerts",
-    "Notify me", "Notify me about this one", "Cancel watch", "Edit search", "Flexible"];
+    "Notify me", "Let me know when you find one", "Notify me about this one", "Cancel watch", "Edit search", "Flexible"];
   const phone = "+2348019700626";
   const karsana = await say(phone, question);
   await say(phone, "I need a 2 bedroom flat in Jabi for ₦5m per year"); await say(phone, "Replace search");
@@ -616,10 +616,23 @@ test("a command that quotes an older home message never stops, resumes or moves 
     await say(n, "STOP", [undefined, first.id, randomUUID()][quote]);
     assert.deepEqual(await db.query(`SELECT opted_out FROM neo_notification_preferences p JOIN users u ON u.id=p.participant_id WHERE u.phone_number=$1`, [n]), [{ opted_out: true }]);
   }
+  // A preview of another area or home shows its question, never the saved search.
+  const previews = "+2348019700632";
+  await say(previews, question);
+  for (const [ask, keep] of [["Change the area to Lekki", "Keep old search"], ["I need a 2 bedroom flat in Jabi for ₦5m per year", "Keep search"]] as const) {
+    const preview = await say(previews, ask);
+    const notShown = /which home search do you mean.*nothing changed.*Karsana/is;
+    for (const text of ["Cancel property watch", "Notify me", "Let me know when you find one"]) await refused(previews, text, preview.id, notShown);
+    await say(previews, keep, preview.id);
+    for (const text of ["Cancel property watch", "Notify me", "Let me know when you find one"]) await refused(previews, text, preview.id, notShown);
+  }
+  const expired = await say(previews, "Confirm rent");
+  assert.match(expired.reply, /no longer current/i);
+  await refused(previews, "Cancel property watch", expired.id, /which home search/i);
   // A quoted message about something else keeps its own subject.
   const other = "+2348019700630";
   await say(other, question); const shopping = await say(other, "I want to buy an iPhone 13");
-  for (const text of ["Notify me", "Change my budget to ₦200k", "Actually make it ₦200k"])
+  for (const text of ["Notify me", "Change my budget to ₦200k", "Actually make it ₦200k", "Let me know when you find one"])
     await refused(other, text, shopping.id, /^(?!.*(?:Karsana|move in|rent limit)).*$/is);
 });
 
@@ -635,7 +648,9 @@ test("a quote counts only for what the delivered message showed, and the link is
   assert.match(copy!.parsed_intent!, /^home:[\w-]+:\d+ question:[\w-]+$/);
   // A copy that no longer shows the question cannot answer it.
   await db.execute("UPDATE message_events SET body='Something went wrong. Please try again.' WHERE provider_message_id=$1", [asked.id]);
-  await refused(phone, "Confirm rent", asked.id, /nothing changed.*open question/is);
+  await refused(phone, "Confirm rent", asked.id, /open question, so nothing changed/i);
+  for (const text of ["Cancel property watch", "Notify me", "Change my budget to ₦2m"])
+    await refused(phone, text, asked.id, /which home search/i);
   await db.execute("UPDATE message_events SET body=$2 WHERE provider_message_id=$1", [asked.id, copy!.body]);
   // Another marker in the same column does not hide ours.
   await db.execute("UPDATE message_events SET parsed_intent='readable_reply '||parsed_intent WHERE provider_message_id=$1", [asked.id]);
