@@ -70,9 +70,9 @@ Offering a capability is not permission to act. Each handler checks ownership, v
 A support case opens when the sender asks to reach somebody at Neo. Mentioning a person does not open one, so "Mention one person
 on the team" and "a gift for a person who likes football" are ordinary messages.
 
-1. `isHumanSupportRequest` in `support.ts` opens a case without a model call for wordings that can only mean this, in English and
-   Pidgin. It needs the way of asking and who is asked for. It leaves out refusals, reminders, quoted words and somebody else's
-   request.
+1. `isHumanSupportRequest` in `support.ts` opens a case without a model call for clear English and Pidgin wordings. It needs the
+   way of asking and who is asked for. It is written to skip refusals, reminders, quoted words, other companies and somebody
+   else's request, and to leave anything doubtful to the planner.
 2. Every other wording goes to the planner. When the planner names the request, the backend fills in the fixed fields itself, so a
    slip in one of them does not lose it. This also covers text typed as a new shop name, which is otherwise taken
    as the name.

@@ -364,6 +364,7 @@ function recognisesHumanSupportRequest(plan: ConversationPlan): boolean {
     && Boolean(plan.intents?.some((intent) => intent.type === "human_support_request"))
     && delta?.goal.type === "human_support_escalation"
     && (delta.goal.operation === "start" || delta.goal.operation === "continue")
+    && delta.clarification === "proceed"
     && delta.dialogueActs.includes("request_support");
 }
 

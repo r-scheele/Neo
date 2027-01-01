@@ -80,6 +80,13 @@ test("a request the planner recognises opens a case even when it slips on a fixe
   }
 });
 
+test("a planner that still has a question to ask opens no case", async () => {
+  const phone = newPhone();
+  const unsure: Plan = { ...asksForSupport, semanticDelta: { ...asksForSupport.semanticDelta!, clarification: "ask_one_targeted_question" } };
+  await send(phone, "Can you help or do I need someone else?", () => unsure);
+  assert.deepEqual(await cases(phone), []);
+});
+
 for (const state of ["open", "assigned"] as const) {
   test(`a wrong case that is ${state} lets the person carry on, and is never closed or lost`, async () => {
     const phone = newPhone();
