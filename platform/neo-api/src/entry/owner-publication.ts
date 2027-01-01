@@ -17,8 +17,13 @@ import type { AppDatabase } from "../shared/db";
 import type { RuntimeEnv } from "../shared/env";
 import type { ChannelRoute } from "../shared/platform/channel-routing";
 import { maskNeoWebCsrf } from "./neo-web-csrf";
+import { escapeHtml } from "./neo-programme-pages";
 import { stagingPersonalItemsOn } from "./staging-personal-items";
+import {
+  approveReminderTest, reminderTestOffer, reminderTestOwner, reminderTestState, revokeReminderTest,
+} from "./reminder-test-approval";
 import { neoProgrammeFormProof, readNeoProgrammeForm } from "./neo-programme-session";
+import { notificationRouteBinding } from "../shared/notifications/preferences";
 import {
   ownerHome, ownerItemResponse, returnReference, staffReviewResponse, type PageRequest, type PageResponse, type PersonalImages,
 } from "./personal-item-pages";
@@ -63,7 +68,9 @@ export async function ownerSessionResponse(db: AppDatabase, env: RuntimeEnv, ori
   // The named reviewer's pages exist only in the staging composition with the setting.
   const reviewerId = staging ? env.STAGING_PERSONAL_REVIEWER_USER_ID : undefined;
   const review = Boolean(reviewerId) && (path === "/sell/review" || path.startsWith("/sell/review/"));
-  if (!items && !staff && !review && !(method === "GET" ? ["/sell", ...(composition.whatsApp ? [signIn] : [])]
+  // The reminder test approval exists only in the staging composition with the account named.
+  const reminderTest = path === "/sell/reminder-test" && Boolean(staging && env.STAGING_REMINDER_TEST_OWNER_USER_ID);
+  if (!items && !staff && !review && !reminderTest && !(method === "GET" ? ["/sell", ...(composition.whatsApp ? [signIn] : [])]
     : ["/sell/start", "/sell/signout", "/sell/verify", signIn]).includes(path)) return undefined;
   const route = await resolveOwnerRoute(db, composition.routes, env.APP_ENV);
   if (!route) return undefined;
@@ -87,13 +94,63 @@ export async function ownerSessionResponse(db: AppDatabase, env: RuntimeEnv, ori
   const nonce = existingNonce ?? randomBytes(32).toString("base64url");
   const formProof = (...purpose: string[]) => neoProgrammeFormProof(secret, ["commerce-owner", ...purpose]);
   const csrf = (...purpose: string[]) => `<input type="hidden" name="csrf" value="${maskNeoWebCsrf(formProof(...purpose))}">`;
-  const page = (status: number, title: string, content: string, headers: Record<string, string> = {}): Response => ({
+  const page = (status: number, title: string, content: string, headers: Record<string, string> = {}, eyebrow = "Sell an item"): Response => ({
     status, contentType: "text/html; charset=utf-8",
-    body: shell(title, `${STYLE}<main><section class="seller-auth"><div><p class="eyebrow">Sell an item</p>${content}</div></section></main>`),
+    body: shell(title, `${STYLE}<main><section class="seller-auth"><div><p class="eyebrow">${eyebrow}</p>${content}</div></section></main>`),
     headers: { ...HEADERS, ...headers },
   });
   const whatsApp: Parameters<typeof startWhatsAppSignIn>[0] = { db, secret, route, purpose: "personal_item_owner", request,
     page: (status, title, content, held) => page(status, title, `</div><div>${content}`, held ? { "Set-Cookie": held } : {}) };
+  if (reminderTest) {
+    const missing = () => page(404, "Page not found", `<h1>Page not found</h1><p class="lede"><a href="/sell">Start again</a></p>`);
+    const channel = composition.routes.find((candidate) => candidate.routeId === route.routeId)!;
+    const testPage = (status: number, title: string, content: string) => page(status, title, content, {}, "Staging test");
+    const utc = (iso: string) => `<time datetime="${escapeHtml(iso)}">${new Date(iso).toLocaleString("en-GB", {
+      timeZone: "UTC", day: "numeric", month: "long", year: "numeric", hour: "2-digit", minute: "2-digit", hourCycle: "h23",
+    })} UTC</time>`;
+    return (await withCommerceOwner(db, { route, token }, async (tx, owner) => {
+      if (!reminderTestOwner(env, owner.userId)) return missing();
+      // Each button is signed with its action and the exact terms beside it, so neither can be changed or swapped.
+      const proof = (action: string, capMinor: string, until: string) => formProof("reminder-test", token!, action,
+        capMinor, until, channel.routeId, notificationRouteBinding(channel), owner.canonicalPhone);
+      if (method === "POST") {
+        const sameOrigin = request.fetchSite ? request.fetchSite === "same-origin" : !request.origin || request.origin === origin;
+        const posted = new URLSearchParams(request.body);
+        const [action, capMinor, until] = ["action", "cap", "until"].map((name) => posted.get(name) ?? "") as [string, string, string];
+        const read = readNeoProgrammeForm(request, proof(action, capMinor, until));
+        if (!sameOrigin || "error" in read || [...read.form.keys()].sort().join() !== "action,cap,csrf,until"
+          || (action !== "approve" && action !== "revoke")) {
+          return testPage(403, "Page expired", `<h1>This page expired</h1><p class="lede"><a href="${path}">Start again</a></p>`);
+        }
+        const done = action === "approve"
+          ? await approveReminderTest(tx, env, channel, owner, { capMinor: Number(capMinor), expiresAt: until })
+          : await revokeReminderTest(tx, env, channel, owner);
+        if (done === "refused") return testPage(409, "Nothing changed", `<h1>Nothing changed</h1><p class="lede"><a href="${path}">Check again</a></p>`);
+        return { status: 303, contentType: "text/plain; charset=utf-8", body: "", headers: { ...HEADERS, Location: path } };
+      }
+      const button = (action: "approve" | "revoke", label: string, capMinor: number, until: string) =>
+        `<form class="checkout-form" method="post" action="${path}">
+        <input type="hidden" name="csrf" value="${maskNeoWebCsrf(proof(action, String(capMinor), until))}">
+        <input type="hidden" name="action" value="${action}"><input type="hidden" name="cap" value="${capMinor}">
+        <input type="hidden" name="until" value="${escapeHtml(until)}">
+        <button class="primary submit" type="submit">${label}</button></form>`;
+      const show = (content: string) => testPage(200, "Reminder test", `<h1>Reminder test</h1></div><div>${content}`);
+      const current = await reminderTestState(tx, env, channel, owner);
+      if (current.kind === "unavailable") return show(`<p>No approval can be given here.</p>`);
+      if (current.kind === "recorded") {
+        if (current.state !== "live") return show(`<p>The one approval is ${current.state}. Another cannot be given here.</p>`);
+        const { capMinor, expiresAt } = current.budget;
+        return show(`<p>Approved until ${utc(expiresAt)}. One reminder send, ${capMinor} kobo at most.</p>
+          <p>For the operator:</p><pre style="white-space:pre-wrap;overflow-wrap:anywhere">${escapeHtml(JSON.stringify(current.budget))}</pre>
+          ${button("revoke", "Withdraw approval", capMinor, expiresAt)}`);
+      }
+      const offer = await reminderTestOffer(tx, env, channel, owner, new Date());
+      if (!offer) return show(`<p>No approval can be given now: the price or exchange rate on record is not the expected one.</p>`);
+      return show(`<p>Approve one paid WhatsApp reminder to your own number ending ${owner.canonicalPhone.slice(-4)}.</p>
+        <p>At most ${offer.capMinor} kobo, once, until ${utc(offer.expiresAt)}. Replies and setup messages are not counted by this limit.</p>
+        ${button("approve", "Approve one reminder", offer.capMinor, offer.expiresAt)}`);
+    }))?.value ?? missing();
+  }
   if (composition.whatsApp && path === "/sell/verify") {
     return page(404, "Page not found", `<h1>Page not found</h1><p class="lede"><a href="/sell">Start again</a></p>`);
   }
