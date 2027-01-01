@@ -263,22 +263,20 @@ export async function dispatchNotification(db: AppDatabase, command: OutboxComma
   const leaseExpired = dispatchAt >= (command.leaseExpiresAt ?? "");
   const changed = leaseExpired || stopped === true || !prepared.stillEligible(dispatchAt);
   const unread = covered === "unread" || stopped === "unread" || unready?.dropped;
+  // This worker never invoked transport, so a matching fence may abandon its own unused marker. Two are not its to abandon: one
+  // whose handover may have been saved without a reply, and one that an older worker marked unknown. Both stay unknown.
+  const putBack = async (tx: AppDatabase) => {
+    const taken = stopped === "unread" ? await takeBackUnsent(tx, delivery.id, prepared.attemptId, dispatchAt)
+      : (await tx.execute("UPDATE neo_notification_attempts SET state = 'rejected', updated_at = $2 WHERE id = $1 AND state = 'started'",
+        [prepared.attemptId, dispatchAt])).changes > 0;
+    if (!taken) await settleUnknown(tx, command, delivery.id, { id: prepared.attemptId, provider_reference: null }, runtime, dispatchAt);
+    else if (stopped !== "unread") await releaseUnsentCostReservation(tx, delivery.id, prepared.attemptId);
+    return taken;
+  };
   // An unused marker left behind by a dropped connection would read as an unknown send, so these writes are retried too.
   if (changed || unread) {
     await rideOutDrops(() => db.withAdvisoryLock(participantLock, () => db.transaction(async (tx) => {
-      // This worker never invoked transport. A matching fence may abandon its own unused marker.
-      if (!await lockMessageClaim(tx, command)) return;
-      if (stopped === "unread") {
-        // The reply was lost, so the handover may have been saved. One that was is uncertain and is never retried.
-        if (!await takeBackUnsent(tx, delivery.id, prepared.attemptId, dispatchAt)) {
-          await settleUnknown(tx, command, delivery.id, { id: prepared.attemptId, provider_reference: null }, runtime, dispatchAt);
-          return;
-        }
-      } else {
-        await tx.execute("UPDATE neo_notification_attempts SET state = 'rejected', updated_at = $2 WHERE id = $1",
-          [prepared.attemptId, dispatchAt]);
-        await releaseUnsentCostReservation(tx, delivery.id, prepared.attemptId);
-      }
+      if (!await lockMessageClaim(tx, command) || !await putBack(tx)) return;
       const reason = leaseExpired ? "lease_expired_before_send" : changed ? "policy_changed" : "check_unavailable";
       // An unreadable check waits a little; a change is decided again at once.
       const until = changed ? dispatchAt : waitToRetry(dispatchAt);
@@ -289,10 +287,7 @@ export async function dispatchNotification(db: AppDatabase, command: OutboxComma
   }
   if (!covered || unready) {
     await rideOutDrops(() => db.withAdvisoryLock(participantLock, () => db.transaction(async (tx) => {
-      if (!await lockMessageClaim(tx, command)) return;
-      await tx.execute("UPDATE neo_notification_attempts SET state = 'rejected', updated_at = $2 WHERE id = $1",
-        [prepared.attemptId, dispatchAt]);
-      await releaseUnsentCostReservation(tx, delivery.id, prepared.attemptId);
+      if (!await lockMessageClaim(tx, command) || !await putBack(tx)) return;
       // Held rather than retried: the next preparation may read the same stale publisher estimate.
       await finishWithoutSend(tx, command, delivery.id, "held", unready ? "send_refused" : "budget_unavailable", dispatchAt);
     })), PUT_BACK_TRIES).catch(retryBeforeSend);
@@ -650,12 +645,12 @@ export async function recordNotificationQueueFailure(db: AppDatabase, command: O
       await updateDelivery(tx, delivery.id, again ? "deferred" : "failed", again ? "check_unavailable" : "dispatch_error", now, true);
       if (again) await tx.execute("UPDATE outbox_commands SET next_attempt_at = GREATEST(next_attempt_at, $2) WHERE id = $1 AND status = 'retry'",
         [command.id, waitToRetry(now)]);
-    } else if (attempt?.state === "started") {
+    } else if (attempt?.state === "started" || attempt?.state === "unknown") {
       // A local error after committing the marker is ambiguous regardless of queue retry classification.
       await markAttemptUnknown(tx, delivery.id, attempt.id, attempt.provider_reference, now);
       await recordNotificationCost(tx, attempt.id);
       await waitForOutcome();
-    } else if (attempt?.provider_reference && attempt.state !== "unknown") {
+    } else if (attempt?.provider_reference) {
       await waitForOutcome();
       await resolveFromReceipt(tx, current, attempt.state === "failed" ? "failed" : "succeeded", attempt.provider_reference, now);
     } else if (delivery.state === "queued" || delivery.state === "deferred") {

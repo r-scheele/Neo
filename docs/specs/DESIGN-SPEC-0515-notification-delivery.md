@@ -114,7 +114,8 @@ requests. The maximum verification age defaults to 24 hours and can be set with
   called with no lock held. A signed receipt that arrives while
   a failure is being recorded decides the outcome. The column has no default
   and must never be backfilled. Older workers ignore it and mark such attempts unknown, as before.
-  An unknown attempt that is still `pending` was never sent. It is not resent, but its hold is released
+  An unknown attempt that is still `pending` was never sent. It is not resent, not even by the worker
+  that saved it, but its hold is released
   when an operator closes it or the person is erased. Any other unknown attempt keeps its hold then.
   Run migration 220 before starting workers with this code. Check it with the handover tests in
   `test/neo-reminder-delivery.test.ts`.
