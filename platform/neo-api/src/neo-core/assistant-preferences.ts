@@ -26,7 +26,7 @@ function parsePreferenceCommand(body: string | undefined): PreferenceCommand | u
   const forget = /^forget my reply (language|length)$/.exec(text ?? "");
   if (forget) return { action: "forget", kind: forget[1] as Kind };
   const remember = /^remember my reply (language|length)\s*:\s*(.*)$/.exec(text ?? "");
-  if (!remember) return text?.startsWith("remember my reply ") ? { action: "unsupported" } : undefined;
+  if (!remember) return /^remember my reply (language|length)\b/.test(text ?? "") ? { action: "unsupported" } : undefined;
   const kind = remember[1] as Kind;
   const value = options[kind].find(option => option === remember[2]);
   if (value) return { action: "remember", kind, value };
@@ -83,6 +83,7 @@ export async function assistantPreferenceReply(db: AppDatabase, context: Canonic
   if (input.forwarded !== false || input.messageType !== "text") return;
   const command = parsePreferenceCommand(input.body);
   if (!command) return;
+  if (context.domain !== "commerce") return "Your reply preferences are unavailable here.";
   if (command.action === "unsupported") return "Choose English or Pidgin, or a brief or standard reply length. Nothing was saved.";
   const source = context.inboundEventId;
   const unavailable = "I couldn’t verify this request. Your reply preferences are unchanged.";
