@@ -1900,7 +1900,10 @@ export async function ingestWhatsAppWebhook(
     decisionTrace.requiredTools = mergeRequiredConversationTools(decisionTrace.requiredTools, [
       ...(isPublicGroupDealSearch ? ["search_active_group_deals" as const] : []),
     ]);
-    const buyerMessageHasCatalogueMatch = isBuyerDiscovery && await buyerMessageMatchesCatalogue(db, event.body);
+    const pickTurn = isBuyerDiscovery ? pickedProductTurn(metadata.buyerDiscovery, event.body, conversationDecisionChangesSearch(decisionTrace), route.selectionIndex) : undefined;
+    const picksAgain = Boolean(pickTurn?.position) && (!boundedProductReference || boundedProductReference.status === "resolved");
+    if (pickTurn) decisionTrace.requiredTools = decisionTrace.requiredTools.filter((tool) => tool !== "search_products");
+    const buyerMessageHasCatalogueMatch = isBuyerDiscovery && !pickTurn && await buyerMessageMatchesCatalogue(db, event.body);
     const buyerHasContextualProductMessage = isBuyerDiscovery
       && isContextualBuyerProductFollowUp(event.body)
       && (Boolean(event.referredProduct) || Boolean(metadata.buyerDiscovery?.recommendations?.length));
@@ -1909,7 +1912,7 @@ export async function ingestWhatsAppWebhook(
     const hasStructuredBuyerPayload = Boolean(event.referredProduct) || Boolean(event.catalogOrder) || flowType === "address" || flowType === "payment_method" || flowType === BUYER_CHECKOUT_FLOW_KEY || repeatsCartContext;
     const missingRequiredConfirmation = decisionTrace.requiresConfirmation && !decisionTrace.confirmationProvided && !requestedOrderRemedy;
     const routeNeedsClarification = !hasStructuredBuyerPayload
-      && (missingRequiredConfirmation || (route.needsClarification && !buyerMessageHasCatalogueMatch && !buyerHasContextualProductMessage));
+      && (missingRequiredConfirmation || (route.needsClarification && !buyerMessageHasCatalogueMatch && !buyerHasContextualProductMessage && !picksAgain));
     // "What do you have?" is answered with what is actually listed, never with a question back about what they want.
     // A typed message that carries an action, media, a pick from shown results or a narrowing of them is never an overview.
     const refinesShownResults = Boolean(plan.semanticDelta && (plan.semanticDelta.reference?.type === "last_result_set"
@@ -2032,7 +2035,7 @@ export async function ingestWhatsAppWebhook(
           now,
         })
       : undefined;
-    const discoveryQuery = isBuyerDiscovery ? commerceSearchQuery(event.body, commerceState, metadata) : undefined;
+    const discoveryQuery = isBuyerDiscovery && !pickTurn ? commerceSearchQuery(event.body, commerceState, metadata) : undefined;
     const readPlan: ConversationReadPlanResult = !commerceEnabled || isWebLookupTurn
       ? { plan: [], results: [], executed: [], missing: [] }
       : merchantSystemRead?.status === "ok"
@@ -3401,6 +3404,7 @@ export async function ingestWhatsAppWebhook(
         plannedGroupDeals: readPlan.groupDealResults,
         deliveryQuoteBlocked: readPlan.results.some((result) => result.tool === "get_delivery_options" && result.status === "blocked"),
         structuredSearchRequested: conversationDecisionChangesSearch(decisionTrace),
+        pickTurn,
         dialoguePolicyNotice,
         groundedResponseEnabled: Boolean(input.assistantGroundedResponseEnabled),
         acceptedSemanticDelta: decisionTrace.dialoguePolicyApplied ? decisionTrace.semanticDelta : undefined,
@@ -5131,6 +5135,7 @@ async function advanceBuyerDiscovery(
     plannedGroupDeals?: GroupDealPage[];
     deliveryQuoteBlocked: boolean;
     structuredSearchRequested: boolean;
+    pickTurn?: PickTurn;
     dialoguePolicyNotice?: string;
     groundedResponseEnabled: boolean;
     acceptedSemanticDelta?: SemanticTurnDelta;
@@ -6639,12 +6644,7 @@ async function advanceBuyerDiscovery(
   }
 
   const asksAboutPick = isContextualBuyerProductFollowUp(answer);
-  // After a pick, a number chooses from the same list again. A planned position counts only when the message is not about the pick or a new search.
-  const picksAgain = existing?.step === "selected" && Boolean(existing.recommendations?.length)
-    && (buyerSelectionIndex(answer, undefined) !== undefined || (Boolean(input.selectionIndex) && !asksAboutPick && !input.structuredSearchRequested));
-
-  // Only a plan that names a product, colour, size or price starts a new search. Otherwise the pick stays, even when the words match stock.
-  if (selected && existing?.step === "selected" && answer && !picksAgain && !input.structuredSearchRequested && !isGroupDealSearch(answer)) {
+  if (selected && existing && input.pickTurn && !input.pickTurn.position) {
     const body = asksAboutPick ? selectedProductContextBody(selected)
       : `${selected.title} is still your choice. Do you want to go on with it, or look for something else? If something else, tell me what to find.`;
     const responseComposition = input.groundedResponseEnabled
@@ -6720,9 +6720,9 @@ async function advanceBuyerDiscovery(
     };
   }
 
-  const selectionIndex = buyerSelectionIndex(answer, input.selectionIndex);
+  const selectionIndex = input.pickTurn?.position ?? buyerSelectionIndex(answer, input.selectionIndex);
 
-  if (existing && (existing.step === "results" || picksAgain) && selectionIndex !== undefined) {
+  if (existing && (existing.step === "results" || input.pickTurn?.position) && selectionIndex !== undefined) {
     const nativeRecommendationCount = existing.recommendations?.length ?? 0;
     const external = existing.externalRecommendations?.[selectionIndex - nativeRecommendationCount - 1];
     if (external) {
@@ -11332,6 +11332,21 @@ export function groundPrivacyDeletionReviewPlan(plan: ConversationPlan): Convers
     responsePlan: "Review or track the verified subject's privacy-deletion request without creating a request until the bound confirmation is used.",
     semanticDelta: undefined,
   };
+}
+
+/** With a position, the shopper picks again from the same list. Without one, the pick stays. */
+type PickTurn = { position?: number };
+
+/**
+ * What a message means once a product is picked. Only the shopper's own position picks again: a bare number, or words
+ * such as "the first one" when the plan reads them the same way. A position only the planner supplies is not a choice. Only a plan that names a product, colour, size or price starts a new search.
+ */
+function pickedProductTurn(discovery: BuyerDiscoveryMetadata | undefined, body: string | undefined, planChangesSearch: boolean, plannedPosition: number): PickTurn | undefined {
+  if (discovery?.step !== "selected" || !discovery.selectedVariantId || !optional(body) || isGroupDealSearch(body ?? "")) return undefined;
+  const said = parseBuyerProductReference(body);
+  const position = buyerSelectionIndex(body, undefined) ?? (said?.kind === "ordinal" && said.index === plannedPosition ? said.index : undefined);
+  if (position && discovery.recommendations?.length) return { position };
+  return planChangesSearch ? undefined : {};
 }
 
 function conversationDecisionChangesSearch(trace: ConversationDecisionTrace): boolean {

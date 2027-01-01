@@ -28,6 +28,17 @@ async function shop(t: TestContext, kind: "hosted" | "rule") {
     await createProductVariant(db, { productId: product.id, sku: `SKU-${product.id}`, name: "Default", price: 8_500_00, initialStock: 5 });
     await publishProduct(db, product.id);
   }
+  // Every catalogue search reads the sellable rows, so counting those reads shows whether a turn searched at all.
+  let searches = 0;
+  const counted = (target: typeof db): typeof db => new Proxy(target, { get(object, key) {
+    const value = Reflect.get(object, key) as unknown;
+    if (key === "query") return (sql: string, params?: unknown[]) => {
+      if (/FROM products\s+INNER JOIN product_variants[\s\S]+merchant_system_connections/.test(sql)) searches += 1;
+      return object.query(sql, params);
+    };
+    if (key === "transaction") return (action: (inner: typeof db) => Promise<unknown>, options?: { requireTopLevel?: boolean }) => object.transaction((inner) => action(counted(inner)), options);
+    return typeof value === "function" ? value.bind(object) : value;
+  } });
   let reply: Record<string, unknown> | undefined;
   t.mock.method(globalThis, "fetch", async () => reply
     ? Response.json({ id: "r", output_text: JSON.stringify(reply), output: [{ type: "message", content: [{ type: "output_text", text: JSON.stringify(reply) }] }] })
@@ -35,12 +46,14 @@ async function shop(t: TestContext, kind: "hosted" | "rule") {
   const hosted = createOpenAiConversationPlanner({ apiKey: "offline", baseUrl: "http://model.invalid/v1" });
   let sessionId = "";
   /** `plan` is what the model answers; null is an outage. By default it plans shopping and names nothing. */
-  const say = async (body: string, plan: Record<string, unknown> | null = {}) => {
+  const say = async (body: string, plan: Record<string, unknown> | null = {}, options: { buyerCheckoutFlowEnabled?: boolean } = {}) => {
     reply = plan ? { intent: "buyer_discovery", roleContext: "buyer", confidence: 0.99, replyMode: "text", action: "none", selectionIndex: 0,
       needsClarification: false, clarificationQuestion: "", language: "en-NG", reason: "scripted", ...plan } : undefined;
     const eventId = randomUUID();
     const rawBody = JSON.stringify({ eventId, providerMessageId: `${eventId}-m`, fromPhoneNumber: "+2348070000001", messageType: "text", body });
-    const result = await ingestWhatsAppWebhook(db, { rawBody, signature: createMockWhatsAppSignature(rawBody),
+    searches = 0;
+    const result = await ingestWhatsAppWebhook(counted(db), { rawBody, signature: createMockWhatsAppSignature(rawBody),
+      ...options, buyerCheckoutFlowId: "checkout-flow", identityHashSecret: "offline-flow-secret",
       conversationPlanner: kind === "hosted" || !sessionId ? hosted : mockConversationPlanner });
     sessionId = result.session.id;
     return result.outboundMessage?.body ?? "";
@@ -55,19 +68,27 @@ async function shop(t: TestContext, kind: "hosted" | "rule") {
   assert.ok(first && second, "two serums are listed");
   await say("2", { selectionIndex: 2 });
   assert.equal((await picked()).selected, second);
-  return { say, picked, first, second };
+  return { db, say, picked, first, second, searches: () => searches };
 }
 const named = (productQuery: string) => ({ extractedEntities: { productQuery } });
 
 // The path people are on: the hosted planner calls it shopping and names nothing.
 for (const kind of ["hosted", "rule"] as const) {
   test(`${kind} planner: an acknowledgement that matches stock keeps the product picked before it`, async (t) => {
-    const { say, picked, second } = await shop(t, kind);
+    const { db, say, picked, second, searches } = await shop(t, kind);
     const thanks = await say("ok thanks");
     assert.doesNotMatch(thanks, /Mug|couldn.t find/i);
     assert.equal((await picked()).selected, second);
+    assert.equal(searches(), 0, "nothing is searched");
+    // Typed words do not fill a cart: Neo explains how to add the product it still holds.
     assert.match(await say("add it to my cart"), new RegExp(second));
-    assert.equal((await picked()).selected, second);
+    assert.equal(searches(), 0);
+    // The next real step is checkout, and it opens with that exact variant.
+    await say("continue checkout", {}, { buyerCheckoutFlowEnabled: true });
+    const flows = await db.query<{ state_redacted_json: string }>("SELECT state_redacted_json FROM whatsapp_flow_sessions");
+    assert.equal(flows.length, 1);
+    const variant = await db.queryOne<{ id: string }>("SELECT v.id FROM product_variants v JOIN products p ON p.id = v.product_id WHERE p.title = $1", [second]);
+    assert.deepEqual((JSON.parse(flows[0]!.state_redacted_json) as { recoveryItems: unknown }).recoveryItems, [{ productVariantId: variant!.id, quantity: 1 }]);
   });
 
   test(`${kind} planner: a repeated number picks from the same list`, async (t) => {
@@ -86,6 +107,22 @@ for (const kind of ["hosted", "rule"] as const) {
     assert.deepEqual(await picked(), { selected: undefined, shown: ["Black shoes"] });
   });
 }
+
+test("hosted planner: a position the shopper did not give never switches the pick", async (t) => {
+  const { say, picked, first, second, searches } = await shop(t, "hosted");
+  for (const body of ["ok thanks", "lovely", "does that one come in blue glass", "was mine the third one sold today?"]) {
+    await say(body, { selectionIndex: 1, requiredTools: ["search_products"] });
+    assert.equal((await picked()).selected, second, body);
+    assert.equal(searches(), 0, body);
+  }
+  // The shopper's own number wins over the planner's, and their own words for a position still switch.
+  assert.match(await say("2", { selectionIndex: 1 }), new RegExp(second));
+  assert.equal((await picked()).selected, second);
+  await say("The first one looks good. How do I pay?", { selectionIndex: 1 });
+  assert.equal((await picked()).selected, first);
+  // A wrong position does not take over a question about group deals either.
+  assert.match(await say("is there a group deal?", { selectionIndex: 2 }), /active group deal/i);
+});
 
 test("hosted planner: a bare product it names is a new search, and an honest no-result when there is none", async (t) => {
   const { say, picked } = await shop(t, "hosted");
