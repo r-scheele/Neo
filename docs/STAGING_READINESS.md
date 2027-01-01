@@ -128,6 +128,7 @@ A pass cannot confirm a running worker, consent, STOP status, an open 24-hour wi
 - [ ] R1 to R3 fixed, reviewed and merged into `programme/neo-core`
 - [ ] Config check passes on the staging settings, with open access on
 - [ ] URL check passes, including the expected commit
+- [ ] The button fix (#1063) is in that commit, or a tap on "Confirm reminder" can be lost
 - [ ] Restart, duplicate confirm, cancel, changed time, disabled route, provider timeout and withdrawn permission
       are proved in the Lab
 - [ ] A number on no list gets replies, has no staff access, and receives nothing it did not ask for

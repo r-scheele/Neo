@@ -1073,7 +1073,8 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
                   await provider.sendMessage({
                     toPhoneNumber: reply.toPhoneNumber, messageType: "text", body: reply.text,
                     channelAddress: { businessAccountId: route.accountId, phoneNumberId: route.addressId, routeId: route.routeId },
-                    commandContext: { commandId: idempotencyKey, idempotencyKey, attempt: 1, timeoutMs: 10000, traceId: randomUUID() },
+                    commandContext: { commandId: idempotencyKey, idempotencyKey, attempt: 1, timeoutMs: 10000, traceId: randomUUID(),
+                      inReplyTo: { occurredAt: event.occurredAt, quotedMessageId: event.quotedMessageId } },
                   });
                 } catch {
                   // Never queue or log a private link. The customer can start again in the browser.

@@ -36,6 +36,10 @@ const BEFORE_MS = 10 * 60_000;
 const QUESTION_MS = 15 * 60_000;
 /** The one request that is ordinary once the test is over, even when the test's reminder is on the list. */
 const SHOW_REMINDERS = /^(?:(?:show|list|view)(?: me)? )?(?:my )?reminders[.?!]*$/i;
+/** Asks about the reminder being set up, which is looked up, so the words alone decide nothing (task-conversation.ts). */
+const PENDING = /^(?:show )?pending reminders?$/;
+/** Asks for a new reminder, so it is not about one already there. */
+const NEW_REMINDER = /^(?:(?:please|abeg) )?(?:can you (?:please )?)?(?:remind me\b|new reminder\b|(?:set|create|add|make)(?: me)?(?: up)? (?:a|an|another|one more)\b)/;
 
 export type OwnerTest = { recipient: string; routeId: string; accountId: string; addressId: string };
 
@@ -66,6 +70,16 @@ async function attemptUntaken(tx: AppDatabase) {
 
 /** Held until the transaction ends, so the attempt is taken, and each message is paid for, one at a time. */
 const lockTest = (tx: AppDatabase) => tx.queryOne("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [RESERVED]);
+
+const bare = (text: string) => text.trim().replace(/[.?!]+$/, "").toLowerCase();
+
+/** What a reminder button acts on: its question or its reminder. Both ids are random. */
+const subjectOf = (button: string) => /^rt:(?:due:[a-z]+:)?([^:]+):\d+$/.exec(button)?.[1];
+/** What the reminder buttons on this message act on. Kept on record, because a question can be deleted. */
+function subjects({ interactive: shown }: WhatsAppOutboundMessage) {
+  const ids = shown?.type === "button" ? shown.buttons : shown?.type === "list" ? shown.sections.flatMap(({ rows }) => rows) : [];
+  return [...new Set(ids.flatMap(({ id }) => subjectOf(id) ?? []))];
+}
 
 const record = (tx: AppDatabase, action: string, entityType: string, entityId: string, after: unknown) => insertAuditLogAsync(tx,
   { actor: { actorType: "system", actorId: "neo-notifications" }, action, entityType, entityId, before: null, after });
@@ -178,54 +192,99 @@ async function payForReminder(tx: AppDatabase, message: WhatsAppOutboundMessage,
   const end = await testEnd(tx);
   const price = end && new Date() < end ? await ownerTestPrice(tx, recipient, new Date(), REMINDER_AND_ANSWER) : null;
   if (!price || price.minor > item.minor) return false;
-  await record(tx, SPENT, "neo_notification_attempt", context.commandId, { cents: price.cents });
+  await record(tx, SPENT, "neo_notification_attempt", context.commandId, { cents: price.cents, about: subjects(message) });
   // Last, so nothing slow stands between reading the person's permission and the send.
   return await proved(tx, { recipient, routeId: address.routeId, accountId: address.businessAccountId, addressId: address.phoneNumberId },
     [item.intent], new Date(), context.commandId);
 }
 
-type Mark = { action: string; at: string; reference: string | null; event: string | null; conversation: string | null };
+type Mark = { action: string; at: string; reference: string | null; answers: string | null; about: string[]; event: string | null; conversation: string | null };
 /** The incoming message a queued one answers. A registration reply keeps it in its payload, every other in its key. */
 const ANSWERS = `CASE WHEN o.domain = 'neo-registration' THEN o.canonical_payload_json::jsonb ->> 'sourceId' ELSE split_part(o.idempotency_key, ':', 1) END`;
-/** Every message of the test, sent or refused, with the incoming message it answered. */
+/**
+ * Every message of the test, sent or refused, with the incoming message it answered and what its buttons act on. Those
+ * are random ids on the audit line itself, so they are still there after a question is deleted or the person erased.
+ */
 const testMarks = (tx: AppDatabase) => tx.query<Mark>(
-  `SELECT l.action, l.created_at AS at, coalesce(o.provider_reference, a.provider_reference) AS reference,
-     i.provider_event_id AS event, i.conversation_key AS conversation
-   FROM audit_logs l LEFT JOIN outbox_commands o ON o.id = l.entity_id LEFT JOIN neo_notification_attempts a ON a.id = l.entity_id
-   LEFT JOIN inbox_events i ON i.id = ${ANSWERS}
-   WHERE l.entity_type IN ('outbox_command', 'neo_notification_attempt') AND l.action IN ($1, $2)`, [SPENT, HELD]);
+  `SELECT l.action, l.created_at AS at, coalesce(o.provider_reference, a.provider_reference) AS reference, l.kept ->> 'answers' AS answers,
+     coalesce(l.kept -> 'about', '[]'::jsonb) AS about, i.provider_event_id AS event, CASE WHEN i.payload_json <> '{}' THEN i.conversation_key END AS conversation
+   FROM (SELECT *, after_snapshot::jsonb AS kept FROM audit_logs WHERE action IN ($1, $2)) l
+   LEFT JOIN outbox_commands o ON o.id = l.entity_id LEFT JOIN neo_notification_attempts a ON a.id = l.entity_id
+   LEFT JOIN inbox_events i ON i.id = l.kept ->> 'answers'`, [SPENT, HELD]);
+
+type Said = { eventId?: string; body?: string; quotedMessageId?: string; occurredAt?: string };
+/** An incoming message. `at` is when WhatsApp received it, which can be long before it was stored here. */
+type Asked = { at: number; said: Said; payload: string; route: string; event?: string; conversation?: string; erased?: boolean };
+const earliest = (row: { created_at: string; occurred_at: string }) => Math.min(Date.parse(row.created_at), Date.parse(row.occurred_at));
+
+/** The message being answered. A sign-in reply is not queued, so its sender says what it answers. */
+async function answered(tx: AppDatabase, message: WhatsAppOutboundMessage) {
+  const context = message.commandContext;
+  const route = message.channelAddress?.routeId ? message.channelAddress.routeId + ":" : "";
+  const command = context && await tx.queryOne<{ answers: string | null; created_at: string }>(
+    `SELECT ${ANSWERS} AS answers, o.created_at FROM outbox_commands o WHERE o.id = $1`, [context.commandId]);
+  if (!command) {
+    const said: Said | undefined = context?.inReplyTo;
+    return { asked: said && { at: said.occurredAt ? Date.parse(said.occurredAt) : Date.now(), said, payload: "", route } as Asked };
+  }
+  const row = await tx.queryOne<{ id: string; created_at: string; occurred_at: string; erased: boolean; payload: string; event: string; conversation: string }>(
+    `SELECT id, created_at, occurred_at, payload_json = '{}' AS erased, payload_json AS payload, provider_event_id AS event, conversation_key AS conversation
+     FROM inbox_events WHERE id = $1`, [command.answers]);
+  if (!row) return { queued: command.created_at };
+  // Read here and not in SQL: the database refuses some text that people can send.
+  const said = JSON.parse(row.payload) as Said;
+  const { payload, event, conversation, erased } = row;
+  return { queued: command.created_at, answers: row.id, asked: { at: earliest(row), said, payload, event, conversation, erased,
+    route: said.eventId && event.endsWith(said.eventId) ? event.slice(0, -said.eventId.length) : route } as Asked };
+}
+
+/**
+ * Whether a message points at the test by an id on record: a button of one of its messages, or a quote of one, or of
+ * what the person wrote in it. This needs nobody's number, so it holds after the person is erased and the setting
+ * emptied. Once nobody can be told from the records, a button or quote that leads nowhere counts for anyone.
+ */
+async function touchesTest(tx: AppDatabase, asked: Asked, marks: Mark[], end: Date, person: boolean) {
+  const subject = subjectOf((asked.said.body ?? "").trim());
+  if (subject && marks.some(({ about }) => about.includes(subject))) return true;
+  const nobody = !marks.some((mark) => mark.conversation && Date.parse(mark.at) < end.getTime());
+  if (subject && nobody && !await tx.queryOne("SELECT 1 FROM platform_pending_confirmations WHERE id = $1 UNION ALL SELECT 1 FROM neo_tasks WHERE id = $1", [subject])) return true;
+
+  const quoted = asked.said.quotedMessageId;
+  if (!quoted) return false;
+  if (marks.some(({ reference }) => reference === quoted)) return true;
+  const heard = await tx.queryOne<{ id: string; created_at: string; occurred_at: string; erased: boolean; conversation: string }>(
+    `SELECT id, created_at, occurred_at, payload_json = '{}' AS erased, conversation_key AS conversation FROM inbox_events
+     WHERE provider_event_id = $1 AND event_type = 'whatsapp_message'`, [asked.route + quoted]);
+  if (heard) {
+    const during = earliest(heard) < end.getTime() && earliest(heard) >= end.getTime() - TEST_MS - BEFORE_MS;
+    return marks.some(({ answers }) => answers === heard.id) || during && (heard.erased ? nobody || person : person);
+  }
+  // It may be the message of the test whose id never came back, or was erased.
+  return (person || nobody) && marks.some((mark) => mark.action === SPENT && !mark.reference) && !await tx.queryOne(
+    `SELECT 1 FROM outbox_commands WHERE provider_reference = $1 UNION ALL
+     SELECT 1 FROM neo_notification_attempts WHERE provider_reference = $1 LIMIT 1`, [quoted]);
+}
 
 type Option = { title?: string; target?: { reminderId?: string } };
 type Question = { id: string; event: string; answered: string | null; draft: string; open: boolean; expires_at: string; created_at: string; updated_at: string };
 
 /**
- * Whether a message leaving after the test ended still belongs to it. It does when it was queued during the test, or
- * answers a message that came in during the test or that touches the test: by quoting it, by a button or typed option
- * of one of its questions, by anything else said while such a question is open, or by speaking of "the reminder" while
- * the test's is their newest. A question belongs to the test when it was asked during it, concerns its reminder, or came
- * out of a message that belonged. What cannot be told apart counts. Asking afresh for the list of reminders does not.
+ * Whether a message leaving to the person after the test ended still belongs to it. It does when it was queued during
+ * the test, or answers a message that WhatsApp received during the test or that touches the test: by an id on record, by
+ * a button or typed option of one of its questions, by anything else said while such a question is open, or by speaking
+ * of "the reminder" while the test's is their newest. A question belongs to the test when it was asked during it,
+ * concerns its reminder, or came out of a message that belonged. What cannot be told apart counts. Asking afresh for the
+ * list of reminders does not, and neither does a reminder being set up that is not the test's.
  */
-async function belongsToTest(tx: AppDatabase, id: string, phone: string, end: Date) {
-  const command = await tx.queryOne<{ answers: string | null; created_at: string }>(`SELECT ${ANSWERS} AS answers, o.created_at FROM outbox_commands o WHERE o.id = $1`, [id]);
-  if (!command) return false;
+async function belongsToTest(tx: AppDatabase, { queued, asked }: Awaited<ReturnType<typeof answered>>, phone: string, marks: Mark[], end: Date) {
   const during = (at: string) => Date.parse(at) < end.getTime();
-  if (during(command.created_at)) return true;
-  const asked = await tx.queryOne<{ created_at: string; erased: string | null; payload: string; event: string }>(
-    "SELECT created_at, privacy_erased_at AS erased, payload_json AS payload, provider_event_id AS event FROM inbox_events WHERE id = $1", [command.answers]);
+  if (queued && during(queued)) return true;
   if (!asked) return false;
-  if (during(asked.created_at) || asked.erased) return true;
-  // Read here and not in SQL: the database refuses some text that people can send.
-  const said = JSON.parse(asked.payload) as { body?: string; quotedMessageId?: string };
-  const body = (said.body ?? "").trim();
-  const quoted = said.quotedMessageId;
-  if (!quoted && SHOW_REMINDERS.test(body)) return false;
-
-  const marks = await testMarks(tx);
-  const sent = marks.filter((mark) => mark.action === SPENT);
-  // A quote that fits no known message may be of the one whose id never came back.
-  if (quoted && (sent.some((mark) => mark.reference === quoted) || sent.some((mark) => !mark.reference) && !await tx.queryOne(
-    `SELECT 1 FROM outbox_commands WHERE provider_reference = $1 UNION ALL
-     SELECT 1 FROM neo_notification_attempts WHERE provider_reference = $1 LIMIT 1`, [quoted]))) return true;
+  // Without WhatsApp's own time a message cannot be shown to be fresh.
+  if (asked.at < end.getTime() || asked.erased || !asked.said.occurredAt) return true;
+  if (await touchesTest(tx, asked, marks, end, true)) return true;
+  const body = (asked.said.body ?? "").trim();
+  if (!asked.said.quotedMessageId && SHOW_REMINDERS.test(body)) return false;
 
   const begun = new Date(end.getTime() - TEST_MS - BEFORE_MS).toISOString();
   const reminders = await tx.query<{ id: string; made: boolean }>(
@@ -236,49 +295,68 @@ async function belongsToTest(tx: AppDatabase, id: string, phone: string, end: Da
   if (concerns(asked.payload)) return true;
 
   const typed = !body.startsWith("rt:");
-  const words = body.replace(/[.?!]+$/, "").toLowerCase();
-  const received = Date.parse(asked.created_at);
-  if (typed && reminders[0]?.made && /\breminders?\b/.test(words)) return true;
+  const words = bare(body);
   // This deletes the question it answers, so only the message that asked it is left to go by.
-  if (words === "forget this" && marks.some((mark) => Date.parse(mark.at) > received - QUESTION_MS)) return true;
+  if (words === "forget this" && marks.some((mark) => Date.parse(mark.at) > asked.at - QUESTION_MS)) return true;
 
-  const questions = await tx.query<Question>(
+  const questions = (await tx.query<Question>(
     `SELECT p.id, p.subject_id || ':' || substr(p.idempotency_key, length(p.session_id) + 2) AS event,
        p.subject_id || ':' || p.confirmation_event_id AS answered, p.canonical_payload_json AS draft,
        p.status = 'awaiting_confirmation' AS open, p.expires_at, p.created_at, p.updated_at
-     FROM platform_pending_confirmations p JOIN users u ON u.id = p.actor_id WHERE p.domain = 'reminder-chat' AND u.phone_number = $1`, [phone]);
-  return questions.some((question) => {
-    const { options = [], page } = JSON.parse(question.draft) as { options?: Option[]; page?: number };
-    const ours = Date.parse(question.created_at) >= Date.parse(begun) && during(question.created_at)
-      || marks.some((mark) => mark.event === question.event);
-    const about = ours || concerns(question.draft);
-    if (question.event === asked.event || question.answered === asked.event) return about;
-    // On an ordinary list only the test's own row belongs to the test.
-    const chosen = (option?: Option) => ours || (page === undefined ? about : !!option?.target?.reminderId && made.includes(option.target.reminderId));
-    if (body.startsWith(`rt:${question.id}:`)) return chosen(options[Number(body.split(":")[2])]);
-    const live = Date.parse(question.expires_at) > received && (question.open || Date.parse(question.updated_at) >= received);
-    return typed && live && chosen(options.find((option) => option.title?.toLowerCase() === words));
-  });
+     FROM platform_pending_confirmations p JOIN users u ON u.id = p.actor_id WHERE p.domain = 'reminder-chat' AND u.phone_number = $1`, [phone]))
+    .map((question) => {
+      const { options = [], page, text } = JSON.parse(question.draft) as { options?: Option[]; page?: number; text?: string };
+      const ours = Date.parse(question.created_at) >= Date.parse(begun) && during(question.created_at)
+        || marks.some((mark) => mark.event === question.event);
+      const its = (option?: Option) => !!option?.target?.reminderId && made.includes(option.target.reminderId);
+      // A list is about the test when the test's reminder is all there is on it. Otherwise only that row is.
+      const about = ours || (page === undefined ? concerns(question.draft) : page === 0 && options.every(its));
+      // Words that fit no row of a list are no answer to it.
+      return { ...question, text: text && bare(text), options, ours, about, chosen: (option?: Option) => page === undefined ? about : !!option && (ours || its(option)) };
+    });
+  // Words that ask for another reminder and say what it is for begin something new, even while a question of the test is open.
+  const led = questions.find((question) => question.event === asked.event);
+  if (typed && led?.text && !led.about && NEW_REMINDER.test(words) && words.includes(led.text)
+    && !questions.some((question) => question.about && question.text === led.text)) return false;
+  if (questions.some((question) => {
+    if (question.event === asked.event || question.answered === asked.event) return question.about;
+    if (body.startsWith(`rt:${question.id}:`)) return question.ours || question.chosen(question.options[Number(body.split(":")[2])]);
+    const live = Date.parse(question.expires_at) > asked.at && (question.open || Date.parse(question.updated_at) >= asked.at);
+    return typed && live && question.chosen(question.options.find((option) => option.title?.toLowerCase() === words));
+  })) return true;
+  // What the words led to decides before the words do. With nothing to look up, "the reminder" is the newest one.
+  return typed && !!reminders[0]?.made && /\breminders?\b/.test(words) && !PENDING.test(words) && !NEW_REMINDER.test(words) && !led;
 }
 
 /**
- * Pays for any other message to this person: one line for each try, written and committed before the message can leave
+ * Pays for any other message of the test: one line for each try, written and committed before the message can leave
  * and never taken back. A template has another price, and during the test a message no command names cannot be traced,
  * so neither leaves. Once the test is over, only what still belongs to it is paid for here. A refusal is recorded too.
  */
-async function payForMessage(tx: AppDatabase, message: WhatsAppOutboundMessage, recipient: string) {
+async function payForMessage(tx: AppDatabase, message: WhatsAppOutboundMessage, recipient: string, person: boolean) {
   const id = message.commandContext?.commandId;
+  const answer = await answered(tx, message);
   const end = await testEnd(tx);
-  if (end && new Date() >= end && !(id && await belongsToTest(tx, id, recipient, end))) return true;
+  if (end && person && new Date() >= end && !(id && await belongsToTest(tx, answer, recipient, await testMarks(tx), end))) return true;
   const price = id && message.messageType !== "template" && !message.template
     ? await ownerTestPrice(tx, recipient, new Date(), 1) : null;
-  await record(tx, price ? SPENT : HELD, "outbox_command", id ?? "untraced", price ? { cents: price.cents } : null);
+  await record(tx, price ? SPENT : HELD, "outbox_command", id ?? "untraced",
+    { ...price && { cents: price.cents }, answers: answer.answers, about: subjects(message) });
   return !!price;
 }
 
-/** Once begun, the test holds the person it was for even when the setting is emptied or names somebody else. */
-async function heldPerson(db: AppDatabase, phone: string) {
-  return (await testMarks(db)).some((mark) => mark.conversation?.endsWith(":" + phone));
+/**
+ * Whether the test holds this message: it is to the person, known by the setting or, once begun, by the records even
+ * when the setting is emptied or names somebody else. Or it answers something that points at the test by an id.
+ */
+async function heldBy(db: AppDatabase, message: WhatsAppOutboundMessage, phone: string, named: string | null) {
+  if (phone === named) return "person";
+  const marks = await testMarks(db);
+  const end = marks.length && await testEnd(db);
+  if (!end) return;
+  if (marks.some((mark) => mark.conversation?.endsWith(":" + phone) && Date.parse(mark.at) < end.getTime())) return "person";
+  const { asked } = await answered(db, message);
+  return asked && await touchesTest(db, asked, marks, end, false) ? "touches" : undefined;
 }
 
 /**
@@ -291,16 +369,16 @@ async function heldPerson(db: AppDatabase, phone: string) {
 export async function ownerTestDecision(db: AppDatabase, message: WhatsAppOutboundMessage, named: string | null,
   apart = <T>(work: () => Promise<T>) => work()): Promise<"reminder" | "refused" | "other"> {
   const phone = canonicalParticipantPhoneKeyOf(message.toPhoneNumber);
-  const mine = !!phone && (phone === named || await heldPerson(db, phone));
+  const held = phone ? await heldBy(db, message, phone, named) : undefined;
   const id = message.commandContext?.commandId;
   const reminder = id && await db.queryOne(
     `SELECT 1 FROM audit_logs WHERE action = $2 AND entity_id = $1 UNION ALL
      SELECT 1 FROM neo_notification_attempts a JOIN neo_notification_intents i ON i.delivery_id = a.delivery_id
      WHERE a.id = $1 AND i.intent ->> 'eventType' = 'reminder' LIMIT 1`, [id, RESERVED]);
-  if (!mine && !reminder) return "other";
+  if (!held && !reminder) return "other";
   return await apart(() => db.transaction(async (tx) => {
     await lockTest(tx);
     if (reminder) return named && await payForReminder(tx, message, named) ? "reminder" : "refused";
-    return await payForMessage(tx, message, phone!) ? "other" : "refused";
+    return await payForMessage(tx, message, phone!, held === "person") ? "other" : "refused";
   }, { requireTopLevel: true }));
 }

@@ -59,7 +59,7 @@ async function registrationTurn(t: TestContext, open: boolean, reminderTo?: stri
       await once(server, "listening");
       const raw = JSON.stringify({ object: "whatsapp_business_account", entry: [{ id: "10001", changes: [{ field: "messages", value: {
         metadata: { phone_number_id: "20003" },
-        messages: [{ id: "wamid.in-1", timestamp: String(Math.floor(Date.now() / 1000) - 5), from: PHONE.slice(1), type: "text", text: { body: "hello" } }],
+        messages: [{ id: "wamid.in-1", timestamp: String(Math.floor(Date.now() / 1000) - 5), from: PHONE.slice(1), type: "text", text: { body: "hello" }, context: { id: "wamid.quoted" } }],
       } }] }] });
       const response = await fetch(`http://127.0.0.1:${(server.address() as AddressInfo).port}/webhooks/whatsapp`, { method: "POST", body: raw,
         headers: { "x-hub-signature-256": `sha256=${createHmac("sha256", env.META_APP_SECRET!).update(raw).digest("hex")}` } });
@@ -72,7 +72,8 @@ async function registrationTurn(t: TestContext, open: boolean, reminderTo?: stri
         if (held.length || command && !["pending", "processing"].includes(command.status)) break;
         await delay(100);
       }
-      return { sends, command, held: held.length };
+      const quoted = await db.queryOne<{ id: string }>("SELECT payload_json::jsonb ->> 'quotedMessageId' AS id FROM inbox_events WHERE domain = $1", [NEO_REGISTRATION_DOMAIN]);
+      return { sends, command, held: held.length, quoted: quoted?.id };
     } finally {
       server.closeAllConnections();
       await new Promise<void>(resolve => server.close(() => resolve()));
@@ -81,7 +82,8 @@ async function registrationTurn(t: TestContext, open: boolean, reminderTo?: stri
 }
 
 test("open staging answers a signed message on the registration number", async t => {
-  const { sends, command } = await registrationTurn(t, true);
+  const { sends, command, quoted } = await registrationTurn(t, true);
+  assert.equal(quoted, "wamid.quoted", "what it quotes is kept, and its words are not");
   assert.match(command?.key ?? "", /^neo-registration-reply:/);
   assert.equal(command?.status, "completed", command?.error_message ?? "");
   assert.deepEqual(sends.map(send => [send.url.includes("/20003/"), send.to]), [[true, PHONE.slice(1)]]);

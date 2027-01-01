@@ -387,23 +387,36 @@ Done). Sources and the open question are in [`neo-core/0517-provider-pricing.md`
 even if the attempt was not used. What belongs to the test is still paid for from the same US$0.05, however late, and
 refused when that is spent. A message belongs to the test when it was queued during it, or when it answers a message that:
 
-- came in during the test;
-- quotes a message from the test. A quote Neo cannot place counts while the id of any test message is unknown;
+- WhatsApp received during the test, by WhatsApp's own time, however late it reached Neo. One without that time counts;
+- quotes a message from the test, Neo's or the person's own, on any of the numbers. A quote Neo cannot place counts while
+  the id of any test message is unknown;
 - uses a button or option of a question from the test, of a question about its reminder, or of a later question that grew
-  out of one;
+  out of one, also after that question was deleted with "Forget this";
 - is anything else, said while such a question is open (15 minutes), or is "Forget this" within 15 minutes of a test message;
-- mentions "reminder" while the test's reminder is that person's newest, such as "Change that reminder to five minutes".
+- leads to a list with only the test's reminder on it, or mentions "reminder" without leading anywhere while the test's
+  reminder is that person's newest, such as "Did my reminder go out?".
 
-A fresh, unquoted request for the list ("Show my reminders") is ordinary, even with the test's reminder on the list.
-Choosing that reminder from the list is not.
+These are ordinary when fresh and unquoted: the list ("Show my reminders"), even with the test's reminder on it; a new
+reminder for something else, and questions about one being set up ("Show pending reminders"); and managing reminders when
+the person has others saved. Choosing the test's reminder from any list is not.
+
+Each audit line also keeps the random ids of the message it answered and of the question or reminder its buttons act on.
+They name nobody. So after the person is erased, and even with the setting emptied too, the test's buttons and quotes
+are still recognised.
 
 During the test a missing price or exchange rate, a template, or a message no queue command names is refused. A recorded
 certification changes none of this. A reminder the guard refuses ends as `failed`, `send_refused`: it never reached WhatsApp.
 
 Emptying the setting, or naming another number, does not end the test or lift its limit for the person it was for. It only
-stops a reminder that has not gone yet.
+stops a reminder that has not gone yet. Do not erase the person and empty the setting within the same hour: new messages
+with no button or quote could then no longer be told from anyone else's.
 
 Limits to know:
+
+- **Do not run the real test until the button fix (#1063) is on staging.** Since #1049, about 1 in 280 button taps is
+  damaged by redaction before Neo reads it. If that is the tap on "Confirm reminder", no reminder is saved and the hour
+  still runs. If a reminder does not appear after a tap, look for the damage before anything else:
+  `SELECT id, created_at FROM inbox_events WHERE payload_json LIKE '%[REDACTED SECRET]%' ORDER BY created_at DESC LIMIT 5;`
 
 - If the US$0.05 is spent before the hour ends, Neo is silent to that one number until it does, including sign-in codes.
   Incoming messages, STOP included, are still received. Nobody else is affected.
@@ -448,7 +461,7 @@ matches phone numbers, so it leaves these rows in place.
 The rows are not an amount or an invoice. They decide only whether a notification cost line and its budget hold
 are charged, free or still open (see [notification cost accounting](specs/DESIGN-SPEC-0515-notification-delivery.md#cost-accounting)
 and [ordinary reply costs](#ordinary-reply-costs)).
-A past receipt says nothing about what the next message will cost. The [one staging reminder](#the-one-staging-reminder-517) uses them only to count messages. The same message
+A past receipt says nothing about what the next message will cost. The [one staging reminder](#the-one-staging-reminder-517) does not use them. The same message
 appears once for each receipt that carried pricing, so count distinct references, not rows. Capture starts
 when this build runs; earlier pricing blocks were not kept. If a write fails, receipt handling carries on
 and the log shows `whatsapp.pricing_evidence.unrecorded`.
