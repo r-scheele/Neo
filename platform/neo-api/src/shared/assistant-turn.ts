@@ -47,6 +47,8 @@ const MAXIMUM_TOOL_CALLS = 4;
 /** Searches cost credits from one monthly allowance shared by everyone. */
 const MAXIMUM_WEB_CALLS = 2;
 const MAXIMUM_OUTPUT_TOKENS = 2_000;
+/** Kept free for a photo, which a model prices by its size on screen and not by its bytes. A deliberately large allowance, not a measured price. */
+const PHOTO_TOKENS = 10_000;
 const MAXIMUM_REPLY_LENGTH = 1_500;
 const URL_PATTERN = /(?:https?:\/\/|www\.)[^\s<>()[\]{}"'`]+/gi;
 // WhatsApp also turns "neo-pay.com/checkout" or "wa.me/234..." into links.
@@ -112,8 +114,8 @@ export function createOpenAiAssistant(config: {
           tools: turn.tools.map(toolDefinition),
           tool_choice: step === MAXIMUM_STEPS ? "none" : "auto",
         });
-        // Each step resends the chat with the tool results so far. A photo is priced by its size on screen, not by its bytes.
-        if (overRequestCeiling(photo ? body.replace(photo, "") : body)) return undefined;
+        // Each step resends the chat with the tool results so far.
+        if (photo ? overRequestCeiling(body.replace(photo, ""), PHOTO_TOKENS) : overRequestCeiling(body)) return undefined;
         const response = await send(`${config.baseUrl.replace(/\/$/, "")}/responses`, {
           method: "POST",
           headers: { authorization: `Bearer ${config.apiKey}`, "content-type": "application/json" },

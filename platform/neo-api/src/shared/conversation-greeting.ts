@@ -4,7 +4,7 @@ import { createOpenAiJsonPlannerTransport } from "./whatsapp-provider";
 
 export const GREETING_PROMPT_VERSION = "neo-greeting-prompt-v2" as const;
 
-const GREETING_REQUEST_TIMEOUT_MS = 5_000;
+export const GREETING_REQUEST_TIMEOUT_MS = 5_000;
 // Short enough that a greeting line plus a checkpoint stays well inside WhatsApp's 1024-character interactive body.
 const GREETING_MAX_LENGTH = 160;
 

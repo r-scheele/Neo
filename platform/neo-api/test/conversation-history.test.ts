@@ -7,9 +7,9 @@ import { createOpenAiConversationPlanner, ingestWhatsAppWebhook, mockConversatio
 import { HISTORY_TOKEN_CEILING, latestHistory, messageTokens, readConversationHistory } from "../../../whatsapp/neo-commerce/src/conversation-history";
 import { createOpenAiAssistant, type AssistantTurnInput } from "../src/shared/assistant-turn";
 import type { ConversationPlan, ConversationPlanner } from "../src/shared/commerce-conversation-contracts";
-import { createOpenAiConversationalReplyChecker, createOpenAiConversationalReplyWriter, openAiConversationalReplyCheckPayload, openAiConversationalReplyPayload, type ConversationalReplyContext } from "../src/shared/conversation-about-neo";
+import { checkClarificationQuestion, createOpenAiConversationalReplyChecker, createOpenAiConversationalReplyWriter, openAiConversationalReplyCheckPayload, openAiConversationalReplyPayload, type ConversationalReplyContext } from "../src/shared/conversation-about-neo";
 import { openTestDatabase, runMigrations } from "../src/shared/db";
-import { modelTokens } from "../src/shared/model-tokens";
+import { modelTokens, overRequestCeiling } from "../src/shared/model-tokens";
 import { WITHHELD_IDENTITY_MESSAGE, WITHHELD_MESSAGE } from "../src/shared/secret-redaction";
 import { alertRoute } from "./neo-demand-receipt-fixture";
 
@@ -20,7 +20,7 @@ let phones = 0;
 const person = () => "+23480111197" + String(phones++).padStart(2, "0");
 
 /** One turn of ordinary talk. `assistant` and `writer` stand in for the two models that can answer it. */
-async function say(phone: string, body: string, options: { assistant?: (turn: AssistantTurnInput) => void | "fails"; writer?: (input: ConversationalReplyContext) => void | Promise<string>; planned?: () => void; planMs?: number; never?: boolean; unwritten?: boolean } = {}) {
+async function say(phone: string, body: string, options: { assistant?: (turn: AssistantTurnInput) => void | "fails"; writer?: (input: ConversationalReplyContext) => void | Promise<string>; planned?: () => void; greeter?: () => void; planMs?: number; never?: boolean; unwritten?: boolean } = {}) {
   const eventId = randomUUID();
   const planner: ConversationPlanner = { ...mockConversationPlanner,
     plan: async input => {
@@ -28,6 +28,7 @@ async function say(phone: string, body: string, options: { assistant?: (turn: As
       if (options.planMs) await new Promise(done => setTimeout(done, options.planMs).unref());
       return { ...(mockConversationPlanner.plan(input) as ConversationPlan), intent: "unknown", conversationalAct: "chat", needsClarification: false };
     },
+    greet: options.greeter && (async () => { options.greeter!(); return "Hello! Wetin you need today?"; }),
     assist: options.writer && !options.assistant ? undefined : async turn => {
       if (options.never) return new Promise(() => {});
       if (options.assistant?.(turn) === "fails") return undefined;
@@ -190,15 +191,15 @@ test("a second try is short even when its messages are long", () => {
 
 test("links, keys and long numbers late in an old message reach no model, and no provider is asked to keep the chat", async () => {
   const start = "I need a sofa for the sitting room, it should be easy to clean. ".repeat(6);
-  const hidden = ["sk-test-abcdefghijkl", "ghp_abcdefghijklmnopqrstuvwxyz0123456789", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc123", "npm_abcdefghijklmnopqrstuvwxyzabcdefghij", "b7Qk29ZtLw81XcVn03RmPs", "3f2b8c1e-9a4d-4e7f-8b21-5c6d7e8f9a0b", "ABCDEFAB-CDEF-ABCD-EFAB-CDEFABCDEFAB", "https://neo.example/pay/secret-page", "shop.example/reset?code=abc", "shop.example#reset-token=example", "shop.example:8443/reset-page", "0803-111-2233"];
-  const history = { recent: [{ from: "person" as const, text: `${start}${hidden.join(" , ")} and I like jumia.com and risk-taking-adventures and SK-II-facial-oil and the samsung-galaxy-s23-ultra-256gb` }] };
+  const hidden = ["sk-test-abcdefghijkl", "ghp_abcdefghijklmnopqrstuvwxyz0123456789", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.abc123", "npm_abcdefghijklmnopqrstuvwxyzabcdefghij", "b7Qk29ZtLw81XcVn03RmPs", "3f2b8c1e-9a4d-4e7f-8b21-5c6d7e8f9a0b", "ABCDEFAB-CDEF-ABCD-EFAB-CDEFABCDEFAB", "https://neo.example/pay/secret-page", "shop.example/reset?code=abc", "shop.example#reset-token=example", "shop.example:8443/reset-page", "shop.example:9443", "0803-111-2233"];
+  const history = { recent: [{ from: "person" as const, text: `${start}${hidden.join(" , ")} and I like jumia.com and risk-taking-adventures and SK-II-facial-oil and come by saturday.2:30pm for the samsung-galaxy-s23-ultra-256gb` }] };
   let sent: any;
   await createOpenAiAssistant({ apiKey: "test", model: "m", baseUrl: "https://model.example", fetch: (async (_url: unknown, init: RequestInit) => { sent = JSON.parse(String(init.body)); return new Response("{}", { status: 500 }); }) as typeof fetch })({ message: "And now?", history, tools: [], now: new Date().toISOString() });
   const input = { kind: "chat" as const, body: "And now?", capabilities: [], history };
   for (const payload of [sent, openAiConversationalReplyPayload("m", input), openAiConversationalReplyCheckPayload("m", { ...input, reply: "Alright." })]) {
     const text = JSON.stringify(payload);
     for (const value of hidden) assert.ok(!text.includes(value), value);
-    for (const value of ["jumia.com", "risk-taking-adventures", "SK-II-facial-oil", "samsung-galaxy-s23-ultra-256gb", "easy to clean"]) assert.ok(text.includes(value), value);
+    for (const value of ["jumia.com", "risk-taking-adventures", "SK-II-facial-oil", "saturday.2:30pm", "samsung-galaxy-s23-ultra-256gb", "easy to clean"]) assert.ok(text.includes(value), value);
     assert.equal(payload.store, false);
   }
 });
@@ -234,6 +235,15 @@ test("a plan that has run out of time is not retried", async (t) => {
   const planner = createOpenAiConversationPlanner({ apiKey: "test", baseUrl: "https://model.invalid" });
   await assert.rejects(async () => planner.plan({ body: "Any trainers?", messageType: "text" }, stop.signal));
   assert.equal(calls, 1);
+});
+
+test("a call nobody waits for any more is stopped", async (t) => {
+  const signals: AbortSignal[] = [];
+  t.mock.method(globalThis, "fetch", (_url: string, init: RequestInit) => { signals.push(init.signal!); return new Promise(() => {}); });
+  const config = { apiKey: "test", model: "m", baseUrl: "https://model.invalid" };
+  const checked = await checkClarificationQuestion(createOpenAiConversationalReplyChecker(config), { body: "Find me shoes", question: "What size do you wear?", capabilities: [] }, 50);
+  assert.equal(checked.failure, "check_error");
+  assert.deepEqual(signals.map(({ aborted }) => aborted), [true]);
 });
 
 test("the record claims a second try only when a model was asked", async () => {
@@ -278,7 +288,12 @@ test("with the fullest chat that is read, every finished request stays under 200
     await ask([...recent, ...recent]);
     assert.equal(sent.length, 0, name);
   }
+  // Counted as the model reads it, not as it is written inside a request, and with room for a photo.
   assert.equal(modelTokens("<|endoftext|>") > 1, true, "a control token typed by a person is ordinary text");
+  const request = (content: string) => JSON.stringify({ model: "m", input: [{ role: "user", content }] });
+  assert.equal(overRequestCeiling(request("\rr ".repeat(70_000))), true);
+  assert.equal(overRequestCeiling(request("word ".repeat(195_000))), false);
+  assert.equal(overRequestCeiling(request("word ".repeat(195_000)), 10_000), true);
 });
 
 test("when earlier work has used up the time, no model is asked to plan or write, and the person still gets an answer", async (t) => {
@@ -286,9 +301,16 @@ test("when earlier work has used up the time, no model is asked to plan or write
   await say(phone, "Hello");
   const now = performance.now.bind(performance);
   // The turn reads the clock once as it starts.
-  t.mock.method(performance, "now", now).mock.mockImplementationOnce(() => now() - 30_000);
+  const mock = t.mock.method(performance, "now", now);
+  mock.mock.mockImplementationOnce(() => now() - 30_000);
   let asked = 0;
   const turn = await say(phone, "How you see am?", { planned: () => { asked += 1; }, assistant: () => { asked += 1; }, writer: () => { asked += 1; } });
   assert.equal(asked, 0);
   assert.ok(turn.text);
+  mock.mock.mockImplementationOnce(() => now() - 30_000);
+  const greeted = await say(phone, "Hello", { greeter: () => { asked += 1; } });
+  assert.equal(asked, 0);
+  assert.ok(greeted.text);
+  await say(phone, "Hello", { greeter: () => { asked += 1; } });
+  assert.equal(asked, 1, "with time left, the greeting is written by the model");
 });

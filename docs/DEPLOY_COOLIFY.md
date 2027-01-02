@@ -373,12 +373,12 @@ words, is still there many messages later (`readConversationHistory` in `whatsap
   encoding (`src/shared/model-tokens.ts`); a provider with another encoding counts a little differently. An ordinary chat reaches
   the limit at roughly 5,300 messages. Past it the newest part is sent, the model is told older messages were left out, and the log
   says so without any message text. Every finished request is counted again before it is sent, and one over the limit is not sent
-  (`overRequestCeiling`; a photo is not counted). When something is not in what the model was given, it is told to say it cannot
+  (`overRequestCeiling`; 10,000 tokens are kept free when there is a photo). When something is not in what the model was given, it is told to say it cannot
   find it, never that it was not said.
 - **A slow or failed answer.** The next try gets only the latest messages, at most 30 and 10,000 tokens, so a long chat does not
   cost the person their reply. Planning gets at most 10 seconds with its retries (`PLAN_MS`). Planning, answering, checking and that
   second try share 26 seconds (`TURN_MODEL_MS`), because another worker may take the message after 30. Once they are used up no model
-  is asked. If nothing is ready in time, the person gets a fixed reply.
+  is asked, and a call nobody waits for any more is stopped. If nothing is ready in time, the person gets a fixed reply.
 - **Size and time.** When a model was due to get the chat, the decision record keeps `history: {messages, tokens, readMs}` in
   `tool_results_json`: what was read from the chat, before masking, not the size of a request. `failed` means the chat could not be
   read. `retry` is the size the second try got, and is there only if a model was asked. The first try's time is in `assistant: {failed, latencyMs}` or

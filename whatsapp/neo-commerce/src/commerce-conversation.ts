@@ -62,7 +62,7 @@ import { createPrivateUpload, findPrivateUpload, privateUploadPath, productImage
 import { COMMERCE_PLANNER_SCHEMA_VERSION, CONVERSATION_INTENT_TYPES, CONVERSATION_STATE_PATHS, CONVERSATION_TOOL_NAMES, applyConversationDecision, buyerSearchQuery, detectConversationFailures, emptyCommerceSessionState, insertConversationDecision, recordConversationProcessingFailure, syncCommerceSessionState, validateRequiredTools, type CommerceSessionState, type ConversationDecisionTrace, type ConversationEntities, type ConversationIntentDecision, type ConversationIntentType, type ConversationStateChange, type ConversationToolName } from "../../../platform/neo-api/src/shared/conversation-state";
 import type { ChatIntent, ChatRoleContext, ConversationReplyMode, ConversationAction, ConversationPlanner, ConversationPlannerInput, ConversationPlan, OpenAiConversationPlannerConfig, CatalogueAiProvider, ChatSessionRecord, MessageEventRecord, BuyerRecommendation, WebhookEventRow, BuyerReturnMetadata, ExternalBuyerRecommendation, BuyerDiscoveryMetadata, ChatMetadata, SellerRegistrationMetadata, ProductCreationMetadata, SellerOrdersMetadata, SellerCustomersMetadata, WhatsAppOutboundMessageContent, ChatSessionRow, MessageEventRow, ConversationToolExecutionSnapshot, CatalogueDraft } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
 import { optional, required, DEFAULT_OPENAI_API_BASE_URL, DEFAULT_OPENAI_CONVERSATION_MODEL, createOpenAiConversationPlannerProvider, mockWhatsAppProvider, verifyAndParseWhatsAppWebhook, redactSensitiveIdentityEvent, isSensitiveIdentityMessage, shortText, assertMessageType, requireMessageContent, outboundMessageBody, isSensitiveStructuredKey, stringValue, numberValue, arrayValue, recordValue, positiveInteger } from "../../../platform/neo-api/src/shared/whatsapp-provider";
-import { composeGreetingReply, createOpenAiGreetingWriter, fallbackGreeting, normalizeGreetingText, type GreetingReply } from "../../../platform/neo-api/src/shared/conversation-greeting";
+import { composeGreetingReply, createOpenAiGreetingWriter, fallbackGreeting, GREETING_REQUEST_TIMEOUT_MS, normalizeGreetingText, type GreetingReply } from "../../../platform/neo-api/src/shared/conversation-greeting";
 import { claimsFollowUp, UNSAVED_FOLLOW_UP, unprovenPaymentReply, asksAboutWebAccess, CONVERSATIONAL_ACTS, CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, CONVERSATIONAL_REPLY_PROMPT_VERSION, composeConversationalReply, CONVERSATIONAL_REPLY_MIN_MS, withinDeadline, createOpenAiConversationalReplyChecker, createOpenAiConversationalReplyWriter, fallbackConversationalReply, type ConversationalAct, type ConversationalReply, type ConversationalReplyContext, type ConversationHistory, type NeoCapability, checkClarificationQuestion, type ClarificationQuestionCheck } from "../../../platform/neo-api/src/shared/conversation-about-neo";
 import { composeWebLookupReply, detectWebLookupRequest, formatWebLookupUnavailableReply, type WebLookupProvider, type WebLookupReplyResult } from "../../../platform/neo-api/src/shared/conversation-web-lookup";
 import { commerceChatCapabilities } from "./commerce-capabilities";
@@ -721,7 +721,7 @@ export async function ingestWhatsAppWebhook(
   // An idle shop owner gets the shop summary instead of a greeting line, so the model is not asked.
   const shopGreeted = pureGreetingRequested && existingSession?.roleContext === "seller" && !greetingActiveWorkflow
     && Boolean(sender && await sellerWorkspace(db, sender.id));
-  const preparedGreeting = pureGreetingRequested && !shopGreeted && !input.lateEvent && conversationPlanner.greet
+  const preparedGreeting = pureGreetingRequested && !shopGreeted && !input.lateEvent && conversationPlanner.greet && timeLeftMs() > GREETING_REQUEST_TIMEOUT_MS
     ? await prepareModelGreeting(conversationPlanner.greet, {
         body: event.body ?? "",
         now,
@@ -1002,7 +1002,7 @@ export async function ingestWhatsAppWebhook(
       await readOpenItems();
       const planMs = Math.min(PLAN_MS, timeLeftMs());
       if (planMs <= 0) throw new Error("No time left to plan.");
-      const proposed = await withinDeadline(Promise.resolve(conversationPlanner.plan(plannerInput, AbortSignal.timeout(Math.ceil(planMs)))), planMs);
+      const proposed = await withinDeadline(async (signal) => conversationPlanner.plan(plannerInput, signal), planMs);
       proposedIntent = proposed.intent;
       // Owning a shop is not asking about it. A shop read the planner did not spell out is ordinary conversation too.
       const within = withinCapabilities(proposed, offered);
@@ -9914,7 +9914,7 @@ async function answerWithAssistant(db: AppDatabase, assist: AssistantTurnRunner,
   ];
   // Whatever this leaves unanswered still gets a short reply, so that reply's time is kept back.
   const timeLeftMs = turn.timeLeftMs() - SHORT_REPLY_MS;
-  const answer = timeLeftMs <= 0 ? undefined : await withinDeadline(assist({ message, history, tools, now: turn.now, timeLeftMs, ...(turn.image ? { image: turn.image } : {}), ...(turn.replyPreferences ? { replyPreferences: turn.replyPreferences } : {}) }), timeLeftMs).catch(() => undefined);
+  const answer = timeLeftMs <= 0 ? undefined : await withinDeadline(() => assist({ message, history, tools, now: turn.now, timeLeftMs, ...(turn.image ? { image: turn.image } : {}), ...(turn.replyPreferences ? { replyPreferences: turn.replyPreferences } : {}) }), timeLeftMs).catch(() => undefined);
   return answer && claimsFollowUp(answer.reply) ? { ...answer, reply: UNSAVED_FOLLOW_UP, sourceUrls: [] } : answer;
 }
 
