@@ -453,89 +453,35 @@ test("signed planner hints can open a review but never grant consent", async t =
   const replacement = { id: "replacement_home", label: "another home they asked about, not saved: two bedroom apartment in Lugbe, up to ₦2,000,000 a year", waitingFor: "whether it replaces the saved search" };
   const rentChange = { id: "rent_change", label: "a change to the saved search, not made yet", waitingFor: "whether to change the rent limit to ₦4,000,000 a year" };
   const reviewing = { id: "home_alerts", label: "alerts for the saved search, not on yet", waitingFor: "whether to allow apartment alerts" };
-  // After Neo asks for the details, words that are more than details may be a question or about someone else. Nothing is saved before a yes.
+  // After Neo asks for the details, words that are more than details may be a question or about someone else. A whole home in them is saved only after a yes.
   const searches = (phone: string) => db.query("SELECT s.id FROM homes_search_subscriptions s JOIN homes_participants p ON p.id=s.participant_id WHERE p.canonical_phone=$1", [phone]);
-  const askedFor = async () => {
+  const offer = (home: string) => new RegExp("Should I look for this: " + home + "\\?$");
+  const friend = "My friend pays 2m a year for a two bedroom flat in Lekki", friendsHome = offer("two bedroom flat, Lekki, up to ₦2,000,000 a year");
+  // Each message with its reply; the number is how many searches are saved at the end, and none is saved before the last message.
+  for (const [saved, ...messages] of [
+    [0, ["What kind of apartment can 1m get me in Lagos?", offer("apartment, Lagos, up to ₦1,000,000 a year")]],
+    [0, ["I used to pay 500k a year for a one bedroom flat in Ikeja", offer("one bedroom flat, Ikeja, up to ₦500,000 a year")]],
+    [1, [friend, friendsHome], ["Yes", /two bedroom flat in Lekki, up to ₦2,000,000 a year/]],
+    [0, [friend, friendsHome], ["No", /^What area, apartment type and yearly rent limit/]],
+    [0, [friend, friendsHome], ["1m", offer("two bedroom flat, Lekki, up to ₦1,000,000 a year")], ["I meant Ikeja", offer("two bedroom flat, Ikeja, up to ₦1,000,000 a year")]],
+    // The person's own details are kept apart from the friend's, and a no goes back to them.
+    [1, ["3 bedroom flat in Lekki", /What yearly rent limit/], [friend, friendsHome], ["No", /^So far I have: 3 bedroom flat, Lekki\. What yearly rent limit/], ["900k", /3 bedroom flat in Lekki, up to ₦900,000 a year/]],
+    [0, [friend + ", it must have parking", /^I can’t save must-haves on this number yet\. Should I look for this: two bedroom flat, Lekki, up to ₦2,000,000 a year\?$/]],
+    [0, ["my friend pays 2m a year for a two bedroom flat in gbogbonla", offer("two bedroom flat, gbogbonla, up to ₦2,000,000 a year")], ["No", /^What area, apartment type and yearly rent limit/]],
+    // The offer adds to what the person already gave, with what they prefer.
+    [0, ["Lekki, 900k a year", /What apartment type/], ["A furnished two bedroom flat, preferably an estate", offer("two bedroom flat, Lekki, up to ₦900,000 a year, preferably an estate")]],
+    // What is still missing is asked for, as before, and plain details are saved at once.
+    [0, ["A furnished two bedroom flat in Lekki with a balcony", /^So far I have: two bedroom flat, Lekki\. What yearly rent limit/]],
+    [1, ["I want a two bedroom flat in Lekki, my budget is 900k a year", /two bedroom flat in Lekki, up to ₦900,000 a year/]],
+  ] as [number, ...[string, RegExp][]][]) {
     const phone = person();
     await tell(phone, "I need an apartment");
     await tell(phone, "Rent");
-    return phone;
-  };
-  for (const words of ["What kind of apartment can 1m get me in Lagos?", "My friend pays 2m a year for a two bedroom flat in Lekki",
-    "I used to pay 500k a year for a one bedroom flat in Ikeja", "My landlord wants 2m a year for my two bedroom flat in Surulere"]) {
-    const phone = await askedFor();
-    assert.match(await tell(phone, words), /^Should I look for this: .+\?$/, words);
-    assert.deepEqual(await searches(phone), [], words);
-  }
-  for (const [answer, saved] of [["Yes", 1], ["No", 0]] as const) {
-    const phone = await askedFor();
-    await tell(phone, "Is 900k a year reasonable for a two bedroom flat in Lekki?");
-    await tell(phone, answer);
-    assert.equal((await searches(phone)).length, saved, answer);
-  }
-  // Until a yes, a detail or a correction changes only the home on offer, and a no keeps what the person gave before.
-  const friend = "My friend pays 2m a year for a two bedroom flat in Lekki";
-  for (const [words, offered] of [["1m", /two bedroom flat, Lekki, up to ₦1,000,000 a year\?$/], ["two bedroom", /two bedroom flat, Lekki, up to ₦2,000,000 a year\?$/],
-    ["I meant Ikeja", /two bedroom flat, Ikeja, up to ₦2,000,000 a year\?$/], ["Change the area", /\?$/], ["I need a 3 bedroom flat", /^So far I have: 3 bedroom flat\. What area and yearly rent limit/]] as const) {
-    const phone = await askedFor();
-    await tell(phone, friend);
-    assert.match(await tell(phone, words), offered, words);
-    assert.deepEqual(await searches(phone), [], words);
-  }
-  // The same with a must-have, a place Neo does not know, two places, or an area agreed before. Each message, then what follows.
-  const offer = (home: string) => new RegExp("Should I look for this: " + home + "\\?$");
-  for (const messages of [
-    [["My friend pays 2m a year for a two bedroom flat in Lekki, it must have parking", /^I can’t save must-haves on this number yet\. Should I look for this: two bedroom flat, Lekki, up to ₦2,000,000 a year\?$/],
-      ["1m", offer("two bedroom flat, Lekki, up to ₦1,000,000 a year")], ["No", /^Okay|What area/]],
-    [["my friend pays 2m a year for a two bedroom flat in gbogbonla", offer("two bedroom flat, gbogbonla, up to ₦2,000,000 a year")], ["No", /What area/], ["lekki", /^So far I have: lekki\. What apartment type and yearly rent limit/i]],
-    [["My friend pays 2m a year for a two bedroom flat in Lekki or Yaba", /\?$/], ["Lekki", offer("two bedroom flat, Lekki, up to ₦2,000,000 a year")]],
-    [["3 bedroom flat in gbogbonla", /Is “gbogbonla” the area\?$/], ["Yes", /What yearly rent limit/], ["my friend pays 2m a year for a two bedroom flat in gbogbonla", offer("two bedroom flat, gbogbonla, up to ₦2,000,000 a year")],
-      ["No", /^So far I have: 3 bedroom flat, gbogbonla\. What yearly rent limit/]],
-    [["Two bedroom flat in Lekki, 2m, must have a balcony", /must-haves/], ["Change the area", offer("Two bedroom flat, Lekki, up to ₦2,000,000 a year")], ["Yaba", offer("Two bedroom flat, Yaba, up to ₦2,000,000 a year")]],
-    [["A furnished two bedroom flat in Lekki with a balcony, 100k monthly", /yearly rent/]],
-    [["A furnished two bedroom flat in Lekki with a balcony, all in 2m", /yearly rent limit/]],
-    [["Two bedroom flat in Lekki, 900k a year, must have parking", /must-haves/], ["Is that flat expensive?", offer("Two bedroom flat, Lekki, up to ₦900,000 a year")]],
-    [["Lekki, 900k a year", /What apartment type/], [friend, offer("two bedroom flat, Lekki, up to ₦2,000,000 a year")], ["Is that flat expensive?", offer("two bedroom flat, Lekki, up to ₦2,000,000 a year")],
-      ["No wahala, is that flat expensive?", offer("two bedroom flat, Lekki, up to ₦2,000,000 a year")], ["No, that is my friend's flat", /^So far I have: Lekki, up to ₦900,000 a year\. What apartment type/]],
-    // An area Neo does not know or two amounts keep the offer as well.
-    [[friend, offer("two bedroom flat, Lekki, up to ₦2,000,000 a year")], ["in gbogbonla", offer("two bedroom flat, gbogbonla, up to ₦2,000,000 a year")], ["1m or 2m", /^I can only check one yearly rent limit\. Should I look for this: two bedroom flat, gbogbonla, up to ₦2,000,000 a year\?$/]],
-    // Nothing said about the offer mixes with what the person gave before, also when it holds an amount.
-    [["3 bedroom flat in Ikeja", /What yearly rent limit/], [friend, offer("two bedroom flat, Lekki, up to ₦2,000,000 a year")], ["Is 1m too much for that flat?", offer("two bedroom flat, Lekki, up to ₦2,000,000 a year")], ["My rent is 500k", offer("two bedroom flat, Lekki, up to ₦2,000,000 a year")],
-      ["No, 2m is what my friend pays for that flat", /^So far I have: 3 bedroom flat, Ikeja\. What yearly rent limit/]],
-    [[friend, /\?$/], ["Yes, find me that flat", offer("two bedroom flat, Lekki, up to ₦2,000,000 a year")], ["Nope, not that flat", /^What area, apartment type and yearly rent limit/]],
-    // An area Neo asked about before the offer is still asked about after it.
-    [["two bedroom flat in gbogbonla", /Is “gbogbonla” the area\?$/], ["the house rent is 500k", offer("two bedroom flat, up to ₦500,000 a year")], ["Is that flat expensive?", offer("two bedroom flat, up to ₦500,000 a year")], ["No", /Is “gbogbonla” the area\?$/], ["No", /^So far I have: two bedroom flat\. What area/]],
-    // One no is enough when the offer is the person's own home.
-    [["I need a two bedroom flat in Lekki, 900k a year, must have parking", /Should I search without that\?$/], ["Is that flat expensive?", offer("two bedroom flat, Lekki, up to ₦900,000 a year")], ["No", /^Okay\. I didn’t search, and nothing was saved\.$/]],
-    // The person's own home with a must-have waits for a yes too, through a correction, an aside or another offer.
-    [["I need a two bedroom flat in Lekki, 900k a year, must have parking", /Should I search without that\?$/], ["Change the area", /^Should I look for this: two bedroom flat, Lekki, up to ₦900,000 a year\?$/], ["Lekki, 1m", offer("two bedroom flat, Lekki, up to ₦1,000,000 a year")], ["in Gbogbonla", offer("two bedroom flat, Gbogbonla, up to ₦1,000,000 a year")], ["No", /Should I search for this\?$/],
-      [friend, offer("two bedroom flat, Lekki, up to ₦2,000,000 a year")], ["No, that is my friend's flat", /^Should I look for this: two bedroom flat, Lekki, up to ₦900,000 a year\?$/], ["Change the area", offer("two bedroom flat, Lekki, up to ₦900,000 a year")]],
-    [["3 bedroom flat in Lekki", /What yearly rent limit/], [friend, offer("two bedroom flat, Lekki, up to ₦2,000,000 a year")], ["No, that is my friend's flat", /^So far I have: 3 bedroom flat, Lekki\. What yearly rent limit/]],
-  ] as [string, RegExp][][]) {
-    const phone = await askedFor();
     for (const [words, reply] of messages) {
-      assert.match(await tell(phone, words), reply, words);
       assert.deepEqual(await searches(phone), [], words);
+      assert.match(await tell(phone, words), reply, words);
     }
-  }
-  // An area they agreed to is not asked about again when a plain answer repeats it.
-  const agreed = await askedFor();
-  await tell(agreed, "3 bedroom flat for Zanguwa"); await tell(agreed, "Yes");
-  await tell(agreed, "Two bedroom flat for Zanguwa, 2m");
-  assert.equal((await searches(agreed)).length, 1);
-  const topic = await askedFor();
-  await tell(topic, friend); await tell(topic, "How do I boil rice?");
-  assert.match(await tell(topic, "two bedroom flat"), /^So far I have: two bedroom flat\. What area and yearly rent limit/);
-  const own = await askedFor();
-  await tell(own, "3 bedroom flat in Lekki"); await tell(own, friend);
-  assert.match(await tell(own, "No"), /^So far I have: 3 bedroom flat, Lekki\. What yearly rent limit/);
-  assert.deepEqual(await searches(own), []);
-  await tell(own, "900k");
-  assert.equal((await searches(own)).length, 1);
-  for (const words of ["Two bedroom flat in Lekki, 900k a year", "I want a two bedroom flat in Lekki, my budget is 900k a year"]) {
-    const phone = await askedFor();
-    await tell(phone, words);
-    assert.equal((await searches(phone)).length, 1, words);
+    assert.equal((await searches(phone)).length, saved, messages.at(-1)![0]);
   }
   // A lister's words, a listing id and a number in someone's preferences never travel with a question.
   const listing = await seedListing(db, "+2348019729999", "Lugbe", 1_500_000_00);

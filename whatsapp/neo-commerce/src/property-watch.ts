@@ -249,7 +249,6 @@ type Prompt = NonNullable<Awaited<ReturnType<typeof findOpenDomainConfirmation<"
 type Criteria = ReturnType<typeof extractHomesFollowUpDemandCriteria>["criteria"];
 
 const listed = new Intl.ListFormat("en-GB");
-const detailList = (home: HomeDetails) => [home.apartmentType, home.areaLabel, home.maxRentMinorUnits && "up to " + formatNaira(home.maxRentMinorUnits) + " a year", home.preferences && "preferably " + home.preferences].filter(Boolean).join(", ");
 function missingDetails(given: HomeDetails) {
   return [!given.areaLabel && "area", !given.apartmentType && "apartment type", !given.maxRentMinorUnits && "yearly rent limit"].filter(part => typeof part === "string");
 }
@@ -286,26 +285,15 @@ function merged(given: HomeDetails, { areaLabel, apartmentType, maxRentMinorUnit
 /** What a yes to Neo's question adds. */
 const confirmedBy = ({ area, other }: PromptPayload): Added => other ? { criteria: other, fresh: true, areaToConfirm: other.areaLabel ? undefined : area } : { criteria: area ? { areaLabel: area } : {} };
 
-const mentionsHome = (text: string) => detailsAnswer(text) || /\b(?:flat|studio)\b/i.test(text);
-/** The home in words that are not only details: “a furnished flat in Ilorin with a balcony, 500k”. `notice`: what Neo cannot save, such as a must-have. */
-function looseHome(text: string, now: string | undefined) {
-  const { criteria } = extractHomesFollowUpDemandCriteria(text, now), found = criteria.areaLabel && !/^the\s+\p{Ll}/u.test(criteria.areaLabel) ? areaNamed(criteria.areaLabel) : undefined;
-  const { areaLabel: _area, apartmentType, maxRentMinorUnits, unresolvedBudgetMinorUnits, preferences, ...notice } = criteria;
-  const home: HomeDetails = { areaLabel: found?.place, apartmentType, maxRentMinorUnits: maxRentMinorUnits ?? unresolvedBudgetMinorUnits ?? undefined, preferences };
-  return { criteria, notice, home, place: found?.place, sure: found?.sure, remark: found?.remark };
-}
-
 /**
  * What a message adds to the home Neo is asking about. Undefined when it is about something else.
  * After another topic only a message made of home details counts, and it must name the home.
  */
 async function detailsAdded(db: AppDatabase, input: Intent, text: string, prompt: Prompt): Promise<Added | undefined> {
-  const { given = {}, area, other: offered } = prompt.confirmation.payload, now = input.now;
-  // A complete home still waits for a yes, so until then it is an offer too.
-  const own = missingDetails(given).length ? undefined : given, other = offered ?? own;
+  const { given = {}, area, other } = prompt.confirmation.payload, now = input.now;
   if (supply(text) || begins(text)) return;
   const asked = await justAsked(db, input, questionMark(prompt.confirmation.id));
-  if (asked && (yes.test(text) || no.test(text)) && (area || other)) return yes.test(text) ? confirmedBy(prompt.confirmation.payload) : { criteria: {}, areaToConfirm: offered && area };
+  if (asked && (yes.test(text) || no.test(text)) && (area || other || !missingDetails(given).length)) return yes.test(text) ? confirmedBy(prompt.confirmation.payload) : { criteria: {}, areaToConfirm: other && area };
   // Right after “Should I look for this: …?” a correction changes the home on offer.
   const change = (criteria: Criteria): Added => other ? { criteria: {}, areaToConfirm: area, other: merged(other, criteria) } : { criteria, areaToConfirm: criteria.areaLabel ? undefined : area };
   const edit = asked ? areaEdit(text, now, other ?? given) : undefined;
@@ -315,34 +303,28 @@ async function detailsAdded(db: AppDatabase, input: Intent, text: string, prompt
   // “Yes, 500k” confirms the question and adds the rent.
   const more = asked && (area || other) && /^(?:yes|yeah|yep)[\s,.!]+(\S.*)$/is.exec(text)?.[1];
   const read = readHomesDetails(more || text, now), known = given.areaLabel ?? area;
-  // While a home is on offer, a message is a plain description of another home, a plain correction of the offer, “No, …”, or a whole new home to offer.
-  // Anything else about a home, such as “Is that flat expensive?”, “My rent is 500k” or “Yes, find me that flat”, leaves the offer as it is. Nothing mixes with what the person gave before.
-  if (asked && other && !(more && read)) {
-    const plain = read?.unsure ? undefined : read, place = plain?.areaLabel ?? plain?.areaToConfirm, offer = (home?: HomeDetails): Added => ({ criteria: {}, areaToConfirm: area, other: home });
-    if (plain && !(plain.namesHome && place) && (own || !(place && sameArea(place, given.areaLabel)))) return { ...offer(merged(other, { ...plain, areaLabel: place })), several: plain.several };
-    if (!plain) {
-      if (!read && !mentionsHome(text)) return;
-      if (/^(?:no|nope|nah)[,.!;]/i.test(text)) return offer(own);
-      const { home, notice } = looseHome(text, now);
-      return missingDetails(home).length ? offer(other) : { criteria: notice, other: home };
-    }
-  }
   if (read && (asked || read.specific)) {
     const { namesHome: home, plainBeds: _beds, specific: _specific, unsure, areaToConfirm, several, ...criteria } = read, place = criteria.areaLabel ?? areaToConfirm;
     if (more && (other || !place)) { const agreed = confirmedBy(prompt.confirmation.payload); return { ...agreed, criteria: merged(agreed.criteria, criteria), areaToConfirm: areaToConfirm ?? (place ? undefined : agreed.areaToConfirm), several }; }
     const another = !!place && !!known && !sameArea(place, known);
+    // So does a detail, unless it names the area given before.
+    if (asked && other && !(home && place) && !unsure && !areaToConfirm && !several && !(place && sameArea(place, given.areaLabel))) return { criteria: {}, areaToConfirm: area, other: merged(other, criteria) };
     // “My rent is 500k” and “Ojo 50k” may be about something else once the home has an area.
     if (unsure || (another && !home && criteria.maxRentMinorUnits)) return { criteria: {}, areaToConfirm: area, other: merged(given, { ...criteria, areaLabel: place }) };
-    // An area they already agreed to is not asked about again.
-    return { criteria, areaToConfirm: place ? sameArea(areaToConfirm, given.areaLabel) ? undefined : areaToConfirm : area, several, fresh: another && home };
+    return { criteria, areaToConfirm: place ? areaToConfirm : area, several, fresh: another && home };
   }
-  if (!asked || !mentionsHome(text)) return;
-  const { criteria, notice, place, sure, remark, home } = looseHome(text, now), another = !!place && !!known && !sameArea(place, known);
+  if (!asked || !(detailsAnswer(text) || /\b(?:flat|studio)\b/i.test(text))) return;
+  // Words about a home that are not only details: “a furnished flat in Ilorin with a balcony, 500k”.
+  const { criteria } = extractHomesFollowUpDemandCriteria(text, now), found = criteria.areaLabel && !/^the\s+\p{Ll}/u.test(criteria.areaLabel) ? areaNamed(criteria.areaLabel) : undefined;
+  const rent = criteria.maxRentMinorUnits ?? criteria.unresolvedBudgetMinorUnits, place = found?.place, another = !!place && !!known && !sameArea(place, known);
   // “The apartment I visited in Lekki was 3m” and a friend's flat in another area may not be what the person wants.
-  if (remark || another || (home.maxRentMinorUnits && !place)) return { criteria: {}, areaToConfirm: area, other: merged(another ? {} : given, home) };
-  // It says more than the details, such as a question or a friend's rent. So when it would complete the home, that home is only offered.
-  if (!missingDetails(merged(given, home)).length) return { criteria: notice, other: merged(given, home) };
-  return { criteria: { ...criteria, areaLabel: sure ? place : undefined }, areaToConfirm: sure ? undefined : place ?? area };
+  if (found?.remark || another || (rent && !place))
+    return { criteria: {}, areaToConfirm: area, other: merged(another ? {} : given, { areaLabel: place, apartmentType: criteria.apartmentType, maxRentMinorUnits: rent ?? undefined, preferences: criteria.preferences }) };
+  // These words may also be a question or about someone else. So when they would complete the home, it is only offered, with a notice for what Neo cannot save.
+  const { areaLabel: _area, apartmentType, maxRentMinorUnits: _rent, unresolvedBudgetMinorUnits: _unresolved, preferences, ...notice } = criteria;
+  const home = merged(given, { areaLabel: place, apartmentType, preferences, maxRentMinorUnits: rent ?? undefined });
+  if (!missingDetails(home).length) return { criteria: notice, other: home };
+  return { criteria: { ...criteria, areaLabel: found?.sure ? place : undefined }, areaToConfirm: found?.sure ? undefined : place ?? area };
 }
 
 async function current(db: AppDatabase, input: Intent, target?: HomeTarget) {
@@ -910,9 +892,10 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
   }
   // The question for the details of a home. What was given waits with it for a day, and no search is saved or changed.
   const askDetails = async (given: HomeDetails, { area, other, note = "", first }: { area?: string; other?: HomeDetails; note?: string; first?: string } = {}): Promise<Reply> => {
+    const list = (home: HomeDetails) => [home.apartmentType, home.areaLabel, home.maxRentMinorUnits && "up to " + formatNaira(home.maxRentMinorUnits) + " a year", home.preferences && "preferably " + home.preferences].filter(Boolean).join(", ");
     const missing = missingDetails(given), confirms = !!area || !!other || !missing.length;
-    const question = other ? "Should I look for this: " + detailList(other) + "?" : area ? "Is “" + area + "” the area?" : missing.length ? "What " + listed.format(missing) + " should I check?" : note ? "Should I search without that?" : "Should I search for this?";
-    const body = first ?? (detailList(given) && !(other && detailList(other) === detailList(given)) ? "So far I have: " + detailList(given) + ". " : "") + note + question;
+    const question = other ? "Should I look for this: " + list(other) + "?" : area ? "Is “" + area + "” the area?" : missing.length ? "What " + listed.format(missing) + " should I check?" : note ? "Should I search without that?" : "Should I search for this?";
+    const body = first ?? (list(given) ? "So far I have: " + list(given) + ". " : "") + note + question;
     const pending = await createDomainConfirmation(db, prompts, { ...kind, payload: { version: 1, given, ...(area ? { area } : {}), ...(other ? { other } : {}) }, displayedSummary: body,
       expiresAt: new Date(Date.parse(input.now) + 24 * 60 * 60_000).toISOString(), now: input.now, idempotencyKey: kind.sessionId + ":" + input.eventId });
     return { body: body + (row?.complete ? " Your " + row.area + " search is unchanged." : ""), choices: confirms ? [yesButton(pending.token)] : undefined };
@@ -932,7 +915,7 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
       if (!input.choiceId && updates.test(text) && !row?.complete) return askDetails(before, { area, other: offered });
       if (added && no.test(text) && !missingDetails(before).length && !area) {
         // The no was to another home, so the one that was waiting keeps its own question.
-        if (offered && detailList(offered) !== detailList(before)) return askDetails(before);
+        if (offered) return askDetails(before);
         await cancelDomainConfirmation(db, prompts, { ...kind, token: prompt.token, now: input.now });
         return { body: "Okay. I didn’t search, and nothing was saved." };
       }
