@@ -904,14 +904,15 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
   const onlyOne = { areas: "I can only check one area at a time. ", rents: "I can only check one yearly rent limit. ", types: "I can only check one home size at a time. " };
   if (input.changesHome && prompt) {
     if (row?.complete && !await justAsked(db, owner, questionMark(prompt.confirmation.id))) return { body: "Which home do you mean: the new one, or your saved search in " + row.area + "? Nothing changed." };
-    const { version, given: before = {}, area, other } = prompt.confirmation.payload;
-    const { several, areaToConfirm, ...said } = homesDetailsSaid(text, other ?? before, input.now), heard = Object.keys(said).length > 0;
+    const { version, given: before = {}, area, other: offered } = prompt.confirmation.payload;
     // A complete home is only offered, so a correction changes the offer and a no keeps the details given before.
+    const other = offered ?? (missingDetails(before).length ? undefined : before);
+    const { several, areaToConfirm, ...said } = homesDetailsSaid(text, other ?? before, input.now), heard = Object.keys(said).length > 0;
     const home = merged(other ?? before, other ? { ...said, areaLabel: said.areaLabel ?? areaToConfirm } : said);
-    if (version === 1 && (heard || areaToConfirm)) return other || (!areaToConfirm && !several && !missingDetails(home).length) ? askDetails(before, { area, other: home })
+    if (version === 1 && (heard || areaToConfirm)) return other || (!areaToConfirm && !several && !missingDetails(home).length) ? askDetails(before, { area, other: home, note: several && onlyOne[several] })
       : askDetails(home, { area: publicHomesAreaLabel(areaToConfirm) ?? (said.areaLabel ? undefined : area), note: several && onlyOne[several] });
     return { body: (several ? onlyOne[several] : "I couldn’t tell what to add from that. ") + prompt.confirmation.displayedSummary,
-      choices: version === 0 ? buttons({ id: prompt.confirmation.id, version: 0 }, "kind") : area || other || !missingDetails(before).length ? [yesButton(prompt.token)] : undefined };
+      choices: version === 0 ? buttons({ id: prompt.confirmation.id, version: 0 }, "kind") : area || other ? [yesButton(prompt.token)] : undefined };
   }
   let newSearch = !input.choiceId && !editing && begins(text);
   let given: HomeDetails = {};
