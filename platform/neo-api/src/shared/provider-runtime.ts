@@ -1,4 +1,5 @@
 import { chatPhoto } from "../commerce/chat-photo";
+import { answerAdminSignIn } from "../commerce/admin-chat-sign-in";
 import { recordReplyCost, settleReplyCost } from "./costs/whatsapp-pricing";
 import { reminderFallbackText } from "../../../../whatsapp/neo-commerce/src/task-conversation";
 import { verifiedPrivateHomesRoute } from "../../../../whatsapp/neo-commerce/src/private-turn";
@@ -1085,6 +1086,16 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
     handleTurn: async (turn) => {
       const event = turn.payload;
       let inbound = event.payload;
+      // Staff sign-in is not a conversation turn: it is answered before any of one, from the default number only.
+      const signedIn = await answerAdminSignIn(db, {
+        message: inbound, receivedAt: event.createdAt, appUrl: dependencies.appUrl,
+        send: async (transaction, challengeId, message) => await (dependencies.whatsappDeliveryMode === "outbox"
+          ? createOutboxWhatsAppProvider(transaction, dependencies.whatsappProvider, { sourceEventId: `admin-challenge:${challengeId}`, aggregateId: message.toPhoneNumber, traceId: inboxTraceId(event) })
+          : dependencies.whatsappProvider).sendMessage(message),
+      });
+      if (signedIn) {
+        return { version: "neo-platform-turn-result-v1", domain: "commerce", contractVersion: "neo-commerce-whatsapp-turn-v1", outcome: "admin_sign_in_sent", payload: { outcome: "admin_sign_in_sent" } };
+      }
       const betaAuthorization = await authorizeClosedBetaInbound(db, dependencies.closedBeta, inbound, event.id, event.createdAt);
       if (!betaAuthorization.authorized) {
         return { version: "neo-platform-turn-result-v1", domain: "commerce", contractVersion: "neo-commerce-whatsapp-turn-v1", outcome: "closed_beta_not_invited", payload: { outcome: "closed_beta_not_invited", ignored: true } };
