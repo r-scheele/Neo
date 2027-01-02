@@ -16,6 +16,8 @@ import { mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 import { certifyPropertyRoute, propertyCertificationTarget } from "./property-certification-fixture";
 import { composePriceDropDelivery } from "../src/entry/price-drop-delivery";
 import { saveBuyerIntent } from "../src/shared/saved-intents";
+import { recordProviderMarketingOptOut } from "../src/shared/notifications/preferences";
+import { handlePriceWatchTap } from "../../../whatsapp/neo-commerce/src/price-watch";
 
 const db = openTestDatabase();
 before(async () => {
@@ -176,6 +178,18 @@ test("one tap watches one item: a stopped watch or an item saved another way is 
   for (const variantId of [first, saved, second]) await setPrice(variantId, 2_500_000);
   await sweepPriceDrops(db, { route, covered });
   assert.equal(await notices(from), 1);
+});
+
+test("after a stop, a tap gives the reason and saves nothing", async () => {
+  const from = phone();
+  await listed("Fonio Sneakers");
+  await watch(from, "Fonio Sneakers");
+  const buyerId = await participant(from);
+  await recordProviderMarketingOptOut(db, buyerId);
+  assert.equal(await watches(from), 0);
+  const tap = await handlePriceWatchTap(db, buyerId, "price-watch:start:any", false, String);
+  assert.match(tap.body, /WhatsApp has marketing messages from Neo stopped/);
+  assert.equal(await watches(from), 0);
 });
 
 test("evidence that runs out stops the send at the last check", async () => {

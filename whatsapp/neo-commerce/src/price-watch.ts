@@ -1,10 +1,12 @@
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
+import { getNotificationPreferences } from "../../../platform/neo-api/src/shared/notifications/preferences";
 import { startPriceWatch, stopPriceWatch, watchableVariant } from "../../../platform/neo-api/src/shared/price-drop-alerts";
 
 // The bare ask only. A named item, shop or order in the sentence belongs elsewhere.
 const ASK = /^\s*(?:(?:please|pls|abeg|kindly|ok(?:ay)?|yes|now|also|can you|could you)[\s,]+)*(?:track|watch|monitor|follow)\s+(?:(?:the|this|that|its)\s+)?prices?(?:\s+for\s+me)?(?:[\s,]+please)?\s*[.!?]*$/i;
 const CONTROL = /^price-watch:(start|stop):([0-9a-z_-]{1,80})$/i;
 
+const STOPPED = "You stopped Neo’s messages, so nothing was saved. Send “start alerts” first.";
 export type PriceWatchReply = { body: string; buttons: { id: string; title: string }[] };
 
 export const asksForPriceWatch = (body: string | undefined) => ASK.test(body ?? "");
@@ -30,10 +32,14 @@ export async function handlePriceWatchTap(db: AppDatabase, buyerId: string, cont
     const stopped = await stopPriceWatch(db, buyerId, id!);
     return { body: stopped ? "Stopped. I will not message you about that price." : "I couldn’t find that price watch.", buttons: [] };
   }
+  // A stop is the reason to give, not that price messages are closed. Like item alerts, a tap does not lift WhatsApp's.
+  const preferences = await getNotificationPreferences(db, buyerId);
+  if (preferences.optedOut) return { body: STOPPED, buttons: [] };
+  if (preferences.marketingOptedOut) return { body: "WhatsApp has marketing messages from Neo stopped for you, and price messages count as marketing, so nothing was saved.", buttons: [] };
   if (!open) return { body: "Price messages are not open right now, so nothing was saved.", buttons: [] };
   const started = await startPriceWatch(db, buyerId, id!);
   if (!started) return { body: "That item is no longer listed, so nothing was saved.", buttons: [] };
-  if (started === "stopped") return { body: "You stopped Neo’s messages, so nothing was saved. Send “start alerts” first.", buttons: [] };
+  if (started === "stopped") return { body: STOPPED, buttons: [] };
   return {
     body: `Watching ${started.found.title} (${started.found.variant}). If its Neo price drops below `
       + `${money(Number(started.intent.snapshot.price))} while you have messaged me in the last 24 hours, I will send one message. `
