@@ -1,3 +1,4 @@
+import "./support/block-network";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { nativeContext, nativeRecent } from "../../../whatsapp/neo-commerce/src/native-context";
