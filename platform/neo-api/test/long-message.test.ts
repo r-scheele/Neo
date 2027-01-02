@@ -44,7 +44,7 @@ test("a correction at the end of the longest message reaches every model that an
   }
   // With a code at the end, the assistant is skipped as before. The writer and the checker cut it in their own payloads.
   seen = {};
-  const withCode = message.slice(0, 2_000) + " Your verification code is 482103";
+  const withCode = message.slice(0, 2_000) + " Your O.T.P. is 482103";
   const eventId = randomUUID();
   await ingestWhatsAppWebhook(db, {
     verifiedEvent: { eventId, providerMessageId: eventId, fromPhoneNumber: "+2348022299983", channelRoute, body: withCode, messageType: "text", rawPayload: {} },

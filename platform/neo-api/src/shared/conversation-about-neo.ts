@@ -106,18 +106,28 @@ export type ConversationHistory = {
   recent: ReadonlyArray<{ from: "person" | "neo"; text: string }>;
 };
 
+/** Numbers that say what they are: an amount, a date, a size, a short range, a Nigerian phone number or a Neo order number. */
+const KNOWN_NUMBER = new RegExp([
+  String.raw`(?:[₦$£€]|(?<![\p{L}\p{Nd}])(?:NGN|USD|N))[ ]?\p{Nd}[\p{Nd},.]*`, String.raw`(?<![\p{Nd},])\p{Nd}{1,3}(?:,\p{Nd}{3})+(?![\p{Nd},])`, String.raw`(?<!\p{Nd})\p{Nd}+ ?naira(?!\p{L})`,
+  String.raw`(?<![\p{L}\p{Nd}])\p{Nd}{1,2}[-.]\p{Nd}{1,2}[-.](?:19|20)\p{Nd}{2}(?!\p{Nd})`, String.raw`(?<![\p{L}\p{Nd}])(?:19|20)\p{Nd}{2}(?:-\p{Nd}{2}-\p{Nd}{2})?(?!\p{Nd})`,
+  String.raw`(?<!\p{Nd})(?:\+?234[ -]?|0)[789][01]\p{Nd}(?:[ -]?\p{Nd}){7}(?!\p{Nd})`, String.raw`\bNEO-\p{Nd}{8}-[A-F\p{Nd}]{6,8}\b`,
+  String.raw`(?<!\p{Nd})\p{Nd}{1,4} ?(?:[gtm]b|mah|k|kg|km|ml|cm|mm|[ap]m|st|nd|rd|th)(?![\p{L}\p{Nd}])`, String.raw`(?<!\p{Nd}[ -]?)\p{Nd}{1,2}-\p{Nd}{1,2}(?![ -]?\p{Nd})`, String.raw`\bdress code\b`,
+].join("|"), "giu");
+const DIGIT_WORD = "(?:zero|oh|one|two|three|four|five|six|seven|eight|nine)";
 const CODE_OR_KEY = new RegExp([
-  String.raw`(?<!\p{L})(?:codes?|otp|tokens?|one[\s-]time|verification|verify|confirmation|activation|authentication|log[\s-]?in|sign[\s-]?in|(?:api|access|private|public|secret|licen[cs]e) keys?|key(?= *(?:is|na|[:=])))(?!\p{L})`,
-  // The shape of a key: twelve or more letters, digits and underscores together, not all letters or all digits.
-  String.raw`(?<!\w)(?=\w*[a-z])(?=\w*[\d_])\w{12,}`,
+  // Four digits in a row, however they are spaced; letters mixed with digits; digits spelled out; the shape of a key.
+  String.raw`\p{Nd}(?:[\s.*_-]{0,3}\p{Nd}){3}`, String.raw`(?<!\w)(?=\w*[a-z])(?=\w*\d)\w{6,}`, String.raw`(?<!\p{L})(?:${DIGIT_WORD}[\s,-]+){2,}${DIGIT_WORD}(?!\p{L})`, String.raw`(?<!\w)(?=\w*[a-z])(?=\w*_)\w{12,}`,
+  // A code can be letters only, so its name counts too.
+  String.raw`(?<!\p{L})(?:codes?|o\W?t\W?p|tokens?|2fa|verification|one[ -]time|authenticat\p{L}+|(?:api|access|private|public|secret|licen[cs]e|pass) ?keys?|key(?= *(?:is|na|[:=])))(?!\p{L})`,
 ].join("|"), "iu");
 
 /**
  * Whether a message may hold a one-time code or a payment key. The secret filter removes passwords and PINs, not these.
- * A wrong "yes" costs little: a long message is then read as far as it was before, and no model sees more of it.
+ * It goes by what a code looks like, because its label can be worded in any way. A wrong "yes" costs little: a long
+ * message is then read as far as it was before, and no model sees more of it.
  */
 export function mayHoldCodeOrKey(text: string): boolean {
-  return CODE_OR_KEY.test(text);
+  return CODE_OR_KEY.test(text.replace(KNOWN_NUMBER, " "));
 }
 
 /** The chat writer and the reply check read the whole message, or its first 400 characters when it may hold a code or key. */

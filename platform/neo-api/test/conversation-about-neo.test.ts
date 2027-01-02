@@ -593,12 +593,15 @@ test("the writer and the checker read a long message to its end", () => {
   assert.equal(check(body), body);
   // No model reads more of a message that may hold a code or a key than it did before.
   const start = "She likes music and good food. ".repeat(20);
-  for (const end of ["Your verification code is 482103", "Your verification code for this order is 482103", "482103 is your login code", "Use 482103 to log in", "OTP 4821", "my code na four eight two one",
-    "my key is sk_live_SyntheticKey12345", "sk_live_SyntheticKey", "FLWSECK_TEST-synthetic-X", "a1b2c3d4e5f6a7b8c9d0", "one-time number 4821", "API key: abcd"]) {
+  const labels = ["Your verification code is ", "Your O.T.P. is ", "Your O T P is ", "Your 2FA number is ", "Your access number is ", "Use ", "One-time number ", "code: ", ""];
+  const codes = ["482103", "4821", "482 103", "482-103", "4 8 2 1 0 3", "48 21 03", "*482103*", "G-482103", "AB12CD", "four eight two one", "٤٨٢١٠٣"];
+  const keys = ["my key is sk_live_SyntheticKey", "FLWSECK_TEST-synthetic-X", "a1b2c3d4e5f6a7b8", "API key: abcd", "Your code is KQPXWZ", "Your verification number is 482,103"];
+  for (const end of [...labels.flatMap((label) => codes.map((code) => label + code)), ...keys]) {
     assert.equal(sent(openAiConversationalReplyPayload("gpt-test", { kind: "chat", body: start + end, capabilities: [] })).message, start.slice(0, 400), end);
     assert.equal(check(start + end), start.slice(0, 400), end);
   }
-  for (const end of ["My budget is ₦150,000.", "My order is NEO-20261226-482913.", "Call me on 08031234567.", "The key thing is the music.", "See https://shop.example/samsung-galaxy-a15-128gb-blue.html", "I want a verified seller."]) {
+  for (const end of ["My budget is ₦150,000, not ₦200000.", "Around 150,000 naira, or 150000 naira.", "My order is NEO-20261226-482913.", "Call me on 0803 123 4567 or +2348031234567.", "It is from 25 December 2026 to 2027-01-02, 10:30am.",
+    "An iPhone 13, 128GB, 5000mAh.", "Two adults, three children and one baby, 50-60 guests.", "The key thing is the music.", "See https://shop.example/samsung-galaxy-a15-128gb-blue.html", "I want a verified seller. The dress code is blue."]) {
     assert.equal(check(start + end), start + end, end);
   }
 });

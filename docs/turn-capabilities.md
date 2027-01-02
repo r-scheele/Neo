@@ -87,6 +87,8 @@ Offering a capability is not permission to act. Each handler checks ownership, v
    reply check all read the whole message, up to WhatsApp's own limit of 4,096 characters, so a correction in its last line counts.
    A message that may hold a one-time code or a payment key is the exception (`mayHoldCodeOrKey`): the chat writer and the reply check
    get its first 400 characters, and the assistant does not get it at all when it is over 1,000.
+   The check goes by looks: four or more digits, letters mixed with digits, digits spelled out, or a word such as "code" or "OTP". Marked
+   amounts, dates, sizes, Nigerian phone numbers and Neo order numbers do not count. So a long message with "my budget is 150000" is still cut.
 7. One transaction reads the session again, saves the inbound message, runs the handler, saves the reply and the decision, and
    updates the session. A `seller` label is not saved for someone without a shop.
 
