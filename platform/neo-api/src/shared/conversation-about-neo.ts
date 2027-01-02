@@ -1,4 +1,5 @@
 import { redactSecrets } from "./secret-redaction";
+import { maskLongNumbers } from "./number-mask";
 import type { OpenAiConversationPlannerConfig } from "./commerce-conversation-contracts";
 import { createOpenAiJsonPlannerTransport } from "./whatsapp-provider";
 
@@ -106,11 +107,10 @@ export type ConversationHistory = {
   recent: ReadonlyArray<{ from: "person" | "neo"; text: string }>;
 };
 
-/** Links and long numbers (phones, accounts, codes) never travel back to the model with old messages. */
+/** Links and long numbers never travel back to the model with old messages. Sums of money do. */
 function promptHistory(history: ConversationHistory) {
-  const clean = (text: string) => Array.from(redactSecrets(text)
-    .replace(/(?:https?:\/\/|www\.)\S+|\b[\w-]+(?:\.[\w-]+)+[\/?]\S+/giu, "[link]")
-    .replace(/\p{Nd}(?:[\s.,:•*()+_\/\p{Pd}-]*\p{Nd}){5,}/gu, "[number]"))
+  const clean = (text: string) => Array.from(maskLongNumbers(redactSecrets(text)
+    .replace(/(?:https?:\/\/|www\.)\S+|\b[\w-]+(?:\.[\w-]+)+[\/?]\S+/giu, "[link]")))
     .slice(0, 300).join("");
   return {
     ...(history.firstMessage ? { firstMessage: clean(history.firstMessage) } : {}),

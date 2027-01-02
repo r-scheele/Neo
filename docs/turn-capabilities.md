@@ -87,6 +87,26 @@ Offering a capability is not permission to act. Each handler checks ownership, v
 7. One transaction reads the session again, saves the inbound message, runs the handler, saves the reply and the decision, and
    updates the session. A `seller` label is not saved for someone without a shop.
 
+### What the model reads from earlier messages
+
+Before an earlier message goes back to a model, links become `[link]` and long numbers (six digits or more, however they are spaced)
+become `[number]`. That hides phone, account, card, BVN, NIN and order numbers and codes. An amount marked as money stays readable, so Neo
+can use a budget somebody stated or corrected earlier. The rule is `maskLongNumbers` in `platform/neo-api/src/shared/number-mask.ts`.
+
+An amount counts as marked only with ₦, $, £, €, NGN or USD directly in front of it, or "naira" directly after it, on the same line. Every
+other long number is hidden, including a budget written without a marker, such as "my budget is 150000", `150,000` or `N150,000`.
+
+A marked number is still hidden when it could be something else:
+
+- it has ten or more digits, starts with 0, or follows a label such as "account number", "ID" or "code";
+- it is not clear which number the marker belongs to, as in "5,000 NGN 482913";
+- more digits follow or precede it with only a space or a dash between, as in `₦803,123 4567`. A whole phone number, "128GB" or a small
+  count beside a short amount does not hide it.
+
+An unmarked number of four digits or more right beside a kept amount is hidden too, so `₦150,000-250,000` becomes `₦150,000-[number]`.
+
+The rule reads the writing, not the meaning. A private number that somebody writes as money, such as "order ₦482913", is shown.
+
 ## What assumed commerce before
 
 This is the state at `9146ba973`, in `whatsapp/neo-commerce/src/commerce-conversation.ts` unless another file is named.
@@ -124,6 +144,8 @@ measured: the tests use scripted plans.
 ```bash
 cd platform/neo-api
 npm run test:postgres:sharded -- test/turn-capabilities.test.ts
+# What earlier messages keep and hide
+node --import tsx --test test/conversation-about-neo.test.ts test/assistant-turn.test.ts
 # The "No" to an unmade payment, and the payment offer before and after certification
 npm run test:postgres:sharded -- test/neutral-entry-boundary.test.ts test/reply-preferences-live.test.ts
 ```
