@@ -196,7 +196,7 @@ test("group travel reuses tenant-scoped booking records, documents, instalments,
     const provider = createNeoProgrammeSandboxPaystackProvider(secret);
     const initialize = t.mock.method(globalThis, "fetch", async (url: string, init: RequestInit) => {
       assert.equal(url, "https://api.paystack.co/transaction/initialize");
-      const { reference } = JSON.parse(String(init.body));
+      const { reference } = JSON.parse(await new Response(init.body).text());
       return Response.json({ status: true, data: { reference, authorization_url: "https://checkout.paystack.com/synthetic-travel" } });
     });
     async function pay(instalmentKey: string, transactionId: number, now: string) {

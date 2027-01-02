@@ -205,3 +205,45 @@ Production requires separate target authorization and legal approval, a
 production credential boundary, an independently reviewed isolation and
 redaction mechanism, and a separately approved deployment. No production
 provider, operator UI, or persistent paid infrastructure is configured here.
+
+## Recover local task wakes
+
+The existing worker scans saved [task wake rules](../specs/DESIGN-SPEC-0497-task-wakes.md) and hands each accepted occurrence to a `neo_task_wake` outbox command. Pending or expired claims recover on worker restart. A claimed command can resolve as fenced after an edit, pause, cancel or erasure. A refused claim delivers nothing. A fenced expiry, or a fenced timer with no later slot, is claimed again once the task can take it, unless an edit, pause or cancel has closed the slot. A lost database connection retries the local command. A dead letter leaves the current rule failed and does not block a sibling. A task with a saved rule still expires at its own hard deadline after that rule fails or is superseded. If the expiry itself is dead-lettered, the sweep queues a new one an hour later; repeated dead letters for one task need investigation. The same sweep expires a live task past its deadline that no rule will expire, such as a parent that never had one, and with it the task's steps and dependents. It waits for a timely reply or completion, and for a suspended owner or archived workspace to be restored. A reply whose command was dead-lettered is never settled and does not hold expiry open. This recovery runs only while `NEO_TASK_WAKE_PRODUCTION_ENABLED` is on. Turning it off or rolling back stops it and does not reopen expired tasks, so list overdue live tasks before enabling it for the first time: every one of them will be expired. Use the owner-bound task service to inspect the task, rule revision, next due, last outcome and deadline. On an exhausted rule, a last outcome of `skipped` or `fenced` means the wake did not run: a pause or the skip policy suppressed it, or its claim was refused. `missed_count` on an occurrence is the number of earlier due runs that went undelivered since the last delivery, including refused ones. Runs dropped by the skip policy are not counted. Queue payloads carry an opaque occurrence ID only.
+
+Inspect queue status and the corresponding `neo_task_wake_occurrences` row by outbox ID. Leave the rule cursor and occurrence history intact. Generic queue replay refuses task wakes. If a failed rule still needs to run, review its deadline and task state, then save the owner-approved rule using its current revision. The same steps apply to an exhausted rule that did not run. An immediate, one-off, scheduled or deadline replacement can use the original time, because a fenced or failed occurrence delivered nothing. A daily, weekly or continuous rule skips past slots when saved, so it runs again only from its next future slot. A replacement cannot repeat a run that was already delivered at that time under the same rule ID.
+
+1. Apply migration 177 and upgrade every process that consumes the outbox with `NEO_TASK_WAKE_PRODUCTION_ENABLED=false`. Verify the running build of each `worker` and `all` process sharing that database. Enable production only after every such process recognizes `neo_task_wake`. Old workers can claim commands they cannot settle. Keep production off during any mixed-version rollout.
+2. Before rollback, stop the owning ingress from accepting task signals. Leave production enabled until this query returns no rows. It lists accepted replies that no worker has handed off. Migration 177 stays in place and blocks expiry for a task with a ready reply, and a build without the wake sweep cannot consume it.
+
+   ```sql
+   SELECT rule.task_id, task.state, signal.received_at
+   FROM neo_task_wake_signals signal
+   JOIN neo_task_wake_rules rule ON rule.id = signal.rule_id AND rule.revision = signal.revision
+   JOIN neo_tasks task ON task.id = rule.task_id
+   WHERE rule.status = 'active' AND NOT neo_task_terminal(task.state)
+     AND NOT EXISTS (SELECT 1 FROM neo_workspaces workspace WHERE workspace.id = task.tenant_id AND workspace.status <> 'active')
+     AND NOT EXISTS (SELECT 1 FROM neo_task_wake_occurrences occurrence WHERE occurrence.rule_id = rule.id
+       AND occurrence.occurrence_key = 'wait:' || rule.revision AND occurrence.status = 'fenced')
+   ORDER BY signal.received_at, rule.task_id;
+   ```
+
+   A listed reply stays pending while its task cannot take it, for example while paused, before the matching wait, behind a parent or prerequisite, or after its owner loses authority. Resolve each through the owner-bound task service: restore the condition and let the worker consume it, or cancel the task. Do not roll back while rows remain. The query leaves out archived workspaces: nothing can resume or cancel their tasks, and their replies stay unconsumed on either build.
+3. Then set `NEO_TASK_WAKE_PRODUCTION_ENABLED=false` on all producers and restart them on the compatible build. Keep its workers running to drain existing wakes. Confirm that there are no pending, retrying, processing or reconciling `neo_task_wake` commands and no orphaned queued occurrences, and run the query again. Turning production off stops the sweep, so re-enable it on the compatible build if rows returned. Investigate existing dead letters before rolling back. Leave migration 177 in place. Keep the wake-compatible build on every process that can erase task data, including the API and fulfilment workers. A drained queue can still contain completed wake data that must be cleared when a held task is erased. If erasure cannot stay on a compatible build, keep that build with wake production off and roll forward with a fix.
+4. To stop one task, use its owner-bound pause or cancel. Those actions fence existing wakes. The phase A task truncation procedure applies only before migration 177. After 177, use the owner-bound erasure procedure to remove task content and its dependent wakes. Archiving a workspace refuses its queued wakes and keeps the rules, which resume if it is reactivated. Deleting a workspace row removes its rules, replies and occurrences, clears their commands and cancels the unfinished ones. PostgreSQL refuses to delete a workspace that has audit events, which includes every workspace created through the service.
+
+## Personal reminders
+
+`src/neo-core/reminders.ts` stores a reminder as a personal task, one saved wake rule and a `neo_reminders` row (migration 214). A person can create, move, pause, resume, snooze, finish, cancel and list their own reminders. A reminder is one-time, daily, weekly or monthly. A monthly day that a month lacks runs on that month's last day, and returns to the chosen day afterwards. Times default to the stored time zone.
+
+The task wake worker publishes the notice when a wake is due, so nothing is sent unless `NEO_TASK_WAKE_PRODUCTION_ENABLED=true` and notification delivery is composed for the route. A queued notice is not a delivery: the reminder reads `sending`, then `sent`, `delivered` or `unable` from the notification records.
+
+- A wake found more than 24 hours late publishes nothing. A one-time reminder then reads `missed`; a repeating one moves to its next time.
+- A notice expires 24 hours after it was due, or at the next occurrence if that is sooner.
+- Changing, pausing, cancelling or finishing a reminder withdraws a notice that has not reached the provider. One already handed to the provider cannot be recalled.
+- A repeat of the same confirmation returns the same reminder. The same request with a different time is refused.
+- Pausing, cancelling or finishing also stops a snoozed copy. Resuming does not bring it back. A paused reminder must be resumed before it can be snoozed.
+- A button belongs to one round: once the next round is due, WhatsApp rejects the earlier delivery’s buttons even if the worker is still catching up. Each round can be snoozed once.
+- A person can hold 50 open reminders. A daily or weekly rule runs at most 366 times, and a monthly rule 120 times.
+- Text is kept to one line of at most 240 characters.
+
+To check locally: `node --import tsx --test --test-force-exit --test-concurrency=1 test/neo-reminders.test.ts` with `NEO_TEST_POSTGRES_URL` set to a loopback database.

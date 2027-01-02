@@ -125,6 +125,8 @@ export async function resolveReturnCase(
   const merchantResponse = optional(input.merchantResponse);
 
   return await db.transaction(async (transaction) => {
+    // Two people can decide the same case. The second one waits here and is checked against the first one's decision.
+    await transaction.queryOne("SELECT id FROM return_cases WHERE id = $1 FOR UPDATE", [input.returnCaseId]);
     const before = await getReturnCase(transaction, input.returnCaseId);
 
     if (!canTransitionReturnCaseStatus(before.status, input.nextStatus)) {

@@ -1,3 +1,4 @@
+import "./support/block-network";
 import assert from "node:assert/strict";
 import { spawn, spawnSync } from "node:child_process";
 import { mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
@@ -43,6 +44,35 @@ test("replay keeps numeric support references intact without exposing account nu
     message: "NEO-SUP-[redacted-account]",
     unrelated: { resultReference: "[redacted-account]" },
   });
+});
+
+test("replay keeps phone-like digits only in structured privacy references", () => {
+  const reference = "NEO-PRIV-ABC08012345678DE";
+  assert.deepEqual(redactConversationReplayEvidence({
+    confirmationReference: reference,
+    resultReference: reference,
+    message: reference,
+    unrelated: { resultReference: "08012345678", confirmationReference: reference + "X" },
+  }), {
+    confirmationReference: reference,
+    resultReference: reference,
+    message: "NEO-PRIV-ABC[redacted-phone]DE",
+    unrelated: { resultReference: "[redacted-phone]", confirmationReference: "NEO-PRIV-ABC[redacted-phone]DEX" },
+  });
+});
+
+test("replay keeps phone-like digits only in the product code Neo made for that draft", () => {
+  const made = { merchantId: "merchant-1", draftCheckpointId: "whatsapp-product-draft:session-1:event-104" };
+  const sku = "WA-2A0757351206D810";
+  const hidden = "WA-2A[redacted-phone]D810";
+  assert.deepEqual(redactConversationReplayEvidence({ result: { ...made, sku, title: sku }, message: sku }), {
+    result: { ...made, sku, title: hidden }, message: hidden,
+  });
+  // A seller can type a code of the same shape, and a code says nothing without the draft it was made for.
+  const sellerCode = "WA-A08012345678BCDE";
+  for (const value of [{ ...made, sku: sellerCode }, { sku: sellerCode }, { sku }, { ...made, merchantId: "merchant-2", sku }, { ...made, sku2: sku }, { ...made, sku: `${sku} 08012345678` }, { ...made, variants: [{ sku }] }]) {
+    assert.match(JSON.stringify(redactConversationReplayEvidence(value)), /\[redacted-phone\]/, JSON.stringify(value));
+  }
 });
 
 test("replay redaction preserves opaque action and order keys that resemble phone numbers", () => {
@@ -821,23 +851,8 @@ test("candidate runtime replays identity-bound seller registration from the froz
   const db = openTestDatabase();
   try {
     await runMigrations(db);
-    const plan: ConversationPlan = {
-      intent: "seller_registration", roleContext: "seller", confidence: 0.99, replyMode: "text", action: "none", selectionIndex: 0,
-      needsClarification: false, clarificationQuestion: "", language: "en-NG", reason: "Create one seller workspace.",
-      intents: [{ type: "seller_action", confidence: 0.99 }], extractedEntities: {}, proposedStateChanges: [], requiredTools: [], missingInformation: [],
-      requiresConfirmation: false, confirmationProvided: false, responsePlan: "Create the workspace without verification.",
-    };
-    const rawBody = JSON.stringify({ eventId: "seller-registration-replay", providerMessageId: "seller-registration-replay", fromPhoneNumber: "+2348047002599", messageType: "text", body: "Register my shop" });
-    const ingested = await ingestWhatsAppWebhook(db, {
-      rawBody,
-      signature: createMockWhatsAppSignature(rawBody),
-      conversationPlanner: { name: "seller-registration-replay", plan: () => structuredClone(plan) },
-      applicationRelease: "seller-registration-production-v1",
-      assistantGroundedResponseEnabled: true,
-      assistantDialoguePolicyEnabled: true,
-      automatedCommerceWritesEnabled: false,
-    });
-    const production = await loadConversationReplayTrace(db, ingested.session.id);
+    // Signed mock turn captured at 2ebbe8ad, before WhatsApp signup was retired.
+    const production: ConversationReplayTrace = JSON.parse(readFileSync(new URL("./fixtures/legacy-seller-registration.json", import.meta.url), "utf8"));
     assert.equal((production.turns[0]?.response.composition as { purpose?: string }).purpose, "seller_registration_completed");
     const before = {
       merchants: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM merchants"))?.count,
@@ -886,8 +901,8 @@ test("candidate runtime replays confirmed seller product publication without cat
       intents: [{ type: "seller_action", confidence: 0.99 }], extractedEntities: {}, proposedStateChanges: [], requiredTools: [], missingInformation: [],
       requiresConfirmation: false, confirmationProvided: false, responsePlan: "Use the exact product draft.",
     };
-    const ingest = async (eventId: string, body: string) => {
-      const rawBody = JSON.stringify({ eventId, providerMessageId: eventId, fromPhoneNumber: owner.phoneNumber, messageType: "text", body });
+    const ingest = async (eventId: string, body: string, messageType = "text") => {
+      const rawBody = JSON.stringify({ eventId, providerMessageId: eventId, fromPhoneNumber: owner.phoneNumber, messageType, body });
       return await ingestWhatsAppWebhook(db, { rawBody, signature: createMockWhatsAppSignature(rawBody), conversationPlanner: { name: "seller-product-replay", plan: () => structuredClone(plan) }, applicationRelease: "seller-product-production-v1", assistantGroundedResponseEnabled: true, assistantDialoguePolicyEnabled: true, automatedCommerceWritesEnabled: false });
     };
     await ingest("seller-product-replay-draft", "Add product: Indigo linen shirt, ₦24,000, 3 pieces");
@@ -895,7 +910,7 @@ test("candidate runtime replays confirmed seller product publication without cat
     const confirmation = ((publicationReview.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [])
       .find((button) => button.title === "Confirm publish");
     assert.ok(confirmation);
-    const published = await ingest("seller-product-replay-confirm", confirmation.id);
+    const published = await ingest("seller-product-replay-confirm", confirmation.id, "interactive");
     const loaded = await loadConversationReplayTrace(db, published.session.id);
     const publishTurn = loaded.turns.find((turn) => (turn.response.composition as { purpose?: string } | undefined)?.purpose === "seller_product_published");
     assert.ok(publishTurn);

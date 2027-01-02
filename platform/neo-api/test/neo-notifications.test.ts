@@ -32,6 +32,7 @@ import {
 } from "../src/shared/notifications/store";
 import { proposeNotificationTemplate, saveNotificationTemplateSnapshot } from "../src/shared/notifications/templates";
 import { createNotificationWhatsAppAdapter, receiveVerifiedNotificationStatuses } from "../src/shared/notifications/whatsapp";
+import "./support/block-network";
 
 const start = "2026-12-22T11:30:00.000Z";
 const minute = 60_000;
@@ -674,7 +675,7 @@ for (const [code, reason] of [[131050, "provider_opt_out"], [131049, "provider_f
     await template(f, { name: "price_drop", purpose: "price_drop_alerts", category: "marketing", status: "approved" });
     let calls = 0;
     const localProvider = {
-      ...meta, async sendMessage() {
+      ...meta, prepareMessageSend: undefined, async sendMessage() {
         calls += 1;
         throw new ProviderResponseError("Fixture rejected the send", { error: { code } }, 400);
       },
@@ -961,7 +962,7 @@ test("repair: signed global STOP cancels queued legacy notifications and blocks 
   const command = await getOutboxCommand(f.db, queued.delivery.outboxCommandId!);
   assert.equal(command.status, "cancelled");
   assert.deepEqual((await scheduleRetentionAlert(f.db, { ...input, fact: { ...input.fact, quoteId: "later-quote" } })).blockedReasons,
-    ["neo_notification_opt_out"]);
+    ["purpose_specific_consent_missing"]);
   assert.equal((await f.tick()).outbox, undefined);
   assert.equal(f.sends.length, 0);
 }));
@@ -1278,7 +1279,9 @@ test("repair2: operators can find and close an unknown notification from the que
   const pass = await f.tick();
   const operator = await operationsAdmin(f);
   const url = new URL(testPostgresDatabaseUrl());
-  url.searchParams.set("options", `-c search_path=${(await f.db.queryOne<{ name: string }>("SELECT current_schema() AS name"))!.name}`);
+  const here = (await f.db.queryOne<{ database: string; schema: string }>("SELECT current_database() AS database, current_schema() AS schema"))!;
+  url.pathname = `/${here.database}`;
+  url.searchParams.set("options", `-c search_path=${here.schema}`);
   const cli = async (...args: string[]) => JSON.parse((await promisify(execFile)(process.execPath, ["--import", "tsx", "scripts/queue-ops.ts", ...args], {
     env: { ...process.env, APP_ENV: "test", DATABASE_URL: url.toString() },
   })).stdout);
@@ -1432,7 +1435,7 @@ test("repair3: a sensitive template parameter is refused before the provider is 
     category: "utility", status: "approved", bodyVariableCount: 1, quickReplyIndices: [] }], start);
   let calls = 0;
   f.runtime.adapters = new Map([[route.routeId, createNotificationWhatsAppAdapter({
-    ...meta, async sendMessage() { calls += 1; return { providerMessageId: "wamid.leak", status: "sent" as const, rawPayload: {} }; },
+    ...meta, prepareMessageSend: undefined, async sendMessage() { calls += 1; return { providerMessageId: "wamid.leak", status: "sent" as const, rawPayload: {} }; },
   })]]);
   const { id } = await f.publish();
   await tamperPhase(f, id, otherPhone);
@@ -1514,3 +1517,51 @@ test("repair4: only an immediate action-required task message can be marked as a
     { taskId: task.id, aboutPause: true } as const,
   ]) await assert.rejects(f.publish(patch), /Invalid notification intent/);
 }));
+
+test("opt-in: a later signed message lifts a STOP without restoring any purpose grant", () => withDb(async (f) => {
+  await f.allow();
+  await setBuyerNotificationConsent(f.db, {
+    buyerId: f.participantId, purpose: "price_alert", granted: true, templateName: "fixture", templateVersion: "1",
+  });
+  await f.inbound(start, { body: "STOP" });
+  assert.equal((await getNotificationPreferences(f.db, f.participantId)).optedOut, true);
+  f.setNow(shift(start, minute));
+  await f.inbound(shift(start, minute), { body: "start" });
+  assert.equal((await getNotificationPreferences(f.db, f.participantId)).optedOut, true);
+  await f.inbound(shift(start, minute), { body: "Start notifications." });
+  assert.equal((await getNotificationPreferences(f.db, f.participantId)).optedOut, false);
+  assert.deepEqual(await f.db.queryOne("SELECT status FROM buyer_notification_consents WHERE buyer_id = $1", [f.participantId]), { status: "withdrawn" });
+  const ungranted = await f.publish();
+  await f.tick();
+  await state(f, ungranted.id, "suppressed", "consent_required");
+  await f.allow();
+  const { id } = await f.publish();
+  await f.tick();
+  await state(f, id, "accepted");
+}));
+
+test("opt-in: an opt-in dated before the latest STOP does not override it", () => withDb(async (f) => {
+  await f.inbound(shift(start, -day), { body: "hello" });
+  await f.inbound(start, { body: "STOP" });
+  await f.inbound(shift(start, -minute), { body: "START NOTIFICATIONS" });
+  await applyNotificationCommand(f.db, f.participantId, parseNotificationCommand("subscribe")!, start);
+  assert.equal((await getNotificationPreferences(f.db, f.participantId)).optedOut, true);
+  f.setNow(shift(start, minute));
+  await f.inbound(shift(start, minute), { body: "subscribe" });
+  assert.equal((await getNotificationPreferences(f.db, f.participantId)).optedOut, false);
+}));
+
+test("a free-form item alert carries its public link in the text, not in the checked copy", async () => {
+  const sent: { body: string; messageType: string }[] = [];
+  const adapter = createNotificationWhatsAppAdapter({ name: "mock", async sendMessage(message: { body: string; messageType: string }) {
+    sent.push(message); return { providerMessageId: "wamid.link" };
+  } } as never);
+  const prepared = adapter.prepare({ attemptId: "attempt", deliveryId: "delivery", toPhoneNumber: "+2348100000000",
+    route: { routeId: "r", accountId: "a", addressId: "n" } as never, itemLink: "https://neo.example/i/abc",
+    intents: [{ eventType: "item_match", correlationId: "trace", data: { count: 1, reference: "x" } } as never],
+    eligibility: { mode: "in_session" } });
+  await prepared.send();
+  assert.equal(sent[0]!.messageType, "text");
+  assert.equal(sent[0]!.body, "A matching item is available. Check availability on Neo.\nhttps://neo.example/i/abc");
+  assert.equal(prepared.content.body, "A matching item is available. Check availability on Neo.");
+});

@@ -8,7 +8,7 @@ The legal company remains **Neo Commerce Labs Ltd**. `withneo.app` is a domain, 
 
 | Brand | Product boundary | Canonical web address | WhatsApp identity | Availability |
 | --- | --- | --- | --- | --- |
-| Neo | Parent, shared legal, documentation, and navigation | `https://withneo.app` | None | Public information only |
+| Neo | Parent, shared legal, documentation, navigation, and the one-number entry page | `https://withneo.app` | The single number in `NEO_WHATSAPP_PHONE_NUMBER`, unset until it routes every capability | Public information; see [the parent landing page](NEO_LANDING_CITY.md) |
 | Neo Commerce | Buying and selling workflows | `https://shop.withneo.app` | `Neo Commerce` | Open conversation testing when explicitly enabled; provider effects remain gated |
 | Neo Homes | Private listing, matching, and mutual-consent introductions | `https://homes.withneo.app` | `Neo Homes` | Open testing on the dedicated Homes route; not a certified public launch |
 
@@ -28,29 +28,55 @@ All Neo-owned surfaces use the same parent Neo logo and mark. The adjacent produ
 
 ## Web design language
 
-Every Neo-owned HTML surface uses the shared primitives in `assets/web/neo-web-system.css`. This includes the Neo parent page, Neo Commerce, Neo Homes, public documentation, protected buyer/seller/operations pages, legal pages, and the local WhatsApp Lab. Each surface keeps its own information architecture and functional controls; the shared file owns the cross-product visual contract.
+Neo has two looks: one for pages people read, and one for shops, orders and tools. Both use one type system.
 
-The contract is:
+### Typography
+
+`platform/neo-api/src/shared/typography.ts` is the only place fonts and the type scale are defined. Every page puts `TYPOGRAPHY_CSS` first in its style block; the two landing files carry a `/* __NEO_TYPOGRAPHY__ */` line that the server replaces. The public registration form has a byte budget, so it takes only `NEO_FONT_SANS`.
+
+- Font: `-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, system-ui, "Helvetica Neue", Arial, sans-serif`. Apple devices show San Francisco with its optical sizes, Windows shows Segoe UI and Android shows Roboto. Nothing is downloaded, and no Apple font file is copied or served. Code uses the system monospace face.
+- Weights: 400 for text, 600 for headings, actions and emphasis.
+- Sizes follow apple.com: hero 40 to 80px, page titles 36 to 56px, section headings 32 to 48px, subheadings 20 to 24px, body 17px, secondary text 14px, captions 12px.
+- Letter spacing: at most -0.015em. System faces already adjust spacing by size.
+
+To check: `node --import tsx --test test/typography.test.ts` from `platform/neo-api`. It fails if a page declares its own web font, a heavier weight or tighter spacing. A new page with a style block must be added to its list.
+
+### Public pages
+
+The homepage, the privacy, terms and data-deletion pages, and the docs guide share one look. `landing/landing-parent.html` holds it for the homepage. `platform/neo-api/src/shared/public-page.ts` holds the same values for `legal-pages.ts` and `documentation.ts`. Change both together. The rules are:
+
+- white page, near-black text, and space instead of boxes, dividers, shadows or panels;
+- the shared type system above, with the Neo name set in the same face beside the mark;
+- no small labels above headings, no all-capitals text, no number strips, no card grids and no blue;
+- one highlight: words a person would send to Neo sit in a green message bubble;
+- on wide screens a legal page puts each heading beside its text; on phones they stack;
+- the docs front page is a plain list of every page, and wide tables and diagrams scroll inside their own box on a phone.
+
+The wording of the privacy policy and terms is legal text. A design change never edits it; a wording change needs the owner's approval and a new effective date.
+
+### Shops, orders and tools
+
+Public store, product, checkout and order pages, protected buyer, seller and operations pages, and the local WhatsApp Lab use the shared primitives in `assets/web/neo-web-system.css`. Each surface keeps its own information architecture and functional controls; the shared file owns the visual contract, which is:
 
 - bright white and soft-grey surfaces with fine neutral borders and restrained shadows;
-- self-hosted Geist Sans and Geist Mono under the SIL Open Font License, medium-weight headings, compact uppercase labels, and a clear hierarchy;
+- the shared type system above, semibold headings, compact uppercase labels, and a clear hierarchy;
 - pill navigation and actions where the control is short, with larger cards reserved for real product proof or working tools;
 - Neo blue, Commerce orange, and Homes teal used as identity signals rather than full-page decoration;
 - functional screenshots, conversations, state, and evidence instead of decorative mock dashboards or invented proof;
 - generous whitespace and responsive layouts that remove framing before they compress content, plus visible focus and reduced-motion support;
 - staggered rise-ins, slow marquee rails, proof-card clip reveals, a single bright scan, and view-based section reveals using the same restrained spring easing; reduced-motion users receive the static composition.
 
-The three marketing pages also use one scroll-scrubbed outcome sequence in `assets/web/neo-scroll-motion.js`. It defines an exact start, middle, and end state, maps page scroll to continuous progress through a damped animation loop, performs one style write per rendered frame, stops outside the viewport, and falls back to the final static composition for reduced-motion users. It reuses already-sized Neo scene assets rather than shipping an oversized sprite atlas or decorative autoplay video. The interaction model is adapted from the MIT-licensed [Oil Motion](https://github.com/oil-oil/oil-motion) runtime; its copyright and permission notice are retained in the source file.
+`assets/web/neo-scroll-motion.js` holds a scroll-scrubbed outcome sequence that no page uses today. It defines an exact start, middle, and end state, maps page scroll to continuous progress through a damped animation loop, performs one style write per rendered frame, stops outside the viewport, and falls back to the final static composition for reduced-motion users. It reuses already-sized Neo scene assets rather than shipping an oversized sprite atlas or decorative autoplay video. The interaction model is adapted from the MIT-licensed [Oil Motion](https://github.com/oil-oil/oil-motion) runtime; its copyright and permission notice are retained in the source file.
 
 Reference sites may inform spacing, restraint, and interaction patterns, but their assets, code, copy, and distinctive compositions must not be copied. Neo's canonical marks, honest availability language, WhatsApp-first promise, and product boundaries always win.
 
 ## Hostname migration boundary
 
-`withneo.app` is the registered Cloudflare zone for the Neo parent site and `shop.withneo.app` is the canonical Neo Commerce host. The legacy `shopwithneo.com` host may issue a permanent redirect only after the replacement container, DNS record, and certificate are healthy.
+`withneo.app` is the registered Cloudflare zone for the Neo parent site and `shop.withneo.app` is the canonical Neo Commerce host. The older `shopwithneo.com` and `www.shopwithneo.com` hosts permanently redirect there (see [the older address](DEPLOY_COOLIFY.md#the-older-address)).
 
-`homes.withneo.app` is the confirmed Neo Homes host in the same Cloudflare zone. The dedicated `+2349165853918` number is connected to the isolated `homes-primary` beta route. When `HOMES_OPEN_BETA_ENABLED=true`, any valid WhatsApp sender may test Homes without an allowlist or invite token; provider, payment, logistics, admin, and public-launch gates remain separate. Existing `/homes` routing remains a compatibility path.
+`homes.withneo.app` is the confirmed Neo Homes host in the same Cloudflare zone. The dedicated `+2349165853918` number is connected to the isolated `homes-primary` beta route. When `HOMES_OPEN_BETA_ENABLED=true`, any valid WhatsApp sender may test Homes without an allowlist or invite token; provider, payment, logistics, admin, and public-launch gates remain separate. Neither product has a public page: see [No product pages](NEO_LANDING_CITY.md#no-product-pages).
 
-The parent and Homes landing pages expose a direct `Test Neo Homes` WhatsApp action only when an enabled Homes route supplies its exact public display number. `COMMERCE_OPEN_BETA_ENABLED=true` similarly removes the conversation allowlist from the dedicated Commerce route without extending private-beta provider-write authority. Website links and open conversations are feedback surfaces, not evidence of a certified transactional launch.
+The parent page never shows a product-specific number: "Message Neo" there uses the one configured Neo number and is hidden without one, and that number must route every Neo capability (see [the parent landing page](NEO_LANDING_CITY.md#one-number)). `COMMERCE_OPEN_BETA_ENABLED=true` similarly removes the conversation allowlist from the dedicated Commerce route without extending private-beta provider-write authority. Open conversations are feedback surfaces, not evidence of a certified transactional launch.
 
 ## WhatsApp and Meta boundary
 
@@ -102,8 +128,8 @@ It first reads the configured WABA, refuses an accidental duplicate, then attach
 ## Review checklist
 
 1. Use the right asset and name in the user-facing surface.
-2. Preserve the actual product boundary: parent content never suggests a shared WhatsApp identity.
-3. Keep unavailable surfaces factual. Homes has no public WhatsApp CTA.
+2. Preserve the actual product boundary: each product keeps its own WhatsApp identity; only the parent page presents the single Neo number, and only once that number routes every capability it offers.
+3. Keep unavailable surfaces factual. The parent page names a capability only after the owner has confirmed that it works.
 4. Confirm a configured route resolves to the intended vertical before sending a message or Flow.
 5. Capture protected Meta and device evidence before claiming a display name, image, template, or activation is live.
 

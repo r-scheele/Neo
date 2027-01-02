@@ -72,6 +72,8 @@
   "platform/neo-api/src/homes/homes-mobile-auth-delivery.ts": {
     "owner": "#88",
     "calls": [
+      "deliverHomesMobileAuthCommand prepareMessageSend",
+      "deliverHomesMobileAuthCommand prepareMessageSend",
       "deliverHomesMobileAuthCommand sendMessage"
     ]
   },
@@ -131,12 +133,11 @@
     "calls": [
       "createOutboxWhatsAppProvider.sendMessage enqueueOutboxCommand",
       "createRoutedWhatsAppProvider.sendMessage sendMessage",
-      "createRuntimeWorkerHandlers.domain_notification.sendMessage prepareMessageSend",
-      "createRuntimeWorkerHandlers.domain_notification.sendMessage prepareMessageSend",
-      "createRuntimeWorkerHandlers.domain_notification.sendMessage sendMessage",
       "createRuntimeWorkerHandlers.whatsapp_message sendMessage",
       "deliverWhatsAppOutboxCommand sendMessage",
-      "enqueueWhatsAppFlowFailureFallback enqueueOutboxCommand"
+      "enqueueWhatsAppFailureFallback enqueueOutboxCommand",
+      "sendHomesNoticeOnce.prepareMessageSend prepareMessageSend",
+      "sendHomesNoticeOnce.prepareMessageSend sendMessage"
     ]
   },
   "platform/neo-api/src/shared/retention-notifications.ts": {
@@ -155,10 +156,10 @@
   "whatsapp/neo-homes/src/homes-notifications.ts": {
     "owner": "#87 for WhatsApp transport and #774",
     "calls": [
-      "deliverHomesDomainNotification sendMessage",
-      "deliverHomesMatchAlert sendMessage",
       "deliverHomesMatchMedia sendMessage",
-      "deliverListerConsentNotification sendMessage"
+      "deliverListerConsentNotification sendMessage",
+      "prepareHomesSend prepareMessageSend",
+      "prepareHomesSend sendMessage"
     ]
   },
   "whatsapp/neo-registration/src/registration.ts": {

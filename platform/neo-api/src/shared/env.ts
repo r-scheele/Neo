@@ -1,6 +1,8 @@
 import { existsSync, readFileSync } from "node:fs";
 import { resolve } from "node:path";
 
+import { COMMERCE_DEFAULT_ROUTE_ID, COMMERCE_DEFAULT_TENANT_ID, COMMERCE_WHATSAPP_CONTRACT, HOMES_MOBILE_DEFAULT_TENANT_ID } from "./first-party-routes";
+import { isTimezone } from "./notifications/contract";
 import { configuredWhatsAppRouteCredential, parseWhatsAppNumberRoutes, parseWhatsAppRouteAccessTokens } from "./whatsapp-route-config";
 
 export type AppEnv = "local" | "test" | "staging" | "production";
@@ -35,12 +37,17 @@ export type RuntimeEnv = {
   AUTOMATED_COMMERCE_WRITES_ENABLED?: boolean;
   COMMERCE_WHATSAPP_ENABLED?: boolean;
   WEB_LOOKUP_ENABLED?: boolean;
+  ASSISTANT_TOOLS_ENABLED?: boolean;
+  SEARXNG_URL?: string;
+  WEB_SEARCH_DAILY_LIMIT_PER_PERSON?: number;
   FIRECRAWL_API_KEY?: string;
   CLOSED_BETA_PROVIDER_WRITES_ENABLED?: boolean;
   COMMERCE_OPEN_BETA_ENABLED?: boolean;
   CLOSED_BETA_PHONE_NUMBERS?: string[];
   CLOSED_BETA_INVITE_TOKEN?: string;
   PUBLIC_WHATSAPP_PHONE_NUMBER?: string;
+  /** The single public Neo number used by the parent landing page. Leave unset until it routes every capability (issue #87). */
+  NEO_WHATSAPP_PHONE_NUMBER?: string;
   CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED?: boolean;
   CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED?: boolean;
   CLOSED_BETA_REAL_MONEY_ENABLED?: boolean;
@@ -77,8 +84,11 @@ export type RuntimeEnv = {
   PAYOUT_CREDENTIAL_VERSION?: string;
   IDENTITY_CREDENTIAL_VERSION?: string;
   PROCESS_ROLE?: ProcessRole;
+  WORKER_LANES?: number;
+  NEO_TASK_WAKE_PRODUCTION_ENABLED?: boolean;
   NEO_NOTIFICATION_DISPATCH_ENABLED?: boolean;
   NEO_NOTIFICATION_TEMPLATE_MAX_AGE_HOURS?: number;
+  NEO_WHATSAPP_ACCOUNT_TIMEZONE?: string;
   WHATSAPP_DELIVERY_MODE?: ProviderDeliveryMode;
   PAYMENT_DELIVERY_MODE?: ProviderDeliveryMode;
   LOGISTICS_DELIVERY_MODE?: ProviderDeliveryMode;
@@ -102,6 +112,22 @@ export type RuntimeEnv = {
   HOMES_ACCESS_SANDBOX_SECRET?: string;
   HOMES_INSPECTION_SANDBOX_SECRET?: string;
   STAGING_ALLOWED_RECIPIENT_PHONES?: string[];
+  STAGING_OPEN_ACCESS_ENABLED?: boolean;
+  STAGING_SAVED_REQUESTS_ENABLED?: boolean;
+  STAGING_PRIVATE_TURNS_ENABLED?: boolean;
+  STAGING_PRIVATE_HOMES_ROUTE?: string;
+  STAGING_REMINDER_ZERO_CHARGE?: string;
+  STAGING_PROPERTY_ALERT_ZERO_CHARGE?: string;
+  /** Owner sign-in, review and item pages on staging. */
+  STAGING_PERSONAL_ITEMS_ENABLED?: boolean;
+  /** Staging only: the one account that may review personal items without being a super admin. */
+  STAGING_PERSONAL_REVIEWER_USER_ID?: string;
+  /** Staging only: the one account that may approve the one-time paid reminder test from its own session. */
+  STAGING_REMINDER_TEST_OWNER_USER_ID?: string;
+  /** Staging only: the exact kobo the operator expects that approval to hold. Any other price is refused. */
+  STAGING_REMINDER_TEST_CAP_KOBO?: string;
+  /** An approved WhatsApp authentication template, as name:language. */
+  STAGING_OWNER_AUTH_TEMPLATE?: string;
   STAGING_ACKNOWLEDGED_SHARED_WABA_ID?: string;
   PRODUCTION_FORBIDDEN_WABA_IDS?: string[];
   PRODUCTION_FORBIDDEN_PHONE_NUMBER_IDS?: string[];
@@ -188,6 +214,13 @@ const OPTIONAL_STRING_FIELDS = [
   "HOMES_ACCESS_SANDBOX_SECRET",
   "HOMES_INSPECTION_SANDBOX_SECRET",
   "STAGING_ACKNOWLEDGED_SHARED_WABA_ID",
+  "STAGING_PRIVATE_HOMES_ROUTE",
+  "STAGING_REMINDER_ZERO_CHARGE",
+  "STAGING_PROPERTY_ALERT_ZERO_CHARGE",
+  "STAGING_OWNER_AUTH_TEMPLATE",
+  "STAGING_PERSONAL_REVIEWER_USER_ID",
+  "STAGING_REMINDER_TEST_OWNER_USER_ID",
+  "STAGING_REMINDER_TEST_CAP_KOBO",
   "NEO_DOCUMENT_SCANNER_PATH",
   "NEO_PUBLIC_REGISTRATION_COPY",
   "UPLOAD_PROVIDER",
@@ -210,6 +243,7 @@ const OPTIONAL_STRING_FIELDS = [
   "IDENTITY_CREDENTIAL_VERSION",
   "CLOSED_BETA_INVITE_TOKEN",
   "PUBLIC_WHATSAPP_PHONE_NUMBER",
+  "NEO_WHATSAPP_PHONE_NUMBER",
   "META_APP_ID",
   "META_APP_SECRET",
   "META_BUSINESS_ID",
@@ -319,12 +353,28 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     "WEB_LOOKUP_ENABLED",
     issues,
   );
+  const assistantToolsEnabled = readBoolean(
+    source.ASSISTANT_TOOLS_ENABLED,
+    false,
+    "ASSISTANT_TOOLS_ENABLED",
+    issues,
+  );
+  const webSearchDailyLimit = Number(source.WEB_SEARCH_DAILY_LIMIT_PER_PERSON?.trim() || 20);
+  if (!Number.isSafeInteger(webSearchDailyLimit) || webSearchDailyLimit < 1) {
+    issues.push("WEB_SEARCH_DAILY_LIMIT_PER_PERSON must be a whole number above zero.");
+  }
+  const searxngUrl = source.SEARXNG_URL?.trim() || undefined;
+  if (searxngUrl && !/^https?:$/.test(URL.parse(searxngUrl)?.protocol ?? "")) {
+    issues.push("SEARXNG_URL must be an http or https address.");
+  }
   const closedBetaProviderWritesEnabled = readBoolean(
     source.CLOSED_BETA_PROVIDER_WRITES_ENABLED,
     false,
     "CLOSED_BETA_PROVIDER_WRITES_ENABLED",
     issues,
   );
+  const stagingOpenAccessEnabled = readBoolean(source.STAGING_OPEN_ACCESS_ENABLED, false, "STAGING_OPEN_ACCESS_ENABLED", issues);
+  const stagingPersonalItemsEnabled = readBoolean(source.STAGING_PERSONAL_ITEMS_ENABLED, false, "STAGING_PERSONAL_ITEMS_ENABLED", issues);
   const commerceOpenBetaEnabled = readBoolean(source.COMMERCE_OPEN_BETA_ENABLED, false, "COMMERCE_OPEN_BETA_ENABLED", issues);
   const closedBetaPhoneNumbers = readClosedBetaPhoneNumbers(source.CLOSED_BETA_PHONE_NUMBERS, issues);
   const closedBetaSandboxLogisticsEnabled = readBoolean(source.CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED, false, "CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED", issues);
@@ -364,12 +414,19 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     issues.push("PRIVACY_FULFILMENT_V2_ENFORCED cannot be disabled; terminal privacy completion always requires proved postconditions.");
   }
   const processRole = readEnum(source.PROCESS_ROLE, "all", ["all", "web", "worker"] as const, "PROCESS_ROLE", issues);
+  const workerLanes = Number(blankToUndefined(source.WORKER_LANES) ?? "1");
+  if (!Number.isInteger(workerLanes) || workerLanes < 1 || workerLanes > 4) {
+    issues.push("WORKER_LANES must be a whole number between 1 and 4.");
+  }
+  const neoTaskWakeProductionEnabled = readBoolean(source.NEO_TASK_WAKE_PRODUCTION_ENABLED, false, "NEO_TASK_WAKE_PRODUCTION_ENABLED", issues);
   const defaultDeliveryMode: ProviderDeliveryMode = isRemoteDeployedEnv(appEnv) ? "outbox" : "direct";
   const notificationDispatch = readBoolean(source.NEO_NOTIFICATION_DISPATCH_ENABLED, false, "NEO_NOTIFICATION_DISPATCH_ENABLED", issues);
   const maxTemplateAgeHours = Number(source.NEO_NOTIFICATION_TEMPLATE_MAX_AGE_HOURS ?? "24");
   if (!Number.isInteger(maxTemplateAgeHours) || maxTemplateAgeHours < 1 || maxTemplateAgeHours > 168) {
     issues.push("NEO_NOTIFICATION_TEMPLATE_MAX_AGE_HOURS must be between 1 and 168.");
   }
+  const accountTimeZone = source.NEO_WHATSAPP_ACCOUNT_TIMEZONE?.trim() || undefined;
+  if (accountTimeZone && !isTimezone(accountTimeZone)) issues.push("NEO_WHATSAPP_ACCOUNT_TIMEZONE must be an IANA time zone.");
   if (notificationDispatch && appEnv !== "local" && appEnv !== "test") {
     issues.push("NEO_NOTIFICATION_DISPATCH_ENABLED requires local or test mode until provider qualification.");
   }
@@ -405,8 +462,15 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     AUTOMATED_COMMERCE_WRITES_ENABLED: automatedCommerceWritesEnabled,
     COMMERCE_WHATSAPP_ENABLED: commerceWhatsAppEnabled,
     WEB_LOOKUP_ENABLED: webLookupEnabled,
+    ASSISTANT_TOOLS_ENABLED: assistantToolsEnabled,
+    SEARXNG_URL: searxngUrl,
+    WEB_SEARCH_DAILY_LIMIT_PER_PERSON: webSearchDailyLimit,
     FIRECRAWL_API_KEY: source.FIRECRAWL_API_KEY?.trim() || undefined,
     CLOSED_BETA_PROVIDER_WRITES_ENABLED: closedBetaProviderWritesEnabled,
+    STAGING_OPEN_ACCESS_ENABLED: stagingOpenAccessEnabled,
+    STAGING_SAVED_REQUESTS_ENABLED: readBoolean(source.STAGING_SAVED_REQUESTS_ENABLED, false, "STAGING_SAVED_REQUESTS_ENABLED", issues),
+    STAGING_PRIVATE_TURNS_ENABLED: readBoolean(source.STAGING_PRIVATE_TURNS_ENABLED, false, "STAGING_PRIVATE_TURNS_ENABLED", issues),
+    STAGING_PERSONAL_ITEMS_ENABLED: stagingPersonalItemsEnabled,
     COMMERCE_OPEN_BETA_ENABLED: commerceOpenBetaEnabled,
     CLOSED_BETA_PHONE_NUMBERS: closedBetaPhoneNumbers,
     CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED: closedBetaSandboxLogisticsEnabled,
@@ -438,8 +502,11 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     PRIVACY_FULFILMENT_V2_ENFORCED: privacyFulfilmentV2Enforced,
     PRIVACY_FULFILMENT_EXECUTION_ENABLED: privacyFulfilmentExecutionEnabled,
     PROCESS_ROLE: processRole,
+    WORKER_LANES: workerLanes,
+    NEO_TASK_WAKE_PRODUCTION_ENABLED: neoTaskWakeProductionEnabled,
     NEO_NOTIFICATION_DISPATCH_ENABLED: notificationDispatch,
     NEO_NOTIFICATION_TEMPLATE_MAX_AGE_HOURS: maxTemplateAgeHours,
+    NEO_WHATSAPP_ACCOUNT_TIMEZONE: accountTimeZone,
     WHATSAPP_DELIVERY_MODE: whatsappDeliveryMode,
     PAYMENT_DELIVERY_MODE: paymentDeliveryMode,
     LOGISTICS_DELIVERY_MODE: logisticsDeliveryMode,
@@ -494,6 +561,9 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
 
   validateHomesEnvironment(env, issues);
 
+  if (env.NEO_WHATSAPP_PHONE_NUMBER && !/^\+?\d{8,15}$/.test(env.NEO_WHATSAPP_PHONE_NUMBER.replace(/[\s-]/g, ""))) {
+    issues.push("NEO_WHATSAPP_PHONE_NUMBER must be an international phone number with 8 to 15 digits.");
+  }
   if (isRemoteDeployedEnv(appEnv) && env.COMMERCE_OPEN_BETA_ENABLED && !env.PUBLIC_WHATSAPP_PHONE_NUMBER) {
     issues.push("COMMERCE_OPEN_BETA_ENABLED requires PUBLIC_WHATSAPP_PHONE_NUMBER so public testers reach the exact Commerce route.");
   }
@@ -508,7 +578,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
       issues.push("CLOSED_BETA_PROVIDER_WRITES_ENABLED requires AUTOMATED_COMMERCE_WRITES_ENABLED=true.");
     }
     const linkEnrollmentConfigured = Boolean(env.CLOSED_BETA_INVITE_TOKEN && env.PUBLIC_WHATSAPP_PHONE_NUMBER);
-    if ((env.CLOSED_BETA_PHONE_NUMBERS ?? []).length === 0 && !linkEnrollmentConfigured) {
+    if (!(appEnv === "staging" && stagingOpenAccessEnabled) && !env.CLOSED_BETA_PHONE_NUMBERS?.length && !linkEnrollmentConfigured) {
       issues.push("CLOSED_BETA_PROVIDER_WRITES_ENABLED requires a canonical CLOSED_BETA_PHONE_NUMBERS entry or both CLOSED_BETA_INVITE_TOKEN and PUBLIC_WHATSAPP_PHONE_NUMBER.");
     }
     if (env.CLOSED_BETA_INVITE_TOKEN && !/^[A-Za-z0-9_-]{24,128}$/.test(env.CLOSED_BETA_INVITE_TOKEN)) {
@@ -695,7 +765,18 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
 export function hasStagingEnvironmentMarkers(source: EnvSource): boolean {
   if (source.PROVIDER_CERTIFICATION_ENVIRONMENT?.trim().toLowerCase().startsWith("staging")
     || source.STAGING_ALLOWED_RECIPIENT_PHONES?.trim()
-    || source.STAGING_ACKNOWLEDGED_SHARED_WABA_ID?.trim()) return true;
+    || source.STAGING_ACKNOWLEDGED_SHARED_WABA_ID?.trim()
+    || source.STAGING_SAVED_REQUESTS_ENABLED?.trim().toLowerCase() === "true"
+    || readBoolean(source.STAGING_PRIVATE_TURNS_ENABLED, false, "STAGING_PRIVATE_TURNS_ENABLED", [])
+    || source.STAGING_OPEN_ACCESS_ENABLED?.trim().toLowerCase() === "true"
+    || source.STAGING_PERSONAL_ITEMS_ENABLED?.trim().toLowerCase() === "true"
+    || source.STAGING_PRIVATE_HOMES_ROUTE?.trim()
+    || source.STAGING_REMINDER_ZERO_CHARGE?.trim()
+    || source.STAGING_PROPERTY_ALERT_ZERO_CHARGE?.trim()
+    || source.STAGING_OWNER_AUTH_TEMPLATE?.trim()
+    || source.STAGING_PERSONAL_REVIEWER_USER_ID?.trim()
+    || source.STAGING_REMINDER_TEST_OWNER_USER_ID?.trim()
+    || source.STAGING_REMINDER_TEST_CAP_KOBO?.trim()) return true;
   try {
     const routes: unknown = JSON.parse(source.WHATSAPP_NUMBER_ROUTES ?? "null");
     return Array.isArray(routes) && routes.some((route) => route?.environment === "staging");
@@ -704,11 +785,115 @@ export function hasStagingEnvironmentMarkers(source: EnvSource): boolean {
   }
 }
 
+function privateStagingRoutes(env: RuntimeEnv, routeId: unknown) {
+  if (env.APP_ENV !== "staging" || !env.STAGING_PRIVATE_TURNS_ENABLED) return;
+  const routes = parseWhatsAppNumberRoutes(env.WHATSAPP_NUMBER_ROUTES);
+  const commerce = routes?.find(r => r.enabled && r.environment === "staging" && r.domain === "commerce"
+    && r.routeId === routeId && r.businessAccountId === env.META_WHATSAPP_BUSINESS_ACCOUNT_ID
+    && r.phoneNumberId === env.META_WHATSAPP_PHONE_NUMBER_ID);
+  if (commerce && routes) return { commerce, routes };
+}
+
+export function privateHomesRoute(env: RuntimeEnv) {
+  if (!env.STAGING_PRIVATE_HOMES_ROUTE) return;
+  try {
+    const binding = JSON.parse(env.STAGING_PRIVATE_HOMES_ROUTE);
+    if (binding?.catalogue === "local") {
+      // Reuse the catalogue already browsed on public Commerce. This grants no Homes transport.
+      if (Object.keys(binding).length !== 6 || env.APP_ENV !== "staging" || !env.STAGING_PRIVATE_TURNS_ENABLED
+        || !env.STAGING_OPEN_ACCESS_ENABLED || !env.STAGING_SAVED_REQUESTS_ENABLED
+        || env.HOMES_ENABLED || binding.homesTenantId !== HOMES_MOBILE_DEFAULT_TENANT_ID
+        || binding.tenantId !== COMMERCE_DEFAULT_TENANT_ID) return;
+      const accountId = env.META_WHATSAPP_BUSINESS_ACCOUNT_ID;
+      const addressId = env.META_WHATSAPP_PHONE_NUMBER_ID;
+      if (!accountId || !addressId || binding.accountId !== accountId || binding.addressId !== addressId) return;
+      const routes = parseWhatsAppNumberRoutes(env.WHATSAPP_NUMBER_ROUTES);
+      const route = routes?.[0];
+      if (routes && (routes.length !== 1 || !route?.enabled || route.domain !== "commerce" || route.environment !== "staging"
+        || route.tenantId !== binding.tenantId || route.businessAccountId !== accountId || route.phoneNumberId !== addressId
+        || route.eventContractVersion !== COMMERCE_WHATSAPP_CONTRACT.eventContractVersion
+        || route.turnContractVersion !== COMMERCE_WHATSAPP_CONTRACT.turnContractVersion)) return;
+      const routeId = route?.routeId ?? COMMERCE_DEFAULT_ROUTE_ID;
+      if (routeId !== binding.routeId) return;
+      return { routeId, tenantId: COMMERCE_DEFAULT_TENANT_ID, homesTenantId: HOMES_MOBILE_DEFAULT_TENANT_ID,
+        provider: "meta" as const, accountId, addressId };
+    }
+    if (!binding || Object.keys(binding).length !== 5) return;
+    const pair = privateStagingRoutes(env, binding.routeId);
+    if (!pair || pair.commerce.tenantId !== binding.tenantId || pair.commerce.businessAccountId !== binding.accountId
+      || pair.commerce.phoneNumberId !== binding.addressId) return;
+    const homes = pair.routes.find(r => r.enabled && r.environment === "staging" && r.domain === "homes" && r.tenantId === binding.homesTenantId);
+    if (homes) return { routeId: pair.commerce.routeId, tenantId: pair.commerce.tenantId, homesTenantId: homes.tenantId,
+      provider: "meta" as const, accountId: pair.commerce.businessAccountId, addressId: pair.commerce.phoneNumberId };
+  } catch { return undefined; }
+}
+
+function isUtcTimestamp(value: unknown): value is string {
+  return typeof value === "string" && Number.isFinite(Date.parse(value))
+    && new Date(value).toISOString() === value.replace(/(T\d{2}:\d{2}:\d{2})Z$/, "$1.000Z");
+}
+
+export function stagingReminderPermission(env: RuntimeEnv) {
+  if (!env.STAGING_REMINDER_ZERO_CHARGE) return;
+  try {
+    const evidence = JSON.parse(env.STAGING_REMINDER_ZERO_CHARGE);
+    if (!evidence || Object.keys(evidence).length !== 5) return;
+    const route = privateStagingRoutes(env, evidence.routeId)?.commerce;
+    const { verifiedAt, expiresAt } = evidence;
+    if (!route || route.businessAccountId !== evidence.accountId || route.phoneNumberId !== evidence.phoneNumberId
+      || !isUtcTimestamp(verifiedAt) || !isUtcTimestamp(expiresAt) || Date.parse(verifiedAt) >= Date.parse(expiresAt)) return;
+    // Expiry and the maximum lifetime are enforced at delivery, so expiry cannot take the server down.
+    return { routeId: route.routeId, zeroCharge: {
+      use: "due_reminder_service_message" as const, routeId: route.routeId, addressId: route.phoneNumberId,
+      accountId: route.businessAccountId, verifiedAt, expiresAt,
+    } };
+  } catch { return undefined; }
+}
+
+/**
+ * Zero-charge evidence for saved rental search alerts only. It names the exact private Commerce route, account,
+ * number and Homes tenant of STAGING_PRIVATE_HOMES_ROUTE, and permits no reminder or item alert.
+ */
+export function stagingPropertyAlertEvidence(env: RuntimeEnv) {
+  if (!env.STAGING_PROPERTY_ALERT_ZERO_CHARGE) return;
+  try {
+    const evidence = JSON.parse(env.STAGING_PROPERTY_ALERT_ZERO_CHARGE);
+    if (!evidence || Object.keys(evidence).length !== 6) return;
+    const mapping = privateHomesRoute(env);
+    const { verifiedAt, expiresAt } = evidence;
+    if (!mapping || mapping.routeId !== evidence.routeId || mapping.accountId !== evidence.accountId
+      || mapping.addressId !== evidence.phoneNumberId || mapping.homesTenantId !== evidence.homesTenantId
+      || !isUtcTimestamp(verifiedAt) || !isUtcTimestamp(expiresAt) || Date.parse(verifiedAt) >= Date.parse(expiresAt)
+      // A verification is good for at most a week. A longer one is a mistake, so startup says so.
+      || Date.parse(expiresAt) - Date.parse(verifiedAt) > 7 * 24 * 60 * 60 * 1000) return;
+    // Expiry is enforced at delivery, so it cannot take the server down.
+    return { routeId: mapping.routeId, accountId: mapping.accountId, addressId: mapping.addressId,
+      homesTenantId: mapping.homesTenantId, verifiedAt, expiresAt };
+  } catch { return undefined; }
+}
+
+/** The configured staging certification name, when startup accepts it. Provider evidence is recorded under it. */
+export function stagingCertificationEnvironment(env: RuntimeEnv) {
+  const name = env.PROVIDER_CERTIFICATION_ENVIRONMENT;
+  return name && /^staging-[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(name) ? name : undefined;
+}
+
 export function validateEnvironmentIsolation(env: RuntimeEnv): string[] {
   const issues = new Set<string>();
+  if (env.STAGING_REMINDER_ZERO_CHARGE && !stagingReminderPermission(env)) issues.add("STAGING_REMINDER_ZERO_CHARGE");
+  if (env.STAGING_PRIVATE_HOMES_ROUTE && !privateHomesRoute(env)) issues.add("STAGING_PRIVATE_HOMES_ROUTE");
+  if (env.STAGING_PROPERTY_ALERT_ZERO_CHARGE && !stagingPropertyAlertEvidence(env)) issues.add("STAGING_PROPERTY_ALERT_ZERO_CHARGE");
   if (env.APP_ENV !== "staging") {
     if (env.STAGING_ALLOWED_RECIPIENT_PHONES?.length) issues.add("STAGING_ALLOWED_RECIPIENT_PHONES");
     if (env.STAGING_ACKNOWLEDGED_SHARED_WABA_ID) issues.add("STAGING_ACKNOWLEDGED_SHARED_WABA_ID");
+    if (env.STAGING_SAVED_REQUESTS_ENABLED) issues.add("STAGING_SAVED_REQUESTS_ENABLED");
+    if (env.STAGING_PRIVATE_TURNS_ENABLED) issues.add("STAGING_PRIVATE_TURNS_ENABLED");
+    if (env.STAGING_OPEN_ACCESS_ENABLED) issues.add("STAGING_OPEN_ACCESS_ENABLED");
+    if (env.STAGING_PERSONAL_ITEMS_ENABLED) issues.add("STAGING_PERSONAL_ITEMS_ENABLED");
+    if (env.STAGING_OWNER_AUTH_TEMPLATE) issues.add("STAGING_OWNER_AUTH_TEMPLATE");
+    if (env.STAGING_PERSONAL_REVIEWER_USER_ID) issues.add("STAGING_PERSONAL_REVIEWER_USER_ID");
+    if (env.STAGING_REMINDER_TEST_OWNER_USER_ID) issues.add("STAGING_REMINDER_TEST_OWNER_USER_ID");
+    if (env.STAGING_REMINDER_TEST_CAP_KOBO) issues.add("STAGING_REMINDER_TEST_CAP_KOBO");
     if (isProductionEnv(env)) {
       for (const field of BOOLEAN_FIELDS) if (env[field]) issues.add(field);
       if (env.HOMES_ACCESS_SANDBOX_SECRET) issues.add("HOMES_ACCESS_SANDBOX_SECRET");
@@ -719,15 +904,26 @@ export function validateEnvironmentIsolation(env: RuntimeEnv): string[] {
     return [...issues];
   }
 
-  if (!/^staging-[A-Za-z0-9][A-Za-z0-9._:/-]*$/.test(env.PROVIDER_CERTIFICATION_ENVIRONMENT ?? "")) {
+  if (!stagingCertificationEnvironment(env)) {
     issues.add("PROVIDER_CERTIFICATION_ENVIRONMENT");
   }
   if (env.META_GRAPH_API_VERSION && !/^v[0-9]+\.[0-9]+$/.test(env.META_GRAPH_API_VERSION)) issues.add("META_GRAPH_API_VERSION");
-  if (!env.STAGING_ALLOWED_RECIPIENT_PHONES?.length
-    || env.STAGING_ALLOWED_RECIPIENT_PHONES.some((phone) => !/^\+[1-9]\d{7,14}$/.test(phone))) {
+  if (!env.STAGING_OPEN_ACCESS_ENABLED
+    && !env.CLOSED_BETA_PHONE_NUMBERS?.some(phone => env.STAGING_ALLOWED_RECIPIENT_PHONES?.includes(phone))) {
+    if (env.STAGING_SAVED_REQUESTS_ENABLED) issues.add("STAGING_SAVED_REQUESTS_ENABLED");
+    if (env.STAGING_PRIVATE_TURNS_ENABLED) issues.add("STAGING_PRIVATE_TURNS_ENABLED");
+  }
+  if ((!env.STAGING_OPEN_ACCESS_ENABLED && !env.STAGING_ALLOWED_RECIPIENT_PHONES?.length)
+    || env.STAGING_ALLOWED_RECIPIENT_PHONES?.some((phone) => !/^\+[1-9]\d{7,14}$/.test(phone))) {
     issues.add("STAGING_ALLOWED_RECIPIENT_PHONES");
   }
   if ((env.AUTH_SESSION_SECRET?.length ?? 0) < 32) issues.add("AUTH_SESSION_SECRET");
+  if (env.STAGING_OPEN_ACCESS_ENABLED && env.WHATSAPP_DELIVERY_MODE === "direct") issues.add("WHATSAPP_DELIVERY_MODE");
+  if (env.STAGING_PERSONAL_ITEMS_ENABLED) {
+    if (env.STAGING_OPEN_ACCESS_ENABLED) {
+      if (!/^\+[1-9]\d{7,14}$/.test(env.PUBLIC_WHATSAPP_PHONE_NUMBER ?? "")) issues.add("PUBLIC_WHATSAPP_PHONE_NUMBER");
+    } else if (!/^[a-z0-9_]{1,512}:[a-z]{2,3}(_[A-Z]{2})?$/.test(env.STAGING_OWNER_AUTH_TEMPLATE ?? "")) issues.add("STAGING_OWNER_AUTH_TEMPLATE");
+  }
   if (!env.PRODUCTION_FORBIDDEN_HOSTS?.length) issues.add("PRODUCTION_FORBIDDEN_HOSTS");
   if (!env.PRODUCTION_FORBIDDEN_DB_HOSTS?.length) issues.add("PRODUCTION_FORBIDDEN_DB_HOSTS");
   const forbiddenHosts = new Set(env.PRODUCTION_FORBIDDEN_HOSTS?.map(normalizedIsolationHost));
@@ -855,8 +1051,8 @@ function readClosedBetaPhoneNumbers(value: string | undefined, issues: string[],
   const values = Array.from(new Set(value.split(",").map((item) => item.trim()).filter(Boolean)));
   if (values.length > 20) issues.push(`${label} supports at most 20 testers.`);
   for (const phoneNumber of values) {
-    if (!/^\+234[789]\d{9}$/.test(phoneNumber)) {
-      issues.push(`${label} must contain canonical Nigerian WhatsApp numbers such as +2348012345678.`);
+    if (!/^\+(?:234[789]\d{9}|(?!234)[1-9]\d{7,14})$/.test(phoneNumber)) {
+      issues.push(`${label} must contain WhatsApp numbers with their country code, such as +2348012345678.`);
       break;
     }
   }
@@ -982,12 +1178,17 @@ export function neoParentSiteUrl(env: RuntimeEnv): string {
   return env.NEO_PARENT_SITE_URL ?? publicSiteUrl(env);
 }
 
+/** Where a link to the Neo homepage goes. Local work without a parent site stays on its own origin. */
+export function neoHomeHref(env: RuntimeEnv): string {
+  return env.NEO_PARENT_SITE_URL || env.APP_ENV === "production" ? neoParentSiteUrl(env).replace(/\/$/, "") : "/";
+}
+
 export function neoCommerceSiteUrl(env: RuntimeEnv): string {
   return env.NEO_COMMERCE_SITE_URL ?? publicSiteUrl(env);
 }
 
 export function neoHomesSiteUrl(env: RuntimeEnv): string {
-  return env.NEO_HOMES_SITE_URL ?? new URL("/homes", neoParentSiteUrl(env)).toString().replace(/\/$/, "");
+  return env.NEO_HOMES_SITE_URL ?? neoParentSiteUrl(env);
 }
 
 export function neoLegacyCommerceSiteUrl(env: RuntimeEnv): string | undefined {
