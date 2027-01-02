@@ -1246,6 +1246,11 @@ test("a wish not to save belongs to one home, can be taken back, and is never re
     await send(phone, "Yes");
     assert.partialDeepStrictEqual(await state(phone), { area: "Yaba", rent: 2_000_000 });
   }
+  // It stays his home also when Neo shows it again in between.
+  understood.set("It must be furnished", { purpose: "change_home", openItem: "new_home", extractedEntities: { otherWishes: "furnished" } });
+  const shownAgain = "+2348019706508";
+  for (const text of ["I need a two bedroom flat", brother, "It must be furnished", "Don’t save his, what is agreement fee?", "Any updates on the apartment?", "No", "Yaba, 2m a year", "Yes"]) await send(shownAgain, text);
+  assert.partialDeepStrictEqual(await state(shownAgain), { area: "Yaba", rent: 2_000_000 });
   // A question about saving is not a yes, whatever the planner makes of it.
   understood.set("Would it be okay to save it?", { purpose: "change_home", openItem: "new_home", extractedEntities: { saveHome: "yes" } });
   understood.set("Somewhere in Yaba for us, 2 bed, 2m tops", { purpose: "start_home", extractedEntities: inYaba });
@@ -1324,6 +1329,19 @@ test("a home is saved without a yes only while every message about it was plain"
     }
     assert.partialDeepStrictEqual(await state(phone), { area: "Yaba", rent: 2_000_000 }, name);
   }
+});
+
+test("the home on offer, written out again, is a yes only right after Neo showed it", async t => {
+  const { send, state } = await quoting(t);
+  const phone = "+2348019707020", whole = "I need a two bedroom flat in Yaba for 2m a year";
+  understood.set("Somewhere in Yaba for us, 2 bed, 2m tops", { purpose: "start_home", extractedEntities: inYaba });
+  understood.set(whole, { purpose: "start_home", extractedEntities: inYaba });
+  understood.set("No save am abeg", null);
+  await send(phone, "Somewhere in Yaba for us, 2 bed, 2m tops"); await send(phone, "No save am abeg");
+  assert.match(await send(phone, whole), /Should I look for this: two bedroom flat, Yaba, up to ₦2,000,000 a year\?$/);
+  assert.equal(await state(phone), undefined);
+  await send(phone, whole);
+  assert.partialDeepStrictEqual(await state(phone), { area: "Yaba", rent: 2_000_000 });
 });
 
 test("wanting alerts for a home that is not saved yet shows its question again", async t => {
