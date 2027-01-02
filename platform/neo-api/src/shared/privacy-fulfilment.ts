@@ -8,7 +8,7 @@ import { erasePersonalNeoTasks, hasPersonalNeoTasks, neoTaskPrivacyReference, st
 
 import { type AuditActor, insertAuditLogAsync } from "./audit";
 import type { AppDatabase } from "./db";
-import { RECIPIENT_PHONE } from "./durable-queue";
+import { RECIPIENT } from "./durable-queue";
 import { canonicalParticipantPhoneKeyOf, homesErasurePhoneKey, withCanonicalParticipantLock } from "./identity";
 import { createPlatformLifecycleRecorder } from "./platform/domain-observability";
 import { fulfilRetentionPrivacyDeletion } from "./saved-intents";
@@ -279,14 +279,7 @@ const identityHandler = defineHandler({
       [subject.userId, JSON.stringify({ erasedNumber: subject.phoneNumber, erasedAt: clock?.() ?? now }), subject.requestId],
     );
     if (waiting.changes) {
-      // A message whose sending is not settled is kept as part of the chat, but must not reach the number's next owner. Once it is marked as erased, nobody
-      // can send it again, it holds no later message back, and only a result that still comes in is recorded.
-      await db.execute(
-        `UPDATE outbox_commands command SET status = 'cancelled', privacy_erased_at = $2, lease_owner = NULL, lease_expires_at = NULL,
-           error_type = CASE WHEN status IN ('processing', 'reconciling') THEN 'privacy_erased_in_flight' ELSE 'privacy_erased' END, error_message = NULL, updated_at = $2
-         WHERE command_type = 'whatsapp_send' AND status NOT IN ('completed', 'cancelled') AND ${RECIPIENT_PHONE} = $1`,
-        [subject.phoneNumber, now],
-      );
+      await closeUnsettledMessages(db, subject.phoneNumber, now);
       // The kept chat lets go of the number too. Otherwise the next owner of the number would continue in it.
       await db.execute(
         `UPDATE chat_sessions SET user_id = COALESCE(user_id, $1), phone_number = $3, conversation_identity = 'deleted:' || id
@@ -347,6 +340,19 @@ const identityHandler = defineHandler({
   },
 });
 
+/**
+ * Closes every WhatsApp message to the number whose sending is not settled ($3: only what came before). It must not reach the number's next owner. Once it
+ * is marked as erased, nobody can send it again and it holds no later message back. Its contents stay.
+ */
+async function closeUnsettledMessages(db: AppDatabase, phone: string, now: string, until: string | null = null): Promise<void> {
+  await db.execute(
+    `UPDATE outbox_commands command SET status = 'cancelled', privacy_erased_at = $2, lease_owner = NULL, lease_expires_at = NULL,
+       error_type = CASE WHEN status IN ('processing', 'reconciling') THEN 'privacy_erased_in_flight' ELSE 'privacy_erased' END, error_message = NULL, updated_at = $2
+     WHERE command_type = 'whatsapp_send' AND status NOT IN ('completed', 'cancelled') AND ($3::text IS NULL OR created_at <= $3) AND ${RECIPIENT} = COALESCE(canonical_participant_phone_key($1), $1)`,
+    [phone, now, until],
+  );
+}
+
 /** Who a queued message is for. Without a recipient, its key names the conversation. */
 const QUEUED_FOR = `COALESCE(substring(canonical_payload_json from '"toPhoneNumber":"([^"]*)"'), aggregate_id)`;
 /** The number a chat step erases by. Once the account is erased it may be someone else's, so then only what came before counts. */
@@ -380,12 +386,14 @@ const conversationHandler = defineHandler({
     }
     return inventory;
   },
-  async execute(db, { subject, task, again = false }) {
+  async execute(db, { subject, task, now, again = false }) {
     if (task.subjectReference === neoTaskPrivacyReference(subject.userId)) {
       await erasePersonalNeoTasks(db, subject.userId);
       return;
     }
     const [phone, until] = chatNumber(subject, task);
+    // Before the contents go: they say who a message is for.
+    await closeUnsettledMessages(db, phone, now, until);
     await db.execute(
       `DELETE FROM whatsapp_webhook_events
        WHERE message_event_id IN (
@@ -406,6 +414,12 @@ const conversationHandler = defineHandler({
          OR position($5 in COALESCE(response_json, '')) > 0) AND ($6::text IS NULL OR created_at <= $6)
          AND NOT ($4::boolean AND ${othersConversation(QUEUED_FOR, "$5")}))`,
       [subject.requestId, subject.userId, subject.phoneNumber, again, phone, until],
+    );
+    // A message to someone else can be filed under this person's chat. It loses the number, not its contents.
+    await db.execute(
+      `UPDATE outbox_commands SET aggregate_id = 'erased:' || id
+       WHERE position($2 in aggregate_id) > 0 AND ($3::text IS NULL OR created_at <= $3) AND NOT ($1::boolean AND ${othersConversation("aggregate_id", "$2")})`,
+      [again, phone, until],
     );
     await db.execute(
       `UPDATE inbox_events
@@ -436,7 +450,10 @@ const conversationHandler = defineHandler({
         + (SELECT COUNT(*) FROM outbox_commands
           WHERE (position($4 in canonical_payload_json) > 0
             OR position($4 in COALESCE(response_json, '')) > 0) AND ($5::text IS NULL OR created_at <= $5)
-            AND NOT ($3::boolean AND ${othersConversation(QUEUED_FOR, "$4")})) AS count`,
+            AND NOT ($3::boolean AND ${othersConversation(QUEUED_FOR, "$4")}))
+        + (SELECT COUNT(*) FROM outbox_commands
+          WHERE position($4 in aggregate_id) > 0 AND ($5::text IS NULL OR created_at <= $5)
+            AND NOT ($3::boolean AND ${othersConversation("aggregate_id", "$4")})) AS count`,
       [subject.userId, subject.phoneNumber, again, phone, until],
     );
     return outcomeForCount(row?.count);

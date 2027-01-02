@@ -1090,6 +1090,7 @@ test("nothing is sent to an erased buyer, and the payer's details do not come ba
   await db.execute("UPDATE inbox_events SET status = 'dead_letter' WHERE status IN ('pending', 'retry')");
   const queueNotice = async (message?: unknown) => (await enqueueOutboxCommand(db, { commandType: "whatsapp_send", aggregateType: "payment_adjustment_notice", aggregateId: randomUUID(), payload: { message }, idempotencyKey: randomUUID(), orderingSequence: 0, provider: "mock" })).command;
   const queuedBefore = await queueNotice({ toPhoneNumber: phone, messageType: "text", body: "Your refund was confirmed." });
+  const aboutThem = await queueNotice({ toPhoneNumber: shop.ownerPhone, messageType: "text", body: `The buyer ${phone} got a refund.` });
   const { request } = await createPrivacyDeletionRequest(db, { userId: buyer.id, phoneNumber: phone });
   const uploadStorage = { async put() { throw new Error("unused"); }, async get() { return undefined; }, async remove() {} } as never;
   const erase = () => reviewPrivacyRequest(db, { actor: admin, requestId: request.id, status: "completed", notes: "erase", executionEnabled: true, uploadStorage });
@@ -1099,13 +1100,15 @@ test("nothing is sent to an erased buyer, and the payer's details do not come ba
   }
   assert.equal((await erase()).status, "completed");
 
-  // Erasure empties a message that was still waiting. The queue ends it without a retry or an alarm.
-  assert.deepEqual((await getOutboxCommand(db, queuedBefore.id)).payload, {});
+  // Erasure empties and closes a message to the buyer that was still waiting. One to someone else that names the buyer
+  // is emptied too, and the queue ends it without a retry or an alarm.
+  const emptied = async (id: string) => { const { status, payload } = await getOutboxCommand(db, id); return [status, payload]; };
+  assert.deepEqual([await emptied(queuedBefore.id), await emptied(aboutThem.id)], [["cancelled", {}], ["pending", {}]]);
   const sent: unknown[] = [], failures: unknown[] = [];
   const whatsapp = { name: "mock", sendMessage(message: { toPhoneNumber: string }) { sent.push(message.toPhoneNumber); return { providerMessageId: randomUUID() }; } } as never;
   const work = () => runDurableWorkerOnce(db, { inbox: () => undefined, outbox: (claimed) => deliverWhatsAppOutboxCommand(db, claimed as never, whatsapp), afterOutboxFailure: (_command, error) => { failures.push(error); } });
-  assert.equal((await work()).outbox?.id, queuedBefore.id);
-  const ended = await getOutboxCommand(db, queuedBefore.id);
+  assert.equal((await work()).outbox?.id, aboutThem.id);
+  const ended = await getOutboxCommand(db, aboutThem.id);
   assert.deepEqual([ended.status, ended.attempts, sent.length, failures.length], ["completed", 1, 0, 0]);
   // An empty message for any other reason is still a fault that staff must see.
   const broken = await queueNotice();

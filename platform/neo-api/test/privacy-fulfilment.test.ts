@@ -829,6 +829,8 @@ for (const [ended, second, reused] of [["released", false, true], ["expired", fa
       assert.equal(await review(one, "2026-07-30T01:00:00.000Z"), "completed");
       // The second request still has its own hold. A hold counts only for its own request today (issue #1124).
       assert.deepEqual([await stored(), await chats(), await numbers()], [fresh, reused ? ["new"] : [], two ? 1 : 0]);
+      // The next owner's reply, which a worker has by now, stays open.
+      assert.deepEqual(await db.query("SELECT status FROM outbox_commands WHERE position($1 in aggregate_id) > 0", [phone]), reused ? [{ status: "processing" }] : []);
       if (two) {
         // Only one request of a person can be open, so the other one is finished first.
         await db.execute("UPDATE privacy_requests SET status = 'fulfilment_blocked' WHERE id = $1", [one]);
@@ -897,6 +899,77 @@ test("a hold released while the deletion is working opens the request again, and
     assert.deepEqual([await review(), await kept()], ["completed", 0]);
   });
 });
+
+test("a deletion without a hold leaves no message open, so the number's next owner gets replies", async () => {
+  await withPrivacyDb(async (db) => {
+    const phone = "+2348011100021", friend = "+2348011100022", other = "+2348011100025", buyer = await createUser(db, { phoneNumber: phone, roles: ["buyer"], name: "Gone Buyer" }), admin = { actorType: "admin", actorId: (await createAdmin(db, "15")).id } as const;
+    await seedConversation(db, buyer.id, phone, "gone");
+    const queue = async (to: string, body: string, status: string, now: string, chat = to) => {
+      const { command } = await enqueueOutboxCommand(db, { provider: "mock", orderingSequence: 0, commandType: "whatsapp_send", aggregateType: "conversation", aggregateId: `commerce-primary:${chat}`, payload: { message: { body, toPhoneNumber: to } }, idempotencyKey: body, now });
+      await db.execute("UPDATE outbox_commands SET status = $1, lease_expires_at = CASE WHEN $1 = 'processing' THEN $3 END WHERE id = $2", [status, command.id, now]);
+      return command;
+    };
+    const before = "2026-07-28T00:00:00.000Z";
+    for (const status of ["completed", "reconciling", "pending", "retry", "dead_letter"]) await queue(phone, `old ${status}`, status, before);
+    const taken = await queue(phone, "old processing", "processing", before);
+    await queue(friend, "for the friend", "pending", before);
+    // A seller's order updates to buyers are filed under the seller's chat.
+    await queue(friend, "your order is ready", "pending", before, phone);
+    await queue(other, "outcome unknown", "reconciling", before, phone);
+    const { request } = await createPrivacyDeletionRequest(db, { userId: buyer.id, phoneNumber: phone });
+    assert.equal((await reviewPrivacyRequest(db, { actor: admin, requestId: request.id, status: "completed", notes: "Finish the deletion.", executionEnabled: true, uploadStorage: memoryStorage(), now: "2026-07-28T01:00:00.000Z" })).status, "completed");
+
+    const messages = "SELECT status, COUNT(*)::int AS count FROM outbox_commands WHERE command_type = 'whatsapp_send' AND canonical_payload_json = '{}' GROUP BY 1 ORDER BY 1";
+    assert.deepEqual(await db.query(messages), [{ status: "cancelled", count: 5 }, { status: "completed", count: 1 }]);
+    assert.equal((await completeOutboxCommand(db, taken.id, { providerReference: `wamid ${phone}` })).status, "completed");
+    assert.deepEqual(await db.query("SELECT id FROM outbox_commands command WHERE position($1 in command::text) > 0", [phone]), []);
+    await queue(phone, "for the next owner", "pending", "2026-07-28T02:00:00.000Z");
+    const sent: string[] = [];
+    for (let next; (next = await claimNextOutboxCommand(db, "worker", { now: "2026-07-28T03:00:00.000Z" }));) {
+      sent.push((next.payload as { message: { body: string } }).message.body);
+      await completeOutboxCommand(db, next.id, {});
+    }
+    assert.deepEqual(sent.sort(), ["for the friend", "for the next owner", "your order is ready"]);
+  });
+});
+
+test("a deletion closes a registration reply, and a message to the number without its country code", async () => {
+  await withPrivacyDb(async (db) => {
+    const phone = "+2348011100023", buyer = await createUser(db, { phoneNumber: phone, roles: ["buyer"], name: "Registering Buyer" }), admin = { actorType: "admin", actorId: (await createAdmin(db, "16")).id } as const;
+    const { event } = await receiveInboxEvent(db, { provider: "meta", eventType: "whatsapp_message", providerEventId: "form", conversationKey: `programme:${phone}`, payload: { fromPhoneNumber: phone } });
+    await enqueueOutboxCommand(db, { provider: "meta", orderingSequence: 0, domain: "neo-registration", commandContractVersion: "neo-registration-provider-commands-v1", commandType: "whatsapp_send",
+      aggregateType: "neo_registration_delivery", aggregateId: "form", payload: { kind: "help", sourceId: event.id }, idempotencyKey: "form" });
+    await enqueueOutboxCommand(db, { provider: "mock", orderingSequence: 0, commandType: "whatsapp_send", aggregateType: "conversation", aggregateId: "local",
+      payload: { message: { toPhoneNumber: "08011100023", body: "Local" } }, idempotencyKey: "local" });
+    const { request } = await createPrivacyDeletionRequest(db, { userId: buyer.id, phoneNumber: phone });
+    assert.equal((await reviewPrivacyRequest(db, { actor: admin, requestId: request.id, status: "completed", notes: "Finish the deletion.", executionEnabled: true, uploadStorage: memoryStorage() })).status, "completed");
+    assert.deepEqual(await db.query("SELECT aggregate_id AS id, status, error_type FROM outbox_commands WHERE command_type = 'whatsapp_send' ORDER BY 1"),
+      ["form", "local"].map((id) => ({ id, status: "cancelled", error_type: "privacy_erased" })));
+  });
+});
+
+for (const category of ["private_uploads", "commerce_records"] as const) {
+  test(`a deletion finishes once a hold on ${category} ends after the account was erased`, async () => {
+    await withPrivacyDb(async (db) => {
+      const phone = "+2348011100024", buyer = await createUser(db, { phoneNumber: phone, roles: ["buyer"], name: "Held Buyer" }), admin = { actorType: "admin", actorId: (await createAdmin(db, "17")).id } as const;
+      const uploadStorage = memoryStorage(), file = { contentType: "image/png", fileName: "held.png", data: minimalPng() };
+      const upload = await createPrivateUpload(db, uploadStorage, { ownerUserId: buyer.id, purpose: "dispute_evidence", file });
+      await db.execute(`INSERT INTO creators (id, user_id, display_name, handle, verification_status, payout_account_status, created_at, updated_at)
+        VALUES ('held-creator', $1, 'Held Name', 'held-name', 'unverified', 'missing', $2, $2)`, [buyer.id, "2026-07-28T00:00:00.000Z"]);
+      await seedConversation(db, buyer.id, phone, "gone");
+      await enqueueOutboxCommand(db, { provider: "mock", orderingSequence: 0, commandType: "whatsapp_send", aggregateType: "conversation", aggregateId: `commerce-primary:${phone}`,
+        payload: { message: { body: "Hello", toPhoneNumber: phone } }, idempotencyKey: "hello", now: "2026-07-28T00:00:00.000Z" });
+      const { request } = await createPrivacyDeletionRequest(db, { userId: buyer.id, phoneNumber: phone });
+      const hold = await applyPrivacyLegalHold(db, { actor: admin, requestId: request.id, category, legalBasis: "court_order", scopeReference: category === "private_uploads" ? upload.id : `user:${buyer.id}`, notes: "Keep it.", now: "2026-07-28T00:00:00.000Z" });
+      const review = async (now: string) => (await reviewPrivacyRequest(db, { actor: admin, requestId: request.id, status: "completed", notes: "Finish the deletion.", executionEnabled: true, uploadStorage, now })).status;
+      const held = async () => (await privacyFulfilmentTasksForRequest(db, request.id)).filter((task) => task.reasonCode === "legal_hold_applied").map((task) => task.category);
+      assert.deepEqual([await review("2026-07-28T01:00:00.000Z"), await held()], ["completed", [category]]);
+      assert.notEqual((await getUser(db, buyer.id))!.phoneNumber, phone);
+      await releasePrivacyLegalHold(db, { actor: admin, holdId: hold.id, notes: "Ended.", now: "2026-07-28T02:00:00.000Z" });
+      assert.deepEqual([await review("2026-07-28T03:00:00.000Z"), await held()], ["completed", []]);
+    });
+  });
+}
 
 test("a rejected message gets no stand-in once its person is deleted", async () => {
   await withPrivacyDb(async (db) => {
