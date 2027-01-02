@@ -867,14 +867,20 @@ test("an unfinished home search never takes a budget, name or remark about somet
   let count = 0;
   const next = () => "+2348019700" + String(800 + ++count);
   for (const messages of [["Increase the second budget by ₦10,000."], ["my budget for a phone is 100k"], ["Samsung 500k"], ["iPhone 13, 500k"], ["Never mind"],
-    ["I have two budgets: ₦100,000 for a phone and ₦30,000 for headphones.", "Increase the second budget by ₦10,000.", "What are my two budgets now?", "500k"],
+    ["I have two budgets: ₦100,000 for a phone and ₦30,000 for headphones.", "Increase the second budget by ₦10,000.", "What are my two budgets now?"],
     ["Find me black sneakers under ₦20,000.", "My friend has an apartment in Lekki for 3m"]]) {
     const phone = next();
     await send(phone, "I need a two bedroom flat in Abuja");
     for (const message of messages) assert.doesNotMatch(await send(phone, message), /apartment type|yearly rent|So far I have|the area\?/i, message);
-    // After another topic, naming the home goes on with it, and nothing of that topic was mixed in.
-    assert.match(await send(phone, "two bedroom flat, 900k per annum"), /two bedroom flat in Abuja, up to ₦900,000/i, messages.join(" > "));
+    // After another topic, naming the home goes on with it, and nothing of that topic was mixed in. Neo shows the home before it saves it.
+    assert.match(await send(phone, "two bedroom flat, 900k per annum"), /Should I look for this: two bedroom flat, Abuja, up to ₦900,000 a year\?$/, messages.join(" > "));
+    assert.match(await send(phone, "Yes"), /two bedroom flat in Abuja, up to ₦900,000/i, messages.join(" > "));
   }
+  // After talk about a phone, an amount may be for either, so it is shown and not saved.
+  const either = next();
+  for (const message of ["I need a two bedroom flat in Abuja", "my budget for a phone is 100k"]) await send(either, message);
+  assert.match(await send(either, "500k"), /Should I look for this: two bedroom flat, Abuja, up to ₦500,000 a year\?$/);
+  assert.equal(await state(either), undefined);
   // Ordinary words never become the area. A name Neo does not know is asked about, and nothing is saved without a yes.
   for (const message of ["Never mind", "I don't know", "Somewhere quiet", "Why", "Hello", "March", "Lekki or Ajah", "Anywhere"]) {
     const phone = next();
@@ -989,8 +995,10 @@ test("what the model reads as talk about something else never touches the home N
     await send(phone, "I need a two bedroom flat in Abuja");
     assert.doesNotMatch(await send(phone, message), /up to ₦|So far/, message);
     assert.equal(await state(phone), undefined, message);
-    // The home still waits for its rent.
-    assert.match(await send(phone, "500k"), /You asked for a two bedroom flat in Abuja, up to ₦500,000/, message);
+    // The home still waits for its rent, and is shown before it is saved.
+    assert.match(await send(phone, "500k"), /Should I look for this: two bedroom flat, Abuja, up to ₦500,000 a year\?$/, message);
+    assert.equal(await state(phone), undefined, message);
+    assert.match(await send(phone, "Yes"), /You asked for a two bedroom flat in Abuja, up to ₦500,000/, message);
   }
   // A remark that the model takes for a detail is offered as the limit, never saved before a yes.
   const rent = "+2348019700797";
@@ -1006,7 +1014,8 @@ test("the details of two homes are never mixed, and a must-have is never dropped
   await send(phone, "I need a two bedroom flat in Abuja");
   assert.match(await send(phone, "I need a duplex in Lekki that must have parking"), /^So far I have: two bedroom flat, Abuja\..*left the rest out\. Should I look for this: duplex, Lekki\?/);
   assert.match(await send(phone, "Yes"), /^So far I have: duplex, Lekki\. What yearly rent/);
-  assert.match(await send(phone, "1m a year"), /duplex in Lekki, up to ₦1,000,000/);
+  assert.match(await send(phone, "1m a year"), /Should I look for this: duplex, Lekki, up to ₦1,000,000 a year\?$/);
+  assert.match(await send(phone, "Yes"), /duplex in Lekki, up to ₦1,000,000/);
   for (const to of [must, refused]) {
     assert.match(await send(to, "I need a flat in Lekki, 2m a year, must have parking"), /left the rest out\. Should I look for this: flat, Lekki, up to ₦2,000,000 a year\?/);
     assert.equal(await state(to), undefined);
@@ -1218,7 +1227,7 @@ test("a wish not to save belongs to one home, can be taken back, and is never re
   const brother = "My brother wants a one bedroom flat in Ikeja", fourth = "+2348019706503", fifth = "+2348019706504";
   understood.set(brother, { purpose: "start_home", extractedEntities: { location: "Ikeja", size: "one bedroom flat" } });
   understood.set("Don’t save his", { purpose: "change_home", openItem: "new_home", extractedEntities: { saveHome: "no" } });
-  for (const text of ["I need a two bedroom flat", brother, "Don’t save his", "No", "Yaba, 2m a year"]) await send(fourth, text);
+  for (const text of ["I need a two bedroom flat", brother, "Don’t save his", "No", "Yaba, 2m a year", "Yes"]) await send(fourth, text);
   assert.partialDeepStrictEqual(await state(fourth), { area: "Yaba", rent: 2_000_000 });
   // A question about saving is not a yes, whatever the planner makes of it.
   understood.set("Would it be okay to save it?", { purpose: "change_home", openItem: "new_home", extractedEntities: { saveHome: "yes" } });
@@ -1251,6 +1260,65 @@ test("a wish that the planner missed in an earlier message still leads to a ques
       assert.equal(await state(phone), undefined, first);
     } else assert.partialDeepStrictEqual(await state(phone), { area: "Yaba", rent: 2_000_000 }, first);
   }
+});
+
+test("a no to the home on offer does not end the wish not to save it", async t => {
+  const { send, state } = await quoting(t);
+  const offer = "I think 2m would be fine with me", later = "Don’t save it, I will come back to it later";
+  understood.set(offer, { purpose: "change_home", openItem: "new_home", extractedEntities: { maximumPriceNaira: 2_000_000 } });
+  for (const [n, purpose] of (["leave_home", "answer", "request_home_alert", "change_home"] as const).entries()) {
+    const phone = "+234801970680" + n;
+    understood.set(later, { purpose, extractedEntities: { saveHome: "no" } });
+    await send(phone, "I need a two bedroom flat in Yaba");
+    assert.match(await send(phone, offer), /Should I look for this: two bedroom flat, Yaba, up to ₦2,000,000 a year\?$/);
+    await send(phone, later);
+    if (purpose !== "change_home") await send(phone, "Any updates on the apartment?");
+    await send(phone, "No");
+    const reply = await send(phone, "1.8m a year");
+    if (purpose !== "change_home") assert.match(reply, /up to ₦1,800,000.*Nothing was saved\.$/s, purpose);
+    await send(phone, "Yes");
+    assert.equal(await state(phone), undefined, purpose);
+  }
+});
+
+test("a home is saved without a yes only while every message about it was plain", async t => {
+  const { send, state } = await quoting(t);
+  understood.set("Rent, and I will be paying every month", { purpose: "start_home", extractedEntities: { otherWishes: "pay monthly" } });
+  understood.set("To rent, but please don’t save it", { purpose: "start_home" });
+  understood.set("To rent please", { purpose: "start_home" });
+  understood.set("I want to pay every month", { purpose: "change_home", openItem: "new_home", extractedEntities: { otherWishes: "pay monthly" } });
+  understood.set("It must be furnished", { purpose: "change_home", openItem: "new_home", extractedEntities: { otherWishes: "furnished" } });
+  understood.set("No save am abeg", { purpose: "change_home", openItem: "new_home" });
+  understood.set("What does agreement fee mean?", null);
+  const flat = "I need a two bedroom flat in Yaba", whole = "two bedroom flat in Yaba, 2m a year", opener = "I’m looking for an apartment";
+  for (const [n, [messages, last, saves]] of ([
+    [[opener, "Rent"], whole, true], [[opener, "To rent please"], whole, true], [[flat], "2m a year", true], [["I need a two bedroom flat", "Yaba"], "2m a year", true],
+    [[opener, "Rent, and I will be paying every month"], whole, false], [[opener, "To rent, but please don’t save it"], whole, false],
+    [[flat, "I want to pay every month"], "2m a year", false], [[flat, "It must be furnished"], "2m a year", false],
+    [[flat, "No save am abeg"], "2m a year", false], [[flat, "What does agreement fee mean?"], "2m a year", false],
+  ] as const).entries()) {
+    const phone = "+23480197069" + String(n).padStart(2, "0"), name = messages.join(" > ");
+    for (const message of messages) await send(phone, message);
+    const reply = await send(phone, last);
+    if (!saves) {
+      assert.match(reply, /Should I look for this: two bedroom flat, Yaba, up to ₦2,000,000 a year\?$/, name);
+      assert.equal(await state(phone), undefined, name);
+      await send(phone, "Yes");
+    }
+    assert.partialDeepStrictEqual(await state(phone), { area: "Yaba", rent: 2_000_000 }, name);
+  }
+});
+
+test("wanting alerts for a home that is not saved yet shows its question again", async t => {
+  const { send, state } = await quoting(t);
+  const phone = "+2348019707010", both = "Yes, and tell me when you find one";
+  understood.set("Somewhere in Yaba for us, 2 bed, 2m tops", { purpose: "start_home", extractedEntities: inYaba });
+  understood.set(both, { purpose: "request_home_alert" });
+  await send(phone, "Somewhere in Yaba for us, 2 bed, 2m tops");
+  assert.match(await send(phone, both), /Should I look for this: two bedroom flat, Yaba, up to ₦2,000,000 a year\?$/);
+  assert.equal(await state(phone), undefined);
+  await send(phone, "Yes");
+  assert.partialDeepStrictEqual(await state(phone), { area: "Yaba", consent: false });
 });
 
 test("a home the planner read is never taken by the words of an order, a job, a seller or an item nearby", async t => {

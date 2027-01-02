@@ -87,7 +87,7 @@ export async function openItemsFor(db: AppDatabase, event: WhatsAppInboundWebhoo
 export async function preparePrivateTurn(db: AppDatabase, event: WhatsAppInboundWebhookEvent, now: string,
   options: PrivateTurnOptions & { focus?: TurnFocus; provider?: { name: string }; assistantToolsEnabled?: boolean; stagingCommerceEnv?: RuntimeEnv; homesBrowseTenantId?: string; inboxEvent?: { id: string } },
   // `note_saving`: another answer goes out, and the open home only keeps the wish whether to save it.
-  // `unread_home`: the planner failed. Neo then only asks, and only when it just asked about a home or the message mentions one.
+  // `unread_home`: the planner failed. Neo then only asks, and only when it just asked about a home or the message asks for one.
   review?: "start_home" | "resume_home" | "leave_home" | "change_home" | "stop_home" | "request_home_alert" | "unread_home" | "note_saving", homeChange?: HomeChange & { mentioned?: boolean },
 ): Promise<((tx: AppDatabase, userId: string, focus?: TurnFocus) => Promise<ReturnType<typeof presentPrivateReply>>) | undefined> {
   const route = event.channelRoute;

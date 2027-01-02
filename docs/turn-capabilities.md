@@ -47,7 +47,8 @@ also fails when this table and the code differ.
   offers (“Yes”, “Rent”, “Confirm change”) skip it. `propertyWatchIntent` in `property-watch.ts` is the whole list. The planner reads a message that
   names a home, or comes while a home is open, before any other rule can take it, and the turn uses that one reading.
   If the planner cannot tell, Neo asks its question. If the planner fails, Neo says “I couldn’t read that just now, so nothing changed”
-  and repeats its open question about the home. It never falls back to guessing from the words. A sale, a saved request or a price watch that
+  and repeats its open question about the home. It never falls back to guessing from the words. With no home question open, a message that only holds a word
+  such as “house” and asks for no home keeps its ordinary answer. A sale, a saved request or a price watch that
   only mentions a home word, such as a bed frame for sale, then keeps its own rules, as without that word.
   Once the planner read a message as one about a home, the words of other rules do not take it: “My landlord won’t refund my deposit” is not about an order.
   A message that the planner also reads as one about an order keeps the order rules. Support, STOP, privacy requests and identity numbers still come first.
@@ -57,7 +58,8 @@ also fails when this table and the code differ.
   of a request (`isPlainRequest` in `property-watch.ts`). “Preferably an estate” is one of them. Any other wish is shown first. Otherwise Neo shows the home and saves it after a yes: when the two differ, or when any word is left
   over, because it may be a question, a price, another period (“150k pm”), a second home or a wish. An unknown word can only lead to that question.
 - Only the planner reads whether someone wants a home saved: `saveHome` is `no`, `yes` or empty, with any purpose. No list of words decides it. A refusal that the
-  planner missed is a leftover word, so Neo asks before it saves, also when it came in an earlier message about that home. A no stays with that home, also when the message is mostly about something else, until they say yes.
+  planner missed is a leftover word, so Neo asks before it saves. A home that takes several messages is saved without a yes only while each of them was plain and nothing came in between: the question
+  keeps the message it answers (`plain`), and `allPlain` in `property-watch.ts` checks that it was the last one. A no stays with that home, also when the message is mostly about something else, until they say yes.
   It never moves to another home. Once the home is complete, Neo shows what it found, says “Nothing was saved.” and ends the question. A later yes to that home saves nothing either.
   A no also ends the offer to replace or change the saved search, and the search stays as it is. About the saved search itself, Neo asks whether to stop looking.
   “Yes, save it” right after “Should I look for this: …?” is a yes.

@@ -76,7 +76,7 @@ import { TURN_CAPABILITIES, capabilitiesForTurn, offeredVocabulary, plannerInstr
 import type { WhatsAppInboundWebhookEvent, WhatsAppProvider, WhatsAppOutboundMessage, WhatsAppOutboundDelivery, WhatsAppOutboundMessagePayload } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
 import { DEFAULT_PRESENTATION_ROUTE_CAPABILITIES, offerIdFromControlId, renderPresentation, resolveOfferReply, type Interaction, type InteractionChoice, type InteractionScope, type PresentationOffer } from "../../../platform/neo-api/src/shared/presentation";
 import { TURN_PURPOSES, withoutBoundChoiceState } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
-import { namesSelfContain, readHomesDetails } from "../../../platform/neo-api/src/homes/homes-language";
+import { isHomesDemandIntent, namesSelfContain, readHomesDetails } from "../../../platform/neo-api/src/homes/homes-language";
 import { isWatchRequest, outsideShopIntent, outsideShopTurn } from "./outside-shop-turn";
 import { asksForPriceWatch, handlePriceWatchTap, isPriceWatchControl, offerPriceWatch } from "./price-watch";
 import { listingIntent as ownListingIntent, listingView } from "./listing-view";
@@ -1251,7 +1251,7 @@ export async function ingestWhatsAppWebhook(
   // No reading, no guess: Neo asks its open question about a home again, or asks for the message again.
   if (plannerRecovery && openTurn && plannerMayRead && !navigation && !itemSearch && !savedRequestOwned && !privateReply && !priceSearch
       && !jobTurn && !sellerContact && !explicitOrderTracking && !requestedOrderRemedy) {
-    privateTurn = await preparePrivateTurn(db, event, now, privateTurnOptions, "unread_home", { mentioned: mentionsHome });
+    privateTurn = await preparePrivateTurn(db, event, now, privateTurnOptions, "unread_home", { mentioned: isHomesDemandIntent(event.body ?? "") || Boolean(readHomesDetails(event.body ?? "", now)?.namesHome) });
     if (privateTurn) {
       navigation = true;
       plan = { ...groundGreetingPlan(undefined), reason: "The planner could not read a message about a home" };

@@ -982,7 +982,8 @@ test("signed planner hints can open a review but never grant consent", async t =
     assert.equal(await tell(phone, words, "answer"), "General guidance.", words);
     assert.deepEqual([await areas(phone), calls - started], [[], 1], words);
     // Neo's question is still open.
-    await tell(phone, "Yaba, two bedroom flat, 1.5m a year");
+    assert.match(await tell(phone, "Yaba, two bedroom flat, 1.5m a year"), /Should I look for this: two bedroom flat, Yaba, up to ₦1,500,000 a year\?$/, words);
+    await tell(phone, "Yes");
     assert.deepEqual(await areas(phone), ["Yaba"], words);
     // Should the planner take one of them for a home they want, it is shown, not saved.
     const taken = await askedHome();
