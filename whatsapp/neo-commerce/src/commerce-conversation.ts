@@ -70,6 +70,8 @@ import { composeGreetingReply, createOpenAiGreetingWriter, fallbackGreeting, nor
 import { claimsFollowUp, UNSAVED_FOLLOW_UP, unprovenPaymentReply, asksAboutWebAccess, CONVERSATIONAL_ACTS, CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, CONVERSATIONAL_REPLY_PROMPT_VERSION, composeConversationalReply, createOpenAiConversationalReplyChecker, createOpenAiConversationalReplyWriter, fallbackConversationalReply, type ConversationalAct, type ConversationalReply, type ConversationalReplyContext, type ConversationHistory, type NeoCapability, checkClarificationQuestion, type ClarificationQuestionCheck } from "../../../platform/neo-api/src/shared/conversation-about-neo";
 import { composeWebLookupReply, detectWebLookupRequest, formatWebLookupUnavailableReply, type WebLookupProvider, type WebLookupReplyResult } from "../../../platform/neo-api/src/shared/conversation-web-lookup";
 import { commerceChatCapabilities } from "./commerce-capabilities";
+import { nativeRecent } from "./native-context";
+import { nativePayload, nativePlan } from "./native-router";
 import { capabilitiesForTurn, offeredVocabulary, plannerInstructions, withinCapabilities } from "../../../platform/neo-api/src/shared/turn-capabilities";
 import type { WhatsAppInboundWebhookEvent, WhatsAppProvider, WhatsAppOutboundMessage, WhatsAppOutboundDelivery, WhatsAppOutboundMessagePayload } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
 import { DEFAULT_PRESENTATION_ROUTE_CAPABILITIES, offerIdFromControlId, renderPresentation, resolveOfferReply, type Interaction, type InteractionChoice, type InteractionScope, type PresentationOffer } from "../../../platform/neo-api/src/shared/presentation";
@@ -408,7 +410,8 @@ export function createConversationPlannerFromEnv(env: RuntimeEnv): ConversationP
   const provider = optional(env.AI_DRAFT_PROVIDER) ?? "openai";
 
   if (provider === "openai") {
-    return createOpenAiConversationPlanner({
+    const create = env.APP_ENV === "staging" && env.STAGING_NATIVE_PLANNER_ENABLED ? createNativeConversationPlanner : createOpenAiConversationPlanner;
+    return create({
       apiKey: required(env.OPENAI_API_KEY ?? env.AI_DRAFT_API_KEY ?? env.DEEPSEEK_API_KEY, "OpenAI or DeepSeek API key"),
       model: env.AI_DRAFT_MODEL,
       baseUrl: env.AI_DRAFT_BASE_URL,
@@ -419,7 +422,25 @@ export function createConversationPlannerFromEnv(env: RuntimeEnv): ConversationP
 }
 
 export function createOpenAiConversationPlanner(config: OpenAiConversationPlannerConfig): ConversationPlanner {
-  return { ...createOpenAiConversationPlannerProvider(config, {
+  return buildPlanner(config, false);
+}
+
+export function createNativeConversationPlanner(config: OpenAiConversationPlannerConfig): ConversationPlanner {
+  return buildPlanner(config, true);
+}
+
+function buildPlanner(config: OpenAiConversationPlannerConfig, native: boolean): ConversationPlanner {
+  const fields = (input: ConversationPlannerInput) => plannerFormat(input).schema.properties;
+  return { usesRecentHistory: native, ...createOpenAiConversationPlannerProvider(config, native ? {
+    payload: (model, input) => nativePayload(model, input, plannerCapabilities(input), fields(input)),
+    interpret: (output, input) => {
+      const offered = plannerCapabilities(input);
+      const plan = isWithheldMessage(input.body) ? output : nativePlan(output, offered, fields(input));
+      return constrainConversationPlan(withinCapabilities(normalizeConversationPlan(plan), offered), input);
+    },
+    promptVersion: "neo-native-router-v1",
+    schemaVersion: "neo-native-decision-v1",
+  } : {
     payload: openAiConversationPlannerPayload,
     interpret: (output, input) => constrainConversationPlan(withinCapabilities(normalizeConversationPlan(output), plannerCapabilities(input)), input),
     promptVersion: CONVERSATION_PLANNER_PROMPT_VERSION,
@@ -814,8 +835,14 @@ export async function ingestWhatsAppWebhook(
   };
   // Read just before a plan is asked for, and once in a turn. Most fixed answers never need it.
   let openItems: ReturnType<typeof openItemsFor> | undefined;
-  const readOpenItems = async () => {
+  let history: ReturnType<typeof readConversationHistory> | undefined;
+  const readHistory = () => history ??= existingSession
+    ? readConversationHistory(db, existingSession.id, event.fromPhoneNumber, now).catch(() => undefined)
+    : Promise.resolve(undefined);
+  const inputForPlan = async () => {
     if (privateEnabled && homesHere) plannerInput.openItems = await (openItems ??= openItemsFor(db, event, now, homesHere, { sessionId: existingSession?.id, inboundEventId: input.inboxEvent?.id }));
+    // Keep history off the shared input recorded for replay.
+    return conversationPlanner.usesRecentHistory ? { ...plannerInput, recent: nativeRecent(await readHistory()) } : plannerInput;
   };
   const activityTurn = personalRoute && (input.savedRequestsEnabled || privateEnabled) && activityIntent(event, privateEnabled);
   const sale = canNavigate && existingSession
@@ -868,8 +895,7 @@ export async function ingestWhatsAppWebhook(
     setsHomeAside: async () => {
       if (conversationSupportHold || lexicalSupportRequested || input.lateEvent || event.forwarded || hasSensitiveIdentityEvent(event)) return;
       try {
-        await readOpenItems();
-        const plan = withinCapabilities(await conversationPlanner.plan({ ...plannerInput, body: turn.body }), offered);
+        const plan = withinCapabilities(await conversationPlanner.plan({ ...await inputForPlan(), body: turn.body }), offered);
         return (plan.purpose === "leave_home" || plan.purpose === "stop_home") && choosesOnlyPurpose(plan) ? { purpose: plan.purpose, item: plan.openItem } : undefined;
       } catch { return; }
     },
@@ -1000,8 +1026,7 @@ export async function ingestWhatsAppWebhook(
       intents: [{ type: "seller_action", confidence: 1 }], conversationalAct: "none", reason: "A shop command used by name" };
   } else {
     try {
-      await readOpenItems();
-      const proposed = await conversationPlanner.plan(plannerInput);
+      const proposed = await conversationPlanner.plan(await inputForPlan());
       proposedIntent = proposed.intent;
       // Owning a shop is not asking about it. A shop read the planner did not spell out is ordinary conversation too.
       const within = withinCapabilities(proposed, offered);
@@ -1299,9 +1324,7 @@ export async function ingestWhatsAppWebhook(
           || returnLaterContinueRequested
           || (commerceEnabled && isReturnLaterCancelRequest(event.body)),
       });
-  const conversationHistory = conversationalTurn?.kind === "chat" && existingSession
-    ? await readConversationHistory(db, existingSession.id, event.fromPhoneNumber, now).catch(() => undefined)
-    : undefined;
+  const conversationHistory = conversationalTurn?.kind === "chat" ? await readHistory() : undefined;
   const helpText = event.body?.trim() ?? "";
   const privateHelp = conversationalTurn?.knownHelpPhrase && privateTenant
     && (WHAT_CAN_YOU_DO.test(helpText) || /^(?:help|menu)[!.?]*$/i.test(helpText));
@@ -12839,13 +12862,15 @@ function isUnsafePaymentMutationRequest(body: string): boolean {
 }
 
 function openAiConversationPlannerPayload(model: string, input: ConversationPlannerInput): Record<string, unknown> {
+  return { model, input: conversationPlannerMessages(input), text: { format: plannerFormat(input) } };
+}
+
+export type PlannerFields = ReturnType<typeof plannerFormat>["schema"]["properties"];
+
+function plannerFormat(input: ConversationPlannerInput) {
   const vocabulary = offeredVocabulary(plannerCapabilities(input));
   const photoShown = plannerCapabilities(input).includes("shown_photo");
   return {
-    model,
-    input: conversationPlannerMessages(input),
-    text: {
-      format: {
         type: "json_schema",
         name: "neo_whatsapp_conversation_plan",
         strict: true,
@@ -12985,8 +13010,6 @@ function openAiConversationPlannerPayload(model: string, input: ConversationPlan
             "catalogueOverview", ...(photoShown ? ["aboutPhoto"] : []),
           ],
         },
-      },
-    },
   };
 }
 

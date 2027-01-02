@@ -1,0 +1,85 @@
+import "./support/block-network";
+import assert from "node:assert/strict";
+import { createHmac, randomUUID } from "node:crypto";
+import test from "node:test";
+import { createNativeConversationPlanner } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
+import { openTestDatabase, runMigrations } from "../src/shared/db";
+import { runDurableWorkerOnce } from "../src/shared/durable-queue";
+import { mockPaymentProvider } from "../src/shared/payments";
+import { createChannelRouteDirectory, defineChannelRoute } from "../src/shared/platform/channel-routing";
+import { createRuntimeWorkerHandlers, receiveWhatsAppCallback } from "../src/shared/provider-runtime";
+import { mockLogisticsProvider } from "../src/shared/shipments";
+import { mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
+
+test("signed Native turns resume the right rental after shopping and review a change without applying it", async t => {
+  const db = openTestDatabase();
+  t.after(() => db.close());
+  await runMigrations(db);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T09:50:00Z") });
+  const route = defineChannelRoute({
+    schemaVersion: "neo-channel-route-v1", routeId: "commerce-primary", channel: "whatsapp", provider: "meta",
+    accountId: "12345", addressId: "12346", tenantId: "neo", domain: "commerce", environment: "test",
+    eventContractVersion: "neo-commerce-provider-events-v1", turnContractVersion: "neo-commerce-whatsapp-turn-v1", enabled: true,
+    operationalProfile: { displayAddress: "+2348019000011", credentialProfileId: "fake", credentialVersion: "v1",
+      featureProfileId: "test", templateProfileId: "test", flowProfileId: "test", evidenceProfileId: "test" },
+  });
+  const replies: string[] = [];
+
+  const planner = createNativeConversationPlanner({ apiKey: "test", baseUrl: "https://model.invalid", maximumAttempts: 1 });
+  let purpose = "answer";
+  const decisions: string[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    const request = JSON.parse(String(init.body));
+    const common = { confidence: 0.99, clarificationQuestion: "", language: "en-NG", purpose };
+    const decision = purpose === "answer"
+      ? { name: "conversation", args: { ...common, conversationalAct: "chat" } }
+      : { name: "homes", args: { ...common, openItem: "saved_home",
+          extractedEntities: { productQuery: "", productId: "", colour: "", size: "", quantity: 0,
+            location: purpose === "change_home" ? "Yaba" : "", deliveryTiming: "", minimumPriceNaira: 0,
+            maximumPriceNaira: 0, orderReference: "", otherWishes: "", requestedVariants: [] } } };
+    if (decision.name === "homes") assert.match(JSON.stringify(request.input), /saved_home/);
+    if (purpose === "resume_home") assert.match(JSON.stringify(JSON.parse(request.input[1].content).recent), /My purchases/);
+    decisions.push(purpose);
+    return Response.json({ output_text: JSON.stringify({ decision }) });
+  });
+  const handlers = createRuntimeWorkerHandlers(db, {
+    whatsappProvider: { ...mockWhatsAppProvider, async sendMessage(message) {
+      replies.push(message.body ?? message.interactive?.body ?? "");
+      return { providerMessageId: randomUUID() };
+    } },
+    paymentProvider: mockPaymentProvider, logisticsProvider: mockLogisticsProvider, conversationPlanner: planner,
+    whatsappDeliveryMode: "direct", paymentDeliveryMode: "outbox", logisticsDeliveryMode: "outbox",
+    automatedCommerceWritesEnabled: false, commerceEnabled: true, privateTurnsEnabled: true,
+    homesBrowseTenantId: "neo-homes", assistantToolsEnabled: true,
+  });
+  const phone = "+2348019700092";
+  async function send(body: string) {
+    t.mock.timers.tick(1000);
+    const eventId = randomUUID();
+    const rawBody = JSON.stringify({ eventId, providerMessageId: eventId, fromPhoneNumber: phone,
+      messageType: "text", body, occurredAt: new Date().toISOString(),
+      channelAddress: { businessAccountId: route.accountId, phoneNumberId: route.addressId } });
+    const receipt = await receiveWhatsAppCallback(db, {
+      provider: mockWhatsAppProvider, rawBody, environment: "test", allowMockNotificationRoute: true,
+      channelRoutes: createChannelRouteDirectory(route),
+      signature: "sha256=" + createHmac("sha256", "mock-whatsapp-webhook-secret").update(rawBody).digest("hex"),
+    });
+    replies.length = 0;
+    await runDurableWorkerOnce(db, { inbox: handlers.inbox, outbox: async () => {} }, { now: new Date().toISOString() });
+    assert.ok(await db.queryOne("SELECT 1 FROM inbox_events WHERE id=$1 AND status='completed'", [receipt.event.id]));
+    const text = replies.join(" ");
+    t.diagnostic(text);
+    return text;
+  }
+
+  assert.match(await send("I’m looking for a two bedroom flat in Lekki. My budget is 900k per year."), /Lekki/);
+  assert.doesNotMatch(await send("My purchases"), /Lekki/);
+  decisions.length = 0;
+  purpose = "resume_home";
+  assert.match(await send("Back to that place I asked about"), /Lekki.*900,000/);
+  purpose = "change_home";
+  assert.match(await send("I go to the office three days a week, so Yaba is better"), /Yaba.*Nothing has changed yet/is);
+  assert.deepEqual(decisions, ["resume_home", "change_home"]);
+  assert.deepEqual(await db.query("SELECT area_label, notification_consent FROM homes_search_subscriptions"),
+    [{ area_label: "Lekki", notification_consent: false }]);
+});
