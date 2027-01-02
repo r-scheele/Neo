@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import { createHash } from "node:crypto";
 
 import type { AppDatabase } from "../shared/db";
@@ -60,34 +61,102 @@ export async function recordNeoWorkspaceAuditEvent(db: AppDatabase, input: {
   const metadata = sanitizeMetadata(input.metadata ?? {});
   const metadataJson = canonicalJson(metadata);
   if (metadataJson.length > 8192) throw new NeoWorkspaceAuditError("invalid_payload", "Audit metadata is too large.");
+  const event = { workspaceId, actor, action, subjectType, subjectId, correlationId, metadata, metadataJson, now };
+  const batch = auditBatch.getStore();
+  if (batch?.open && batch.workspaceId === workspaceId) {
+    batch.head ??= lockAuditChain(batch.db, workspaceId);
+    const head = await batch.head;
+    if (!batch.open) throw new NeoWorkspaceAuditError("invalid_input", "The audit batch has already been saved.");
+    const row = nextAuditRow(head, event);
+    batch.rows.push(row);
+    return mapAuditRow(row);
+  }
   return await db.transaction(async (transaction) => {
-    const workspace = await transaction.queryOne<{ id: string }>("SELECT id FROM neo_workspaces WHERE id = $1", [workspaceId]);
-    if (!workspace) throw new NeoWorkspaceAuditError("not_found", "Workspace not found.");
-    await transaction.execute("SELECT pg_advisory_xact_lock(hashtext($1))", [`neo-workspace-audit:${workspaceId}`]);
-    const previous = await transaction.queryOne<{ sequence_number: number; digest_sha256: string }>(
-      "SELECT sequence_number, digest_sha256 FROM neo_workspace_audit_events WHERE workspace_id = $1 ORDER BY sequence_number DESC LIMIT 1",
-      [workspaceId],
-    );
-    const sequenceNumber = (previous?.sequence_number ?? 0) + 1;
-    const id = createSortableId(new Date(now));
-    const previousDigest = previous?.digest_sha256 ?? undefined;
-    const digestSha256 = computeAuditDigest({
-      id, workspaceId, sequenceNumber, actorType: actor.type, ...(actor.userId ? { actorUserId: actor.userId } : {}),
-      action, subjectType, subjectId, correlationId, metadata, ...(previousDigest ? { previousDigest } : {}), createdAt: now,
-    });
-    await transaction.execute(
-      `INSERT INTO neo_workspace_audit_events (
-        id, workspace_id, sequence_number, actor_type, actor_user_id, action, subject_type, subject_id, correlation_id,
-        metadata_json, previous_digest, digest_sha256, created_at
-      ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)`,
-      [id, workspaceId, sequenceNumber, actor.type, actor.userId ?? null, action, subjectType, subjectId, correlationId, metadataJson, previousDigest ?? null, digestSha256, now],
-    );
-    const row = await transaction.queryOne<AuditRow>("SELECT * FROM neo_workspace_audit_events WHERE id = $1", [id]);
-    if (!row) throw new NeoWorkspaceAuditError("not_found", "Audit event not found.");
+    const row = nextAuditRow(await lockAuditChain(transaction, workspaceId), event);
+    await insertAuditRows(transaction, [row]);
     return mapAuditRow(row);
   });
 }
 
+type AuditChainHead = { sequenceNumber: number; digest?: string };
+type AuditBatch = { db: AppDatabase; workspaceId: string; open: boolean; head?: Promise<AuditChainHead>; rows: AuditRow[] };
+const auditBatch = new AsyncLocalStorage<AuditBatch>();
+
+/**
+ * Saves every audit event this workspace records during the action with one insert at the end of the action.
+ * The first event locks the chain until the transaction ends, and each event takes its place in the chain when it is recorded.
+ * So order, digests and lock order are those of separate inserts. The action must not read the events it records.
+ * Every event recorded inside the action joins its transaction. Do not nest batches of two workspaces.
+ */
+export async function withNeoWorkspaceAuditBatch<T>(db: AppDatabase, workspaceId: string, action: (transaction: AppDatabase) => Promise<T>): Promise<T> {
+  return await db.transaction(async (transaction) => {
+    const outer = auditBatch.getStore();
+    if (outer?.open && outer.workspaceId === workspaceId) return await action(transaction);
+    const batch: AuditBatch = { db: transaction, workspaceId, open: true, rows: [] };
+    const save = async () => {
+      batch.open = false;
+      if (batch.rows.length) await insertAuditRows(transaction, batch.rows);
+    };
+    const result = await auditBatch.run(batch, async () => await action(transaction)).catch(async (error: unknown) => {
+      // The caller may catch this error and still commit its own transaction, so the events must stay with the data they describe.
+      // After a database error this insert fails too, and that transaction can only roll back.
+      await save().catch(() => undefined);
+      throw error;
+    });
+    await save();
+    return result;
+  });
+}
+
+async function lockAuditChain(transaction: AppDatabase, workspaceId: string): Promise<AuditChainHead> {
+  // The workspace row first, as in workspace-billing.ts: archiving takes both locks in this order too.
+  const workspace = await transaction.queryOne<{ id: string }>(
+    "SELECT w.id, pg_advisory_xact_lock(hashtext($2)) FROM (SELECT id FROM neo_workspaces WHERE id = $1 FOR KEY SHARE) w", [workspaceId, `neo-workspace-audit:${workspaceId}`],
+  );
+  if (!workspace) throw new NeoWorkspaceAuditError("not_found", "Workspace not found.");
+  // A separate statement: only a snapshot taken after the lock is granted includes the previous writer's last event.
+  const previous = await transaction.queryOne<{ sequence_number: number; digest_sha256: string }>(
+    "SELECT sequence_number, digest_sha256 FROM neo_workspace_audit_events WHERE workspace_id = $1 ORDER BY sequence_number DESC LIMIT 1",
+    [workspaceId],
+  );
+  return { sequenceNumber: previous?.sequence_number ?? 0, digest: previous?.digest_sha256 };
+}
+
+function nextAuditRow(head: AuditChainHead, event: {
+  workspaceId: string; actor: NeoWorkspaceAuditActor; action: string; subjectType: string; subjectId: string;
+  correlationId: string; metadata: Record<string, unknown>; metadataJson: string; now: string;
+}): AuditRow {
+  const { workspaceId, actor, action, subjectType, subjectId, correlationId, metadata, metadataJson, now } = event;
+  const sequenceNumber = head.sequenceNumber + 1;
+  const id = createSortableId(new Date(now));
+  const previousDigest = head.digest;
+  const digestSha256 = computeAuditDigest({
+    id, workspaceId, sequenceNumber, actorType: actor.type, ...(actor.userId ? { actorUserId: actor.userId } : {}),
+    action, subjectType, subjectId, correlationId, metadata, ...(previousDigest ? { previousDigest } : {}), createdAt: now,
+  });
+  head.sequenceNumber = sequenceNumber;
+  head.digest = digestSha256;
+  return {
+    id, workspace_id: workspaceId, sequence_number: sequenceNumber, actor_type: actor.type, actor_user_id: actor.userId ?? null,
+    action, subject_type: subjectType, subject_id: subjectId, correlation_id: correlationId, metadata_json: metadataJson,
+    previous_digest: previousDigest ?? null, digest_sha256: digestSha256, created_at: now,
+  };
+}
+
+async function insertAuditRows(transaction: AppDatabase, rows: readonly AuditRow[]): Promise<void> {
+  const column = (key: keyof AuditRow) => rows.map((row) => row[key]);
+  await transaction.execute(
+    `INSERT INTO neo_workspace_audit_events (
+      id, workspace_id, sequence_number, actor_type, actor_user_id, action, subject_type, subject_id, correlation_id,
+      metadata_json, previous_digest, digest_sha256, created_at
+    ) SELECT * FROM unnest(
+      $1::text[], $2::text[], $3::int[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[], $9::text[],
+      $10::text[], $11::text[], $12::text[], $13::text[])`,
+    [column("id"), column("workspace_id"), column("sequence_number"), column("actor_type"), column("actor_user_id"), column("action"),
+      column("subject_type"), column("subject_id"), column("correlation_id"), column("metadata_json"), column("previous_digest"),
+      column("digest_sha256"), column("created_at")],
+  );
+}
 
 export async function insertNeoCoreAuditLog(db: AppDatabase, workspaceId: string, input: {
   actor: { actorType: "user"; actorId: string }; action: string; entityType: string; entityId: string;

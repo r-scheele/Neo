@@ -289,10 +289,10 @@ async function submitStaffFormDraft(
       if (!(await readNeoRecoveredFormResubmission(tx, context.actorUserId, input)).canResubmit) throw unavailable();
     }
     else if (draft.created_by_user_id !== context.actorUserId) throw unavailable();
-    const roster = await prepareFormSubmission(tx, input, draft, lookupUploads);
+    const prepared = await prepareFormSubmission(tx, input, draft, lookupUploads);
     return await commitPreparedProgrammeForm(tx, {
       workspaceId: input.workspaceId, instanceId: input.instanceId, submissionId: input.submissionId,
-      roster, actorUserId: context.actorUserId,
+      ...prepared, actorUserId: context.actorUserId,
     });
   });
 }
@@ -307,10 +307,10 @@ export async function submitPublicNeoFormDraft(
     await lockOpenInstance(tx, input, input.submissionId);
     const draft = await readBoundDraft(tx, input);
     if (draft.status === "submitted") throw unavailable();
-    const roster = await prepareFormSubmission(tx, input, draft, lookupUploads);
+    const prepared = await prepareFormSubmission(tx, input, draft, lookupUploads);
     const submitted = await commitPreparedProgrammeForm(tx, {
       workspaceId: input.workspaceId, instanceId: input.instanceId, submissionId: input.submissionId,
-      roster, token: input.token, validatedDocumentOmissions: input.omitUncheckedDocuments,
+      ...prepared, token: input.token, validatedDocumentOmissions: input.omitUncheckedDocuments,
     });
     if (submitted.status !== "submitted" || !submitted.submittedAt) {
       throw new NeoFormDraftError("conflict", "The submission receipt is unavailable.");
@@ -321,7 +321,7 @@ export async function submitPublicNeoFormDraft(
 
 async function prepareFormSubmission(tx: AppDatabase, input: DraftSubmission, draft: Binding, lookupUploads?: NeoFormUploadLookup) {
   if (draft.revision !== input.expectedRevision) throw new NeoFormDraftError("conflict", "Review the latest draft before submitting.");
-  if (draft.status === "submitted") return [];
+  if (draft.status === "submitted") return { roster: [] };
   if (draft.status !== "draft" && draft.status !== "changes_requested") throw unavailable();
 
   const { compiled } = await loadNeoApplicationDefinitionVersion(tx, { workspaceId: input.workspaceId, versionId: draft.version_id });
@@ -423,7 +423,7 @@ async function prepareFormSubmission(tx: AppDatabase, input: DraftSubmission, dr
     "UPDATE neo_form_drafts SET ready_to_submit = TRUE, duplicate_key = $4 WHERE workspace_id = $1 AND instance_id = $2 AND submission_id = $3",
     [input.workspaceId, input.instanceId, input.submissionId, duplicateKey ?? null],
   );
-  return players;
+  return { roster: players, version: { id: draft.version_id, definition: compiled.definition } };
 }
 
 function formDuplicateKey(

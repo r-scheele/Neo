@@ -254,6 +254,11 @@ and [the multi-vertical platform audit](../audits/neo-multi-vertical-platform-au
   versioned code registry classifies every new `neo_*` table with category, sensitive
   fields, retention, deletion method and legal-hold support, enforced by a migration
   coverage ratchet test.
+- A form submission saves its audit events with one insert at the end of its transaction
+  (`withNeoWorkspaceAuditBatch`), and new roster rows with one insert too. The first event
+  still locks the workspace chain, and every event takes its number and digest when it is
+  recorded, so the chain is the one separate inserts would write. This keeps the time a team
+  registration holds the programme lock independent of the number of new players.
 - Workspace change history also requires ownership. It pages through 50 events at a
   time and shows only approved permission, application publication and retirement,
   and public access grant details. Application scopes and programme-scoped grants
