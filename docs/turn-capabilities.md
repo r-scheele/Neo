@@ -137,6 +137,31 @@ A search made only in the app is not listed.
 
 Code: `openItemsFor` in `private-turn.ts` and `openHomes` in `property-watch.ts`.
 
+## When Neo does not understand
+
+The planner answers `understood` before it chooses anything. It is told to read the meaning of the whole message, and to answer
+`false` when the message could mean two things that would be handled differently, points at something it cannot identify, or would
+need a guess. That sets `unclear` on the plan.
+
+An unclear plan only asks. `withinCapabilities` removes its intent, values, tools, changes and purpose, so nothing is searched,
+saved or changed, and whatever was already open stays open. A half-finished sale waits, so that a bare “yes” answers Neo’s
+question and not the sale; its buttons still work. The reply is the planner's one question if it passes the usual question
+checks (one question mark, 140 characters, the reply check), and otherwise "I’m not sure what you mean. Can you say it another way,
+or tell me what you want me to do?"
+
+The next reading within 30 minutes gets that question as `neoAsked`, so a short answer can be understood. Only the question Neo
+asked is sent, not the chat, and only while it is still Neo's latest message.
+
+What this does not cover:
+
+- Exact commands, taps, a step waiting for a typed answer, support and protected requests never depend on `understood`.
+- A photo with a caption is not held back: the assistant can see the photo, and the planner cannot.
+- The next reading gets Neo's question, not the message that was not understood.
+- Fixed wording rules that claim a message before the planner still run first. A message they claim is not checked for meaning.
+- A planner that failed or was too slow is not "unclear"; the failure path is unchanged.
+- The model can be confident and wrong. The tests script the planner, so how often the real model says it did not understand, or
+  should have, is not measured.
+
 ### What the model reads from earlier messages
 
 Before an earlier message goes back to a model, links become `[link]` and long numbers (six digits or more, however they are spaced)
@@ -184,6 +209,8 @@ measured: the tests use scripted plans.
 ```bash
 cd platform/neo-api
 npm run test:postgres:sharded -- test/turn-capabilities.test.ts
+# Asking instead of guessing
+npm run test:postgres:sharded -- test/understand-or-ask.test.ts
 # The "No" to an unmade payment, and the payment offer before and after certification
 npm run test:postgres:sharded -- test/neutral-entry-boundary.test.ts test/reply-preferences-live.test.ts
 ```
