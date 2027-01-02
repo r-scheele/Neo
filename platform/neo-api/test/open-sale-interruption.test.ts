@@ -75,7 +75,7 @@ for (const between of [...TALK, ...OTHER]) test(`the preview can still be saved 
 });
 
 // These openings used to get the site's entry page, which replaced the open item and lost it.
-for (const message of ["Actually, I would take 345k for it", "Correction: 345k", "Actually never mind the area", "Edit", "The phone is used and I want 345k now"]) for (const saved of [false, true])
+for (const message of ["Actually, I would take 345k for it", "Correction: 345k", "Actually never mind the area", "Edit", "The phone is used and I want 345k now", "Actually, I want to sell it for 345k", "I want to sell"]) for (const saved of [false, true])
   test(`“${message}” does not replace ${saved ? "a saved" : "an unsaved"} item with the site's entry page`, async () => {
     const phone = person();
     const preview = await send(phone, SALE);
