@@ -1,6 +1,6 @@
 import { eraseParticipantDeliveries } from "../commerce/personal-delivery";
 import { eraseParticipantNotifications } from "./notifications/store";
-import { CHAT_HOME_PARTICIPANTS, eraseLinkedHomesParticipant, HOMES_ERASURE_HOLD_DAYS, HOMES_STAFF_AUDIT_ENTITY_TYPES } from "../homes/homes-privacy";
+import { CHAT_HOME_PARTICIPANTS, eraseHomesParticipants, HOMES_ERASURE_HOLD_DAYS, HOMES_STAFF_AUDIT_ENTITY_TYPES } from "../homes/homes-privacy";
 import { randomUUID } from "node:crypto";
 import { eraseParticipantDemandRequests } from "../neo-core/demand-requests";
 import { eraseParticipantProfileMemory, hasParticipantProfileMemory } from "../neo-core/profile-memory";
@@ -117,7 +117,7 @@ export type RunPrivacyFulfilmentInput = {
  * What Neo asked this person about their home search on WhatsApp, answered or not. These rows are kept under the canonical user,
  * so Homes erasure, which looks for the participant, leaves them. Staff actions have other types and stay with Homes erasure.
  */
-const HOMES_CHAT_QUESTIONS = `(domain = 'homes' AND action_type IN ('property_kind', 'which_home', 'property_watch', 'replace_search',
+export const HOMES_CHAT_QUESTIONS = `(domain = 'homes' AND action_type IN ('property_kind', 'which_home', 'property_watch', 'replace_search',
   'change_rent', 'change_search', 'activate_search', 'pause_search', 'resume_search', 'delete_search', 'complete_search'))`;
 
 /**
@@ -871,21 +871,21 @@ async function fulfilPrivacyRequest(db: AppDatabase, input: RunPrivacyFulfilment
   });
   for (const handler of privacyFulfilmentRegistry) await handler.plan(db, input.subject, input.now);
 
-  // Loss of access comes before any category: the linked Homes participant is erased (its
+  // Loss of access comes before any category: the person's Homes participant is erased (its
   // sessions, proofs and queued work keyed by the number) while the number and the queue keys
   // are still intact, and a legal hold on a category never keeps that access alive.
   if (input.executionEnabled) {
-    const homes = await eraseLinkedHomesParticipant(db, { userId: input.subject.userId, requestId: input.subject.requestId, now: input.now });
+    const holds = await eraseHomesParticipants(db, { userId: input.subject.userId, requestId: input.subject.requestId, now: input.now });
     // An open Homes safety report and its evidence stay with the safety team until it is closed,
     // at most HOMES_ERASURE_HOLD_DAYS. Recorded for the request's history; counts only.
-    if (homes?.holds) {
+    if (holds) {
       await lifecycle.record({
         eventKey: `${input.subject.requestId}:homes:safety_report_held`,
         stage: "action",
         outcome: "completed",
         code: "privacy.fulfilment.homes_safety_report_held",
         occurredAt: input.now,
-        metadata: { holds: homes.holds, maxDays: HOMES_ERASURE_HOLD_DAYS },
+        metadata: { holds, maxDays: HOMES_ERASURE_HOLD_DAYS },
       });
     }
   }

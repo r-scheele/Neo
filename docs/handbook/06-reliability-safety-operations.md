@@ -239,7 +239,8 @@ inspection-event and staff-action trigger functions pin `search_path` to their s
 neither a temporary table nor a function planted earlier on the session path can fake that state. Canonical account erasure erases the linked
 Homes participant first. A home search started in the WhatsApp chat does not link its participant. Erasure
 finds that one from the search's first event, which names the user who sent the message, and never from a
-matching number alone. This comes before any fulfilment category and while queue keys still hold the number
+matching number alone. Erasure takes a whole participant, so it leaves one that no longer holds the user's number, or on
+which another account also started a search. The deletion is then blocked until staff have looked at it. This comes before any fulfilment category and while queue keys still hold the number
 (keys are read from `conversation_key` and `aggregate_id`, never from payloads), then deletes
 checkout identity proofs and sets `identity_state = 'erased'`. Expired
 proofs are purged hourly. The same identity step deletes the account's scoped web handoff records

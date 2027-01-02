@@ -217,31 +217,40 @@ export async function deleteHomesParticipantData(db: AppDatabase, input: {
 
 /**
  * Participants a user ($1) got by starting a home search in the WhatsApp chat, which does not link them. The first event of that
- * search names the user who sent the signed message. The same number alone is not enough.
+ * search names the user who sent the signed message. The same number alone is not enough. While one is left, a deletion is not complete.
  */
 export const CHAT_HOME_PARTICIPANTS = `FROM homes_participants p WHERE p.user_id IS NULL AND p.erased_at IS NULL
   AND EXISTS (SELECT 1 FROM homes_search_subscriptions s JOIN homes_search_events e ON e.subscription_id = s.id AND e.tenant_id = s.tenant_id
     WHERE s.tenant_id = p.tenant_id AND s.participant_id = p.id AND e.event_type = 'search_draft_created' AND e.actor_id = $1)`;
 
-/** Erases the Homes participant of a canonical user, for canonical account erasure: the linked one, or the one from their WhatsApp chat. */
-export async function eraseLinkedHomesParticipant(
-  db: AppDatabase,
-  input: { userId: string; requestId: string; now: string },
-): Promise<HomesErasureResult | undefined> {
-  await db.execute(
-    `UPDATE homes_participants SET user_id = $1 WHERE id = (SELECT p.id ${CHAT_HOME_PARTICIPANTS} ORDER BY p.created_at DESC LIMIT 1)
-       AND NOT EXISTS (SELECT 1 FROM homes_participants WHERE user_id = $1)`,
-    [input.userId],
+/**
+ * The Homes participants a canonical account deletion may erase: the linked one, and those from the user's WhatsApp chat. One from the chat
+ * counts only while it still holds the user's number and nobody else with an account started a search on it, because erasure takes the
+ * whole participant. Any other stays, and the deletion is not complete until someone has looked at it.
+ */
+export async function homesParticipantsToErase(db: AppDatabase, userId: string): Promise<{ id: string; tenant_id: string }[]> {
+  return await db.query<{ id: string; tenant_id: string }>(
+    `SELECT p.id, p.tenant_id FROM homes_participants p WHERE p.erased_at IS NULL AND (p.user_id = $1 OR (p.id IN (SELECT p.id ${CHAT_HOME_PARTICIPANTS})
+       AND p.canonical_phone = (SELECT phone_number FROM users WHERE id = $1)
+       AND NOT EXISTS (SELECT 1 FROM homes_search_subscriptions s JOIN homes_search_events e ON e.subscription_id = s.id AND e.tenant_id = s.tenant_id
+         JOIN users u ON u.id = e.actor_id WHERE s.tenant_id = p.tenant_id AND s.participant_id = p.id AND u.id <> $1 AND u.identity_state <> 'erased')))
+     ORDER BY p.user_id NULLS LAST, p.tenant_id, p.id`,
+    [userId],
   );
-  const linked = await db.queryOne<{ id: string; tenant_id: string }>(
-    "SELECT id, tenant_id FROM homes_participants WHERE user_id = $1 AND erased_at IS NULL",
-    [input.userId],
-  );
-  if (!linked) return undefined;
-  return await deleteHomesParticipantData(db, {
-    tenantId: linked.tenant_id, participantId: linked.id, actorId: "privacy-fulfilment", sourceEventId: `privacy:${input.requestId}`,
-    traceId: `privacy:${input.requestId}`, authority: { kind: "canonical_privacy_request", requestId: input.requestId }, now: input.now,
-  });
+}
+
+/** Erases every Homes participant of a canonical user, for canonical account erasure. Returns how many safety reports are held. */
+export async function eraseHomesParticipants(db: AppDatabase, input: { userId: string; requestId: string; now: string }): Promise<number> {
+  let holds = 0;
+  // A user has one linked participant at a time. Erasure removes the link, so the next one can take it.
+  for (const participant of await homesParticipantsToErase(db, input.userId)) {
+    await db.execute("UPDATE homes_participants SET user_id = $1 WHERE id = $2 AND user_id IS NULL AND erased_at IS NULL", [input.userId, participant.id]);
+    holds += (await deleteHomesParticipantData(db, {
+      tenantId: participant.tenant_id, participantId: participant.id, actorId: "privacy-fulfilment", sourceEventId: `privacy:${input.requestId}`,
+      traceId: `privacy:${input.requestId}`, authority: { kind: "canonical_privacy_request", requestId: input.requestId }, now: input.now,
+    })).holds;
+  }
+  return holds;
 }
 
 function authorityReference(authority: HomesErasureAuthority): string {

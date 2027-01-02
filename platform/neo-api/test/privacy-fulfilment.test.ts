@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, rmSync, symlinkSync } from "node:fs";
+import { mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
@@ -20,6 +20,7 @@ import {
   releasePrivacyLegalHold,
   reviewPrivacyRequest,
 } from "../src/shared/privacy";
+import { HOMES_CHAT_QUESTIONS } from "../src/shared/privacy-fulfilment";
 import { createPrivateUpload, findPrivateUpload, type UploadStorage } from "../src/shared/uploads";
 
 test("privacy fulfilment registry covers every required category with versioned handlers", () => {
@@ -89,15 +90,59 @@ test("deletion reaches a WhatsApp home search through who started it, never thro
       const left = await saved(search);
       assert.deepEqual([left?.area, left?.phone === number], erased ? [null, false] : ["Lekki", true], state);
     }
-    // While a search of theirs is left, in a second Homes catalogue here, the deletion is not complete. The next run finishes it.
-    const both = await createUser(db, { phoneNumber: "+2348011100015", roles: ["buyer"], name: "Two catalogues" });
-    for (const homes of ["neo-homes", "second-homes"]) await propertyWatch(db, { tenantId: "neo", homesBrowseTenantId: homes, routeId: "commerce-primary", userId: both.id,
-      eventId: "search-" + homes, now: "2026-07-28T00:00:00.000Z", text: "I’m looking for a two bedroom flat in Lekki. My budget is 900k per year." });
-    const { request } = await createPrivacyDeletionRequest(db, { userId: both.id, phoneNumber: both.phoneNumber });
-    const run = async () => (await reviewPrivacyRequest(db, { actor: { actorType: "admin", actorId: admin.id }, requestId: request.id, status: "completed",
-      notes: "Delete the account.", executionEnabled: true, uploadStorage: memoryStorage() })).status;
-    assert.deepEqual([await run(), await run()], ["fulfilment_blocked", "completed"]);
+    const person = (phoneNumber: string, name: string) => createUser(db, { phoneNumber, roles: ["buyer"], name });
+    const search = async (userId: string, area: string, homes = "neo-homes") => {
+      await propertyWatch(db, { tenantId: "neo", homesBrowseTenantId: homes, routeId: "commerce-primary", userId, eventId: [homes, userId].join("-"),
+        now: "2026-07-28T00:00:00.000Z", text: `I’m looking for a two bedroom flat in ${area}. My budget is 900k per year.` });
+    };
+    const remove = async (user: { id: string; phoneNumber: string }) => {
+      const { request } = await createPrivacyDeletionRequest(db, { userId: user.id, phoneNumber: user.phoneNumber });
+      return async () => (await reviewPrivacyRequest(db, { actor: { actorType: "admin", actorId: admin.id }, requestId: request.id, status: "completed",
+        notes: "Delete the account.", executionEnabled: true, uploadStorage: memoryStorage() })).status;
+    };
+    const areas = async (number: string) => (await db.query<{ area: string }>(`SELECT s.area_label AS area FROM homes_search_subscriptions s
+      JOIN homes_participants p ON p.id=s.participant_id WHERE p.canonical_phone=$1 ORDER BY 1`, [number])).map(row => row.area);
+    // One search in each of two Homes catalogues. Both go in one run, with both dispatch gates held before the participant lock.
+    const both = await person("+2348011100015", "Two catalogues");
+    for (const homes of ["neo-homes", "second-homes"]) await search(both.id, "Lekki", homes);
+    const removeBoth = await remove(both), taken: string[] = [], tryLock = db.tryWithAdvisoryLock!.bind(db), lock = db.withAdvisoryLock.bind(db);
+    db.tryWithAdvisoryLock = (key, action) => { taken.push(key.split(":").slice(0, 2).join(":")); return tryLock(key, action); };
+    db.withAdvisoryLock = (key, action) => { taken.push(key.split(":")[0]!); return lock(key, action); };
+    assert.equal(await removeBoth(), "completed");
+    Object.assign(db, { tryWithAdvisoryLock: tryLock, withAdvisoryLock: lock });
+    assert.deepEqual(taken.slice(0, 3), ["homes-capability-dispatch:neo-homes", "homes-capability-dispatch:second-homes", "privacy-request"]);
+    assert.deepEqual(await areas(both.phoneNumber), []);
+    // Two accounts searched under one number, one after the other. Neither deletion may take the other's search, so both wait for staff.
+    const moved = "+2348011100016", first = await person(moved, "First holder");
+    await search(first.id, "Lekki");
+    await db.execute("UPDATE users SET phone_number='+2348011100017' WHERE id=$1", [first.id]);
+    const second = await person(moved, "Second holder");
+    await search(second.id, "Yaba");
+    const before = await areas(moved);
+    assert.ok(before.includes("Lekki") || before.includes("Yaba"));
+    for (const user of [second, { ...first, phoneNumber: "+2348011100017" }]) {
+      assert.equal(await (await remove(user))(), "fulfilment_blocked", user.name ?? "");
+      assert.deepEqual(await areas(moved), before);
+    }
+    // The first holder's account is gone, but their search was left behind. It never takes the next holder's with it, and goes with that account.
+    const reused = "+2348011100018", gone = await person(reused, "Deleted before");
+    await search(gone.id, "Lekki");
+    const again = await remove(gone);
+    await db.execute("UPDATE users SET phone_number='deleted:' || id, identity_state='erased' WHERE id=$1", [gone.id]);
+    const next = await person(reused, "Next holder");
+    await search(next.id, "Yaba");
+    assert.equal(await again(), "fulfilment_blocked");
+    assert.ok((await areas(reused)).length);
+    assert.equal(await (await remove(next))(), "completed");
+    assert.deepEqual(await areas(reused), []);
   });
+});
+
+test("deletion knows every question the WhatsApp home chat can ask", () => {
+  const chat = readFileSync(new URL("../../../whatsapp/neo-commerce/src/property-watch.ts", import.meta.url), "utf8");
+  const types = [...chat.matchAll(/defineDomainConfirmationRegistration<"homes", ("\w+"(?: \| "\w+")*)/g)].flatMap(([, names]) => names!.match(/\w+/g)!);
+  assert.ok(types.length >= 6 && chat.split("defineDomainConfirmationRegistration<").length - 1 === chat.split('defineDomainConfirmationRegistration<"homes", "').length - 1);
+  for (const type of types) assert.ok(HOMES_CHAT_QUESTIONS.includes(`'${type}'`), type);
 });
 
 test("local privacy handlers converge idempotently and prove every postcondition", async () => {
