@@ -394,7 +394,7 @@ test("the staging worker refuses a signed WhatsApp checkout confirmation before 
     const publish = ((review.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [])
       .find((button) => button.title === "Confirm publish");
     assert.ok(publish);
-    const published = await ingest({ eventId: "staging-product-3", fromPhoneNumber: sellerPhone, body: publish.id });
+    const published = await ingest({ eventId: "staging-product-3", fromPhoneNumber: sellerPhone, messageType: "interactive", body: publish.id });
     assert.ok(published.variant);
     const seller = await findUserByPhoneNumber(db, sellerPhone);
     const merchant = seller ? await merchantForOwner(db, seller.id) : undefined;

@@ -1910,6 +1910,7 @@ test("WhatsApp deletion review can be cancelled without creating a privacy reque
     const cancel = buttons.find((button) => button.title === "Cancel");
     assert.ok(cancel);
     const cancelled = await ingestMockWhatsApp(db, "wa-event-privacy-cancel", cancel.id, phoneNumber, {
+      messageType: "interactive",
       intent: "unknown",
       roleContext: "buyer",
     });
@@ -2494,7 +2495,7 @@ test("seller can choose a shop name once through an exact confirmation boundary"
     assert.ok(confirmationId);
     assert.deepEqual(buttons.map((button) => button.id.replace(/^confirm_shop_name:.+$/, "confirm_shop_name:*")), ["confirm_shop_name:*", "Cancel shop name"]);
 
-    const changed = await ingestMockWhatsApp(db, "wa-event-shop-name-4", confirmationId!);
+    const changed = await ingestMockWhatsApp(db, "wa-event-shop-name-4", confirmationId!, undefined, { messageType: "interactive" });
     assert.equal(changed.session.state, "seller_shop_name_changed");
     assert.equal(changed.store?.name, "Elim Water Store");
     assert.ok(changed.store?.nameChangedAt);

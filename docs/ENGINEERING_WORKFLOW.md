@@ -294,6 +294,10 @@ Keep local checks short:
 > checks set distinct `PLAYWRIGHT_LAB_APP_PORT`, `PLAYWRIGHT_LAB_PORT` and `NEO_LAB_DATABASE_URL`
 > values and verify the ports and database before starting.
 
+**Send a button's ID as a tap.** In a chat test, send it with `messageType: "interactive"`, as WhatsApp does. Typed text goes through
+the secret filter, which takes the digits in about 1 in 270 random IDs for a card number and removes them, so the test fails at random.
+Type an ID only to check that typing it does nothing.
+
 **Tests never contact Meta.** Every test file that can reach code calling Meta, directly or through something it
 imports, starts with `import "./support/block-network";`. The file then refuses every connection except to this machine,
 and fails even if the code under test hides the error. It works the same alone, through npm and in CI.
