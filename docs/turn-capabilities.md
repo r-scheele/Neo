@@ -144,7 +144,8 @@ The planner answers `understood` before it chooses anything. It is told to read 
 need a guess. That sets `unclear` on the plan.
 
 An unclear plan only asks. `withinCapabilities` removes its intent, values, tools, changes and purpose, so nothing is searched,
-saved or changed, and whatever was already open stays open. The reply is the planner's one question if it passes the usual question
+saved or changed, and whatever was already open stays open. A half-finished sale waits, so that a bare “yes” or a photo answers
+Neo’s question and not the sale; its buttons still work. The reply is the planner's one question if it passes the usual question
 checks (one question mark, 140 characters, the reply check), and otherwise "I’m not sure what you mean. Can you say it another way,
 or tell me what you want me to do?"
 

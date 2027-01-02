@@ -872,7 +872,7 @@ export async function ingestWhatsAppWebhook(
       try {
         await readOpenItems();
         const plan = withinCapabilities(await conversationPlanner.plan({ ...plannerInput, body: turn.body }), offered);
-        if (plan.unclear) unreadHomeMessage = plan;
+        if (plan.unclear && turn.body === event.body) unreadHomeMessage = plan;
         return (plan.purpose === "leave_home" || plan.purpose === "stop_home") && choosesOnlyPurpose(plan) ? { purpose: plan.purpose, item: plan.openItem } : undefined;
       } catch { return; }
     },
@@ -892,11 +892,11 @@ export async function ingestWhatsAppWebhook(
   const savedRequestsOpen = Boolean(input.savedRequestsEnabled) && commerceEnabled && !input.lateEvent && !conversationSupportHold
     && !lexicalSupportRequested && !explicitSupportInteraction && !notificationControl && !hasSensitiveIdentityEvent(event)
     && (!existingUserIdentity || existingUserIdentity.identity_state === "active");
-  const priceSearch = canStartPrivateTurn && !privateTurn && savedRequestsOpen && !savedRequestPrompt
+  const priceSearch = canStartPrivateTurn && !privateTurn && !unreadHomeMessage && savedRequestsOpen && !savedRequestPrompt
     && event.messageType === "text" && isWatchRequest(event.body ?? "") && existingSession && routeConversationIdentity
     ? await previousPriceSearch(db, existingSession, event, now) : undefined;
   let shopKeepsPhoto = false;
-  if (!priceSearch && canStartPrivateTurn && !privateTurn && existingSession?.userId && !savedRequestPrompt && outsideShopIntent(event)
+  if (!priceSearch && canStartPrivateTurn && !privateTurn && !unreadHomeMessage && existingSession?.userId && !savedRequestPrompt && outsideShopIntent(event)
       && leavesWorkflowsAlone(existingSession, undefined, now)
       && !parseBuyerProductReference(event.body) && !parseBuyerGoalTerminalRequest(event.body)
       && !parseBuyerWorkflowReference(event.body) && !parseSellerWorkflowReference(event.body)) {
@@ -1198,7 +1198,7 @@ export async function ingestWhatsAppWebhook(
   const withheld = event.body === WITHHELD_MESSAGE;
   // Neo does not guess: a typed message the planner could not read gets one question, and nothing else happens.
   // Exact commands, taps, waiting steps, support and protected requests are already decided above and stay as they are.
-  const notUnderstood = Boolean(planned.unclear) && openTurn && !navigation && !itemSearch && !explicitOrderTracking;
+  const notUnderstood = openTurn && (Boolean(unreadHomeMessage) || (Boolean(planned.unclear) && !navigation && !itemSearch && !explicitOrderTracking));
   const directReply = withheld || notUnderstood || Boolean(navigation || itemSearch) || jobTurn || sellerContact || unprovenPayment || savedRequestOwned || Boolean(privateReply);
   // “Shoes like this on Jumia”, or “any cheaper ones?” after it, means the photo this person sent on this number a little earlier.
   const shownPhoto = ownPhoto && asksAboutPhoto(event, plan.intent === "buyer_discovery" && plan.aboutPhoto) ? ownPhoto : undefined;
@@ -1318,7 +1318,7 @@ export async function ingestWhatsAppWebhook(
   }
   const preparedConversationalReply: PreparedConversationalReply | undefined = directReply
     ? { kind: "chat", knownHelpPhrase: false, source: "fallback",
-        body: notUnderstood ? await meaningQuestion(conversationPlanner, plan, event.body ?? "", chatCapabilities)
+        body: notUnderstood ? await meaningQuestion(conversationPlanner, unreadHomeMessage ?? plan, event.body ?? "", chatCapabilities)
           : privateTurn ? "That option is no longer available. Please ask again."
           : withheld ? "I removed that message because it may have had a password or PIN in it. Please don’t send those here. Send your request again without it."
           : stop ? notificationCommandReply(stop)
@@ -2280,12 +2280,9 @@ export async function ingestWhatsAppWebhook(
       state = isInactiveConversation(session.lastMessageAt, now) ? "identified" : session.state;
       nextMetadata = activeMetadata;
       commerceState = previousCommerceState;
-      // What Neo's last message had open stays open: a home question is matched on the latest reply's marks.
-      const before = await transaction.queryOne<{ marks: string | null }>(
-        "SELECT parsed_intent AS marks FROM message_events WHERE chat_session_id = $1 AND direction = 'outbound' ORDER BY created_at DESC, id DESC LIMIT 1", [session.id]);
       outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, textInputPrompt(conversationalReply.body), now);
-      const marks = [...(before?.marks?.split(" ").filter((mark) => /^(?:home|question):/.test(mark)) ?? []), ASKED_MEANING];
-      await transaction.execute("UPDATE message_events SET parsed_intent = concat_ws(' ', parsed_intent, $2::text) WHERE id = $1", [outboundMessage.id, marks.join(" ")]);
+      // Only this reply is marked, and no older question's mark is carried over: a “yes” now answers this one.
+      await transaction.execute("UPDATE message_events SET parsed_intent = concat_ws(' ', parsed_intent, $2::text) WHERE id = $1", [outboundMessage.id, ASKED_MEANING]);
       conversationalReplySent = true;
     } else if (supportRequested || (openCase?.automationScope === "conversation" && !pureGreetingRequested) || typedPostPurchaseRequest) {
       const supportAction = await executeRegisteredConversationAction({

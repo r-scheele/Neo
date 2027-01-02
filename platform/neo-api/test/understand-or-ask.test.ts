@@ -24,16 +24,16 @@ const FIXED = "I’m not sure what you mean. Can you say it another way, or tell
 // A reading that also fills in a search, to show that none of it is acted on.
 const UNCLEAR = { unclear: true, clarificationQuestion: ASK, intent: "buyer_discovery", roleContext: "buyer", extractedEntities: { productQuery: "laptop" } } as Partial<ConversationPlan>;
 
-async function send(phone: string, body: string, options: { plan?: Partial<ConversationPlan>; fails?: boolean; tap?: boolean; seen?: ConversationPlannerInput[] } = {}) {
+async function send(phone: string, body: string, options: { plan?: Partial<ConversationPlan>; fails?: boolean; tap?: boolean; seen?: ConversationPlannerInput[]; commerce?: boolean; assist?: ConversationPlanner["assist"] } = {}) {
   const eventId = randomUUID();
-  const planner: ConversationPlanner = { ...mockConversationPlanner, plan: (input) => {
+  const planner: ConversationPlanner = { ...mockConversationPlanner, ...(options.assist ? { assist: options.assist } : {}), plan: (input) => {
     options.seen?.push(structuredClone(input));
     if (options.fails) throw new Error("planner unavailable");
     return { ...(mockConversationPlanner.plan(input) as ConversationPlan), ...options.plan };
   } };
   const result = await ingestWhatsAppWebhook(db, {
     verifiedEvent: { eventId, providerMessageId: eventId, fromPhoneNumber: phone, channelRoute: alertRoute, body, rawPayload: {}, messageType: options.tap ? "interactive" : "text" },
-    conversationPlanner: planner, privateTurnsEnabled: true, savedRequestsEnabled: true, homesBrowseTenantId: "neo-homes",
+    conversationPlanner: planner, assistantToolsEnabled: Boolean(options.assist), commerceEnabled: options.commerce ?? true, privateTurnsEnabled: true, savedRequestsEnabled: true, homesBrowseTenantId: "neo-homes",
     reminderDeliveryAvailable: async () => true, ownerEntry: async () => "https://example.test/sell",
     identityHashSecret: "test-only-replay-key-of-enough-length", paymentProvider: { ...mockPaymentProvider, name: "paystack" },
     logisticsProvider: mockLogisticsProvider, appUrl: "https://example.test",
@@ -134,4 +134,25 @@ test("a list of products on screen is not picked from by a message that was not 
   }
   // The list is still there for a message that is understood.
   assert.match((await send(phone, "the first one", { plan: { intent: "buyer_discovery", roleContext: "buyer" } })).text, /Serum/);
+});
+
+test("with shopping off, an unclear message still gets the question", async () => {
+  assert.equal((await send(person(), "abeg do that one", { plan: UNCLEAR, commerce: false })).text, ASK);
+});
+
+test("with assistant tools on, the assistant never reads an unclear message", async () => {
+  let asked = 0;
+  const assist: ConversationPlanner["assist"] = async () => { asked += 1; throw new Error("not for an unclear message"); };
+  assert.equal((await send(person(), "the other one dey better", { plan: UNCLEAR, assist })).text, ASK);
+  assert.equal(asked, 0);
+});
+
+test("a home rule gives up a message the planner could not read", async () => {
+  const phone = person();
+  const seen: ConversationPlannerInput[] = [];
+  await send(phone, "I need a flat to rent");
+  // Loose words right after Neo asked for details, which the home rules would otherwise take.
+  const reply = await send(phone, "somewhere like that other side abeg", { plan: UNCLEAR, seen });
+  assert.equal(reply.text, ASK);
+  assert.equal(seen.length, 1);
 });
