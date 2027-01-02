@@ -63,7 +63,7 @@ import { COMMERCE_PLANNER_SCHEMA_VERSION, CONVERSATION_INTENT_TYPES, CONVERSATIO
 import type { ChatIntent, ChatRoleContext, ConversationReplyMode, ConversationAction, ConversationPlanner, ConversationPlannerInput, ConversationPlan, OpenAiConversationPlannerConfig, CatalogueAiProvider, ChatSessionRecord, MessageEventRecord, BuyerRecommendation, WebhookEventRow, BuyerReturnMetadata, ExternalBuyerRecommendation, BuyerDiscoveryMetadata, ChatMetadata, SellerRegistrationMetadata, ProductCreationMetadata, SellerOrdersMetadata, SellerCustomersMetadata, WhatsAppOutboundMessageContent, ChatSessionRow, MessageEventRow, ConversationToolExecutionSnapshot, CatalogueDraft } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
 import { optional, required, DEFAULT_OPENAI_API_BASE_URL, DEFAULT_OPENAI_CONVERSATION_MODEL, createOpenAiConversationPlannerProvider, mockWhatsAppProvider, verifyAndParseWhatsAppWebhook, redactSensitiveIdentityEvent, isSensitiveIdentityMessage, shortText, assertMessageType, requireMessageContent, outboundMessageBody, isSensitiveStructuredKey, stringValue, numberValue, arrayValue, recordValue, positiveInteger } from "../../../platform/neo-api/src/shared/whatsapp-provider";
 import { composeGreetingReply, createOpenAiGreetingWriter, fallbackGreeting, normalizeGreetingText, type GreetingReply } from "../../../platform/neo-api/src/shared/conversation-greeting";
-import { claimsFollowUp, UNSAVED_FOLLOW_UP, unprovenPaymentReply, asksAboutWebAccess, CONVERSATIONAL_ACTS, CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, CONVERSATIONAL_REPLY_PROMPT_VERSION, composeConversationalReply, createOpenAiConversationalReplyChecker, createOpenAiConversationalReplyWriter, fallbackConversationalReply, type ConversationalAct, type ConversationalReply, type ConversationalReplyContext, type ConversationHistory, type NeoCapability, checkClarificationQuestion, type ClarificationQuestionCheck } from "../../../platform/neo-api/src/shared/conversation-about-neo";
+import { claimsFollowUp, RECORDS_ONLY, unansweredReply, type UnansweredCode, UNSAVED_FOLLOW_UP, unprovenPaymentReply, asksAboutWebAccess, CONVERSATIONAL_ACTS, CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, CONVERSATIONAL_REPLY_PROMPT_VERSION, composeConversationalReply, createOpenAiConversationalReplyChecker, createOpenAiConversationalReplyWriter, fallbackConversationalReply, type ConversationalAct, type ConversationalReply, type ConversationalReplyContext, type ConversationHistory, type NeoCapability, checkClarificationQuestion, type ClarificationQuestionCheck } from "../../../platform/neo-api/src/shared/conversation-about-neo";
 import { composeWebLookupReply, detectWebLookupRequest, formatWebLookupUnavailableReply, type WebLookupProvider, type WebLookupReplyResult } from "../../../platform/neo-api/src/shared/conversation-web-lookup";
 import { commerceChatCapabilities } from "./commerce-capabilities";
 import { capabilitiesForTurn, offeredVocabulary, plannerInstructions, withinCapabilities } from "../../../platform/neo-api/src/shared/turn-capabilities";
@@ -929,6 +929,8 @@ export async function ingestWhatsAppWebhook(
       : sale?.personalSalePrompt === "private" && !currentSale?.draft && saleDescription(event.body ?? ""));
   const draftEntry = channel && (startSale || followSale || (cancelSale && currentSale?.draft && privateEnabled))
     ? await input.ownerEntry?.(channel) : undefined;
+  let assistantFailure: UnansweredCode | undefined;
+  const onFailure = (reason: UnansweredCode) => { assistantFailure = reason; };
   if (photoChoice === "Find similar" || photoChoice === "Identify item") {
     const pending = existingSession && readChatMetadata(existingSession).pendingItemPhoto;
     const allowed = pending && channel && pending.tenantId === channel.tenantId && pending.routeId === channel.routeId
@@ -936,10 +938,10 @@ export async function ingestWhatsAppWebhook(
       && pending.expiresAt > Date.parse(now) && input.assistantToolsEnabled && conversationPlanner.assist;
     const image = allowed ? await downloadPhoto(provider, { id: pending.mediaId, kind: "image" }) : undefined;
     const answer = image && conversationPlanner.assist && await answerWithAssistant(db, conversationPlanner.assist, {
-      event: { ...event, body: photoChoice }, commerceEnabled, now, replyPreferences: await replyPreferences(), chatSessionId: existingSession?.id, image,
+      event: { ...event, body: photoChoice }, commerceEnabled, now, replyPreferences: await replyPreferences(), chatSessionId: existingSession?.id, image, onFailure,
       webLookupProvider: photoChoice === "Find similar" && webLookupLive ? input.webLookupProvider : undefined,
     });
-    privateReply = { body: answer?.reply ?? "I can’t read that photo now. Send it again with your question." };
+    privateReply = { body: answer?.reply ?? (image ? `${unansweredReply(assistantFailure)} Send the photo again with your question.` : "I can’t read that photo now. Send it again with your question.") };
   }
   let plannerRecovery: { planner: string } | undefined;
   let planned: ConversationPlan;
@@ -1186,6 +1188,7 @@ export async function ingestWhatsAppWebhook(
         chatSessionId: existingSession?.id,
         webLookupProvider: webLookupLive ? input.webLookupProvider : undefined,
         image: shownPhoto ? await downloadPhoto(provider, { id: shownPhoto, kind: "image" }) : undefined,
+        onFailure,
       })
     : undefined;
   // A photo no step is waiting for is something to talk about. Receipts, return evidence and product photos are not.
@@ -1204,6 +1207,7 @@ export async function ingestWhatsAppWebhook(
         chatSessionId: existingSession?.id,
         webLookupProvider: webLookupLive ? input.webLookupProvider : undefined,
         image: photo,
+        onFailure,
       })
     : undefined;
   const answeredTurn = assistantTurn ?? photoTurn;
@@ -1301,7 +1305,7 @@ export async function ingestWhatsAppWebhook(
     ? { kind: "about_neo", knownHelpPhrase: true, source: "fallback",
         body: fallbackConversationalReply({ kind: "about_neo", body: helpText, capabilities: chatCapabilities }) }
     : conversationalTurn
-    ? await prepareConversationalReply(conversationPlanner, { kind: conversationalTurn.kind, body: event.body ?? "", capabilities: chatCapabilities, history: conversationHistory, replyPreferences: await replyPreferences(), ...(conversationalTurn.alongsideTask ? { alongsideTask: true } : {}) }, conversationalTurn.knownHelpPhrase)
+    ? await prepareConversationalReply(conversationPlanner, { kind: conversationalTurn.kind, body: event.body ?? "", capabilities: chatCapabilities, history: conversationHistory, replyPreferences: await replyPreferences(), ...(conversationalTurn.alongsideTask ? { alongsideTask: true } : {}) }, conversationalTurn.knownHelpPhrase, assistantFailure)
     : undefined;
   // A question asked alongside a shopping request keeps the request: it is searched, then the question is answered.
   if (preparedConversationalReply && !preparedConversationalReply.knownHelpPhrase && !preparedConversationalReply.alongsideTask) {
@@ -3128,7 +3132,7 @@ export async function ingestWhatsAppWebhook(
         db,
         session,
         provider,
-        textInputPrompt(responseComposition.body),
+        textInputPrompt(assistantFailure === "refused_purchase" ? RECORDS_ONLY : responseComposition.body),
         now,
       );
     } else if (boundedWorkflowRecovery) {
@@ -3468,9 +3472,9 @@ export async function ingestWhatsAppWebhook(
       // A typed question about Neo or a goodbye that no handler answered still gets its reply rather than silence.
       outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, textInputPrompt(preparedConversationalReply.body), now);
       conversationalReplySent = true;
-    } else if (outboundMessage && preparedConversationalReply?.alongsideTask && (preparedConversationalReply.source === "model" || asksAboutWebAccess(event.body ?? ""))) {
-      // The question asked alongside the request gets its own answer after the request's reply. Only a model answer that
-      // passed both checks, or Neo's own fixed answer about web access, is sent: the generic fallback line adds nothing.
+    } else if (outboundMessage && preparedConversationalReply?.alongsideTask && (preparedConversationalReply.source === "model" || preparedConversationalReply.declined || asksAboutWebAccess(event.body ?? ""))) {
+      // The question asked alongside the request gets its own answer after the request's reply. Only a model answer that passed both
+      // checks, the fixed decline of a payment or order claim, or Neo's own answer about web access is sent: an apology adds nothing.
       await insertOutboundWhatsAppMessage(transaction, session, provider, textInputPrompt(preparedConversationalReply.body), now);
       conversationalReplySent = true;
     }
@@ -3592,7 +3596,7 @@ export async function ingestWhatsAppWebhook(
       ...(preparedConversationalReply
         ? { conversationalReply: { kind: preparedConversationalReply.kind, used: conversationalReplySent, ...(preparedConversationalReply.alongsideTask ? { alongsideTask: true } : {}), source: preparedConversationalReply.source, modelFailure: preparedConversationalReply.failure, modelRejection: preparedConversationalReply.rejection, modelViolations: preparedConversationalReply.violations, redrafted: preparedConversationalReply.redrafted, modelLatencyMs: preparedConversationalReply.latencyMs, promptVersion: CONVERSATIONAL_REPLY_PROMPT_VERSION, checkPromptVersion: CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, capabilityIds: chatCapabilities.map((capability) => capability.id) } }
         : {}),
-      ...(answeredTurn ? { assistant: { tools: answeredTurn.toolsUsed, latencyMs: answeredTurn.latencyMs } } : {}),
+      ...(answeredTurn ? { assistant: { tools: answeredTurn.toolsUsed, latencyMs: answeredTurn.latencyMs } } : assistantFailure ? { assistant: { failure: assistantFailure } } : {}),
       ...(preparedWebLookupReply
         ? { webLookup: { used: webLookupReplySent, provider: input.webLookupProvider?.name ?? "unconfigured", source: preparedWebLookupReply.source, reason: preparedWebLookupReply.reason, sourceCount: preparedWebLookupReply.sourceUrls.length, sourceUrls: preparedWebLookupReply.sourceUrls } }
         : {}),
@@ -9826,9 +9830,11 @@ async function answerWithAssistant(db: AppDatabase, assist: AssistantTurnRunner,
   webLookupProvider?: WebLookupProvider;
   image?: AssistantTurnInput["image"];
   replyPreferences?: AssistantTurnInput["replyPreferences"];
+  onFailure: NonNullable<AssistantTurnInput["onFailure"]>;
 }): Promise<AssistantTurnResult | undefined> {
   const message = turn.event.body?.trim() ?? "";
-  if ((!message && !turn.image) || message.length > 1_000) return undefined;
+  if (!message && !turn.image) return undefined;
+  if (message.length > 1_000) { turn.onFailure("long_message"); return undefined; }
   // A first message may need a search. Bind every read to its owner.
   const owner = await findOrCreateWhatsAppUser(db, turn.event.fromPhoneNumber, "assistant", turn.event.channelRoute);
   const identity = await db.queryOne<{ identity_state: string }>("SELECT identity_state FROM users WHERE id = $1", [owner.id]);
@@ -9873,7 +9879,7 @@ async function answerWithAssistant(db: AppDatabase, assist: AssistantTurnRunner,
       },
     }] : []),
   ];
-  const answer = await assist({ message, history, tools, now: turn.now, ...(turn.image ? { image: turn.image } : {}), ...(turn.replyPreferences ? { replyPreferences: turn.replyPreferences } : {}) });
+  const answer = await assist({ message, history, tools, now: turn.now, ...(turn.image ? { image: turn.image } : {}), ...(turn.replyPreferences ? { replyPreferences: turn.replyPreferences } : {}), onFailure: turn.onFailure });
   return answer && claimsFollowUp(answer.reply) ? { ...answer, reply: UNSAVED_FOLLOW_UP, sourceUrls: [] } : answer;
 }
 
@@ -10091,8 +10097,9 @@ async function prepareConversationalReply(
   planner: Pick<ConversationPlanner, "converse" | "checkReply">,
   input: ConversationalReplyContext,
   knownHelpPhrase: boolean,
+  assistantFailure?: UnansweredCode,
 ): Promise<PreparedConversationalReply> {
-  return { ...await composeConversationalReply(planner.converse, input, planner.checkReply), kind: input.kind, knownHelpPhrase, ...(input.alongsideTask ? { alongsideTask: true } : {}) };
+  return { ...await composeConversationalReply(planner.converse, input, planner.checkReply, assistantFailure), kind: input.kind, knownHelpPhrase, ...(input.alongsideTask ? { alongsideTask: true } : {}) };
 }
 
 async function prepareModelGreeting(

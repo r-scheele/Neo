@@ -2,7 +2,10 @@ import "./support/block-network";
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { acceptableAssistantReply, createOpenAiAssistant, type AssistantTool } from "../src/shared/assistant-turn";
+import { createOpenAiAssistant, reviewAssistantReply, type AssistantTool } from "../src/shared/assistant-turn";
+
+/** The text that is sent, or nothing when it is refused. */
+const acceptableAssistantReply = (value: string, sourceUrls: ReadonlySet<string>) => { const review = reviewAssistantReply(value, sourceUrls); return "text" in review ? review.text : undefined; };
 
 type Body = { input: Array<Record<string, unknown>>; tools: Array<{ name: string }>; tool_choice: string; store: boolean };
 
@@ -111,4 +114,21 @@ test("a photo goes to the model with the caption, and the stated name with the h
   const [text, image] = seen[0]!.input[0]!.content as Array<{ type: string; text?: string; image_url?: string }>;
   assert.match(text!.text!, /My name is Ada/);
   assert.deepEqual(image, { type: "input_image", image_url: `data:image/png;base64,${Buffer.from("png").toString("base64")}` });
+});
+
+test("a turn with no reply says why, as a code only", async () => {
+  const reasons: string[] = [];
+  const turn = (fetch: typeof globalThis.fetch) => createOpenAiAssistant({ apiKey: "test", model: "gpt-test", baseUrl: "https://model.test/v1", fetch })({
+    message: "code please", tools: tools([]), now: "2027-01-01T08:00:00.000Z", onFailure: (reason) => reasons.push(reason) });
+  const answer = (status: number, body: unknown) => (async () => new Response(JSON.stringify(body), { status })) as typeof globalThis.fetch;
+  const search = [call("web_search", "c1", { query: "x" })];
+  for (const fetch of [
+    answer(500, {}), (async () => { throw new Error("down"); }) as typeof globalThis.fetch,
+    answer(200, { status: "incomplete", incomplete_details: { reason: "max_output_tokens" }, output: [] }), answer(200, { status: "incomplete", incomplete_details: { reason: "content_filter" }, output: [] }),
+    model([search, search, search, search], []),
+    ...[" ", "x".repeat(1_501), "See https://evil.com", "Call 08012345678", "I've paid for your order.", "I don buy am.", "I've saved your address. Payment is a separate topic.", "Google made me."].map((text) => model([[say(text)]], [])),
+  ]) assert.equal(await turn(fetch), undefined);
+  assert.deepEqual(reasons, ["provider_error", "provider_error", "cut_off", "stopped", "no_answer", "refused_empty", "refused_length", "refused_link", "refused_number", "refused_purchase", "refused_purchase", "refused_claim", "refused_claim"]);
+  assert.ok(await turn(model([[say("Sure.")]], [])));
+  assert.equal(reasons.length, 13, "a reply that is sent reports nothing");
 });
