@@ -119,6 +119,7 @@ export type RuntimeEnv = {
   STAGING_PRIVATE_HOMES_ROUTE?: string;
   STAGING_REMINDER_ZERO_CHARGE?: string;
   STAGING_PROPERTY_ALERT_ZERO_CHARGE?: string;
+  STAGING_PRICE_DROP_ZERO_CHARGE?: string;
   /** Owner sign-in, review and item pages on staging. */
   STAGING_PERSONAL_ITEMS_ENABLED?: boolean;
   /** Staging only: the one account that may review personal items without being a super admin. */
@@ -218,6 +219,7 @@ const OPTIONAL_STRING_FIELDS = [
   "STAGING_PRIVATE_HOMES_ROUTE",
   "STAGING_REMINDER_ZERO_CHARGE",
   "STAGING_PROPERTY_ALERT_ZERO_CHARGE",
+  "STAGING_PRICE_DROP_ZERO_CHARGE",
   "STAGING_OWNER_AUTH_TEMPLATE",
   "STAGING_PERSONAL_REVIEWER_USER_ID",
   "STAGING_REMINDER_TEST_OWNER_USER_ID",
@@ -776,6 +778,7 @@ export function hasStagingEnvironmentMarkers(source: EnvSource): boolean {
     || source.STAGING_PRIVATE_HOMES_ROUTE?.trim()
     || source.STAGING_REMINDER_ZERO_CHARGE?.trim()
     || source.STAGING_PROPERTY_ALERT_ZERO_CHARGE?.trim()
+    || source.STAGING_PRICE_DROP_ZERO_CHARGE?.trim()
     || source.STAGING_OWNER_AUTH_TEMPLATE?.trim()
     || source.STAGING_PERSONAL_REVIEWER_USER_ID?.trim()
     || source.STAGING_REMINDER_TEST_OWNER_USER_ID?.trim()
@@ -880,6 +883,23 @@ export function stagingPropertyAlertEvidence(env: RuntimeEnv) {
   } catch { return undefined; }
 }
 
+export function stagingPriceDropAlertEvidence(env: RuntimeEnv) {
+  if (!env.STAGING_PRICE_DROP_ZERO_CHARGE) return;
+  try {
+    const evidence = JSON.parse(env.STAGING_PRICE_DROP_ZERO_CHARGE);
+    if (!evidence || Object.keys(evidence).length !== 5) return;
+    const { routeId, accountId, phoneNumberId, verifiedAt, expiresAt } = evidence;
+    if (typeof routeId !== "string" || !routeId || accountId !== env.META_WHATSAPP_BUSINESS_ACCOUNT_ID
+      || phoneNumberId !== env.META_WHATSAPP_PHONE_NUMBER_ID || !accountId || !phoneNumberId
+      || !isUtcTimestamp(verifiedAt) || !isUtcTimestamp(expiresAt) || Date.parse(verifiedAt) >= Date.parse(expiresAt)
+      // A verification is good for at most a week. A longer one is a mistake, so startup says so.
+      || Date.parse(expiresAt) - Date.parse(verifiedAt) > 7 * 24 * 60 * 60 * 1000) return;
+    // Expiry is enforced at delivery, so it cannot take the server down.
+    return { routeId, accountId: accountId as string, addressId: phoneNumberId as string, verifiedAt: verifiedAt as string,
+      expiresAt: expiresAt as string };
+  } catch { return undefined; }
+}
+
 /** The configured staging certification name, when startup accepts it. Provider evidence is recorded under it. */
 export function stagingCertificationEnvironment(env: RuntimeEnv) {
   const name = env.PROVIDER_CERTIFICATION_ENVIRONMENT;
@@ -891,6 +911,7 @@ export function validateEnvironmentIsolation(env: RuntimeEnv): string[] {
   if (env.STAGING_REMINDER_ZERO_CHARGE && !stagingReminderPermission(env)) issues.add("STAGING_REMINDER_ZERO_CHARGE");
   if (env.STAGING_PRIVATE_HOMES_ROUTE && !privateHomesRoute(env)) issues.add("STAGING_PRIVATE_HOMES_ROUTE");
   if (env.STAGING_PROPERTY_ALERT_ZERO_CHARGE && !stagingPropertyAlertEvidence(env)) issues.add("STAGING_PROPERTY_ALERT_ZERO_CHARGE");
+  if (env.STAGING_PRICE_DROP_ZERO_CHARGE && !stagingPriceDropAlertEvidence(env)) issues.add("STAGING_PRICE_DROP_ZERO_CHARGE");
   if (env.APP_ENV !== "staging") {
     if (env.STAGING_ALLOWED_RECIPIENT_PHONES?.length) issues.add("STAGING_ALLOWED_RECIPIENT_PHONES");
     if (env.STAGING_ACKNOWLEDGED_SHARED_WABA_ID) issues.add("STAGING_ACKNOWLEDGED_SHARED_WABA_ID");

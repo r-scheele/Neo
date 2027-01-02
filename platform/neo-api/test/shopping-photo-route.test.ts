@@ -165,51 +165,47 @@ test("cart follow-ups about the photo search keep the photo", async () => {
   assert.equal(seen.at(-1)?.image, true);
 });
 
-test("similar and cheaper follow-ups look at the photo again for as long as the planner says they are about it", async (t) => {
+test("a planner that says the message is about the photo doesn't get it used, and is never offered it", async (t) => {
   t.after(() => { aboutPhoto = false; });
   const phone = "+2348022299990";
-  const asked = async (body: string, about: boolean) => { aboutPhoto = about; const from = seen.length; await send(body, phone); return seen.slice(from).map((call) => call.image); };
-  await send("Hi Neo", phone);
-  await send(undefined, phone, "image");
-  assert.deepEqual(await asked("Can you find similar black sneakers?", true), [true]);
-  assert.equal(offered.at(-1), true);
-  assert.deepEqual(await asked("Can you find cheaper ones?", true), [true]);
-  assert.deepEqual(await asked("do they have it in red", true), [true]);
-  // Another item ends it, and a later claim cannot bring the photo back.
-  assert.deepEqual(await asked("find black bags on Jumia", false), [false]);
-  assert.deepEqual(await asked("any cheaper ones on Jumia", true), [false]);
-  assert.equal(offered.at(-1), false);
-  // Someone else never gets it.
-  aboutPhoto = true;
-  const from = seen.length;
-  await send("Can you find cheaper ones on Jumia?", "+2348022299991");
-  assert.deepEqual(seen.slice(from).map((call) => call.image), [false]);
-});
-
-test("the photo is offered only when the turn could look at it, and a failed download answers the words alone", async (t) => {
-  t.after(() => { aboutPhoto = false; });
-  let number = 70;
-  const after = async (change: Parameters<typeof send>[3], body = "Can you find cheaper ones on Jumia?") => {
-    const phone = `+23480222999${number++}`;
+  for (const body of ["Can you find similar black sneakers?", "Can you find cheaper ones on Jumia?", "do they have it in red"]) {
     await send("Hi Neo", phone);
     await send(undefined, phone, "image");
     aboutPhoto = true;
-    const from = seen.length, plans = offered.length;
-    await send(body, phone, "text", change);
+    const [calls, reads, plans] = [seen.length, downloads.length, offered.length];
+    await send(body, phone);
     aboutPhoto = false;
     assert.equal(offered.length, plans + 1, "the planner was asked");
-    return { offered: offered.at(-1), images: seen.slice(from).map((call) => call.image) };
-  };
-  assert.deepEqual(await after({}), { offered: true, images: [true] });
-  assert.deepEqual(await after({ provider: { ...provider, downloadMedia: undefined } }), { offered: false, images: [false] });
-  assert.deepEqual(await after({ conversationPlanner: { ...planner, assist: undefined } }), { offered: false, images: [] });
-  assert.equal((await after({ assistantToolsEnabled: false })).offered, false);
-  assert.equal((await after({ lateEvent: true })).offered, false);
-  assert.deepEqual(await after({}, "What do you offer?"), { offered: false, images: [] });
-  assert.deepEqual(await after({}, "Can you search the internet?"), { offered: false, images: [] });
-  // Code answers this one whatever the planner says.
-  assert.deepEqual(await after({}, "Check my deletion status"), { offered: false, images: [] });
-  assert.deepEqual(await after({ provider: { ...provider, downloadMedia: async () => { throw new Error("gone"); } } }), { offered: true, images: [false] });
+    assert.equal(offered.at(-1), false, body);
+    assert.ok(!seen.slice(calls).some((call) => call.image), body);
+    assert.deepEqual(downloads.slice(reads), [], body);
+  }
+});
+
+test("a message that arrives late, or that Neo did not understand, still ends the photo and its button", async () => {
+  const unclear = { ...planner, plan: async (input: Parameters<ConversationPlanner["plan"]>[0]) => ({ ...await planner.plan(input), unclear: true, needsClarification: true, clarificationQuestion: "What do you mean?" }) } as ConversationPlanner;
+  for (const [index, change] of [{ lateEvent: true }, { conversationPlanner: unclear }].entries()) for (const [number, body] of ["I do not want that used", "Use my photo? No, use my description"].entries()) {
+    const phone = `+23480222997${index}${number}`;
+    await send("Hi Neo", phone);
+    const asked = (await send(undefined, phone, "image")) as any;
+    const similar = asked.rawPayload.interactive.buttons[0];
+    const [calls, reads] = [seen.length, downloads.length];
+    await send(body, phone, "text", change);
+    assert.doesNotMatch(JSON.stringify(await db.query("SELECT metadata_json FROM chat_sessions WHERE phone_number = $1", [phone])), /media-1/, body);
+    await send(similar.id ?? similar.reply.id, phone, "interactive");
+    await send("Find shoes like this on Jumia", phone);
+    assert.ok(!seen.slice(calls).some((call) => call.image), body);
+    assert.deepEqual(downloads.slice(reads), [], body);
+  }
+});
+
+test("a failed download answers a short request in words alone", async () => {
+  const phone = "+2348022299970";
+  await send("Hi Neo", phone);
+  await send(undefined, phone, "image");
+  const from = seen.length;
+  await send("Find shoes like this on Jumia", phone, "text", { provider: { ...provider, downloadMedia: async () => { throw new Error("gone"); } } });
+  assert.deepEqual(seen.slice(from).map((call) => call.image), [false]);
 });
 
 test("when planning fails, words that plainly point at the photo still get it", async () => {
@@ -226,17 +222,16 @@ test("when planning fails, words that plainly point at the photo still get it", 
   }
 });
 
-test("the request sent to the assistant's model holds the photo for a follow-up, and not after a refusal", async (t) => {
+test("the request sent to the assistant's model holds the photo for a short request, and not after a refusal", async (t) => {
   const phone = "+2348022299945", url = `data:image/jpeg;base64,${Buffer.from("x").toString("base64")}`;
   const answered: any[] = [], planned: any[] = [];
-  let about = true;
   const real = createOpenAiConversationPlanner({ apiKey: "test", baseUrl: "https://model.invalid", maximumAttempts: 1 });
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
     planned.push(JSON.parse(String(init.body)));
     return Response.json({ output_text: JSON.stringify({ intent: "buyer_discovery", roleContext: "buyer", confidence: 0.9, replyMode: "text", action: "none", selectionIndex: 0,
       needsClarification: false, clarificationQuestion: "", language: "en-NG", reason: "shopping", intents: [{ type: "search_products", confidence: 0.9 }], extractedEntities: {},
       proposedStateChanges: [], requiredTools: [], missingInformation: [], requiresConfirmation: false, confirmationProvided: false, responsePlan: "Search.", semanticDelta: null,
-      conversationalAct: "none", catalogueOverview: false, purpose: "answer", openItem: "", aboutPhoto: about }) });
+      conversationalAct: "none", catalogueOverview: false, purpose: "answer", openItem: "", aboutPhoto: true }) });
   });
   const assist = createOpenAiAssistant({ apiKey: "test", model: "test", baseUrl: "https://model.invalid", fetch: (async (_url: string, init: RequestInit) => {
     answered.push(JSON.parse(String(init.body)));
@@ -247,14 +242,13 @@ test("the request sent to the assistant's model holds the photo for a follow-up,
   await send("Hi Neo", phone);
   await send(undefined, phone, "image");
   const reads = downloads.length;
-  for (const body of ["Can you find similar black sneakers?", "Can you find cheaper ones?"]) {
+  for (const body of ["Find shoes like this on Jumia", "Find similar ones on Konga"]) {
     const from = answered.length;
     await send(body, phone, "text", { conversationPlanner });
-    assert.ok(planned.at(-1).text.format.schema.required.includes("aboutPhoto"), "the planner is asked about the photo");
+    assert.ok(!planned.at(-1).text.format.schema.required.includes("aboutPhoto"), "the planner isn't asked about the photo");
     assert.deepEqual(photos(from), [{ type: "input_image", image_url: url }], body);
   }
   assert.deepEqual(downloads.slice(reads), ["media-1", "media-1"]);
-  about = false;
   const from = answered.length;
   await send("Find cheaper ones on Jumia, but leave my photo out", phone, "text", { conversationPlanner });
   assert.ok(answered.length > from, "the words were still answered");

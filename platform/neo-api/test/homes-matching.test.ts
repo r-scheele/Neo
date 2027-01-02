@@ -310,7 +310,8 @@ async function checkMatchAlertQuotaRecovery(context: TestContext, interruption?:
       await db.execute("CREATE SEQUENCE rejected_quota_marker_writes");
       await db.execute(`CREATE FUNCTION reject_quota_marker() RETURNS trigger LANGUAGE plpgsql AS $$
         ${dropped ? drop(`PERFORM nextval('rejected_quota_marker_writes');
-          PERFORM pg_terminate_backend(pid) FROM pg_locks WHERE relation = 'homes_match_alerts'::regclass AND pid <> pg_backend_pid();`)
+          PERFORM pg_terminate_backend(pid) FROM pg_locks WHERE relation = 'homes_match_alerts'::regclass AND pid <> pg_backend_pid()
+            AND database = (SELECT oid FROM pg_database WHERE datname = current_database());`)
           : `BEGIN PERFORM nextval('rejected_quota_marker_writes'); RAISE EXCEPTION 'Synthetic denial marker write failure' USING ERRCODE = '40001'; END`}
       $$`);
       await db.execute(`CREATE TRIGGER reject_quota_marker BEFORE UPDATE OF response_json ON outbox_commands

@@ -19,6 +19,7 @@ const BOUND_REPLIES: ReadonlyArray<readonly [RegExp, CapabilityEffect]> = [
   [/^delivery:cancel:/, "consequential"],
   [/^saved-request:(?:page|pick):/, "read"],
   [/^saved-request:/, "consequential"],
+  [/^price-watch:/, "consequential"],
   [/^\d{1,2}$/, "read"],
   [/^(?:accept_order|payment_reminder|thank_you|fresh_stock|publish|edit details|keep as draft|use this photo|remove|continue without photo|no thanks|return help|report delay|change address|reschedule delivery|return issue: [a-z_]+|accept current prices|reorder available items|use available at current price|continue current task|continue_shop:.+)$/i, "prepare"],
   [/^(?:mark_preparing|mark_ready|request_dispatch|confirm_dispatch|complete_order|notify me|cancel return|cancel this task|close this task)$/i, "consequential"],
@@ -30,7 +31,7 @@ const ORDER_CARD_TTL_MS = 24 * 60 * 60_000;
 const ORDER_VERSION = "order:";
 
 /** Delivery and saved request controls act on a tap only: their typed titles stay ordinary words. */
-export const TAP_ONLY_REPLY = /^(?:saved-request|delivery):/;
+export const TAP_ONLY_REPLY = /^(?:saved-request|delivery|price-watch):/;
 
 const PURPOSE = "commerce:pick";
 const OFFER_ID_PREFIX = "cpick-";
