@@ -1,10 +1,11 @@
-import { requestHomesOperation } from "../../../platform/neo-api/src/homes/homes-renter-journey";
+import { homesStaffOwnsConversation, requestHomesOperation } from "../../../platform/neo-api/src/homes/homes-renter-journey";
+import { declineHomesConfirmation } from "../../../platform/neo-api/src/homes/homes-confirmation-decline";
 import type { CanonicalParticipantContext } from "../../../platform/neo-api/src/shared/identity";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
 import { normalizeNigerianWhatsAppPhone } from "../../../platform/neo-api/src/shared/phone";
 import type { WhatsAppInboundWebhookEvent, WhatsAppOutboundMessagePayload } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
 import type { HomesSupplyConversationResult } from "./homes-conversation";
-import { homesReply } from "./homes-replies";
+import { homesReply, type HomesChoice } from "./homes-replies";
 import {
   confirmHomesSearchAction,
   createOrResumeHomesSearchDraft,
@@ -27,10 +28,12 @@ import { formatNaira, homesCostBreakdown } from "../../../platform/neo-api/src/h
 import type { HomesParticipant } from "../../../platform/neo-api/src/homes/homes-listings";
 import {
   extractHomesFollowUpDemandCriteria,
+  homesAreaUnreadNote,
   extractHomesInitialDemandCriteria,
   homesBudgetQuestion,
   homesLocalValueClarification,
   isHomesDemandIntent,
+  readHomesSearchEdit,
   type HomesDemandCriteriaExtraction,
 } from "../../../platform/neo-api/src/homes/homes-language";
 import {
@@ -45,14 +48,20 @@ import {
 import {
   HOMES_OFFER_PURPOSE,
   HOMES_OFFER_TTL_MS,
+  hasDeclinedHomesAlerts,
+  isHomesOfferDeclined,
   isHomesOfferRetired,
+  HOMES_ALERTS_PURPOSE,
+  recordHomesAlertsDeclined,
   renderHomesOffer,
   retireHomesOffer,
 } from "./homes-offers";
 
 /** The draft-search steps wired through the shared presentation engine. */
 const MOVE_IN_DATE_OFFER_PURPOSE = "homes:search:set-move-in";
-const CONSENT_OFFER_PURPOSE = "homes:search:set-notification-consent";
+const CONSENT_OFFER_PURPOSE = HOMES_ALERTS_PURPOSE;
+/** Typed words that decline the alerts question whenever it is the next thing missing. */
+const ALERTS_DECLINE = /^(?:no|no thanks|not now|don't notify me|do not notify me)$/i;
 /** Ordinal replies ("1st", "the 2nd", "the third one") resolve to a position and must not on this step. */
 const ORDINAL_REPLY = /^(?:the\s+)?(?:first|second|third|fourth|fifth|sixth|seventh|eighth|ninth|tenth|1st|2nd|3rd|4th|5th|6th|7th|8th|9th|10th)(?:\s+(?:one|option|choice|item))?$/;
 
@@ -76,6 +85,7 @@ export async function processHomesDemandConversation(
   // else fall through to today's behaviour (a tap is intercepted earlier, in the entry handler).
   if (draft && participant && input.skipOfferResolution !== true) {
     const offered = await resolveHomesSearchOfferReply(db, { tenantId: input.tenantId, sourceEventId: input.sourceEventId, traceId: input.traceId, event: input.event }, participant, draft, now);
+    if (offered.kind === "declined") return rejectedOfferReply("declined", draft.id);
     if (offered.kind === "matched") body = offered.reply;
   }
   const actionFromToken = searchActionToken(body);
@@ -86,12 +96,17 @@ export async function processHomesDemandConversation(
     if (current) return await requestedResults(db, input, current, now);
   }
 
-  if (body === "homes:search:keep") {
-    const current = draft ?? (participant
-      ? (await listHomesSearches(db, { tenantId: input.tenantId, participantId: participant.id, includeDeleted: true })).find((item) => item.status === "active" || item.status === "paused")
-      : undefined);
+  const keep = body.match(/^homes:search:keep(?::([0-9a-f-]{36}))?$/i);
+  if (keep) {
+    const declined = keep[1] ? await declineHomesConfirmation(db, { tenantId: input.tenantId, confirmationId: keep[1], actorId: input.event.fromPhoneNumber, conversationIdentity: input.conversationIdentity, now }) : undefined;
+    const searches = participant ? await listHomesSearches(db, { tenantId: input.tenantId, participantId: participant.id, includeDeleted: true }) : [];
+    const current = searches.find((item) => item.id === declined?.subjectId) ?? draft ?? searches.find((item) => item.status === "active" || item.status === "paused");
+    if (declined?.status === "already_confirmed") {
+      const choices = current?.status === "active" || current?.status === "paused" ? searchStatusChoices(current.status) : [{ id: "new home search", title: "New home search" }];
+      return response("homes_search_review_kept", homesReply(`That was already confirmed, so “Not now” did not undo it.${current ? ` Your Homes search is ${current.status}.` : ""}`, choices), 0, current?.id);
+    }
     const state = current?.status === "active" ? "active" : current?.status === "paused" ? "paused" : "private and not active";
-    return response("homes_search_review_kept", homesReply(`No change was made. Your Homes search remains ${state}.`, [{ id: "resume", title: "Continue search" }]), 0, current?.id);
+    return response("homes_search_review_kept", homesReply(`No change was made. Your Homes search remains ${state}.`, [{ id: "resume", title: "Continue search" }]), declined?.status === "cancelled" ? 1 : 0, current?.id);
   }
 
   if (actionFromToken && participant) {
@@ -136,7 +151,7 @@ export async function processHomesDemandConversation(
     return await stageAction(db, input, participant, search, verb, now);
   }
 
-  if (!draft && participant && /^(?:I\s+)?(?:change|update|raise|lower|remove|rent|annual rent|total upfront|must|prefer|require)/i.test(body)) {
+  if (!draft && participant && (/^(?:I\s+)?(?:change|update|raise|lower|remove|rent|annual rent|total upfront|must|prefer|require)/i.test(body) || readHomesSearchEdit(body, sourceTime, {}))) {
     const candidates=(await listHomesSearches(db,{tenantId:input.tenantId,participantId:participant.id})).filter(s=>s.status==='active'||s.status==='paused');
     if(candidates.length!==1)return response("homes_search_edit_ambiguous","Name the search you want to change. No search changed.",0);
     draft=candidates[0];
@@ -167,13 +182,16 @@ export async function processHomesDemandConversation(
       draft = await updateHomesSearch(db, { ...searchScope(input, participant, draft), expectedVersion: draft.version, ...extracted, sourceEventId: `${input.sourceEventId}:criteria`, traceId: input.traceId, now });
     }
     const clarification = clarificationPrompt(extraction);
-    if (clarification) return response("homes_search_clarification_needed", clarification, 1, draft.id);
+    const areaNote = homesAreaUnreadNote(extraction.areaUnread) ?? "";
+    if (clarification) return response("homes_search_clarification_needed", withNote(areaNote, { messageType: "text", body: clarification }), 1, draft.id);
     const missing = await homesSearchMissingFields(db, searchScope(input, participant, draft));
     if (missing.every(field => field === "notification consent")) return { ...await requestedResults(db, input, draft, now), writes: 1 };
-    return response("homes_search_started", await renderDemandPrompt(db, input, participant, draft, missing[0], now), 1, draft.id);
+    return response("homes_search_started", withNote(areaNote, await renderDemandPrompt(db, input, participant, draft, missing[0], now)), 1, draft.id);
   }
 
   const scope = searchScope(input, participant!, draft);
+  const before = draft;
+  let note = "", shortNote = "";
   if (input.event.messageType === "location" && input.event.location) {
     draft = await setHomesSearchReferenceLocation(db, {
       ...scope, expectedVersion: draft.version, latitude: input.event.location.latitude, longitude: input.event.location.longitude,
@@ -183,28 +201,63 @@ export async function processHomesDemandConversation(
     return response("homes_search_input_unsupported", await renderDemandPrompt(db, input, participant!, draft, (await homesSearchMissingFields(db, scope))[0], now), 0, draft.id);
   } else if (!/^(?:resume|continue|hi|hello|hey|help|menu)$/i.test(body)) {
     const missing = (await homesSearchMissingFields(db, scope))[0];
-    if (missing === "notification consent" && /^(?:no|no thanks|not now|don't notify me|do not notify me)$/i.test(body)) {
+    if (missing === "notification consent" && ALERTS_DECLINE.test(body)) {
+      await declineConsentOffer(db, input, draft, now);
+      // Someone talking to staff gets an acknowledgement, not search results.
+      if (await homesStaffOwnsConversation(db, { tenantId: input.tenantId, participantId: participant!.id })) {
+        return response("homes_search_saved_private", homesReply("Match alerts stay off. A staff member owns your support request.", [{ id: "support status", title: "Support status" }]), 0, draft.id);
+      }
       return await requestedResults(db, input, draft, now, true);
     }
     try {
-      const extracted = extractHomesFollowUpDemandCriteria(body, sourceTime, { allowBareBudget: missing === "maximum rent",
-        budgetKnown: !!(draft.maxRentMinorUnits || draft.maxUpfrontMinorUnits), pendingBudget: await homesPendingBudget(db, draft) });
+      const edit = readHomesSearchEdit(body, sourceTime, draft);
+      if (edit && "unclear" in edit) {
+        // The move-in question already has three buttons, so there the offered name replaces it.
+        const prompt = edit.request && missing === "move-in date" ? homesReply("", [{ id: "resume", title: "Continue search" }]) : await renderDemandPrompt(db, input, participant!, draft, missing, now);
+        return response("homes_search_answer_invalid", withNote(unchangedSearch(draft, edit.area), edit.request ? withChoice(prompt, { id: edit.request, title: "Use this name" }) : prompt), 0, draft.id);
+      }
+      const { unread = [], amountInWish = false, ...change } = edit ?? { criteria: {} };
+      const leftOut = unread.length ? `I could not use ${new Intl.ListFormat("en").format(unread.map(part => quote(part)!))} in this change, so I left it out.` : "";
+      if (edit && draft.referenceLatitude === undefined && changesNothing(draft, change)) {
+        return response("homes_search_unchanged", withNote([`Your search is already set to that: ${searchDetails(draft)}.`, leftOut].filter(Boolean).join(" "), await renderDemandPrompt(db, input, participant!, draft, missing, now)), 0, draft.id);
+      }
+      const extracted: HomesDemandCriteriaExtraction = edit ? change : extractHomesFollowUpDemandCriteria(body, sourceTime, { allowBareBudget: missing === "maximum rent", areaAsked: missing === "desired area or reference location",
+        budgetKnown: !!(draft.maxRentMinorUnits || draft.maxUpfrontMinorUnits), areaKnown: !!draft.areaLabel || draft.referenceLatitude !== undefined, pendingBudget: await homesPendingBudget(db, draft) });
       const captured = Object.keys(extracted.criteria).length > 0;
       if (captured) {
         draft = await updateHomesSearch(db, {
           ...scope,
           expectedVersion: draft.version,
           ...extracted.criteria,
+          // A new start date replaces the whole window. An old end date would keep hiding homes.
+          ...(extracted.criteria.moveInStart && !extracted.criteria.moveInEnd ? { moveInEnd: null } : {}),
+          ...(edit?.criteria.areaLabel && draft.referenceLatitude !== undefined ? { clearReferenceLocation: true } : {}),
           sourceEventId: `${input.sourceEventId}:criteria`,
           traceId: input.traceId,
           now,
         });
       }
+      const areaNote = homesAreaUnreadNote(extracted.areaUnread, draft.areaLabel);
+      const limit = [rentLimit(draft) && `rent limit is still ${rentLimit(draft)}`, packageLimit(draft) && `budget is still ${packageLimit(draft)}`].filter(Boolean).join(" and ");
+      const sameLimit = amountInWish && limit && rentLimit(before) === rentLimit(draft) && packageLimit(before) === packageLimit(draft) && !change.budgetQuestion;
+      const rest = [leftOut, areaNote, sameLimit && `Your ${limit}. To change it, send “Change my budget to” and the amount.`].filter(Boolean).join(" ");
+      note = [changedSearch(before, draft, !!edit), rest].filter(Boolean).join(" ");
+      shortNote = [changedSearch(before, draft, !!edit, true), rest].filter(Boolean).join(" ");
       const clarification = clarificationPrompt(extracted);
-      if (clarification) return response("homes_search_clarification_needed", clarification, captured ? 1 : 0, draft.id);
+      if (clarification) return response("homes_search_clarification_needed", withNote(note, { messageType: "text", body: clarification }), captured ? 1 : 0, draft.id);
+      // The whole message is never the area when it named a place Neo could not read.
+      if (!captured && extracted.areaUnread !== undefined) {
+        return response("homes_search_answer_invalid", withNote(areaNote ?? unchangedSearch(draft), await renderDemandPrompt(db, input, participant!, draft, missing, now)), 0, draft.id);
+      }
       if (!captured) {
         const applied = await applyAnswer(db, scope, draft, body, input.sourceEventId, input.traceId, now, sourceTime);
-        if (!applied) return response("homes_search_answer_invalid", await renderDemandPrompt(db, input, participant!, draft, missing, now, "I did not find a budget in that message. "), 0, draft.id);
+        if (!applied) {
+          // After a "no", a bare "yes" is not consent: say what is.
+          const nothingSaved = missing === "maximum rent" || /^(?:ok(?:ay)?|alright|fine|sure|yes|no|thanks?|thank you)[\s.!]*$/i.test(body) ? "" : unchangedSearch(draft);
+          const unread = missing !== "notification consent" ? "I did not find a budget in that message, so nothing changed. "
+            : await hasDeclinedHomesAlerts(db, scope.tenantId, draft.id) ? "To turn alerts on, reply \"notify me\"." : "";
+          return response("homes_search_answer_invalid", withNote(nothingSaved, await renderDemandPrompt(db, input, participant!, draft, missing, now, unread)), 0, draft.id);
+        }
         draft = await getHomesSearchOwned(db, scope);
       }
     } catch (error) {
@@ -214,10 +267,13 @@ export async function processHomesDemandConversation(
 
   const missing = await homesSearchMissingFields(db, scope);
   const pendingBudget = missing[0] === "maximum rent" ? await homesPendingBudget(db, draft) : undefined;
-  if (pendingBudget) return response("homes_search_clarification_needed", homesBudgetQuestion(pendingBudget), 0, draft.id);
-  if (missing.length === 1 && missing[0] === "notification consent") return { ...await requestedResults(db, input, draft, now), writes: 1 };
-  if (missing.length > 0) return response("homes_search_progress", await renderDemandPrompt(db, input, participant!, draft, missing[0], now), 1, draft.id);
-  return await stageAction(db, input, participant!, draft, draft.status==='paused'?"resume_search":"activate_search", now);
+  if (pendingBudget) return response("homes_search_clarification_needed", withNote(note, { messageType: "text", body: homesBudgetQuestion(pendingBudget) }), note ? 1 : 0, draft.id);
+  if (missing.length === 1 && missing[0] === "notification consent") {
+    const results = await requestedResults(db, input, draft, now);
+    return { ...results, message: withNote(note, results.message), writes: 1 };
+  }
+  if (missing.length > 0) return response("homes_search_progress", withNote(note, await renderDemandPrompt(db, input, participant!, draft, missing[0], now)), 1, draft.id);
+  return await stageAction(db, input, participant!, draft, draft.status==='paused'?"resume_search":"activate_search", now, note, shortNote);
 }
 
 async function requestedResults(db: AppDatabase, input: { tenantId: string; sourceEventId: string; traceId: string; event: WhatsAppInboundWebhookEvent }, search: HomesSearchSubscription, now: string, declined = false): Promise<HomesSupplyConversationResult> {
@@ -238,15 +294,21 @@ async function requestedResults(db: AppDatabase, input: { tenantId: string; sour
     const rendered = await renderHomesOffer(db, input, offerTarget(search), consentInteraction(scope, String(search.version), expiresAt, body, { accept: "Enable match alerts", decline: "No alerts" }), now);
     if (rendered) return response("homes_search_results", rendered, 0, search.id);
   }
+  // The question goes out as plain text, so an earlier "no" no longer answers it.
+  if (!existing && !declined) await reopenConsentOffer(db, input, search, now);
   return response(declined ? "homes_search_saved_private" : "homes_search_results", homesReply(body, existing ? [] : declined ? [{ id: "resume", title: "Search again" }] : [{ id: "notify me", title: "Enable match alerts" }, { id: "no thanks", title: "No alerts" }]), 0, search.id);
 }
 
 async function applyAnswer(db: AppDatabase, scope: HomesSearchScope, search: HomesSearchSubscription, body: string, sourceEventId: string, traceId: string, now: string, sourceTime: string | undefined): Promise<boolean> {
+  // The title of an offer's button, typed instead of tapped, is not a detail of the search.
+  if (/^\W*use this name\W*(?:(?:please|pls)\W*)?$/i.test(body)) return false;
   const missing = (await homesSearchMissingFields(db, scope))[0];
   if (missing === "apartment type") {
     await updateHomesSearch(db, { ...scope, expectedVersion: search.version, apartmentType: body, sourceEventId, traceId, now }); return true;
   }
   if (missing === "desired area or reference location") {
+    // “In an estate” describes the home. It is not the name of an area.
+    if (/^\s*(?:(?:in|around)\s+)?an?\s/i.test(body)) return false;
     await updateHomesSearch(db, { ...scope, expectedVersion: search.version, areaLabel: body, sourceEventId, traceId, now }); return true;
   }
   if (missing === "move-in date") {
@@ -255,14 +317,17 @@ async function applyAnswer(db: AppDatabase, scope: HomesSearchScope, search: Hom
     await updateHomesSearch(db, { ...scope, expectedVersion: search.version, moveInStart: window.moveInStart, ...(window.moveInEnd ? { moveInEnd: window.moveInEnd } : {}), sourceEventId, traceId, now }); return true;
   }
   if (missing === "notification consent") {
-    if (!/^(?:yes|i agree|consent|notify me|yes,? notify me)$/i.test(body)) return false;
+    // After a "no", only words that ask for alerts turn them on.
+    const accepted = await hasDeclinedHomesAlerts(db, scope.tenantId, search.id) ? /^(?:yes,? )?notify me[.!]*$/i : /^(?:yes|i agree|consent|notify me|yes,? notify me)$/i;
+    if (!accepted.test(body)) return false;
     await updateHomesSearch(db, { ...scope, expectedVersion: search.version, notificationConsent: true,
       notificationPreference: search.notificationPreference ?? "standard", expiresAt: new Date(Date.parse(now) + 30 * 24 * 60 * 60_000).toISOString(), sourceEventId, traceId, now }); return true;
   }
   return false;
 }
 
-async function stageAction(db: AppDatabase, input: { tenantId: string; conversationIdentity: string; sourceEventId: string; traceId: string; event: WhatsAppInboundWebhookEvent }, participant: HomesParticipant, search: HomesSearchSubscription, action: HomesSearchAction, now: string): Promise<HomesSupplyConversationResult> {
+async function stageAction(db: AppDatabase, input: { tenantId: string; conversationIdentity: string; sourceEventId: string; traceId: string; event: WhatsAppInboundWebhookEvent }, participant: HomesParticipant, search: HomesSearchSubscription, action: HomesSearchAction, now: string, note = "", shortNote = note): Promise<HomesSupplyConversationResult> {
+  const rest = note ? "Nothing else changed." : "Nothing changed.";
   try {
     const staged = await stageHomesSearchAction(db, {
       ...searchScope(input, participant, search), action, expectedVersion: search.version, sourceEventId: `${input.sourceEventId}:review`, traceId: input.traceId,
@@ -271,10 +336,11 @@ async function stageAction(db: AppDatabase, input: { tenantId: string; conversat
     const scope = { participant: participant.id, workspace: input.tenantId, goal: search.id };
     const interaction = reviewActionInteraction(scope, String(search.version), new Date(Date.parse(now) + HOMES_OFFER_TTL_MS).toISOString(), staged.summary, searchActionLabel(action), staged.token);
     const rendered = await renderHomesOffer(db, input, offerTarget(search), interaction, now);
-    if (rendered) return { outcome: "homes_search_review_ready", listingId: staged.subscription.id, writes: 1, message: rendered };
-    return response("homes_search_review_unavailable", "The search could not be reviewed safely. Nothing changed.", 0, search.id);
+    if (rendered) return { outcome: "homes_search_review_ready", listingId: staged.subscription.id, writes: 1, // The review lists every detail, so a note too long for its buttons gives way.
+      message: withNote(note.length + (rendered.body?.length ?? 0) > 1020 ? shortNote : note, rendered) };
+    return response("homes_search_review_unavailable", withNote(note, { messageType: "text", body: `The search could not be reviewed safely. ${rest}` }), note ? 1 : 0, search.id);
   } catch (error) {
-    return response("homes_search_review_unavailable", `${error instanceof Error ? error.message : "The search could not be reviewed."} Nothing changed.`, 0, search.id);
+    return response("homes_search_review_unavailable", withNote(note, { messageType: "text", body: `${error instanceof Error ? error.message : "The search could not be reviewed."} ${rest}` }), note ? 1 : 0, search.id);
   }
 }
 
@@ -319,6 +385,61 @@ function demandPrompt(field?: string, unread = ""): WhatsAppOutboundMessagePaylo
     "maximum rent": unread + "What is your budget? Say rent only with monthly or annual, or Total package for rent and included charges. For example: ₦3.5m rent a year, or ₦4m Total package.",
   } as Record<string, string>)[field ?? ""] ?? "Continue your apartment search when ready.";
   return homesReply(body, field ? [] : [{ id: "resume", title: "Continue search" }]);
+}
+
+const rentLimit = (search: HomesSearchSubscription) => search.maxRentMinorUnits ? `${formatNaira(search.maxRentMinorUnits)} a ${search.maxRentPeriod === "monthly" ? "month" : "year"}` : undefined;
+const packageLimit = (search: HomesSearchSubscription) => search.maxUpfrontMinorUnits ? `${formatNaira(search.maxUpfrontMinorUnits)} Total package` : undefined;
+const moveWindow = (search: HomesSearchSubscription) => search.moveInStart && `${search.moveInStart}${search.moveInEnd ? ` (until ${search.moveInEnd})` : ""}`;
+
+// Shortened, so a long wish does not push the buttons off the reply. The review shows all of it.
+const quote = (text: string | undefined) => text && `“${text.length > 80 ? `${[...text].slice(0, 79).join("").trimEnd()}…` : text}”`;
+
+/** What a message replaced, read from the records before and after it, so a reply never claims a change that was not saved. */
+function changedSearch(before: HomesSearchSubscription, after: HomesSearchSubscription, explicit: boolean, short = false): string {
+  const switched = !!(rentLimit(before) || packageLimit(before)) && (!!rentLimit(before) !== !!rentLimit(after) || !!packageLimit(before) !== !!packageLimit(after));
+  const budget = (search: HomesSearchSubscription) => [rentLimit(search) && `${rentLimit(search)} rent`, packageLimit(search)].filter(Boolean).join(" and ") || undefined;
+  const details = ([["area", before.areaLabel, after.areaLabel], ["home type", before.apartmentType, after.apartmentType],
+    ...(switched ? [["budget", budget(before), budget(after)]] : [["rent limit", rentLimit(before), rentLimit(after)], ["budget", packageLimit(before), packageLimit(after)]]),
+    ["move-in date", moveWindow(before), moveWindow(after)], ["must-have", quote(before.hardRequirements), quote(after.hardRequirements)], ["preference", quote(before.preferences), quote(after.preferences)]] as [string, string | undefined, string | undefined][]);
+  const changes = details.filter(([, old, value]) => old && value && old !== value);
+  const pinned = before.referenceLatitude !== undefined, moved = after.areaLabel !== before.areaLabel;
+  const limits = before.maxDistanceKm || before.desiredTravelMinutes ? " and the distance or travel limit measured from it" : "";
+  const pin = pinned && after.referenceLatitude === undefined ? `I removed the location pin you shared${limits}, so I now search by area.` : pinned && moved ? "I still search around the location pin you shared." : "";
+  const said = changes.length ? `I changed your ${new Intl.ListFormat("en").format(changes.map(([name, old, value]) => `${name} from ${old} to ${value}`))}.${before.areaLabel && before.areaLabel === after.areaLabel ? ` Your area is still ${after.areaLabel}.` : ""}` : pin && moved ? `Your area is now ${after.areaLabel}.` : "";
+  // A first value has nothing to compare with. Name it after an explicit change, or beside another change, so the reply is complete.
+  const first = details.filter(([name, old, value]) => !old && value && (explicit ? name !== "area" || !pinned : said && /^(?:must-have|preference)$/.test(name)));
+  const added = first.length ? `I saved ${new Intl.ListFormat("en").format(first.map(([name, , value]) => `the ${name} ${value}`))}.` : "";
+  if (short) return [said || added ? "I changed your search. This review shows its new details." : "", pin].filter(Boolean).join(" ");
+  return [said, added, pin].filter(Boolean).join(" ");
+}
+
+/** True when every detail asked for is already saved, so an active search is not paused for nothing. */
+function changesNothing(search: HomesSearchSubscription, { criteria, ...questions }: HomesDemandCriteriaExtraction): boolean {
+  const same = (key: string, value: unknown) => String((search as Record<string, unknown>)[key]).toLowerCase() === String(value).toLowerCase();
+  return !Object.values(questions).some(Boolean) && Object.entries(criteria).every(([key, value]) => same(key, value)) && (!criteria.moveInStart || same("moveInEnd", criteria.moveInEnd));
+}
+
+function searchDetails(search: HomesSearchSubscription): string {
+  const limits = [rentLimit(search), packageLimit(search)].filter(Boolean).join(" and ");
+  return [search.apartmentType, search.areaLabel && `in ${search.areaLabel}`, limits && `up to ${limits}`].filter(Boolean).join(" ");
+}
+
+function unchangedSearch(search: HomesSearchSubscription, possibleArea?: string): string {
+  const details = searchDetails(search);
+  return `I did not change your search.${details ? ` It is still: ${details}.` : ""} ${possibleArea ? `If the area you want is called “${possibleArea}”, tap Use this name.` : "To change it, send one new area, price or date, for example “Change the area to Wuse”."}`;
+}
+
+function withChoice(message: WhatsAppOutboundMessagePayload, choice: HomesChoice): WhatsAppOutboundMessagePayload {
+  const buttons = message.interactive?.type === "button" ? message.interactive.buttons : [];
+  return homesReply(message.body ?? "", [...buttons, choice]);
+}
+
+/** Puts a note before a reply. Like homesReply, a reply too long for buttons goes out as text. */
+function withNote(note: string, message: WhatsAppOutboundMessagePayload): WhatsAppOutboundMessagePayload {
+  const body = [note, message.body].filter(Boolean).join("\n\n");
+  if (!note) return message;
+  if (body.length > 1024) return { messageType: "text", body };
+  return { ...message, body, ...(message.interactive ? { interactive: { ...message.interactive, body } } : {}) };
 }
 
 function searchStatusChoices(status: string) {
@@ -377,7 +498,7 @@ async function renderDemandPrompt(
   const expiresAt = new Date(Date.parse(now) + HOMES_OFFER_TTL_MS).toISOString();
   let interaction: Interaction | undefined;
   if (field === "move-in date") interaction = moveInDateInteraction(scope, version, expiresAt);
-  else if (field === "notification consent") interaction = consentInteraction(scope, version, expiresAt, "Should Neo notify you only when a relevant apartment appears?", { accept: "Notify me", decline: "No thanks" });
+  else if (field === "notification consent") interaction = consentInteraction(scope, version, expiresAt, ["Should Neo notify you only when a relevant apartment appears?", unread].filter(Boolean).join("\n\n"), { accept: "Notify me", decline: "No thanks" });
   if (!interaction) return demandPrompt(field, unread);
   return (await renderHomesOffer(db, input, offerTarget(draft), interaction, now)) ?? demandPrompt(field, unread);
 }
@@ -395,18 +516,32 @@ function reviewActionInteraction(scope: InteractionScope, version: string, expir
     footer: "Ordinary relevant matching remains free.",
     choices: [
       { key: "confirm", label, action: { id: HOMES_OFFER_PURPOSE.review, args: { reply: token } }, effect: "consequential" },
-      { key: "keep", label: "Not now", action: { id: HOMES_OFFER_PURPOSE.review, args: { reply: "homes:search:keep" } }, effect: "read" },
+      { key: "keep", label: "Not now", action: { id: HOMES_OFFER_PURPOSE.review, args: { reply: `homes:search:keep:${token.split(":")[3]}` } }, effect: "read" },
     ],
     scope,
     expiresAt,
   };
 }
 
+type OfferTurn = { tenantId: string; sourceEventId: string; traceId: string; event: Pick<WhatsAppInboundWebhookEvent, "fromPhoneNumber"> };
+
+async function declineConsentOffer(db: AppDatabase, input: OfferTurn, draft: HomesSearchSubscription, now: string): Promise<void> {
+  const current = await readHomesSearchOffer(db, { tenantId: input.tenantId, subscriptionId: draft.id });
+  await recordHomesAlertsDeclined(db, input, offerTarget(draft), now);
+  if (current?.offer.purpose === CONSENT_OFFER_PURPOSE) await retireHomesOffer(db, input, offerTarget(draft), current.offer.offerId, now, { declined: true });
+}
+
+async function reopenConsentOffer(db: AppDatabase, input: OfferTurn, search: HomesSearchSubscription, now: string): Promise<void> {
+  const current = await readHomesSearchOffer(db, { tenantId: input.tenantId, subscriptionId: search.id });
+  if (current?.declined) await retireHomesOffer(db, input, offerTarget(search), current.offer.offerId, now);
+}
+
 /**
- * Reads the draft's current move-in or consent offer; undefined when none exists, it was retired,
- * it is unparsable, or a newer review offer replaced it (the journey resolver owns those).
+ * Reads the draft's current move-in or consent offer; undefined when none exists, it is unparsable,
+ * or a newer review offer replaced it (the journey resolver owns those). `declined` means the
+ * latest retirement was the customer saying no.
  */
-async function readHomesSearchOffer(db: AppDatabase, input: { tenantId: string; subscriptionId: string }): Promise<PresentationOffer | undefined> {
+async function readHomesSearchOffer(db: AppDatabase, input: { tenantId: string; subscriptionId: string; retryOf?: string }): Promise<{ offer: PresentationOffer; retired: boolean; declined: boolean } | undefined> {
   const rendered = await db.queryOne<{ metadata_json: string }>(
     `SELECT metadata_json FROM homes_search_events
      WHERE tenant_id = $1 AND subscription_id = $2 AND event_type = 'search_offer_rendered'
@@ -417,7 +552,11 @@ async function readHomesSearchOffer(db: AppDatabase, input: { tenantId: string; 
   try {
     const offer = JSON.parse(rendered.metadata_json) as PresentationOffer;
     if (offer.purpose !== MOVE_IN_DATE_OFFER_PURPOSE && offer.purpose !== CONSENT_OFFER_PURPOSE) return undefined;
-    return await isHomesOfferRetired(db, input.tenantId, input.subscriptionId, offer.offerId) ? undefined : offer;
+    return {
+      offer,
+      retired: await isHomesOfferRetired(db, input.tenantId, input.subscriptionId, offer.offerId, input.retryOf),
+      declined: await isHomesOfferDeclined(db, input.tenantId, input.subscriptionId, offer.offerId),
+    };
   } catch {
     return undefined;
   }
@@ -425,6 +564,7 @@ async function readHomesSearchOffer(db: AppDatabase, input: { tenantId: string; 
 
 type HomesSearchOfferResolution =
   | { kind: "matched"; reply: string }
+  | { kind: "declined" }
   | { kind: "none" };
 
 /**
@@ -440,10 +580,17 @@ async function resolveHomesSearchOfferReply(
   draft: HomesSearchSubscription,
   now: string,
 ): Promise<HomesSearchOfferResolution> {
-  const offer = await readHomesSearchOffer(db, { tenantId: input.tenantId, subscriptionId: draft.id });
-  if (!offer) return { kind: "none" };
+  const current = await readHomesSearchOffer(db, { tenantId: input.tenantId, subscriptionId: draft.id });
+  if (!current) return { kind: "none" };
+  const { offer } = current;
 
   const body = input.event.body?.trim() ?? "";
+  if (current.retired) {
+    // The exact label of an answer they turned down must not be taken as a fresh yes.
+    const turnedDown = current.declined && input.event.messageType === "text" && offer.interaction.choices.some((choice) =>
+      !isDeclineChoice(choice) && normalizeReplyText(choice.label) === normalizeReplyText(body));
+    return turnedDown ? { kind: "declined" } : { kind: "none" };
+  }
   // Ordinals ("1st", "the 2nd", "the third one") keep today's behaviour on this step.
   if (input.event.messageType !== "interactive" && ORDINAL_REPLY.test(normalizeReplyText(body))) return { kind: "none" };
 
@@ -458,7 +605,8 @@ async function resolveHomesSearchOfferReply(
 
   if (resolution.status === "resolved") return { kind: "matched", reply: resolvedBody(resolution.choice) };
   // A reply that asks anything else retires the offer so a later "1"/"the first" cannot pick today.
-  await retireHomesOffer(db, input, offerTarget(draft), offer.offerId, now);
+  // A typed "no" is recorded as one here: the first retirement of a turn is the one that is kept.
+  await retireHomesOffer(db, input, offerTarget(draft), offer.offerId, now, offer.purpose === CONSENT_OFFER_PURPOSE && ALERTS_DECLINE.test(body) ? { declined: true } : undefined);
   return { kind: "none" };
 }
 
@@ -504,8 +652,9 @@ export async function resolveHomesOfferTap(db: AppDatabase, input: HomesDemandIn
   );
   if (replayed) return await processHomesDemandConversation(db, { ...input, skipOfferResolution: true, event: { ...input.event, body: "resume" } });
 
-  const offer = await readHomesSearchOffer(db, { tenantId: input.tenantId, subscriptionId: draft.id });
-  if (!offer || offer.offerId !== offerId) return rejectedOfferReply("unknown_id");
+  const current = await readHomesSearchOffer(db, { tenantId: input.tenantId, subscriptionId: draft.id, retryOf: input.sourceEventId });
+  if (!current || current.offer.offerId !== offerId) return rejectedOfferReply("unknown_id");
+  const { offer } = current;
 
   // A decline is always honored, even when the offer expired or demand is off: declining never
   // enables alerts and a customer must always be able to opt out. The accept direction stays gated below.
@@ -516,6 +665,8 @@ export async function resolveHomesOfferTap(db: AppDatabase, input: HomesDemandIn
       return await processHomesDemandConversation(db, { ...input, skipOfferResolution: true, event: { ...input.event, body: "no thanks" } });
     }
   }
+
+  if (current.retired) return rejectedOfferReply(current.declined ? "declined" : "unknown_id");
 
   const resolution = resolveOfferReply(offer, { tappedId: body }, {
     participant: participant.id, workspace: input.tenantId, goal: draft.id,
@@ -534,14 +685,15 @@ export async function resolveHomesOfferTap(db: AppDatabase, input: HomesDemandIn
   return rejectedOfferReply(resolution.reason);
 }
 
-export function rejectedOfferReply(reason: RejectionReason, subscriptionId?: string): HomesSupplyConversationResult {
+export function rejectedOfferReply(reason: RejectionReason | "declined", subscriptionId?: string): HomesSupplyConversationResult {
   return response("homes_search_offer_rejected",
     homesReply(`${rejectionNotice(reason)} Nothing was changed.`, [{ id: "resume", title: "Continue search" }]),
     0, subscriptionId);
 }
 
-function rejectionNotice(reason: RejectionReason): string {
+function rejectionNotice(reason: RejectionReason | "declined"): string {
   switch (reason) {
+    case "declined": return "You turned that down.";
     case "expired": return "That option has expired.";
     case "foreign_participant":
     case "foreign_workspace":

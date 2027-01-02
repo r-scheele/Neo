@@ -8,6 +8,7 @@ import {
   type BuyerCheckoutOffer,
   type BuyerCheckoutOfferFacets,
 } from "../../../platform/neo-api/src/commerce/buyer-checkout-offers";
+import { sensitiveCheckoutFields } from "../../../platform/neo-api/src/shared/checkout-address-privacy";
 import { getMerchant } from "../../../platform/neo-api/src/commerce/commerce";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
 import { getPendingAction, type PendingDeliveryQuote, type PendingPlaceOrderPayload, type StagedDeliveryAddress } from "../../../platform/neo-api/src/shared/pending-actions";
@@ -91,7 +92,7 @@ export type BuyerCheckoutFlowEndpointResponse = {
 };
 
 export class BuyerCheckoutFlowError extends Error {
-  constructor(readonly code: "not_found" | "expired" | "not_open" | "invalid_screen" | "invalid_data" | "stale_catalogue" | "quote_unavailable" | "tampered", message: string) {
+  constructor(readonly code: "not_found" | "expired" | "not_open" | "invalid_screen" | "invalid_data" | "stale_catalogue" | "quote_unavailable" | "sensitive_address" | "tampered", message: string) {
     super(message);
     this.name = "BuyerCheckoutFlowError";
   }
@@ -202,6 +203,13 @@ export async function processBuyerCheckoutFlowRequest(
   session = await requireOpenSession(db, session, input.now, input.request.action === "BACK");
   verifySessionToken(session, flowToken, input.tokenSecret, input.now);
 
+  if ((input.request.action === "BACK" || input.request.action === "data_exchange")
+      && ["DELIVERY", "PAYMENT", "REVIEW"].includes(session.currentScreen) && sensitiveCheckoutFields(input.request.data ?? {}).length) {
+    requireCurrentScreen(session, input.request.screen);
+    requireBoundAddress(session, stagedAddress(input.request.data ?? {}));
+    const next = await updateSession(db, session, { ...session.state, quote: undefined, addressDigest: undefined }, "ADDRESS", "open", undefined, input.now);
+    return addressResponse(db, next, "ADDRESS", null, SAFE_ADDRESS);
+  }
   if (input.request.action === "INIT") return await initialResponse(db, session, input.imageAllowedHosts);
   if (input.request.action === "BACK") {
     const screen = requireCurrentScreen(session, input.request.screen);
@@ -337,8 +345,9 @@ export async function processBuyerCheckoutFlowRequest(
     return await addressResponse(db, session);
   }
   if (screen === "ADDRESS") {
-    const address = stagedAddress(data);
     const addressScreen = requestedScreen === "ADDRESS_ENTRY" ? "ADDRESS_ENTRY" : "ADDRESS";
+    if (sensitiveCheckoutFields(data).length) return addressResponse(db, session, addressScreen, null, SAFE_ADDRESS);
+    const address = stagedAddress(data);
     if (!input.logisticsProvider) {
       return await addressResponse(db, session, addressScreen, address, "Delivery pricing is unavailable right now. Your cart and delivery details are saved. Close checkout and ask Neo for help in chat, or try again shortly.");
     }
@@ -411,6 +420,8 @@ export async function validateBuyerCheckoutFlowCompletion(
   if (session.status !== "review_ready" || session.currentScreen !== "REVIEW" || !session.resultDigest) throw new BuyerCheckoutFlowError("not_open", "Buyer checkout Flow is not ready for completion.");
   if (validated.store_id !== session.state.selectedStoreId) throw new BuyerCheckoutFlowError("tampered", "Buyer checkout Flow shop changed after review.");
   if (JSON.stringify(normalizeItems(validated.items)) !== JSON.stringify(normalizeItems(session.state.items))) throw new BuyerCheckoutFlowError("tampered", "Buyer checkout Flow items changed after review.");
+  // Older clients may have reached review before address screening was introduced.
+  if (sensitiveCheckoutFields(input.response).length) throw new BuyerCheckoutFlowError("sensitive_address", SAFE_ADDRESS);
   const address = stagedAddress(validated as unknown as Record<string, unknown>);
   requireBoundAddress(session, address);
   const quote = session.state.quote;
@@ -497,28 +508,36 @@ async function initialResponse(db: AppDatabase, session: BuyerCheckoutFlowSessio
   return { screen: "SHOP", data: { query: session.state.query, shop_label: shopLabel(session.state.query), shops, shop_warning: "" } };
 }
 
+const SAFE_ADDRESS = "Re-enter your delivery details without passwords, PINs or security codes. For a place name, include the type of place, for example PWD Estate.";
+
 async function addressResponse(
   db: AppDatabase,
   session: BuyerCheckoutFlowSession,
   screen: "ADDRESS" | "ADDRESS_ENTRY" = "ADDRESS",
-  staged?: StagedDeliveryAddress,
+  staged?: StagedDeliveryAddress | null,
   errorMessage = "",
 ): Promise<BuyerCheckoutFlowEndpointResponse> {
   await currentSessionItems(db, session);
-  const remembered = staged ?? await rememberedCheckoutAddress(db, session);
+  const remembered = staged === undefined ? await rememberedCheckoutAddress(db, session) : staged;
+  const fields = {
+    recipient_name: remembered?.recipientName ?? "",
+    line1: remembered?.line1 ?? "",
+    line2: remembered?.line2 ?? "",
+    city: remembered?.city ?? "",
+    state: remembered?.state ?? "",
+    country: remembered?.country ?? "Nigeria",
+    landmark: remembered?.landmark ?? "",
+    delivery_instructions: remembered?.deliveryInstructions ?? "",
+    delivery_window: remembered?.preferredDeliveryWindow ?? "earliest_available",
+  };
+  if (remembered && sensitiveCheckoutFields(fields).length) {
+    return addressResponse(db, session, screen, null, SAFE_ADDRESS);
+  }
   return {
     screen,
     data: {
       flow_session_id: session.id,
-      recipient_name: remembered?.recipientName ?? "",
-      line1: remembered?.line1 ?? "",
-      line2: remembered?.line2 ?? "",
-      city: remembered?.city ?? "",
-      state: remembered?.state ?? "",
-      country: remembered?.country ?? "Nigeria",
-      landmark: remembered?.landmark ?? "",
-      delivery_instructions: remembered?.deliveryInstructions ?? "",
-      delivery_window: remembered?.preferredDeliveryWindow ?? "earliest_available",
+      ...fields,
       checkout_error: errorMessage,
       remembered_checkout_note: staged
         ? "Your delivery details are ready to edit. Continue to request a fresh quote."

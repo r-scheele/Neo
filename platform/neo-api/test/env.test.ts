@@ -365,6 +365,15 @@ test("process roles and provider delivery modes are validated", () => {
   assert.throws(() => readEnv({ APP_ENV: "test", PAYMENT_DELIVERY_MODE: "both" }), (error) => error instanceof EnvError && error.message.includes("PAYMENT_DELIVERY_MODE"));
 });
 
+test("worker lanes default to one and accept one to four", () => {
+  assert.equal(readEnv().WORKER_LANES, 1);
+  assert.equal(readEnv({ WORKER_LANES: "" }).WORKER_LANES, 1);
+  assert.equal(readEnv({ WORKER_LANES: "3" }).WORKER_LANES, 3);
+  for (const value of ["0", "5", "1.5", "-1", "many"]) {
+    assert.throws(() => readEnv({ WORKER_LANES: value }), (error) => error instanceof EnvError && error.message.includes("WORKER_LANES must be a whole number between 1 and 4."));
+  }
+});
+
 test("requires production app url and database url", () => {
   assert.throws(
     () =>
@@ -725,3 +734,12 @@ function productionEnv(): Record<string, string> {
     IDENTITY_CREDENTIAL_VERSION: "dojah-2026-07-a",
   };
 }
+
+test("NEO_WHATSAPP_PHONE_NUMBER is optional and must be an international number when set", () => {
+  assert.equal(readEnv({}).NEO_WHATSAPP_PHONE_NUMBER, undefined);
+  assert.equal(readEnv({ NEO_WHATSAPP_PHONE_NUMBER: "+234 800 000 0000" }).NEO_WHATSAPP_PHONE_NUMBER, "+234 800 000 0000");
+  assert.throws(
+    () => readEnv({ NEO_WHATSAPP_PHONE_NUMBER: "call us" }),
+    (error) => error instanceof EnvError && error.message.includes("NEO_WHATSAPP_PHONE_NUMBER must be an international phone number"),
+  );
+});

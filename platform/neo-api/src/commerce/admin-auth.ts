@@ -54,11 +54,33 @@ export type AdminSessionContext = {
   user: UserRecord;
 };
 
+/** The only message that may carry an admin step-up link. */
+export const ADMIN_STEP_UP_CTA = { body: "Your secure Neo admin step-up link is ready.", buttonText: "Continue securely" } as const;
+
+/** A queued sign-in message as it is about to leave. */
+export type SignInCta = { body: string; buttonText: string; url: string };
+
+const linkToken = (url: string) => URL.canParse(url) ? new URL(url).searchParams.get("token") ?? "" : "";
+
+/** Read only: the live, unused challenge whose exact admin link this is, issued to this phone's current, active admin. */
+export async function pendingAdminSignInChallengeId(db: AppDatabase, cta: SignInCta, phoneNumber: string, origin: string): Promise<string | undefined> {
+  const token = linkToken(cta.url);
+  if (!token || cta.url !== origin + adminVerifyPath({ token })
+      || cta.body !== ADMIN_STEP_UP_CTA.body || cta.buttonText !== ADMIN_STEP_UP_CTA.buttonText) return;
+  const challenge = await db.queryOne<AdminAuthChallengeRow>(
+    `SELECT c.* FROM admin_auth_challenges c JOIN users u ON u.id = c.user_id
+     WHERE c.token_hash = $1 AND c.consumed_at IS NULL AND c.expires_at > $2 AND c.phone_number = $3
+       AND u.phone_number = c.phone_number AND u.identity_state = 'active'`,
+    [hashToken(token), new Date().toISOString(), phoneNumber],
+  );
+  return challenge && isAdminUser(await getUser(db, challenge.user_id)) ? challenge.id : undefined;
+}
+
 export function isAdminUser(user: UserRecord): boolean {
   return Boolean(adminRoleForUser(user));
 }
 
-export async function createAdminAuthChallenge(db: AppDatabase, phoneNumber: string): Promise<AdminAuthChallenge> {
+export async function createAdminAuthChallenge(db: AppDatabase, phoneNumber: string, challengeId: string = randomUUID()): Promise<AdminAuthChallenge> {
   const user = await findUserByPhoneNumber(db, required(phoneNumber, "Admin phone"));
 
   if (!user || !isAdminUser(user)) {
@@ -67,7 +89,7 @@ export async function createAdminAuthChallenge(db: AppDatabase, phoneNumber: str
 
   const now = new Date();
   const token = randomBytes(32).toString("base64url");
-  const id = randomUUID();
+  const id = challengeId;
   const expiresAt = new Date(now.getTime() + CHALLENGE_TTL_MS).toISOString();
 
   await db.execute(
@@ -246,4 +268,31 @@ function required(value: string | undefined, label: string): string {
   }
 
   return trimmed;
+}
+
+export async function revokeAdminSession(db: AppDatabase, sessionId: string): Promise<void> {
+  await db.execute("UPDATE admin_sessions SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL", [new Date().toISOString(), sessionId]);
+}
+
+export function adminSignOutCookie(options: { secure?: boolean } = {}): string {
+  return `${ADMIN_SESSION_COOKIE}=; HttpOnly; SameSite=Lax; Path=/admin; Max-Age=0${options.secure ? "; Secure" : ""}`;
+}
+
+// The sign-in link itself cannot carry a destination: delivery only accepts the exact link it was issued.
+const RETURN_COOKIE = "neo_admin_next";
+const returnPath = (value: string | null | undefined) =>
+  value && value.length <= 300 && /^\/admin(\/[A-Za-z0-9_-]+){0,3}(\?[A-Za-z0-9_=&.%+-]*)?$/.test(value) && !/^\/admin\/(claim|verify|sign-out)\b/.test(value) ? value : "/admin";
+
+/** Remembers, in the browser that asked for the link, which admin page to open after sign-in. */
+export function adminReturnCookie(path: string | null | undefined, options: { secure?: boolean } = {}): string {
+  return `${RETURN_COOKIE}=${returnPath(path)}; HttpOnly; SameSite=Lax; Path=/admin; Max-Age=900${options.secure ? "; Secure" : ""}`;
+}
+
+export function adminReturnPath(cookieHeader: string | undefined): string {
+  return returnPath(cookieHeader?.split(";").map((part) => part.trim()).find((part) => part.startsWith(`${RETURN_COOKIE}=`))?.slice(RETURN_COOKIE.length + 1));
+}
+
+/** The form token bound to one signed-in session. */
+export function sessionCsrfToken(sessionId: string, secret: string | undefined): string {
+  return `${sessionId}.${createHmac("sha256", requireSecret(secret)).update(`csrf:${sessionId}`).digest("base64url")}`;
 }

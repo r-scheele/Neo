@@ -1,5 +1,6 @@
 import { createHash, createHmac, randomBytes, randomInt, randomUUID } from "node:crypto";
 
+import { HOMES_MOBILE_DEFAULT_TENANT_ID } from "../shared/first-party-routes";
 import type { AppDatabase } from "../shared/db";
 import { canonicalEntryFromConsumedHomesChallenge, canonicalParticipantPhoneKeyOf, withCanonicalParticipantLock } from "../shared/identity";
 import { normalizeNigerianWhatsAppPhone } from "../shared/phone";
@@ -7,7 +8,7 @@ import { getOrCreateHomesParticipant } from "./homes-listings";
 import { revokeHomesDeviceTokensForSession } from "./mobile-privacy-notifications/devices";
 import { listHomesSearches } from "./homes-searches";
 
-export const HOMES_MOBILE_DEFAULT_TENANT_ID = "neo-homes";
+export { HOMES_MOBILE_DEFAULT_TENANT_ID };
 export const HOMES_MOBILE_DEFAULT_ROUTE_ID = "homes-primary";
 export const HOMES_MOBILE_SESSION_COOKIE = "homes_mobile_session";
 
@@ -240,7 +241,7 @@ export async function createHomesMobileAuthChallenge(
   try {
     canonicalPhone = normalizeNigerianWhatsAppPhone(input.phoneNumber);
   } catch {
-    throw new HomesMobileAuthError("invalid_phone_number", "Enter a valid Nigerian WhatsApp number.");
+    throw new HomesMobileAuthError("invalid_phone_number", "Enter a valid WhatsApp number. Outside Nigeria, start with + and the country code.");
   }
   const mode = input.mode ?? "whatsapp_code";
   const now = input.now ?? new Date().toISOString();

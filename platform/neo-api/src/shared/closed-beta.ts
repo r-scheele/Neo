@@ -3,7 +3,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { insertAuditLogAsync } from "./audit";
 import type { AppDatabase } from "./db";
 import { createSortableId } from "./domain";
-import { isRemoteDeployedEnv, type RuntimeEnv } from "./env";
+import { applicationUrl, isRemoteDeployedEnv, type RuntimeEnv } from "./env";
 import { normalizeNigerianWhatsAppPhone } from "./phone";
 
 export type ClosedBetaPolicy = {
@@ -15,6 +15,7 @@ export type ClosedBetaPolicy = {
   sandboxPayoutsEnabled: boolean;
   allowDurableEnrollments?: boolean;
   allowAnyPhone?: boolean;
+  openStaging?: { signIn?: { origin: string; phoneNumberId: string } };
 };
 
 export type ClosedBetaInbound = {
@@ -32,29 +33,35 @@ export function closedBetaPolicy(env: RuntimeEnv): ClosedBetaPolicy {
     whatsappPhoneNumber: env.PUBLIC_WHATSAPP_PHONE_NUMBER,
     sandboxLogisticsEnabled: Boolean(env.CLOSED_BETA_SANDBOX_LOGISTICS_ENABLED),
     sandboxPayoutsEnabled: Boolean(env.CLOSED_BETA_SANDBOX_PAYOUTS_ENABLED),
+    allowAnyPhone: env.APP_ENV === "staging" && Boolean(env.STAGING_OPEN_ACCESS_ENABLED),
   };
 }
 
 export function commerceWhatsAppAccessPolicy(env: RuntimeEnv): ClosedBetaPolicy {
   const providerBeta = closedBetaPolicy(env);
-  const openBeta = Boolean(env.COMMERCE_OPEN_BETA_ENABLED);
+  const openBeta = Boolean(env.COMMERCE_OPEN_BETA_ENABLED) || providerBeta.allowAnyPhone === true;
   return {
     ...providerBeta,
     enabled: providerBeta.enabled || openBeta,
     inviteToken: openBeta ? undefined : providerBeta.inviteToken,
     allowAnyPhone: openBeta,
+    openStaging: providerBeta.allowAnyPhone ? {
+      signIn: env.META_WHATSAPP_PHONE_NUMBER_ID
+        ? { origin: new URL(applicationUrl(env)).origin, phoneNumberId: env.META_WHATSAPP_PHONE_NUMBER_ID } : undefined,
+    } : undefined,
     allowDurableEnrollments: openBeta ? false : providerBeta.allowDurableEnrollments,
   };
 }
 
 export function homesClosedBetaPolicy(env: RuntimeEnv): ClosedBetaPolicy {
   return {
-    enabled: Boolean(env.HOMES_CLOSED_BETA_ENABLED),
+    enabled: Boolean(env.HOMES_CLOSED_BETA_ENABLED) || (env.APP_ENV === "staging" && env.STAGING_OPEN_ACCESS_ENABLED === true),
+    openStaging: env.APP_ENV === "staging" && env.STAGING_OPEN_ACCESS_ENABLED ? {} : undefined,
     phoneNumbers: new Set(env.HOMES_CLOSED_BETA_PHONE_NUMBERS ?? []),
     sandboxLogisticsEnabled: false,
     sandboxPayoutsEnabled: false,
     allowDurableEnrollments: false,
-    allowAnyPhone: Boolean(env.HOMES_OPEN_BETA_ENABLED),
+    allowAnyPhone: Boolean(env.HOMES_OPEN_BETA_ENABLED) || (env.APP_ENV === "staging" && Boolean(env.STAGING_OPEN_ACCESS_ENABLED)),
   };
 }
 

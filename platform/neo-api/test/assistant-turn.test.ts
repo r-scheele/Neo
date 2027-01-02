@@ -1,3 +1,4 @@
+import "./support/block-network";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -86,6 +87,17 @@ test("bare links, long numbers and secrets in history never pass", async () => {
   assert.doesNotMatch(content, /Palm Close|0123456789|secret/);
 });
 
+test("the assistant sees the budget somebody stated earlier, as last corrected", async () => {
+  const seen: Body[] = [];
+  const turn = await createOpenAiAssistant({ apiKey: "test", model: "gpt-test", baseUrl: "https://model.test/v1", fetch: model([[say("Your current phone budget is ₦250,000.")]], seen) })({
+    message: "What is my current budget?", tools: tools([]), now: "2027-01-01T22:43:00.000Z",
+    history: { recent: [{ from: "person", text: "My budget for a phone is ₦150,000." }, { from: "person", text: "Actually, increase it to ₦250,000. My number is 08031234567" }] },
+  });
+  const content = String(seen[0]!.input[0]!.content);
+  assert.match(content, /₦150,000.*increase it to ₦250,000\. My number is \[number\]/);
+  assert.equal(turn?.reply, "Your current phone budget is ₦250,000.");
+});
+
 test("order numbers are ordinary text in a reply, and an order reply is withheld from a turn that can search", async () => {
   assert.ok(acceptableAssistantReply("NEO-20261226-482913 is paid and NEO-20261226-93AF01BC is on its way.", new Set()));
   const seen: Body[] = [];
@@ -99,4 +111,15 @@ test("order numbers are ordinary text in a reply, and an order reply is withheld
 test("a cut-off model reply is not sent", async () => {
   const cut = (async () => new Response(JSON.stringify({ status: "incomplete", output: [say("Chowdeck is a")] }), { status: 200 })) as typeof fetch;
   assert.equal(await run(cut, []), undefined);
+});
+
+test("a photo goes to the model with the caption, and the stated name with the history", async () => {
+  const seen: Body[] = [];
+  await createOpenAiAssistant({ apiKey: "test", model: "gpt-test", baseUrl: "https://model.test/v1", fetch: model([[say("A blue bag.")]], seen) })({
+    message: "", image: { contentType: "image/png", data: Buffer.from("png") }, tools: [], now: "2026-12-28T08:00:00.000Z",
+    history: { aboutThemselves: ["My name is Ada"], recent: [] },
+  });
+  const [text, image] = seen[0]!.input[0]!.content as Array<{ type: string; text?: string; image_url?: string }>;
+  assert.match(text!.text!, /My name is Ada/);
+  assert.deepEqual(image, { type: "input_image", image_url: `data:image/png;base64,${Buffer.from("png").toString("base64")}` });
 });

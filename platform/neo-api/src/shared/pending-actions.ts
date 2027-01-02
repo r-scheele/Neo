@@ -254,6 +254,20 @@ export async function latestOpenPendingAction<TPayload extends PendingActionPayl
   return row ? mapPendingAction<TPayload>(row) : undefined;
 }
 
+/** The action a used confirmation already carried out, for the same person in the same chat. Undefined when it was never carried out. */
+export async function completedPendingAction(
+  db: AppDatabase,
+  input: { actionId: string; actionType: PendingActionType; chatSessionId: string; actorUserId: string; payloadDigest?: string },
+): Promise<PendingActionRecord | undefined> {
+  const row = await db.queryOne<PendingActionRow>(
+    `SELECT * FROM pending_actions
+     WHERE id = $1 AND action_type = $2 AND chat_session_id = $3 AND actor_user_id = $4 AND status = 'completed'`,
+    [input.actionId, input.actionType, input.chatSessionId, input.actorUserId],
+  );
+  const action = row ? mapPendingAction(row) : undefined;
+  return action && (input.payloadDigest === undefined || safeDigestEqual(input.payloadDigest, action.payloadDigest)) ? action : undefined;
+}
+
 export async function beginPendingActionExecution<TPayload extends PendingActionPayload = PendingActionPayload>(
   db: AppDatabase,
   input: {
