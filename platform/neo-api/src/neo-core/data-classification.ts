@@ -1341,7 +1341,7 @@ export const HOMES_PARTICIPANT_ERASURE_CLASSIFICATION: readonly ParticipantErasu
   { table: "homes_match_alerts", participantErasure: { erasedByStep: cols("conversation_identity"), structured: cols("id tenant_id match_id recipient_participant_id route_id eligibility_digest status idempotency_key outbox_command_id provider_reference_hash error_code created_at updated_at delivered_at") } },
   { table: "homes_matches", participantErasure: { structured: cols("id tenant_id listing_id subscription_id seeker_participant_id lister_participant_id status eligibility_digest reason_json distance_evidence_type travel_evidence_id created_at updated_at") } },
   { table: "homes_media_chapters", participantErasure: { structured: cols("id tenant_id media_id storage_key content_sha256 created_at") } },
-  { table: "homes_media_cleanup", participantErasure: { structured: cols("storage_key tenant_id media_id created_at") } },
+  { table: "homes_media_cleanup", participantErasure: { structured: cols("storage_key tenant_id media_id created_at last_attempt_at") } },
   { table: "homes_media_dispatches", participantErasure: { structured: cols("tenant_id participant_id match_id category item_id status source_event_id created_at") } },
   { table: "homes_media_images", participantErasure: { structured: cols("tenant_id media_id storage_key content_sha256 created_at") } },
   { table: "homes_media_preference", participantErasure: { structured: cols("tenant_id participant_id mode updated_at") } },

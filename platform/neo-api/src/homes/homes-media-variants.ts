@@ -98,22 +98,25 @@ async function retireDerivedKey(db: AppDatabase, media: SourceMedia, key: string
 
 export async function drainHomesMediaCleanup(db: AppDatabase, storage: UploadStorage, limit = 20, minimumAgeMs = 60_000): Promise<number> {
   return await db.transaction(async tx => {
-    const rows = await tx.query<{ storage_key: string }>('SELECT storage_key FROM homes_media_cleanup WHERE created_at<=$1 ORDER BY created_at LIMIT $2 FOR UPDATE SKIP LOCKED', [new Date(Date.now() - minimumAgeMs).toISOString(), limit]);
+    const rows = await tx.query<{ storage_key: string }>('SELECT storage_key FROM homes_media_cleanup WHERE created_at<=$1 ORDER BY COALESCE(last_attempt_at, created_at), storage_key LIMIT $2 FOR UPDATE SKIP LOCKED', [new Date(Date.now() - minimumAgeMs).toISOString(), limit]);
+    const retry: string[] = [];
     let removed = 0;
     for (const row of rows) {
       const lock = await tx.queryOne<{ acquired: boolean }>('SELECT pg_try_advisory_xact_lock(hashtext($1)) AS acquired', [`homes-derived:${row.storage_key}`]);
-      if (!lock?.acquired) continue;
+      if (!lock?.acquired) { retry.push(row.storage_key); continue; }
       const referenced = await tx.queryOne('SELECT storage_key FROM homes_media_images WHERE storage_key=$1 UNION ALL SELECT storage_key FROM homes_media_chapters WHERE storage_key=$1', [row.storage_key]);
       if (!referenced) {
         let timer: ReturnType<typeof setTimeout> | undefined;
         try {
           await Promise.race([storage.remove(row.storage_key), new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('Homes media cleanup timed out')), 3_000); })]);
-        } catch { continue; }
+        } catch { retry.push(row.storage_key); continue; }
         finally { if (timer) clearTimeout(timer); }
         removed++;
       }
       await tx.execute('DELETE FROM homes_media_cleanup WHERE storage_key=$1', [row.storage_key]);
     }
+    // Rotate only unfinished keys. Original age still controls eligibility.
+    if (retry.length) await tx.execute('UPDATE homes_media_cleanup SET last_attempt_at=$1 WHERE storage_key=ANY($2::text[])', [new Date().toISOString(), retry]);
     return removed;
   });
 }

@@ -368,6 +368,12 @@ test('Homes native preview, complete requested gallery, preference, video chapte
     await db.execute('UPDATE homes_listings SET matched_media_permission=TRUE,matched_video_permission=TRUE WHERE id=$1', [listing.id]);
     const derived = await db.query<{ storage_key: string }>('SELECT storage_key FROM homes_media_images UNION ALL SELECT storage_key FROM homes_media_chapters');
     assert.ok(derived.length >= 3);
+    await db.execute(`INSERT INTO homes_media_cleanup (storage_key,tenant_id,media_id,created_at)
+      SELECT storage_key,tenant_id,media_id,created_at FROM homes_media_images
+      UNION ALL SELECT storage_key,tenant_id,media_id,created_at FROM homes_media_chapters`);
+    assert.equal(await drainHomesMediaCleanup(db, storage, 20, 0), 0);
+    for (const item of derived) assert.ok(blobs.has(item.storage_key));
+    assert.equal((await db.query('SELECT * FROM homes_media_cleanup')).length, 0);
     const deletion = await stageHomesSearchAction(db, { ...ss, action: 'delete_search', expectedVersion: search.version, sourceEventId: 'native-delete-search-review', traceId: 'native-delete-search-review', expiresAt: new Date(Date.now() + 15 * 60_000).toISOString(), now });
     await confirmHomesSearchAction(db, { ...ss, action: 'delete_search', token: deletion.token, confirmationEventId: 'native-delete-search', traceId: 'native-delete-search', now });
     assert.equal((await db.query('SELECT * FROM homes_media_dispatches WHERE participant_id=$1', [ss.participantId])).length, 0);
