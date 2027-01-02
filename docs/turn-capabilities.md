@@ -175,6 +175,12 @@ to its front, as in `₦150,000`. It must end there. In `₦803,123 4567` or `�
 could be part of the same number. Every other way of writing money is hidden too: `₦ 150,000`, `NGN 150,000`, "150,000 naira", `N150,000`
 and "my budget is 150000". The rule is `maskLongNumbers` in `platform/neo-api/src/shared/conversation-about-neo.ts`.
 
+## Places to stay are not products
+
+The shopping instructions tell the planner that a place to stay or live in is not a product, that a short let, hotel or
+hostel is answered as a question, and that things for such a place are still products (#686). They sit with shopping, so they apply where Homes is not offered too. Homes' own rule for yearly rentals is
+unchanged. Not measured on the live model. Native does not read these instructions.
+
 ## What assumed commerce before
 
 This is the state at `9146ba973`, in `whatsapp/neo-commerce/src/commerce-conversation.ts` unless another file is named.
