@@ -1,3 +1,4 @@
+import { NEO_FONT_SANS } from "../shared/typography";
 import { createHash, createHmac, randomBytes, randomUUID } from "node:crypto";
 
 import type { NeoFieldDefinition } from "../neo-core/application-definition";
@@ -533,10 +534,10 @@ function page(copy: Copy, status: number, title: string | ReturnType<Copy["local
     compress: read && status === 200,
     body: `<!doctype html><html lang="${escapeHtml(copy.locale)}" dir="${copy.direction}"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
       <title${titleLanguage}>${titleText} · Neo</title><style>
-      *{box-sizing:border-box}body{margin:0;background:#f4f6f8;color:#182730;font:1rem/1.5 system-ui,sans-serif;overflow-wrap:anywhere}
+      *{box-sizing:border-box}body{margin:0;background:#f4f6f8;color:#182730;font:1.0625rem/1.5 ${NEO_FONT_SANS};overflow-wrap:anywhere}h1,h2,h3,strong{font-weight:600;line-height:1.2}h1{font-size:1.75rem}h2{font-size:1.25rem}
       main{max-inline-size:40rem;margin-inline:auto;padding:clamp(1rem,4vw,2.5rem)}
       fieldset{min-inline-size:0;margin:0 0 1rem;padding:1rem;border:1px solid #687c89;border-radius:.5rem;background:white}
-      legend{max-inline-size:100%;font-weight:650}label,small{display:block}small{font-size:.875rem}.field{margin-block-end:1rem}
+      legend{max-inline-size:100%;font-weight:600}label,small{display:block}small{font-size:.875rem}.field{margin-block-end:1rem}
       input,textarea,select,button{font:inherit}
       input:not([type=hidden]),textarea,select{display:block;inline-size:100%;min-block-size:44px;margin-block-start:.25rem;padding:.5rem;border:1px solid #687c89;border-radius:.25rem;background:white;color:inherit}
       input[type=file]{margin-block-end:.75rem}

@@ -1,3 +1,5 @@
+import "../../../platform/neo-api/test/support/block-network";
+import { sensitiveCheckoutFields } from "../../../platform/neo-api/src/shared/checkout-address-privacy";
 import type { RuntimeEnv } from "../../../platform/neo-api/src/shared/env";
 import assert from "node:assert/strict";
 import { createHash } from "node:crypto";
@@ -39,6 +41,68 @@ test("buyer_checkout acknowledges a Meta client-error notification without readi
   });
 
   assert.deepEqual(response, { data: { acknowledged: true } });
+});
+
+test("buyer_checkout distinguishes place descriptions from credentials", () => {
+  for (const value of [
+    "PWD Bus Stop, Ikeja", "14 PWD Estate, Agege Motor Road", "PW Estate, Kubwa", "Phase 3, PW Road, Abuja",
+    "PWD Quarters, Ikeja", "PWD Junction, Agege", "PWD Roundabout", "PWD, Agege Motor Road",
+    "Opposite PWD, Ikeja", "No 5 PWD Road", "PWD Busstop, Ikeja", "PWD bus stop beside the mosque",
+    "Behind Pin Filling Station, Bwari", "OTP Plaza, Wuse 2", "Flat 4, 22 Password Close", "12 Pin Oak Road",
+  ]) {
+    for (const field of ["line1", "line2", "landmark", "delivery_instructions"]) {
+      assert.deepEqual(sensitiveCheckoutFields({ [field]: value }), []);
+    }
+  }
+  for (const value of [
+    "PW, Sunshine", "PWD Sunshine, Lagos", "PW Kubwa", "Kubwa PW", "PW, Kubwa", "Phase 3, PW Kubwa, Abuja",
+    "Password is sunshine", "pin 4821", "my password is synthetic-only", "pwd: hunter2", "PW 4821, Abuja",
+    "PWD is sunshine", "PWD Bus Stop, Ikeja, pin 4821", "PW, Kubwa, my password is synthetic-only",
+  ]) {
+    for (const field of ["line1", "line2", "landmark", "delivery_instructions"]) {
+      assert.deepEqual(sensitiveCheckoutFields({ [field]: value }), [field]);
+    }
+  }
+});
+
+test("buyer_checkout rejects secrets before a quote and accepts corrected numbered addresses", async () => {
+  await withCheckoutDb(async (db) => {
+    const [fixture] = await createMultiShopFixtures(db, { shopNames: ["Mobile Seller"], productsPerShop: 1 });
+    const buyer = await createBuyerSession(db, "Mobile Seller product");
+    const launch = await createBuyerCheckoutFlowSession(db, {
+      actorUserId: buyer.session.userId!,
+      chatSessionId: buyer.session.id,
+      query: fixture!.products[0]!.title,
+      checkoutItems: [{ productVariantId: fixture!.variants[0]!.id, quantity: 1 }],
+      tokenSecret: TOKEN_SECRET,
+    });
+
+    const data = { recipient_name: "Ada", line1: "14 PWD Estate, Agege Motor Road", line2: "Phase 3, PW Road, Abuja", city: "Ikeja", state: "Lagos", country: "Nigeria", delivery_window: "morning" };
+    let quotes = 0;
+    const submit = (address: Record<string, string>) => processBuyerCheckoutFlowRequest(db, {
+      request: { version: "3.0", action: "data_exchange", screen: "ADDRESS_ENTRY", flow_token: launch.flowToken, data: address },
+      tokenSecret: TOKEN_SECRET,
+      logisticsProvider: { ...mockLogisticsProvider, quoteShipment(...args) {
+        quotes++;
+        return mockLogisticsProvider.quoteShipment(...args);
+      } },
+    });
+    for (const field of ["recipient_name", "line1", "line2", "city", "state", "country", "landmark", "delivery_instructions"]) {
+      const response = await submit({ ...data, [field]: "My password is synthetic-only" });
+      assert.equal(response.screen, "ADDRESS_ENTRY");
+      assert.match(String(response.data.checkout_error), /re-enter/i);
+      assert.ok(!JSON.stringify(response).includes("synthetic-only"));
+    }
+    const ambiguous = await submit({ ...data, line1: "PW, Kubwa" });
+    assert.equal(ambiguous.screen, "ADDRESS_ENTRY");
+    assert.match(String(ambiguous.data.checkout_error), /PWD Estate/);
+    assert.equal(quotes, 0);
+    const corrected = await submit(data);
+    assert.equal(corrected.screen, "DELIVERY");
+    assert.equal(corrected.data.line1, data.line1);
+    assert.equal(corrected.data.line2, data.line2);
+    assert.equal(quotes, 1);
+  });
 });
 
 test("buyer_checkout keeps the cart and entered delivery address when the seller has not set a private handoff point", async () => {
@@ -880,7 +944,7 @@ test("buyer_checkout completion returns a full WhatsApp review and creates one a
     const delivery = await processBuyerCheckoutFlowRequest(db, {
       request: {
         version: "3.0", action: "data_exchange", screen: "ADDRESS", flow_token: flowToken,
-        data: { recipient_name: "Ada Buyer", line1: "1 Buyer Street", city: "Lekki", state: "Lagos", country: "Nigeria", delivery_window: "earliest_available" },
+        data: { recipient_name: "Ada Buyer", line1: "14 PWD Estate, Agege Motor Road", line2: "PW Estate, Kubwa", city: "Lekki", state: "Lagos", country: "Nigeria", delivery_window: "earliest_available" },
       },
       tokenSecret: TOKEN_SECRET,
       logisticsProvider: mockLogisticsProvider,
@@ -895,6 +959,10 @@ test("buyer_checkout completion returns a full WhatsApp review and creates one a
     });
     const completion = Object.fromEntries(Object.entries(review.data)
       .filter(([key, value]) => !key.endsWith("_summary") && key !== "result_digest" && typeof value === "string")) as Record<string, string>;
+    await assert.rejects(ingest({
+      eventId: "buyer-flow-changed", providerMessageId: "buyer-flow-changed", fromPhoneNumber: phone, messageType: "interactive",
+      flowResponse: { ...completion, line1: "Different street" },
+    }), (error) => error instanceof BuyerCheckoutFlowError && error.code === "tampered");
     const staged = await ingest({
       eventId: "buyer-flow-complete-submit", providerMessageId: "buyer-flow-complete-submit", fromPhoneNumber: phone, messageType: "interactive", body: "flow completed", flowResponse: completion,
     });
@@ -949,11 +1017,59 @@ test("buyer_checkout completion returns a full WhatsApp review and creates one a
       tokenSecret: TOKEN_SECRET,
     });
     assert.equal(rememberedAddress.data.recipient_name, "Ada Buyer");
-    assert.equal(rememberedAddress.data.line1, "1 Buyer Street");
+    assert.equal(rememberedAddress.data.line1, "14 PWD Estate, Agege Motor Road");
+    assert.equal(rememberedAddress.data.line2, "PW Estate, Kubwa");
     assert.equal(rememberedAddress.data.city, "Lekki");
     assert.equal(rememberedAddress.data.state, "Lagos");
     assert.equal(rememberedAddress.data.delivery_window, "earliest_available");
     assert.match(String(rememberedAddress.data.remembered_checkout_note), /last delivery details are ready/i);
+
+    // Simulate a previous order predating screening. Opening checkout must not echo or edit it.
+    const legacyNote = "My password is synthetic-only";
+    const priorAddress = "WHERE id = (SELECT delivery_address_id FROM orders WHERE id = $1)";
+    await db.execute(`UPDATE addresses SET delivery_instructions = $2 ${priorAddress}`, [confirmed.order.id, legacyNote]);
+    const reopened = await processBuyerCheckoutFlowRequest(db, {
+      request: { version: "3.0", action: "INIT", flow_token: remembered.flowToken, data: {} }, tokenSecret: TOKEN_SECRET,
+    });
+    assert.match(String(reopened.data.checkout_error), /re-enter/i);
+    assert.equal(reopened.data.delivery_instructions, "");
+    assert.equal(reopened.data.line1, "");
+    assert.ok(await db.queryOne(`SELECT id FROM addresses ${priorAddress} AND delivery_instructions = $2`, [confirmed.order.id, legacyNote]));
+
+    // Bind the pre-screening address and review exactly as an older Flow did.
+    const exchange = (screen: string, data: Record<string, unknown>) => processBuyerCheckoutFlowRequest(db, {
+      request: { version: "3.0", action: "data_exchange", screen, flow_token: remembered.flowToken, data },
+      tokenSecret: TOKEN_SECRET, logisticsProvider: mockLogisticsProvider,
+    });
+    const priced = await exchange("ADDRESS_ENTRY", rememberedAddress.data);
+    const method = await exchange("DELIVERY", priced.data);
+    const reviewed = await exchange("PAYMENT", { ...method.data, payment_method: "bank_transfer" });
+    const legacy = { ...reviewed.data, delivery_instructions: legacyNote };
+    const hash = (value: unknown) => `sha256:${createHash("sha256").update(JSON.stringify(value)).digest("hex")}`;
+    const addressDigest = hash({
+      recipientName: "Ada Buyer", line1: "14 PWD Estate, Agege Motor Road", line2: "PW Estate, Kubwa", city: "Lekki", state: "Lagos", country: "Nigeria",
+      deliveryInstructions: legacyNote, preferredDeliveryWindow: "earliest_available",
+    });
+    const session = await getBuyerCheckoutFlowSession(db, remembered.session.id);
+    const state = { ...session.state, addressDigest };
+    const payload = Object.fromEntries(Object.entries(legacy).filter(([k]) => !k.endsWith("_summary") && k !== "result_digest")) as Record<string, string>;
+    const reviewFields = Object.fromEntries(Object.entries(payload).filter(([k]) => !["flow_type", "flow_key", "flow_version", "screen", "flow_token"].includes(k)));
+    await db.execute("UPDATE whatsapp_flow_sessions SET state_redacted_json = $1, state_digest = $2, result_digest = $3 WHERE id = $4",
+      [JSON.stringify(state), hash(state), hash(reviewFields), session.id]);
+    const before = await commerceWriteCounts(db);
+    const blocked = await ingest({
+      eventId: "buyer-flow-private", providerMessageId: "buyer-flow-private", fromPhoneNumber: phone, messageType: "interactive", flowResponse: payload,
+    });
+    assert.match(blocked.outboundMessage?.body ?? "", /re-enter your delivery details/i);
+    assert.deepEqual(await commerceWriteCounts(db), before);
+    assert.equal((await getBuyerCheckoutFlowSession(db, session.id)).status, "review_ready");
+    const back = await processBuyerCheckoutFlowRequest(db, {
+      request: { version: "3.0", action: "BACK", screen: "REVIEW", flow_token: remembered.flowToken, data: payload }, tokenSecret: TOKEN_SECRET,
+    });
+    assert.equal(back.screen, "ADDRESS");
+    assert.match(String(back.data.checkout_error), /re-enter/i);
+    assert.equal(back.data.delivery_instructions, "");
+    assert.equal((await exchange("ADDRESS", rememberedAddress.data)).screen, "DELIVERY");
   });
 });
 

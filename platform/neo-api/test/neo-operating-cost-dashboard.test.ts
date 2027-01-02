@@ -415,5 +415,9 @@ test("an ops admin with view_audit but no billing permission gets 403", async ()
   await readOperatingCostReport(db, { actorUserId: viewer.id, workspaceId: ws.id, period: "custom", from: date, until, asOf }); // view_audit holds
   assert.equal((await dashboard(viewer.id, ws.id)).status, 403);
   assert.equal((await dashboard(viewer.id, ws.id, { format: "csv" })).status, 403);
-  assert.equal((await dashboard(viewer.id, "")).status, 404); // not offered in the picker either
+  // Not offered in the picker either: an empty page, with no workspace and no figures.
+  const empty = await dashboard(viewer.id, "");
+  assert.equal(empty.status, 200);
+  assert.match(String(empty.body), /There are none for your account/);
+  assert.ok(!String(empty.body).includes(ws.id));
 });

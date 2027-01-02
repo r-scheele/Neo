@@ -1,3 +1,4 @@
+import "./support/block-network";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
@@ -37,7 +38,8 @@ test("the manual qualification runner signs one queued Meta reply after the depl
   try {
     await runMigrations(db);
     const dbUrl = new URL(process.env.NEO_TEST_POSTGRES_URL!);
-    const identity = await db.queryOne<{ schema: string }>("SELECT current_schema() AS schema");
+    const identity = await db.queryOne<{ database: string; schema: string }>("SELECT current_database() AS database, current_schema() AS schema");
+    dbUrl.pathname = `/${identity!.database}`;
     dbUrl.searchParams.set("options", `-c search_path=${identity!.schema}`);
     const expectedDatabase = await databaseTargetSha256(db, dbUrl.href);
     const flowKey = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }).toString();
@@ -140,7 +142,7 @@ test("the manual qualification runner signs one queued Meta reply after the depl
             return Response.json({ data: [{ asset_type: "FLOW_JSON", download_url: `${baseUrl}/flow-fixture.json` }] });
           case "/v25.0/20002/messages": {
             assert.equal(init?.method, "POST");
-            const message = JSON.parse(String(init?.body));
+            const message = JSON.parse(await new Response(init?.body).text());
             assert.equal(message.to, tester.slice(1));
             sent += 1;
             return Response.json({ messages: [{ id: "wamid.staging-fixture" }] });

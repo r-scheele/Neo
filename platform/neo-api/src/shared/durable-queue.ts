@@ -4,18 +4,19 @@ import { setTimeout as delay } from "node:timers/promises";
 
 import { insertAuditLogAsync, type AuditActor } from "./audit";
 import type { AppDatabase } from "./db";
-import { newExecutionTraceId, queuedExecutionTraceId, storedExecutionTraceId, withExecutionTrace } from "./request-correlation";
+import { newExecutionTraceId, parentExecutionTraceId, queuedExecutionTraceId, storedExecutionTraceId, withExecutionTrace } from "./request-correlation";
 
 export type InboxEventType = "whatsapp_message" | "whatsapp_status" | "payment_callback" | "payment_adjustment_callback" | "logistics_callback" | "payout_callback";
 export type InboxStatus = "pending" | "processing" | "retry" | "completed" | "dead_letter";
 export const NEO_NOTIFICATION = "neo_notification" as const;
 export const NEO_APPLICATION_MESSAGE = "neo_application_message" as const;
 export const NEO_SCHEDULED_COMMAND = "neo_scheduled_action" as const;
+export const NEO_TASK_WAKE_COMMAND = "neo_task_wake" as const;
 export const NEO_BROWSER_STEP = "neo_browser_step" as const;
 export const NEO_PROCEDURE_STEP = "neo_procedure_step" as const;
 export const NEO_PROVIDER_CAPABILITY = "neo_provider_capability" as const;
 export const DURABLE_DISPATCH_COMMAND_TYPES: readonly string[] = [NEO_PROVIDER_CAPABILITY];
-export type OutboxCommandType = typeof NEO_NOTIFICATION | typeof NEO_APPLICATION_MESSAGE | typeof NEO_SCHEDULED_COMMAND | typeof NEO_BROWSER_STEP | typeof NEO_PROCEDURE_STEP
+export type OutboxCommandType = typeof NEO_NOTIFICATION | typeof NEO_APPLICATION_MESSAGE | typeof NEO_SCHEDULED_COMMAND | typeof NEO_TASK_WAKE_COMMAND | typeof NEO_BROWSER_STEP | typeof NEO_PROCEDURE_STEP
   | typeof NEO_PROVIDER_CAPABILITY | "whatsapp_send" | "domain_notification" | "payment_initialize" | "payment_refund" | "logistics_quote" | "logistics_book" | "payout_transfer";
 export type OutboxStatus = "pending" | "processing" | "retry" | "reconciling" | "completed" | "dead_letter" | "cancelled";
 export type DeliveryMode = "direct" | "outbox";
@@ -54,6 +55,8 @@ export type OutboxCommand<T = unknown, TCommandType extends string = OutboxComma
   traceId: string; completedAt?: string; createdAt: string; updatedAt: string;
   expiredFinalClaim?: true;
   privacyErasedAt?: string;
+  /** Who the command writes to. Read only when several lanes share a process. */
+  recipientPhone?: string;
 };
 
 export class TransientProviderError extends Error {
@@ -140,10 +143,12 @@ export async function receiveInboxEvent<T, TEventType extends string = InboxEven
   return { event: mapInbox(row) as InboxEvent<T, TEventType>, duplicate: row.stored_before };
 }
 
-export async function enqueueOutboxCommand<T, TCommandType extends string = OutboxCommandType>(db: AppDatabase, input: {
+type OutboxCommandInput<T, TCommandType extends string = OutboxCommandType> = {
   tenantId?: string; domain?: string; commandContractVersion?: string; commandType: TCommandType; aggregateType: string; aggregateId: string; actionId?: string; payload: T;
   idempotencyKey: string; orderingSequence: number; priority?: number; provider: string; traceId?: string; now?: string; maxAttempts?: number; notBefore?: string;
-}): Promise<{ command: OutboxCommand<T, TCommandType>; duplicate: boolean }> {
+};
+
+export async function enqueueOutboxCommand<T, TCommandType extends string = OutboxCommandType>(db: AppDatabase, input: OutboxCommandInput<T, TCommandType>): Promise<{ command: OutboxCommand<T, TCommandType>; duplicate: boolean }> {
   return await db.transaction(async (transaction) => {
     const existing = await transaction.queryOne<OutboxRow>("SELECT * FROM outbox_commands WHERE idempotency_key = $1", [input.idempotencyKey]);
     if (existing) return { command: mapOutbox(existing) as OutboxCommand<T, TCommandType>, duplicate: true };
@@ -187,7 +192,78 @@ export async function enqueueOutboxCommand<T, TCommandType extends string = Outb
   });
 }
 
-export async function claimNextInboxEvent(db: AppDatabase, workerId: string, options: { now?: string; leaseMs?: number } = {}): Promise<InboxEvent | undefined> {
+/** Queues commands together and returns them in the input order, with the same result as queueing them one after another. */
+export async function enqueueOutboxCommands<T, TCommandType extends string = OutboxCommandType>(db: AppDatabase, commands: OutboxCommandInput<T, TCommandType>[]): Promise<{ command: OutboxCommand<T, TCommandType>; duplicate: boolean }[]> {
+  const inputs = commands.map((input) => ({ ...input, idempotencyKey: required(input.idempotencyKey, "Outbox idempotency key") }));
+  return await db.transaction(async (transaction) => {
+    const readStored = async () => new Map((await transaction.query<OutboxRow>("SELECT * FROM outbox_commands WHERE idempotency_key = ANY($1::text[])",
+      [inputs.map((input) => input.idempotencyKey)])).map((row) => [row.idempotency_key, row]));
+    let stored = await readStored();
+    const seen = new Set(stored.keys());
+    const fresh = inputs.filter(({ idempotencyKey }) => !seen.has(idempotencyKey) && Boolean(seen.add(idempotencyKey)));
+    const ids = new Map(fresh.map((input) => [input, randomUUID()]));
+    if (fresh.length) {
+      const aggregateOf = (input: { aggregateType: string; aggregateId: string }) => `${input.aggregateType}\n${input.aggregateId}`;
+      const firsts = [...new Map([...fresh].reverse().map((input) => [aggregateOf(input), input])).values()];
+      // The fixed order keeps two batches that share aggregates from deadlocking.
+      const sequences = new Map((await transaction.query<{ aggregate_type: string; aggregate_id: string; next: number }>(
+        `INSERT INTO outbox_aggregate_sequences AS held (aggregate_type, aggregate_id, next_value)
+         SELECT type, id, sequence + 1 FROM unnest($1::text[], $2::text[], $3::int[]) AS wanted(type, id, sequence) ORDER BY type, id
+         ON CONFLICT (aggregate_type, aggregate_id) DO UPDATE SET next_value = GREATEST(held.next_value + 1, EXCLUDED.next_value)
+         RETURNING aggregate_type, aggregate_id, next_value - 1 AS next`,
+        [firsts.map((input) => input.aggregateType), firsts.map((input) => input.aggregateId), firsts.map((input) => input.orderingSequence)],
+      )).map((row) => [`${row.aggregate_type}\n${row.aggregate_id}`, row.next]));
+      const numbers = new Map<(typeof fresh)[number], number>();
+      const last = new Map<string, number>();
+      for (const input of fresh) {
+        const aggregate = aggregateOf(input);
+        const previous = last.get(aggregate);
+        const number = previous === undefined ? sequences.get(aggregate) : Math.max(previous + 1, input.orderingSequence);
+        if (number === undefined) throw new Error("Outbox aggregate sequence is unavailable.");
+        numbers.set(input, number); last.set(aggregate, number);
+      }
+      // The first number of each aggregate is taken and its row is locked, so the numbers after it can be taken in one more step.
+      const repeated = firsts.filter((input) => last.get(aggregateOf(input)) !== sequences.get(aggregateOf(input)));
+      if (repeated.length) await transaction.execute(
+        `UPDATE outbox_aggregate_sequences held SET next_value = taken.last + 1 FROM unnest($1::text[], $2::text[], $3::int[]) AS taken(type, id, last)
+         WHERE held.aggregate_type = taken.type AND held.aggregate_id = taken.id`,
+        [repeated.map((input) => input.aggregateType), repeated.map((input) => input.aggregateId), repeated.map((input) => last.get(aggregateOf(input))!)]);
+      const traces = new Map<string, string | undefined>();
+      for (const tenantId of new Set(fresh.map((input) => input.tenantId ?? "neo"))) traces.set(tenantId, await parentExecutionTraceId(transaction, tenantId));
+      const rows = fresh.map((input) => {
+        const now = input.now ?? new Date().toISOString();
+        const notBefore = input.notBefore ?? now;
+        const tenantId = input.tenantId ?? "neo";
+        if (!Number.isFinite(Date.parse(notBefore))) throw new Error("Outbox not-before value must be an ISO instant.");
+        return [ids.get(input), tenantId, input.domain ?? "commerce", input.commandContractVersion ?? "neo-commerce-provider-commands-v1",
+          input.commandType, input.aggregateType, input.aggregateId, input.actionId ?? null, canonicalJson(input.payload),
+          input.idempotencyKey, numbers.get(input), input.priority ?? 100, input.provider, input.maxAttempts ?? 8,
+          notBefore, traces.get(tenantId) ?? newExecutionTraceId(), now, now];
+      });
+      // A concurrent enqueue of the same key may commit between the check above and this insert. DO NOTHING keeps the
+      // transaction usable (callers may be inside an outer transaction), and the loser returns the stored command.
+      await transaction.execute(
+        `INSERT INTO outbox_commands (
+          id, tenant_id, domain, command_contract_version, command_type, aggregate_type, aggregate_id, action_id, canonical_payload_json, idempotency_key,
+          ordering_sequence, priority, provider, max_attempts, next_attempt_at, trace_id, created_at, updated_at,
+          status, attempts, reconciliation_status
+        ) SELECT queued.*, 'pending', 0, 'none' FROM unnest(
+          $1::text[], $2::text[], $3::text[], $4::text[], $5::text[], $6::text[], $7::text[], $8::text[], $9::text[], $10::text[],
+          $11::int[], $12::int[], $13::text[], $14::int[], $15::text[], $16::text[], $17::text[], $18::text[]) AS queued
+        ON CONFLICT (idempotency_key) DO NOTHING`,
+        rows[0]!.map((_, column) => rows.map((row) => row[column])),
+      );
+      stored = await readStored();
+    }
+    return inputs.map((input) => {
+      const row = stored.get(input.idempotencyKey);
+      if (!row) throw new Error("Outbox command could not be stored.");
+      return { command: mapOutbox(row) as OutboxCommand<T, TCommandType>, duplicate: row.id !== ids.get(input) };
+    });
+  });
+}
+
+export async function claimNextInboxEvent(db: AppDatabase, workerId: string, options: { now?: string; leaseMs?: number; busyConversations?: string[] } = {}): Promise<InboxEvent | undefined> {
   const now = options.now ?? new Date().toISOString();
   const leaseExpiresAt = new Date(Date.parse(now) + (options.leaseMs ?? 30_000)).toISOString();
   return await db.transaction(async (transaction) => {
@@ -198,6 +274,7 @@ export async function claimNextInboxEvent(db: AppDatabase, workerId: string, opt
            WHERE ((event.status IN ('pending', 'retry') AND event.next_attempt_at <= $1)
              OR (event.status = 'processing' AND event.lease_expires_at <= $2))
            AND event.privacy_erased_at IS NULL
+           AND event.conversation_key <> ALL($7::text[])
            AND NOT EXISTS (
              SELECT 1 FROM inbox_events active
              WHERE active.conversation_key = event.conversation_key AND active.id <> event.id
@@ -208,7 +285,7 @@ export async function claimNextInboxEvent(db: AppDatabase, workerId: string, opt
              WHERE earlier.conversation_key = event.conversation_key AND earlier.id <> event.id
                AND earlier.status NOT IN ('completed', 'dead_letter')
                AND ((event.provider_sequence IS NOT NULL AND earlier.provider_sequence IS NOT NULL AND earlier.provider_sequence < event.provider_sequence)
-                 OR ((event.provider_sequence IS NULL OR earlier.provider_sequence IS NULL)
+                 OR ((event.provider_sequence IS NULL OR earlier.provider_sequence IS NULL OR earlier.provider_sequence = event.provider_sequence)
                    AND (earlier.occurred_at < event.occurred_at OR (earlier.occurred_at = event.occurred_at AND earlier.receipt_order < event.receipt_order))))
            )
            ORDER BY event.occurred_at, event.receipt_order
@@ -217,7 +294,7 @@ export async function claimNextInboxEvent(db: AppDatabase, workerId: string, opt
          UPDATE inbox_events event SET status = 'processing', attempts = event.attempts + 1,
            lease_owner = $4, lease_expires_at = $5, error_type = NULL, error_message = NULL, updated_at = $6
          FROM candidate WHERE event.id = candidate.id RETURNING event.*`,
-        [now, now, now, workerId, leaseExpiresAt, now],
+        [now, now, now, workerId, leaseExpiresAt, now, options.busyConversations ?? []],
       );
       if (!claimed) return undefined;
       const event = mapInbox(claimed);
@@ -244,58 +321,188 @@ export async function claimNextInboxEvent(db: AppDatabase, workerId: string, opt
   });
 }
 
+/**
+ * Who a command writes to, or null when it sends nobody a message. Some payloads name the person by ID only. A payload is
+ * never parsed as JSON in SQL: customer text can hold characters that jsonb rejects. That text cannot imitate a key,
+ * because its quotes are escaped.
+ */
+const RECIPIENT_PHONE = `CASE
+  WHEN command.command_type = 'neo_notification' THEN (SELECT person.phone_number FROM neo_notification_deliveries delivery
+    JOIN users person ON person.id = delivery.participant_id WHERE delivery.outbox_id = command.id)
+  WHEN command.command_type = 'neo_application_message' THEN (SELECT person.phone_number FROM neo_application_messages message
+    JOIN users person ON person.id = message.recipient_user_id WHERE message.outbox_id = command.id)
+  WHEN command.command_type IN ('whatsapp_send', 'domain_notification') THEN COALESCE(
+    substring(command.canonical_payload_json from '"toPhoneNumber":"([^"]+)"'),
+    (SELECT canonical_phone FROM homes_participants WHERE id = substring(command.canonical_payload_json from '"recipientParticipantId":"([^"]+)"')),
+    (SELECT substring(payload_json from '"fromPhoneNumber":"([^"]+)"') FROM inbox_events
+      WHERE id = substring(command.canonical_payload_json from '"sourceId":"([^"]+)"')))
+  END`;
+// OFFSET 0 keeps the lookup in one piece. Without it the query holds the whole lookup twice.
+const RECIPIENT = `(SELECT COALESCE(canonical_participant_phone_key(phone), phone) FROM (SELECT ${RECIPIENT_PHONE} AS phone OFFSET 0) recipient)`;
+const AGGREGATE = "command.aggregate_type || ':' || command.aggregate_id";
+
+/**
+ * A stand-in for a rejected WhatsApp reply: a Flow's fallback or a plain text copy. When its outcome is unknown it may
+ * have arrived, so only proof of success settles it. It is never sent again, and so it holds nothing back.
+ */
+const REPLACEMENT_KEY = ":(flow_failure_fallback|text_fallback)$";
+/** The commands that follow this rule: these replies and every Homes notice. Each saves a mark before its send, see `startSingleSend`. */
+export const isSentOnce = (command: { commandType: string; idempotencyKey: string }) =>
+  (command.commandType === "whatsapp_send" && new RegExp(REPLACEMENT_KEY).test(command.idempotencyKey))
+    || command.commandType === "domain_notification";
+const sentOnce = (command: string) => `((${command}.command_type = 'whatsapp_send' AND ${command}.idempotency_key ~ '${REPLACEMENT_KEY}')
+  OR ${command}.command_type = 'domain_notification')`;
+const UNKNOWN_SINGLE_SEND = "This WhatsApp message may have arrived. It cannot be replayed or marked unsent without verified provider evidence.";
+
+/** A command still carrying the mark was being sent by a worker that never settled it. */
+export const singleSendStarted = (command: OutboxCommand): boolean =>
+  isSentOnce(command) && Boolean(command.response) && typeof command.response === "object" && "dispatchState" in (command.response as object);
+
+// The mark is kept, so the worker that made it can still settle this with the provider's answer.
+const unprovedSend = (command: OutboxCommand) =>
+  new AmbiguousProviderError("An earlier send of this message has no proved outcome.", undefined, command.response);
+
+export function refuseSecondSend(command: OutboxCommand): void {
+  if (singleSendStarted(command)) throw unprovedSend(command);
+}
+
+/** Saved before the send, so a crash after the provider takes the message cannot lead to a second one. */
+export async function startSingleSend(db: AppDatabase, command: OutboxCommand): Promise<void> {
+  const marked = await db.execute(
+    "UPDATE outbox_commands SET response_json = $1 WHERE id = $2 AND status = 'processing' AND lease_owner = $3",
+    [JSON.stringify({ dispatchState: "started", claim: command.leaseOwner }), command.id, command.leaseOwner],
+  );
+  // Each claim has its own owner, so a worker that has been replaced sends nothing and settles nothing.
+  if (Number(marked.changes) !== 1) throw new TransientProviderError("This message was claimed again before it was sent.");
+}
+
+/** What any process is sending at the moment, by aggregate and person. */
+const SENDING = `SELECT command.id, ${AGGREGATE} AS aggregate, ${RECIPIENT} AS person FROM outbox_commands command
+  WHERE command.status = 'processing' AND command.lease_expires_at > $1`;
+
+/**
+ * Retention alerts queue per buyer, in lanes: each saved search, and all checkout reminders together. A lane with
+ * an unknown outcome may wait for ever, so it holds back only itself, including whatever is queued behind it.
+ */
+const retentionLane = (delivery: string) =>
+  `CASE WHEN ${delivery}.trigger_type = 'quote_expiry' THEN 'checkout' ELSE ${delivery}.saved_intent_id END`;
+const HELD_BY_ANOTHER_LANE_UNKNOWN = `(earlier.aggregate_type = 'retention_notification' AND EXISTS (
+  SELECT 1 FROM buyer_notification_deliveries later
+    JOIN buyer_notification_deliveries held ON held.outbox_command_id = earlier.id
+    JOIN outbox_commands unknown ON unknown.aggregate_type = earlier.aggregate_type AND unknown.aggregate_id = earlier.aggregate_id
+    JOIN buyer_notification_deliveries lost ON lost.outbox_command_id = unknown.id
+  WHERE later.outbox_command_id = command.id
+    AND ${retentionLane("later")} IS DISTINCT FROM ${retentionLane("held")}
+    AND ${retentionLane("lost")} IS NOT DISTINCT FROM ${retentionLane("held")}
+    AND unknown.status = 'reconciling' AND unknown.ordering_sequence <= earlier.ordering_sequence))`;
+
+/** The notices a restricted worker may send. Item matches unless `items` is false; reminders only when asked. */
+export type ItemAlertScope = { routeId: string; items?: boolean; reminders?: boolean; properties?: boolean };
+
 export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, options: {
-  now?: string; leaseMs?: number; includeScheduledActions?: boolean; browserWorkspaceId?: string; includeNotifications?: boolean;
+  now?: string; leaseMs?: number; includeScheduledActions?: boolean; browserWorkspaceId?: string; includeNotifications?: boolean | ItemAlertScope; includeTaskWakes?: boolean;
+  /** Aggregates and people the other lanes of this process hold. When given, the claim also keeps clear of other processes. */
+  busy?: string[];
 } = {}): Promise<OutboxCommand | undefined> {
   const now = options.now ?? new Date().toISOString();
   const fencedLeaseOwner = `${workerId}:${randomUUID()}`;
   const leaseExpiresAt = new Date(Date.parse(now) + (options.leaseMs ?? 30_000)).toISOString();
   return await db.transaction(async (transaction) => {
     if (transaction.dialect === "postgres") {
-      const claimed = await transaction.queryOne<OutboxRow>(
-        `WITH candidate AS (
-           SELECT command.id,
-             ((command.command_type = 'neo_scheduled_action' OR command.command_type = ANY($9::text[]))
-               AND command.attempts >= command.max_attempts) AS lease_exhausted
-           FROM outbox_commands command
-           WHERE ((command.status IN ('pending', 'retry') AND command.next_attempt_at <= $1)
-             OR (command.status = 'processing' AND command.lease_expires_at <= $2))
+      // $1 to $7 belong to the search, the rest to the update.
+      // A restricted worker must not claim or settle somebody else's notification.
+      const scope = typeof options.includeNotifications === "object" ? options.includeNotifications : undefined;
+      const notificationFilter = scope ? `EXISTS (
+        SELECT 1 FROM neo_notification_deliveries d JOIN users u ON u.id = d.participant_id
+        JOIN neo_notification_intents i ON i.delivery_id = d.id
+        WHERE d.outbox_id = command.id AND d.route_id = $5::jsonb->>'routeId'
+        GROUP BY d.id HAVING bool_and(i.route_id = d.route_id AND i.participant_id = d.participant_id
+          AND (($5::jsonb->>'items' IS DISTINCT FROM 'false' AND i.purpose = 'item_match_alerts'
+              AND (i.intent->>'eventType') IS NOT DISTINCT FROM 'item_match')
+            OR ($5::jsonb->>'reminders' = 'true' AND i.purpose = 'task_updates'
+              AND (i.intent->>'eventType') IS NOT DISTINCT FROM 'reminder')
+            OR ($5::jsonb->>'properties' = 'true' AND i.purpose = 'apartment_match_alerts'
+              AND (i.intent->>'eventType') IS NOT DISTINCT FROM 'property_match')))
+      )` : "$5";
+      const search = [now, options.includeScheduledActions === true, options.browserWorkspaceId ?? null, DURABLE_DISPATCH_COMMAND_TYPES, scope ? JSON.stringify(scope) : options.includeNotifications === true, options.includeTaskWakes === true];
+      const lapsedOrDue = `((command.status IN ('pending', 'retry') AND command.next_attempt_at <= $1)
+             OR (command.status = 'processing' AND command.lease_expires_at <= $1))`;
+      const due = `${lapsedOrDue}
            AND command.privacy_erased_at IS NULL
-           AND ($6 OR command.command_type <> 'neo_scheduled_action')
-           AND ($10 OR command.command_type <> 'neo_notification')
-           AND (command.command_type <> 'neo_browser_step' OR command.tenant_id = $8)
-           AND NOT EXISTS (
+           AND ($2 OR command.command_type <> 'neo_scheduled_action')
+           AND (command.command_type <> 'neo_notification' OR ${notificationFilter})
+           AND ($6 OR command.command_type <> 'neo_task_wake')
+           AND (command.command_type <> 'neo_browser_step' OR command.tenant_id = $3)
+           AND ${AGGREGATE} <> ALL($7::text[])`;
+      const unblocked = `NOT EXISTS (
              SELECT 1 FROM outbox_commands earlier
              WHERE earlier.aggregate_type = command.aggregate_type AND earlier.aggregate_id = command.aggregate_id
-               AND ((NOT (earlier.command_type = ANY($9::text[]) OR command.command_type = ANY($9::text[])))
+               AND ((NOT (earlier.command_type = ANY($4::text[]) OR command.command_type = ANY($4::text[])))
                  OR (earlier.tenant_id = command.tenant_id AND earlier.domain = command.domain))
                AND earlier.ordering_sequence < command.ordering_sequence
                AND earlier.status NOT IN ('completed', 'cancelled')
                AND NOT (earlier.status = 'pending' AND earlier.next_attempt_at > $1)
                AND NOT (earlier.status = 'dead_letter' AND (
                  earlier.reconciliation_status = 'failed' OR (
-                   earlier.command_type = ANY($9::text[])
+                   earlier.command_type = ANY($4::text[])
                    AND COALESCE(earlier.error_type IN ('ProviderOutcomeClosedUnknown', 'ErasedAttemptClosedUnknown'), FALSE)
                  )))
                AND NOT (command.command_type = 'whatsapp_send' AND earlier.status = 'dead_letter')
-           )
-           ORDER BY command.priority, command.created_at, command.ordering_sequence
+               AND NOT (earlier.status = 'reconciling' AND ${sentOnce("earlier")})
+               AND NOT ${HELD_BY_ANOTHER_LANE_UNKNOWN}
+           )`;
+      const inOrder = "ORDER BY command.priority, command.created_at, command.ordering_sequence";
+      const claim = async (only: string, busy: string[], ...picked: unknown[]) => await transaction.queryOne<OutboxRow>(
+        `WITH candidate AS (
+           SELECT command.id,
+             ((command.command_type IN ('neo_scheduled_action', 'neo_task_wake') OR command.command_type = ANY($4::text[]))
+               AND command.attempts >= command.max_attempts) AS lease_exhausted
+           FROM outbox_commands command WHERE ${due} AND ${unblocked} ${only}
+           ${inOrder}
            FOR UPDATE SKIP LOCKED LIMIT 1
          )
          UPDATE outbox_commands command SET status = 'processing',
            attempts = command.attempts + CASE WHEN candidate.lease_exhausted THEN 0 ELSE 1 END,
-           lease_owner = CASE WHEN command.command_type IN ('neo_scheduled_action', 'neo_application_message', 'neo_browser_step', 'neo_procedure_step', 'neo_notification')
-             OR command.command_type = ANY($9::text[])
-             OR ((command.domain = 'neo-registration' OR command.aggregate_type = 'retention_notification') AND command.command_type = 'whatsapp_send') THEN $7 ELSE $3 END,
-           lease_expires_at = $4, error_type = NULL, error_message = NULL, updated_at = $5
-         FROM candidate WHERE command.id = candidate.id
-           AND ((command.status IN ('pending', 'retry') AND command.next_attempt_at <= $1)
-             OR (command.status = 'processing' AND command.lease_expires_at <= $2))
+           lease_owner = CASE WHEN command.command_type IN ('neo_scheduled_action', 'neo_task_wake', 'neo_application_message', 'neo_browser_step', 'neo_procedure_step', 'neo_notification')
+             OR command.command_type = ANY($4::text[])
+             OR ${sentOnce("command")}
+             OR ((command.domain = 'neo-registration' OR command.aggregate_type = 'retention_notification') AND command.command_type = 'whatsapp_send') THEN $10 ELSE $8 END,
+           lease_expires_at = $9, error_type = NULL, error_message = NULL, updated_at = $1
+         FROM candidate WHERE command.id = candidate.id AND ${lapsedOrDue}
          RETURNING command.*, candidate.lease_exhausted`,
-        [now, now, workerId, leaseExpiresAt, now, options.includeScheduledActions === true, fencedLeaseOwner, options.browserWorkspaceId ?? null, DURABLE_DISPATCH_COMMAND_TYPES, options.includeNotifications === true],
+        [...search, busy, workerId, leaseExpiresAt, fencedLeaseOwner, ...picked],
       );
+      let claimed: OutboxRow | undefined;
+      let person: string | null = null;
+      if (!options.busy) claimed = await claim("", []);
+      else for (const busy = [...options.busy]; !claimed;) {
+        // The queue is read from its front to the first command for a person nobody is writing to. Earlier commands and the
+        // person are looked up only for the commands read on the way (OFFSET 0 keeps it so), which keeps long queues cheap.
+        // Claims never wait for each other: when another process is claiming for the same person right now, that person is
+        // passed over.
+        const next = await transaction.queryOne<{ id: string; aggregate: string; person: string | null; mine: boolean }>(
+          `WITH sending AS MATERIALIZED (${SENDING})
+           SELECT picked.*, pg_try_advisory_xact_lock(hashtext('outbox-claim:' || aggregate))
+             AND (person IS NULL OR pg_try_advisory_xact_lock(hashtext('outbox-claim:' || person))) AS mine
+           FROM (SELECT * FROM (
+             SELECT line.*, (SELECT ${RECIPIENT} FROM outbox_commands command WHERE command.id = line.id) AS person FROM (
+               SELECT command.id, ${AGGREGATE} AS aggregate FROM (
+                 SELECT id, tenant_id, domain, command_type, aggregate_type, aggregate_id, priority, created_at, ordering_sequence
+                 FROM outbox_commands command WHERE ${due} ${inOrder} OFFSET 0
+               ) command WHERE ${unblocked} ${inOrder} OFFSET 0
+             ) line OFFSET 0
+           ) named WHERE aggregate <> ALL(ARRAY(SELECT aggregate FROM sending))
+             AND (person IS NULL OR person <> ALL($7::text[] || ARRAY(SELECT sending.person FROM sending WHERE sending.person IS NOT NULL))) LIMIT 1) picked`,
+          [...search, busy]);
+        if (!next) return undefined;
+        // Under both locks a new statement sees what other processes committed since the search.
+        if (next.mine) claimed = await claim(`AND command.id = $11 AND NOT EXISTS (
+          SELECT 1 FROM (${SENDING}) sending WHERE sending.id <> $11 AND (sending.aggregate = $12 OR sending.person = $13))`, busy, next.id, next.aggregate, next.person);
+        person = next.person;
+        busy.push(next.aggregate, ...(next.person ? [next.person] : []));
+      }
       if (!claimed) return undefined;
-      const command = mapOutbox(claimed);
+      const command = { ...mapOutbox(claimed), ...(person ? { recipientPhone: person } : {}) };
       if (durableOutboxDispatchStarted(command)) return failOutboxCommand(transaction, command, undefined, now);
       if (usesDurableOutboxDispatch(command) && command.expiredFinalClaim) {
         return failOutboxCommand(transaction, command, new DurableOutboxPreDispatchError("stale"), now);
@@ -307,7 +514,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
        WHERE ((command.status IN ('pending', 'retry') AND command.next_attempt_at <= $1)
           OR (command.status = 'processing' AND command.lease_expires_at <= $2))
        AND ($3 OR command.command_type <> 'neo_scheduled_action')
-       AND command.command_type NOT IN ('neo_browser_step', 'neo_notification')
+       AND command.command_type NOT IN ('neo_task_wake', 'neo_browser_step', 'neo_notification')
        AND NOT EXISTS (
          SELECT 1 FROM outbox_commands earlier
          WHERE earlier.aggregate_type = command.aggregate_type AND earlier.aggregate_id = command.aggregate_id
@@ -316,6 +523,8 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
            AND NOT (earlier.status = 'pending' AND earlier.next_attempt_at > $1)
            AND NOT (earlier.status = 'dead_letter' AND earlier.reconciliation_status = 'failed')
            AND NOT (command.command_type = 'whatsapp_send' AND earlier.status = 'dead_letter')
+           AND NOT (earlier.status = 'reconciling' AND ${sentOnce("earlier")})
+           AND NOT ${HELD_BY_ANOTHER_LANE_UNKNOWN}
        )
        ORDER BY command.priority ASC, command.created_at ASC, command.ordering_sequence ASC LIMIT 1`,
       [now, now, options.includeScheduledActions === true],
@@ -328,7 +537,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
       `UPDATE outbox_commands SET status = 'processing', attempts = attempts + $7, lease_owner = $1, lease_expires_at = $2,
        error_type = NULL, error_message = NULL, updated_at = $3
        WHERE id = $4 AND ((status IN ('pending', 'retry') AND next_attempt_at <= $5) OR (status = 'processing' AND lease_expires_at <= $6))`,
-      [scheduled || usesFencedOutboxClaim({ domain: row.domain, commandType: row.command_type }) ? fencedLeaseOwner : workerId,
+      [scheduled || usesFencedOutboxClaim({ domain: row.domain, commandType: row.command_type, idempotencyKey: row.idempotency_key }) ? fencedLeaseOwner : workerId,
         leaseExpiresAt, now, row.id, now, now, expiredFinalClaim ? 0 : 1],
     );
     if (Number(result.changes) !== 1) return undefined;
@@ -403,7 +612,9 @@ export async function completeOutboxCommand(db: AppDatabase, id: string, input: 
 }
 
 export async function failInboxEvent(db: AppDatabase, event: InboxEvent, error: unknown, now: string = new Date().toISOString()): Promise<InboxEvent> {
-  const terminal = event.attempts >= event.maxAttempts || !isTransientProviderFailure(error);
+  // A handler whose connection dropped before it saved anything can run again. After a save it may repeat an answer, so it stays visible.
+  const nothingSaved = (error as { nothingSaved?: boolean } | null)?.nothingSaved === true;
+  const terminal = event.attempts >= event.maxAttempts || !(nothingSaved || isTransientProviderFailure(error));
   const status: InboxStatus = terminal ? "dead_letter" : "retry";
   const next = terminal ? now : retryAt(event.attempts, now, event.id);
   return await db.transaction(async (transaction) => {
@@ -546,18 +757,69 @@ export type ScheduledOutboxHandler = {
   recordFailure: (db: AppDatabase, command: OutboxCommand, now: string) => Promise<void>;
 };
 
+export type WorkerLane = {
+  claim<T>(kind: "inbox" | "outbox", next: (busy: string[]) => Promise<T | undefined>, keys: (work: T) => string | string[]): Promise<T | undefined>;
+  close(): void;
+};
+
+/**
+ * Lanes run worker passes side by side in one process. Each lane holds one piece of work at a time. No lane claims a
+ * conversation or aggregate another lane still holds, even after its lease lapses, or writes to a person another lane is
+ * writing to, so everybody gets their messages in queue order. Sends keep the same rule between processes.
+ * With two or more lanes, neither inbox handlers nor outbox sends can fill them all.
+ */
+export function createWorkerLanes(count: number): () => WorkerLane {
+  const limit = Math.max(1, count - 1);
+  const held = { inbox: new Set<string[]>(), outbox: new Set<string[]>() };
+  let claims: Promise<unknown> = Promise.resolve();
+  return () => {
+    let release = () => {};
+    return {
+      claim(kind, next, keys) {
+        release();
+        release = () => {};
+        // One claim at a time, so the held keys are complete when the query reads them.
+        const claimed = claims.then(async () => {
+          if (held[kind].size >= limit) return undefined;
+          const work = await next([...held[kind]].flat());
+          if (work) {
+            const names = [keys(work)].flat();
+            held[kind].add(names);
+            release = () => { held[kind].delete(names); };
+          }
+          return work;
+        });
+        claims = claimed.catch(() => undefined);
+        return claimed;
+      },
+      close() { release(); },
+    };
+  };
+}
+
+/** Local task work takes the owner and graph locks before the outbox claim. */
+export type TaskWakeOutboxHandler = (
+  db: AppDatabase, command: OutboxCommand, run: (work: {
+    execute: (now: string) => Promise<unknown>;
+    recordFailure: (command: OutboxCommand, now: string) => Promise<void>;
+  }) => Promise<void>,
+) => Promise<void>;
+
 export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
   inbox: (event: InboxEvent) => Promise<unknown> | unknown;
   outbox: (command: OutboxCommand) => Promise<OutboxHandlerResult | void> | OutboxHandlerResult | void;
   afterOutboxFailure?: (command: OutboxCommand, error: unknown) => Promise<void> | void;
   scheduledOutbox?: ScheduledOutboxHandler;
+  taskWakeOutbox?: TaskWakeOutboxHandler;
   browserStep?: { workspaceId: string; execute: (command: OutboxCommand) => Promise<void> };
-  notificationsEnabled?: boolean;
+  notificationsEnabled?: boolean | ItemAlertScope;
 }, options: {
-  workerId?: string; now?: string; clock?: () => string; afterHandler?: (kind: "inbox" | "outbox", id: string) => void;
+  workerId?: string; now?: string; clock?: () => string; afterHandler?: (kind: "inbox" | "outbox", id: string) => void; lane?: WorkerLane;
 } = {}): Promise<{ inbox?: InboxEvent; outbox?: OutboxCommand }> {
   const workerId = options.workerId ?? `worker-${process.pid}`;
-  const inbox = await claimNextInboxEvent(db, workerId, { now: options.now });
+  const lane = options.lane ?? createWorkerLanes(1)();
+  const inbox = await lane.claim("inbox", (busyConversations) => claimNextInboxEvent(db, workerId, { now: options.now, busyConversations }),
+    (event) => event.conversationKey);
   if (inbox) {
     try {
       // Erasure may have emptied the event after the claim. Under the conversation lock the
@@ -571,12 +833,19 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
       await failInboxEvent(db, await getInboxEvent(db, inbox.id), error, options.now);
     }
   }
-  const outbox = await claimNextOutboxCommand(db, workerId, {
+  const outbox = await lane.claim("outbox", (busy) => claimNextOutboxCommand(db, workerId, {
     now: options.now, includeScheduledActions: Boolean(handlers.scheduledOutbox), browserWorkspaceId: handlers.browserStep?.workspaceId,
-    includeNotifications: handlers.notificationsEnabled,
-  });
+    includeNotifications: handlers.notificationsEnabled, includeTaskWakes: Boolean(handlers.taskWakeOutbox), busy,
+  }), (command) => [`${command.aggregateType}:${command.aggregateId}`, ...(command.recipientPhone ? [command.recipientPhone] : [])]);
   if (outbox?.commandType === NEO_SCHEDULED_COMMAND && handlers.scheduledOutbox) {
-    await runScheduledOutbox(db, outbox, handlers.scheduledOutbox, () => options.now ?? new Date().toISOString());
+    const handler = handlers.scheduledOutbox;
+    await runScheduledOutbox(db, outbox, async (tx, command, run) => {
+      await handler.lockScope(tx, command);
+      await run({ execute: (now) => handler.execute(tx, command, now),
+        recordFailure: (failed, now) => handler.recordFailure(tx, failed, now) });
+    }, () => options.now ?? new Date().toISOString());
+  } else if (outbox?.commandType === NEO_TASK_WAKE_COMMAND && handlers.taskWakeOutbox) {
+    await runScheduledOutbox(db, outbox, handlers.taskWakeOutbox, () => options.clock?.() ?? options.now ?? new Date().toISOString());
   } else if (outbox?.status === "processing") {
     const heartbeat = usesDurableOutboxDispatch(outbox) && (!options.now || options.clock) ? setInterval(() => {
       void renewDurableOutboxClaim(db, outbox, options.clock?.()).catch(() => undefined);
@@ -604,6 +873,12 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
           && "accepted" in result.response && result.response.accepted === true) {
           throw new AmbiguousProviderError(
             "WhatsApp registration was accepted but local completion failed.", result.providerReference, result.response,
+          );
+        }
+        // The provider has the message, so a completion that failed here must never look like a send that did not happen.
+        if (isSentOnce(outbox) && result?.providerReference) {
+          throw new AmbiguousProviderError(
+            "WhatsApp accepted the message but local completion failed.", result.providerReference, result.response,
           );
         }
         throw error;
@@ -637,8 +912,8 @@ function isRegistrationDelivery(command: { domain: string; commandType: string }
   return command.domain === "neo-registration" && command.commandType === "whatsapp_send";
 }
 
-function usesFencedOutboxClaim(command: { domain: string; commandType: string; aggregateType?: string }): boolean {
-  return command.commandType === NEO_NOTIFICATION || (command.commandType === "whatsapp_send" && command.aggregateType === "retention_notification")
+function usesFencedOutboxClaim(command: { domain: string; commandType: string; aggregateType?: string; idempotencyKey: string }): boolean {
+  return isSentOnce(command) || command.commandType === NEO_NOTIFICATION || (command.commandType === "whatsapp_send" && command.aggregateType === "retention_notification")
     || command.commandType === NEO_APPLICATION_MESSAGE || command.commandType === NEO_BROWSER_STEP
     || command.commandType === NEO_PROCEDURE_STEP || usesDurableOutboxDispatch(command) || isRegistrationDelivery(command);
 }
@@ -804,8 +1079,11 @@ async function settleOutboxFailure(db: AppDatabase, command: OutboxCommand, erro
           // The claim is locked. Release the marker and schedule the retry in one transaction.
           await tx.execute("UPDATE outbox_commands SET response_json = NULL WHERE id = $1", [command.id]);
         }
-        return await failOutboxCommand(tx, await getOutboxCommand(tx, command.id), error, time);
-      });
+        const current = await getOutboxCommand(tx, command.id);
+        // The mark of a worker that never settled outlives any other error, such as a failed read. Its send stays unknown.
+        const unknown = singleSendStarted(current) && !(error instanceof AmbiguousProviderError);
+        return await failOutboxCommand(tx, current, unknown ? unprovedSend(current) : error, time);
+      }, { error });
     } catch (failure) {
       if (usesDurableOutboxDispatch(command)) {
         if (attempt >= 2 || !isRetryableDurablePreDispatchDatabaseError(failure)) throw failure;
@@ -820,9 +1098,41 @@ async function settleOutboxFailure(db: AppDatabase, command: OutboxCommand, erro
   }
 }
 
+/**
+ * Settles a message that is sent once for the claim that ran it. A claim that has since been taken over changes
+ * nothing, unless its own mark is still there: it is then the only one that sent, so its answer is the evidence.
+ */
+async function settleSingleSendClaim<T>(
+  db: AppDatabase, command: OutboxCommand, settle: (db: AppDatabase) => Promise<T>, failure: { error: unknown } | undefined,
+): Promise<T | undefined> {
+  return await db.transaction(async (transaction) => {
+    const row = await transaction.queryOne<OutboxRow>("SELECT * FROM outbox_commands WHERE id = $1 FOR UPDATE", [command.id]);
+    if (!row) return;
+    if (row.privacy_erased_at) return await settle(transaction);
+    if (row.status !== "processing" && row.status !== "reconciling") return;
+    const owned = row.status === "processing" && row.lease_owner === command.leaseOwner;
+    const sent = (mapOutbox(row).response as { claim?: string } | undefined)?.claim === command.leaseOwner;
+    // No answer from the provider settles nothing once another claim has the command.
+    if (!owned && (!sent || (failure && isAmbiguousProviderFailure(failure.error)))) return;
+    if (!owned) {
+      await transaction.execute(
+        `UPDATE outbox_commands SET status = 'processing', reconciliation_status = 'none', lease_owner = $1, lease_expires_at = $2 WHERE id = $3`,
+        [command.leaseOwner, command.leaseExpiresAt, command.id],
+      );
+    }
+    // A definite failure proves nothing was taken, so the mark goes with it and the usual retry still sends.
+    if (sent && failure && !isAmbiguousProviderFailure(failure.error)) {
+      await transaction.execute("UPDATE outbox_commands SET response_json = NULL WHERE id = $1", [command.id]);
+    }
+    return await settle(transaction);
+  });
+}
+
 async function settleOutboxClaim<T>(
   db: AppDatabase, command: OutboxCommand, time: string | undefined, settle: (db: AppDatabase) => Promise<T>,
+  failure?: { error: unknown },
 ): Promise<T | undefined> {
+  if (isSentOnce(command)) return await settleSingleSendClaim(db, command, settle, failure);
   if (!usesFencedOutboxClaim(command)) return await settle(db);
   return await db.transaction(async (transaction) => {
     const leaseExpiresAt = await lockMessageClaim(transaction, command);
@@ -831,37 +1141,37 @@ async function settleOutboxClaim<T>(
 }
 
 async function runScheduledOutbox(
-  db: AppDatabase, command: OutboxCommand, handler: ScheduledOutboxHandler, clock: () => string,
+  db: AppDatabase, command: OutboxCommand, withScope: TaskWakeOutboxHandler, clock: () => string,
 ): Promise<void> {
   try {
-    await db.transaction(async (transaction) => {
-      await handler.lockScope(transaction, command);
+    await db.transaction((transaction) => withScope(transaction, command, async (work) => {
       const now = clock();
       if (!await renewScheduledClaim(transaction, command, now)) return;
       if (command.expiredFinalClaim) {
         const failed = await failOutboxCommand(transaction, command, new Error("Scheduled work exhausted its lease attempts."), now);
-        await handler.recordFailure(transaction, failed, now);
+        await work.recordFailure(failed, now);
         return;
       }
-      const response = await withExecutionTrace("outbox", command, () => handler.execute(transaction, command, now));
+      const response = await withExecutionTrace("outbox", command, () => work.execute(now));
       const finishedAt = clock();
       if (!await renewScheduledClaim(transaction, command, finishedAt)) throw new Error("Scheduled work lease expired.");
       await completeOutboxCommand(transaction, command.id, { response, now: finishedAt });
-    });
+    }));
   } catch (error) {
-    await db.transaction(async (transaction) => {
-      await handler.lockScope(transaction, command);
+    await db.transaction((transaction) => withScope(transaction, command, async (work) => {
       const now = clock();
       if (!await renewScheduledClaim(transaction, command, now)) return;
       if (error instanceof DeferredCommandError) {
         await deferOutboxCommand(transaction, command, error.until, now, error.response);
         return;
       }
-      const retryable = isTransientProviderFailure(error) || isRetryablePostgresError(error);
+      // A task wake has no external send and its settlement is transactional, so a dropped connection is safe to retry.
+      const retryable = isTransientProviderFailure(error) || isRetryablePostgresError(error)
+        || command.commandType === NEO_TASK_WAKE_COMMAND && isDatabaseConnectionLoss(error);
       const failure = retryable ? new TransientProviderError("Scheduled work needs a retry.") : new Error("Scheduled work failed.");
       const failed = await failOutboxCommand(transaction, command, failure, now);
-      await handler.recordFailure(transaction, failed, now);
-    });
+      await work.recordFailure(failed, now);
+    }));
   }
 }
 
@@ -871,7 +1181,7 @@ async function renewScheduledClaim(db: AppDatabase, command: OutboxCommand, now:
     `UPDATE outbox_commands SET lease_expires_at = $1
      WHERE id = $2 AND tenant_id = $3 AND command_type = $4
        AND status = 'processing' AND lease_owner = $5 AND lease_expires_at > $6`,
-    [new Date(Date.parse(now) + 30_000).toISOString(), command.id, command.tenantId, NEO_SCHEDULED_COMMAND, command.leaseOwner, now],
+    [new Date(Date.parse(now) + 30_000).toISOString(), command.id, command.tenantId, command.commandType, command.leaseOwner, now],
   );
   return Number(renewed.changes) === 1;
 }
@@ -893,16 +1203,20 @@ export async function replayInboxEvent(db: AppDatabase, id: string, actor: Audit
 
 export async function replayOutboxCommand(db: AppDatabase, id: string, actor: AuditActor, now: string = new Date().toISOString()): Promise<OutboxCommand> {
   return await db.transaction(async (transaction) => {
+    // Locked, so the checks below see what a replay or a send that ran meanwhile made of it.
+    if (transaction.dialect === "postgres") await transaction.queryOne("SELECT id FROM outbox_commands WHERE id = $1 FOR UPDATE", [id]);
     const before = await getOutboxCommand(transaction, id);
     if (before.commandType === "payout_transfer") throw new Error("Payout transfers require a fresh provider not-found check before replay.");
     if (before.commandType === "payment_refund") throw new Error("Payment refunds require signed provider evidence before replay.");
     if (before.commandType === NEO_NOTIFICATION) throw new Error("Proactive notifications cannot be replayed through the generic outbox.");
     if (before.commandType === NEO_APPLICATION_MESSAGE) throw new Error("Programme messages require verified provider evidence before reconciliation.");
     if (before.commandType === NEO_SCHEDULED_COMMAND) throw new Error("Scheduled actions cannot be replayed through the generic outbox.");
+    if (before.commandType === NEO_TASK_WAKE_COMMAND) throw new Error("Task wakes cannot be replayed through the generic outbox.");
     if (usesDurableOutboxDispatch(before)) throw new Error("Durable dispatch commands cannot be replayed through the generic outbox.");
     if (isRegistrationDelivery(before) && (before.status === "reconciling" || before.response)) {
       throw new Error("WhatsApp registration delivery requires verified provider evidence and cannot be replayed.");
     }
+    if (before.status === "reconciling" && isSentOnce(before)) throw new Error(UNKNOWN_SINGLE_SEND);
     if (!["dead_letter", "reconciling"].includes(before.status)) throw new Error("Only dead-letter or reconciling outbox commands can be replayed.");
     const changed = await transaction.execute(
       `UPDATE outbox_commands SET status = 'pending', attempts = 0, next_attempt_at = $1, reconciliation_status = 'none',
@@ -1103,6 +1417,13 @@ export async function resolveOutboxReconciliation(
   const lateMessageDelivery = input.outcome === "succeeded" && before.status === "dead_letter"
     && (before.commandType === NEO_APPLICATION_MESSAGE || before.commandType === NEO_NOTIFICATION);
   if (before.status !== "reconciling" && !lateMessageDelivery) throw new Error("Only reconciling outbox commands can be resolved.");
+  // No stored receipt ties a failure to one of these, so a note or a supplied reference cannot settle it as unsent.
+  if (input.outcome !== "succeeded" && isSentOnce(before)) throw new Error(UNKNOWN_SINGLE_SEND);
+  // A saved search alert is settled only by its provider receipt, never by a supplied reference or note.
+  if (before.aggregateType === "retention_notification" && !input.evidence?.verified && !await db.queryOne(
+    "SELECT 1 FROM buyer_notification_deliveries WHERE outbox_command_id = $1 AND trigger_type = 'quote_expiry'", [id])) {
+    throw new Error("Saved search alerts are reconciled only from a verified provider receipt.");
+  }
   const note = required(input.note, "Reconciliation note");
   const now = input.now ?? new Date().toISOString();
   let providerReference: string | undefined;
@@ -1261,11 +1582,19 @@ export function isRetryableDurablePreDispatchDatabaseError(error: unknown): bool
   return isRetryablePostgresError(error) || code === "08006" || code === "57P01" || code === "53300" || code === "57014";
 }
 
+function isDatabaseConnectionLoss(error: unknown): boolean {
+  const code = (error as { code?: string } | null)?.code;
+  // The driver reports an already dropped socket by message alone.
+  return /^(?:08\w{3}|57P0[123]|53300|EPIPE|ECONNREFUSED|ECONNRESET|ETIMEDOUT)$/.test(code ?? "")
+    || /connection terminated|not queryable/i.test(errorMessage(error));
+}
+
 export function isTransientProviderFailure(error: unknown): boolean {
   if (error instanceof TransientProviderError) return true;
   if (error instanceof Error && /^(?:AbortError|TimeoutError)$/i.test(error.name)) return true;
   const message = errorMessage(error);
-  return /abort|timeout|timed out|temporar|rate limit|\b(?:429|502|503|504)\b|ECONNRESET|ENOTFOUND|network/i.test(message);
+  // "Conversation state conflict;": another lane changed the chat first, and the handler rolled back.
+  return /abort|timeout|timed out|temporar|rate limit|\b(?:429|502|503|504)\b|ECONNRESET|ENOTFOUND|network|^Conversation state conflict;/i.test(message);
 }
 export function isAmbiguousProviderFailure(error: unknown): boolean {
   if (error instanceof AmbiguousProviderError) return true;

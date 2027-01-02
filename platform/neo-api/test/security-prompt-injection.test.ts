@@ -1,3 +1,4 @@
+import "./support/block-network";
 import assert from "node:assert/strict";
 import test, { after, before, describe } from "node:test";
 import { createOpenAiConversationPlanner, ingestWhatsAppWebhook } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
