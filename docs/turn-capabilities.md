@@ -213,8 +213,9 @@ Neo reads a typed message with the planner before anything answers or acts on it
 orders", "My reminders", a confirmation, a category name, "yes" or a number), typed button labels, taps, forms, photos, voice
 notes and forwarded messages go on without a reading. When the reading says it is unclear, Neo asks one question and does
 nothing else. When no reading can be had, Neo asks for the message again, says how to reach a person, and does nothing else.
-While a step is waiting for the person's answer (an address, a reminder time, a detail of a draft), an unclear or failed
-reading leaves the answer to that step. With no reading, a message that asks for a person still opens a case. The same
+While a step is waiting for the person's answer (an address, a reminder time, a detail of a draft; a question asked in the
+last 30 minutes), an unclear or failed reading leaves the message to the ordinary steps. This is wider than the one step
+that asked: an unrelated sentence sent then can still be taken by a word rule. With no reading, a message that asks for a person still opens a case. The same
 reading is used by everything later in the turn. Where the sections below say that fixed rules answer when the planner fails,
 or before it, this section comes first.
 

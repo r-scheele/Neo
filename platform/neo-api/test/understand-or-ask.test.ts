@@ -189,3 +189,21 @@ test("an unread message does not bring back a chat that had gone quiet", async (
   await send(phone, "abeg the thing", { plan: UNCLEAR });
   assert.doesNotMatch((await send(phone, "What is a good name for a cat?", { plan: { intent: "unknown", conversationalAct: "chat", needsClarification: false } })).text, /can’t save these conditions/);
 });
+
+test("identity numbers never reach the planner, however they are written", async () => {
+  for (const body of ["Remind me tomorrow at 9am to renew passport B50123456", "Remind me to submit my national identity number 1234 5678 901",
+    "Remind me to send my ID number 12345678901 to Ada", "Remind me to renew my passport (A12345678)"]) {
+    const seen: ConversationPlannerInput[] = [];
+    await send(person(), body, { seen });
+    assert.doesNotMatch(JSON.stringify(seen), /50123456|5678 901|12345678/, body);
+  }
+});
+
+test("a wish that ends in “tell me when you find one” is read, and customer service reaches a person", async () => {
+  const seen: ConversationPlannerInput[] = [];
+  await send(person(), "I need a 2 bedroom flat in Lekki under 3 million, let me know when you see one", { seen });
+  assert.ok(seen.length >= 1);
+  for (const body of ["customer service", "Can I speak to customer support please"]) {
+    assert.ok((await send(person(), body, { fails: true })).supportCase, body);
+  }
+});

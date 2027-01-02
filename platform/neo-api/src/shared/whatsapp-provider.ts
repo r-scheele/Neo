@@ -425,8 +425,8 @@ export function verifyAndParseWhatsAppWebhook(provider: WhatsAppProvider, rawBod
 
 export function isSensitiveIdentityMessage(body: string | undefined): boolean {
   return /\b(?:nin|bvn|account\s*(?:number|no\.?|#)|otp|one[- ]time\s+(?:password|code)|provider\s+token|verification\s+token)\b/i.test(body ?? "")
-    // A national ID or passport is withheld when its number is in the message.
-    || /\b(?:national\s+id(?:entity|entification)?(?:\s+card)?|passport)(?:\s+(?:number|no\.?))?(?:\s+is)?[\s:#-]*[a-z]{0,2}\d{7,}/i.test(body ?? "");
+    // A national ID or passport is withheld when its number is in the message, spaced or not.
+    || /\b(?:national\s+id(?:entity|entification)?(?:\s+(?:card|number|no\.?))*|id\s+(?:number|no\.?)|passport)\b[^\d\n]{0,25}?\b[a-z]{0,2}\d(?:[ -]?\d){6,}/i.test(body ?? "");
 }
 
 // Neo's own button ids. “pw:” would otherwise read as “password”, and a generated UUID can hold four groups of
@@ -478,7 +478,8 @@ export function redactSensitiveIdentityEvent(event: WhatsAppInboundWebhookEvent)
   const redact = (value: string) => dropUnbound(redactSecrets(value)
     .replace(/(\b(?:provider\s+|verification\s+)?token\s*(?:(?:is|:|=)\s*)?)[A-Za-z0-9._-]{4,}/gi, "$1[REDACTED SECRET]")
     .replace(/\b(?:Bearer\s+)?(?:tok|sk|pk|access|refresh|provider|verification)[_-](?:live|test)?[_-]?[A-Za-z0-9._-]{4,}\b/gi, "[REDACTED SECRET]")
-    .replace(/\b\d{4,12}\b/g, "[REDACTED SECRET]"));
+    // A leading letter (a passport number) and spaces between groups belong to the number.
+    .replace(/\b[a-z]{0,2}\d(?:[ -]?\d){3,}\b/gi, "[REDACTED SECRET]"));
 
   const clean = (text: string | undefined) => text && (isSensitiveIdentityMessage(text)
     ? redactSecrets(text) === WITHHELD_MESSAGE ? WITHHELD_IDENTITY_MESSAGE : redact(text)

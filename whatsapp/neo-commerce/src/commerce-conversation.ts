@@ -786,7 +786,7 @@ export async function ingestWhatsAppWebhook(
   const checkoutRetryRequested = commerceEnabled && isCheckoutRetryRequest(event.body ?? "");
   const checkoutEditActionId = commerceEnabled ? parsePendingCheckoutEditActionId(event.body) : undefined;
   const buyerItemTrackingRequested = commerceEnabled && isBuyerItemTrackingRequest(event.body);
-  const lexicalSupportRequested = !requestedPostPurchaseOperation && isHumanSupportRequest(event.body);
+  const lexicalSupportRequested = !requestedPostPurchaseOperation && (isHumanSupportRequest(event.body) || isPlainPersonRequest(event.body));
   const existingSupportCase = existingSession ? await openSupportCaseForSession(db, existingSession.id) : undefined;
   const conversationSupportHold = existingSupportCase?.automationScope === "conversation";
   const supportStatusRequested = Boolean(existingSupportCase) && isSupportCaseStatusRequest(event.body);
@@ -979,11 +979,13 @@ export async function ingestWhatsAppWebhook(
   const isCommand = Boolean(command || shopCommand || activityTurn || interestTurn || deliveryTurn)
     || Boolean(parseNotificationCommand(event.body) || ownListing || (preference && !preference.rest))
     || Boolean(notificationControlFromMessage(event.body) || notificationControl || savedIntentChoice || returnIssueMenuRequested || returnIssueChoice || cancelSale || saleButton)
-    || /^(?:my orders|(?:show (?:me )?)?my reminders|cancel reminder|confirm reminder|view privacy status|cancel this task|verify my shop|notification settings|pause (?:my )?(?:apartment )?alerts)[.!?]*$/i.test(event.body?.trim() ?? "")
+    || /^(?:my orders|(?:show (?:me )?)?my reminders|cancel reminder|confirm reminder|show (?:me )?my orders|order history|show reminders|cancel my reminder|view privacy status|cancel this task|verify my shop|notification settings|pause (?:my )?(?:apartment )?alerts)[.!?]*$/i.test(event.body?.trim() ?? "")
     || boundChoice.kind !== "none" || categoryResolution.kind !== "none" || explicitSupportInteraction || supportContinueRequested
     || pureGreetingRequested || returnLaterContinueRequested || returnLaterCloseRequested || categoryBrowseRequested
     || sellerEntryRequested || sellerHandoffRequested || checkoutRetryRequested || Boolean(checkoutEditActionId || selectedCategory)
-    || isPlainPersonRequest(event.body) || isGeneralHelpRequest(event.body) || Boolean(savedRequestIntent({ body: event.body }))
+    || isPlainPersonRequest(event.body) || isGeneralHelpRequest(event.body)
+    // “Tell me when you find one” at the end of a sentence is a wish in free text, not a command.
+    || Boolean(savedRequestIntent({ body: event.body }) && !buyerWant(event.body ?? "")?.notify)
     || Boolean(commerceEnabled && (parsePendingActionConfirmation(event.body) || parsePendingGroupDealParticipationConfirmation(event.body)
       || parsePendingOrderRemedyConfirmation(event.body)))
     || Boolean(parsePendingPrivacyDeletionConfirmation(event.body) || parsePendingPrivacyDeletionCancellation(event.body))
@@ -1003,8 +1005,8 @@ export async function ingestWhatsAppWebhook(
       || Boolean(existingSession && awaitsTypedStepAnswer(existingSession, readChatMetadata(existingSession), now))
       || Boolean(plannerInput.openItems?.some((item) => item.waitingFor))
       || Boolean(existingSession?.userId && await db.queryOne(
-        "SELECT 1 FROM platform_pending_confirmations WHERE actor_id=$1 AND status='awaiting_confirmation' AND expires_at>$2",
-        [existingSession.userId, now]));
+        "SELECT 1 FROM platform_pending_confirmations WHERE actor_id=$1 AND status='awaiting_confirmation' AND expires_at>$2 AND created_at>$3",
+        [existingSession.userId, now, new Date(Date.parse(now) - ASKED_MEANING_LIFETIME_MS).toISOString()]));
     // With no reading, words that plainly ask for a person still reach one.
     if (!waiting && ((!within && !lexicalSupportRequested) || within?.unclear)) {
       const body = within ? await meaningQuestion(conversationPlanner, within, event.body ?? "", chatCapabilities) : COULD_NOT_READ;
