@@ -2,12 +2,17 @@ import { mkdirSync, writeFileSync } from "node:fs";
 
 import { envSourceFromDotEnv } from "../src/shared/env";
 import { createOpenAiConversationPlanner } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
+import { capabilitiesForTurn } from "../src/shared/turn-capabilities";
 import { type ConversationPlannerInput } from "../src/shared/commerce-conversation-contracts";
 import { conversationEvalCases } from "./conversation-eval-corpus";
 
 const env = envSourceFromDotEnv();
 const apiKey = env.OPENAI_API_KEY?.trim();
 if (!apiKey) throw new Error("OPENAI_API_KEY is required for the conversation evaluation.");
+
+/** A case that starts as a seller stands for someone who owns a shop. */
+const offeredFor = (input: ConversationPlannerInput) =>
+  capabilitiesForTurn({ commerceEnabled: input.commerceEnabled !== false, ownsShop: input.session?.roleContext === "seller" });
 
 const planner = createOpenAiConversationPlanner({
   apiKey,
@@ -30,7 +35,7 @@ async function worker() {
     const index = cursor++;
     const testCase = selectedCases[index]!;
     try {
-      const actual = await planner.plan(testCase.input);
+      const actual = await planner.plan({ ...testCase.input, offered: offeredFor(testCase.input) });
       const expectedIntents = Array.isArray(testCase.expected.intent) ? testCase.expected.intent : [testCase.expected.intent];
       const actualDecisionIntents = actual.intents?.map((intent) => intent.type) ?? [];
       const missingDecisionIntents = testCase.expected.decisionIntents?.filter((intent) => {

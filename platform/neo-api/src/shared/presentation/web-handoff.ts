@@ -82,12 +82,15 @@ export async function verifyScopedWebHandoff(input: ScopedWebHandoffAccess): Pro
   if (!/^[A-Za-z0-9_-]{43}$/.test(input.token)) throw new ScopedWebHandoffError("invalid_token");
   const claims = await input.store.read(digestScopedWebHandoff(input.token));
   if (!claims) throw new ScopedWebHandoffError("invalid_token");
-  if (!((input.now ?? new Date()).getTime() < Date.parse(claims.expiresAt))) throw new ScopedWebHandoffError("expired_token");
-  if (claims.actorId !== input.viewerActorId || claims.purpose !== input.expected.purpose || claims.route !== input.expected.route
-    || !(await input.isCurrent(claims))) {
+  if (claims.actorId !== input.viewerActorId || claims.purpose !== input.expected.purpose || claims.route !== input.expected.route) {
     throw new ScopedWebHandoffError("token_binding_mismatch");
   }
+  const live = (input.now ?? new Date()).getTime() < Date.parse(claims.expiresAt);
+  const current = live && await input.isCurrent(claims);
+  // Read last: a submit that lands during the ownership check also makes that check fail.
   if (await input.store.isConsumed(digestScopedWebHandoff(input.token))) throw new ScopedWebHandoffError("replayed");
+  if (!live) throw new ScopedWebHandoffError("expired_token");
+  if (!current) throw new ScopedWebHandoffError("token_binding_mismatch");
   return claims;
 }
 
@@ -109,6 +112,9 @@ export async function planScopedWebHandoffSubmit(input: ScopedWebHandoffAccess):
     throw error;
   }
   const operationKey = digestScopedWebHandoff(input.token);
-  if (!(await input.store.consume(operationKey))) return { status: "rejected", reason: "replayed" };
+  if (!(await input.store.consume(operationKey))) {
+    // Only a completed submit counts as used; a newer handoff can also have closed this one.
+    return { status: "rejected", reason: (await input.store.isConsumed(operationKey)) ? "replayed" : "invalid_token" };
+  }
   return { status: "accepted", claims, operationKey, effect: "prepare" };
 }

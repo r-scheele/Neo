@@ -9,6 +9,7 @@ import { redactConversationText } from "../src/shared/conversation-shadow";
 import { buyerSearchQuery, emptyCommerceSessionState } from "../src/shared/conversation-state";
 import { openTestDatabase, runMigrations } from "../src/shared/db";
 import { createMockWhatsAppSignature, redactSensitiveIdentityEvent } from "../src/shared/whatsapp-provider";
+import { capabilitiesForTurn } from "../src/shared/turn-capabilities";
 import { inOrder, inOrderOnOneLine } from "../src/shared/words-in-order";
 
 const now = "2026-12-26T10:00:00.000Z";
@@ -58,13 +59,15 @@ test("shop messages go to the same place as before", async (t) => {
     needsClarification: false, clarificationQuestion: "", language: "en-NG", reason: "test",
   }) }));
   const planner = createOpenAiConversationPlanner({ apiKey: "test-key", model: "test-model", baseUrl: "https://api.openai.test/v1" });
-  const planned = async (body: string) => (await planner.plan({
+  const planned = async (body: string, ownsShop = false) => (await planner.plan({
+    offered: capabilitiesForTurn({ commerceEnabled: true, ownsShop }),
     body, messageType: "text", session: { roleContext: "buyer", currentIntent: "unknown", state: "identified" }, capabilities: [],
   })).intent;
   // "confirm" and "payment" stand in different sentences, so this is no request to change a payment.
   assert.equal(await planned("Please confirm. My payment is late, I want a refund"), "order_tracking");
   assert.equal(await planned("Please confirm my payment, I want a refund"), "unknown");
-  assert.equal(await planned("my shop needs verification"), "seller_registration");
+  assert.equal(await planned("my shop needs verification"), "order_tracking");
+  assert.equal(await planned("verify my shop", true), "seller_registration");
 
   const db = openTestDatabase();
   try {
@@ -86,7 +89,7 @@ test("shop messages go to the same place as before", async (t) => {
       });
       return { state: session.state, results: (session.metadata as { buyerDiscovery?: unknown }).buyerDiscovery };
     };
-    assert.equal((await send(owner.phoneNumber, "unknown", "is my shop verified")).state, "seller_workspace_status_unverified");
+    assert.equal((await send(owner.phoneNumber, "unknown", "Check my shop status")).state, "seller_workspace_status_unverified");
     const buyer = "+2348022222222";
     assert.ok((await send(buyer, "buyer_discovery", "show me a leather bag")).results);
     // Leaving the shopping chat for privacy also puts the search results away.

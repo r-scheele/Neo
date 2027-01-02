@@ -7,7 +7,7 @@ Neo may use the WhatsApp Lab as the production release gate only while the deplo
 The protected `authorize-closed-beta-lab-candidate` workflow accepts one exact main-branch commit only when a fresh GitHub `CI` push run completed successfully for that commit. It requires all three jobs and their named checks:
 
 - `Verify`: environment, TypeScript, documentation, and production dependency audit;
-- `PostgreSQL tests`: canonical Flow validation, migrations, and the complete test suite, including Lab integrations;
+- `PostgreSQL tests`: every test shard passed, which covers canonical Flow validation, migrations, and the complete test suite, including Lab integrations;
 - `WhatsApp Lab browser regression`: the real Lab browser journeys.
 
 The run must be less than 24 hours old. Pull-request runs, branch runs, partial jobs, renamed or missing checks, stale evidence, and a mismatched release label fail closed. The resulting `neo-closed-beta-lab-promotion-v1` artifact binds the release, commit, CI run, attempt, required jobs, and closed-beta-only constraints. This lane is commit-bound rather than container-image-attested: the deployed release label must contain the full authorized commit, while an `unversioned` image digest remains an explicitly recorded closed-beta limitation.
