@@ -8,9 +8,10 @@ import { createNotificationWhatsAppAdapter } from "../shared/notifications/whats
 import { observeLogisticsProvider, observePaymentProvider, observePayoutProvider, observeWhatsAppProvider } from "../shared/provider-operations";
 import { purgeExpiredCanonicalIdentityProofs } from "../shared/identity";
 import { gzip } from "node:zlib";
+import { pipeline, Readable } from "node:stream";
 import { promisify } from "node:util";
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
-import { createServer, type IncomingMessage } from "node:http";
+import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 
 import { openDatabase, runMigrations, type AppDatabase } from "../shared/db";
 import { closedBetaPolicy, closedBetaPolicyForDomain, closedBetaTesterCount, commerceWhatsAppAccessPolicy, homesClosedBetaPolicy, isClosedBetaPhoneAuthorized } from "../shared/closed-beta";
@@ -729,6 +730,7 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
   const workerInterval = env.PROCESS_ROLE === "web" ? undefined : setInterval(() => void runWorker(), 250);
   if (env.PROCESS_ROLE !== "worker") workerInterval?.unref();
 
+  const streaming = new Set<ServerResponse>();
   const server = createServer(async (request, response) => {
     const startedAt = Date.now();
     const url = new URL(request.url ?? "/", applicationUrl(env));
@@ -755,7 +757,7 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
       neoSessions.set(seller, session);
       return session;
     };
-    const send = (status: number, contentType: string, body: string | Buffer, headers: Record<string, string> = {}) => {
+    const send = (status: number, contentType: string, body: string | Buffer | Readable, headers: Record<string, string> = {}) => {
       if (neoRequest) neoRequest.finish(status);
       else observability.recordHttpRequest({
         durationMs: Date.now() - startedAt,
@@ -767,7 +769,16 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
       const nonIndexableOrigin = matchesDistinctOrigin(hostname, applicationUrl(env), publicSiteUrl(env))
         || matchesDistinctOrigin(hostname, apiUrl(env), publicSiteUrl(env));
       response.writeHead(status, { "content-type": contentType, [REQUEST_ID_HEADER]: requestId, ...(nonIndexableOrigin ? { "X-Robots-Tag": "noindex, nofollow" } : {}), ...headers });
-      response.end(body);
+      if (!(body instanceof Readable)) response.end(body);
+      // pipeline throws when the viewer has already gone. Later it closes both sides after a drop or a failed read.
+      else if (response.destroyed || shuttingDown) { body.destroy(); response.destroy(); }
+      else {
+        streaming.add(response);
+        pipeline(body, response, (error) => {
+          streaming.delete(response);
+          if (error && error.code !== "ERR_STREAM_PREMATURE_CLOSE") observability.log({ event: "http.stream_failed", level: "error", path: logPath, requestId, ...operationErrorMetadata(error) });
+        });
+      }
     };
 
     if (malformedPath) {
@@ -1330,12 +1341,17 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
           else ownerPhotoReads.delete(ownerId);
         }
       } : undefined;
+      const gone = new AbortController();
+      if (response.destroyed) gone.abort(); else response.once("close", () => gone.abort());
       const webResponse = await webResponseForRequest(db, env, request.method, request.url, webBody, {
         hostname,
         authorization,
         cookie,
         accept: headerValue(request.headers.accept),
         personalItems: servesPersonalItems,
+        range: headerValue(request.headers.range),
+        ifRange: headerValue(request.headers["if-range"]),
+        signal: gone.signal,
         resolveNeoSession,
         acceptLanguage: headerValue(request.headers["accept-language"]),
         contentType,
@@ -1376,7 +1392,7 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
           }
           send(status, contentType, body, { ...headers, Vary: vary });
         } else {
-          send(status, contentType, body, headers);
+          send(status, contentType, webResponse.stream ?? body, headers);
         }
         return;
       }
@@ -1405,7 +1421,11 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
     const closeWhenIdle = () => {
       if (activeLanes > 0 || homesMediaCleanupRunning) { setTimeout(closeWhenIdle, 5); return; }
       void stopTelemetry().then(() => {
-        if (server.listening) originalClose(callback);
+        if (server.listening) {
+          originalClose(callback);
+          // A paused viewer never finishes a streamed answer, so closing would wait for them without end.
+          for (const response of streaming) response.destroy();
+        }
         else { server.emit("close"); callback?.(); }
       });
     };
