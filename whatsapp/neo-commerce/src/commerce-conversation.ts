@@ -1315,7 +1315,8 @@ export async function ingestWhatsAppWebhook(
     const ownerEntry = channel ? await input.ownerEntry?.(channel) : undefined;
     privateTurn = async (tx, userId, focus) => {
       const phone = canonicalParticipantPhoneKeyOf(event.fromPhoneNumber);
-      if (!phone || userId !== existingSession!.userId) return expiredPrivateReply("shopping");
+      // A first message has no session yet, and can still ask what Neo keeps.
+      if (!phone || (existingSession?.userId && userId !== existingSession.userId)) return expiredPrivateReply("shopping");
       if (!choice && wanted === "reminders") {
         // After the reminders are listed or refused, “that one” no longer means the one opened before.
         if (scope) listedRecords = { ...scope, actorUserId: userId };

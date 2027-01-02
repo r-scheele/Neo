@@ -190,6 +190,13 @@ test("signed Native turns open the sender's own records without changing them", 
     reminders: await [await db.query("SELECT * FROM neo_reminders ORDER BY task_id"), await db.query("SELECT * FROM neo_tasks ORDER BY id")],
   });
 
+  // A first message, before there is any session, can ask what Neo keeps.
+  for (const [number, operation, body] of [["+2348019700095", "show", "what are you keeping for me"], ["+2348019700096", "continue", "list my reminders please"]]) {
+    want = { kind: "OVERVIEW", operation: operation! };
+    assert.match(await send(body!, number), /keeping|for you|reminder|saved/i);
+  }
+  want = undefined;
+
   assert.match(await send("I’m looking for a two bedroom flat in Lekki. My budget is 900k per year."), /Lekki/);
   assert.match(await send("Remind me in 30 minutes to take the medicine"), /Confirm reminder/);
   assert.match(await send("Confirm reminder"), /Reminder saved/);
