@@ -825,7 +825,8 @@ export async function ingestWhatsAppWebhook(
   const heldSale = existingSession && saleButton && !choosingProduct && (existingSession.state === "buyer_checkout_discovery_flow_pending"
     || (event.messageType === "interactive" && (existingSession.state === "buyer_order_payment_pending" || awaitsTypedStepAnswer(existingSession, readChatMetadata(existingSession), now))));
   const listingControl = event.body?.trim().startsWith("listing:");
-  const ownListing = canRoutePrivateTurn && privateEnabled && ownListingIntent(event);
+  const listingTurn = { now, previous: privateTenant ? sale?.listingPrice : undefined, next: undefined as ChatMetadata["listingPrice"] };
+  const ownListing = canRoutePrivateTurn && privateEnabled && ownListingIntent(event, listingTurn.previous);
   // Retired controls must never answer the next question in another workflow.
   if (commerceEnabled && ((listingControl && !ownListing) || heldSale || (saleControl && !saleTap && !draftTap) || (!activityTurn && event.messageType === "interactive" && event.body?.startsWith("activity:")))) {
     return answerTapWithoutTurn(db, {
@@ -865,7 +866,7 @@ export async function ingestWhatsAppWebhook(
   if (ownListing && channel) {
     const entry = await input.ownerEntry?.(channel);
     privateTurn = async (tx, userId) => {
-      const reply = entry && await listingView(tx, event, userId, entry);
+      const reply = entry && await listingView(tx, event, userId, entry, listingTurn);
       return reply ? presentPrivateReply("listing", reply) : { messageType: "text", body: "I couldn’t open your listings. Please try again later." };
     };
   }
@@ -1358,7 +1359,7 @@ export async function ingestWhatsAppWebhook(
     if (categoryResolution.kind === "matched" && !(await isCategoryBrowsePromptCurrent(transaction, session))) {
       throw new Error("Conversation state conflict; retry this inbox event.");
     }
-    if ((boundChoice.kind === "matched" || priceSearch || cancelSale || followSale) && (session.id !== existingSession?.id || session.stateVersion !== existingSession.stateVersion)) {
+    if ((boundChoice.kind === "matched" || priceSearch || cancelSale || followSale || (ownListing && listingTurn.previous)) && (session.id !== existingSession?.id || session.stateVersion !== existingSession.stateVersion)) {
       throw new Error("Conversation state conflict; retry this inbox event.");
     }
     turnChoices.sessionId = session.id;
@@ -3834,6 +3835,7 @@ export async function ingestWhatsAppWebhook(
       // A search or lookup that found nothing leaves no label either.
       else if (roleContext === "buyer" && (isOrderTracking ? !order : state === "buyer_discovery_no_results")) roleContext = "unknown";
     }
+    if (storedMetadata.listingPrice || listingTurn.next) nextMetadata = { ...nextMetadata, listingPrice: listingTurn.next };
     const stateUpdate = await transaction.execute(
       `UPDATE chat_sessions
        SET user_id = $1, role_context = $2, current_intent = $3, state = $4, metadata_json = $5, last_message_at = $6,

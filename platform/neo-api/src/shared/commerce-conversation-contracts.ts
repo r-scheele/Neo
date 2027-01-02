@@ -231,6 +231,11 @@ export function withoutBoundChoiceState<T extends ChatMetadata | undefined>(meta
 }
 
 export type ChatMetadata = {
+  listingPrice?: {
+    userId: string; routeId: string; tenantId: string; expiresAt: number;
+    target?: { reference: string; version: number };
+    review?: { id: string; priceKobo: number };
+  };
   personalSalePrompt?: "intent" | "private";
   saleCancel?: {
     id: string; expiresAt: number;
