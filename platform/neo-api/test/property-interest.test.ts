@@ -884,9 +884,25 @@ test("while Neo asks about a new home, a correction goes to that home and not to
   }
 });
 
+test("a complete request keeps its city, its rent and every word of its area", async t => {
+  const { send, state } = await quoting(t);
+  for (const [n, area] of ["Bodija, Ibadan", "Opebi, Ikeja", "lagos ikorodu", "wuse zone 4"].entries()) {
+    const phone = "+234801970080" + n;
+    await send(phone, `I need a 2 bedroom flat in ${area}, 500k a year`);
+    assert.partialDeepStrictEqual(await state(phone), { area, rent: 500_000, status: "draft" }, area);
+  }
+  const phone = "+2348019700805";
+  await send(phone, "I need an apartment"); await send(phone, "Rent");
+  assert.match(await send(phone, "A furnished 2 bedroom flat in Yaba, 2m"), /2 bedroom flat in Yaba, up to ₦2,000,000 a year/);
+  const market = "+2348019700806";
+  await send(market, "I need an apartment"); await send(market, "Rent");
+  assert.match(await send(market, "2 bedroom flat with parking space, close to the market, 2m"), /^Should I look for this: 2 bedroom flat, up to ₦2,000,000 a year\?/);
+  assert.match(await send(market, "Yes"), /^So far I have: 2 bedroom flat, up to ₦2,000,000 a year\. What area should I check/);
+});
+
 test("another area, a payment or someone's own rent never changes the home Neo is asking about", async t => {
   const { send, state } = await quoting(t);
-  for (const [n, message] of ["Pay Ojo 50k", "I am Ojo", "I'm in Lagos", "My house rent is 500k"].entries()) {
+  for (const [n, message] of ["Pay Ojo 50k", "I can pay Ojo 50k", "Thanks Ojo", "I'm in Lagos", "My house rent is 500k"].entries()) {
     const phone = "+234801970079" + n;
     await send(phone, "I need a two bedroom flat in Abuja");
     assert.doesNotMatch(await send(phone, message), /up to ₦|So far/, message);
@@ -894,13 +910,22 @@ test("another area, a payment or someone's own rent never changes the home Neo i
   }
   const phone = "+2348019700795", other = "+2348019700796";
   await send(phone, "I need a two bedroom flat in Abuja");
-  assert.match(await send(phone, "Lekki, 900k"), /^So far I have: two bedroom flat, Abuja\. Is “Lekki” the area, up to ₦900,000 a year\?/);
+  assert.match(await send(phone, "Lekki, 900k"), /^So far I have: two bedroom flat, Abuja\. Should I look for this: two bedroom flat, Lekki, up to ₦900,000 a year\?/);
   assert.match(await send(phone, "Yes"), /two bedroom flat in Lekki, up to ₦900,000/);
+  // What a home costs now is offered as the limit, never taken, and not read at all after another topic.
+  const rent = "+2348019700797";
+  await send(rent, "I need a two bedroom flat in Abuja");
+  assert.match(await send(rent, "the house rent is 500k"), /^So far I have: two bedroom flat, Abuja\. Should I look for this: two bedroom flat, Abuja, up to ₦500,000 a year\?/);
+  assert.match(await send(rent, "No"), /^So far I have: two bedroom flat, Abuja\. What yearly rent/);
+  await send(rent, "Hello");
+  for (const message of ["the house rent is 500k a year", "Home, Lekki"]) assert.doesNotMatch(await send(rent, message), /up to ₦|So far/, message);
+  assert.equal(await state(rent), undefined);
   // Another area in a home request is another home, also after another topic.
   await send(other, "I need a two bedroom flat in Abuja"); await send(other, "Hello");
   assert.doesNotMatch(await send(other, "Home 50k"), /up to ₦/);
   assert.match(await send(other, "a duplex in Ikeja"), /^So far I have: duplex, Ikeja\. What yearly rent/);
-  assert.match(await send(other, "5 bedroom flat in Yaba with constant light, 5m"), /5 bedroom flat in Yaba, up to ₦5,000,000/);
+  assert.match(await send(other, "5 bedroom flat in Yaba with constant light, 5m"), /^So far I have: duplex, Ikeja\. Should I look for this: 5 bedroom flat, Yaba, up to ₦5,000,000 a year\?/);
+  assert.match(await send(other, "Yes"), /5 bedroom flat in Yaba, up to ₦5,000,000/);
 });
 
 test("the details of two homes are never mixed, and a must-have is never dropped in silence", async t => {
@@ -919,10 +944,10 @@ test("the details of two homes are never mixed, and a must-have is never dropped
   const remark = "+2348019700773";
   await send(remark, "I need an apartment");
   await send(remark, "Rent");
-  assert.match(await send(remark, "The apartment I visited in Lekki was 3m a year and too small"), /Is “Lekki” the area\?/);
+  assert.match(await send(remark, "The apartment I visited in Lekki was 3m a year and too small"), /^Should I look for this: apartment, Lekki, up to ₦3,000,000 a year\?/);
   assert.equal(await state(remark), undefined);
   await send(must, "I need a two bedroom duplex in Abuja");
-  assert.match(await send(must, "My friend has an apartment in Ikeja for 3m"), /^So far I have: two bedroom duplex, Abuja\. Is “Ikeja” the area\?/);
+  assert.match(await send(must, "My friend has an apartment in Ikeja for 3m"), /^So far I have: two bedroom duplex, Abuja\. Should I look for this: apartment, Ikeja, up to ₦3,000,000 a year\?/);
   assert.match(await send(must, "No"), /^So far I have: two bedroom duplex, Abuja\. What yearly rent limit/);
 });
 

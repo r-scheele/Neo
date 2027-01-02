@@ -370,13 +370,14 @@ Neo asks only for what is missing, for example “So far I have: two bedroom fla
 The details wait with that question for a day. Nothing is saved until the area, type and rent are there, and the saved search starts as a draft with no alerts.
 “I meant Ilorin” or “Change the area to Ilorin” corrects that home, also when another search is saved, and “don’t save this” drops the details.
 “500k” or “Ilorin” alone counts only while the question is Neo’s last message, or as a reply to it, and only when the message says nothing else.
-So “Increase the second budget by ₦10,000” after two shopping budgets, “Samsung 500k”, “Pay Ojo 50k” and “My house rent is 500k” never become home details.
-After another topic, name the home again (“two bedroom flat, 900k per annum”): Neo still has the area. A home in another area (“a house in Ojo, 2m”) is another home and starts again.
-“Lekki, 900k” after Abuja was given gets “Is “Lekki” the area, up to ₦900,000 a year?”.
+So “Increase the second budget by ₦10,000” after two shopping budgets, “Samsung 500k”, “Pay Ojo 50k” and “Thanks Ojo” never become home details.
+After another topic, name the home again (“two bedroom flat, 900k per annum”): Neo still has the area. A home in another area (“a duplex in Ojo”) is another home and starts again.
+When a message may be about something else, such as “Lekki, 900k” after Abuja was given, “the house rent is 500k” or “My friend has an apartment in Ikeja for 3m”, Neo asks
+“Should I look for this: two bedroom flat, Lekki, up to ₦900,000 a year?”. **Yes** uses exactly that. **No** keeps the home as it was.
 
-Neo takes a name as the area when it is a known place (`nigerian-places.ts`) or the message says so (“in Zanguwa”). For another name beside a home (“two bedroom flat for Zanguwa”) it asks
-“Is “Zanguwa” the area?”, and uses it only after **Yes**, tapped or typed. An unknown name on its own goes to the normal assistant.
-Neo also says when it cannot use a must-have, a monthly rent, two areas or two amounts.
+Neo takes a name as the area when it is a known place (`nigerian-places.ts`) or the message says so (“in Zanguwa”). “Bodija, Ibadan” is one area. For another name beside a home
+(“two bedroom flat for Zanguwa”) it asks “Is “Zanguwa” the area?”, and uses it only after **Yes**, tapped or typed. An unknown name on its own goes to the normal assistant.
+Neo also says when it cannot use a must-have, a monthly rent, two areas (“Yaba or Surulere”) or two amounts.
 With a saved search, details of another home add up the same way, and the saved search changes only after “Replace search”. An active watch is never changed this way.
 After “Edit search”, one or two details such as “650k” or “Abuja, 3 bedroom” offer only that change, for “Confirm change”.
 
