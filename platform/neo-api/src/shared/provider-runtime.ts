@@ -24,6 +24,7 @@ import { FIRECRAWL_DOMAIN, registerFirecrawlQueue } from "../neo-core/firecrawl-
 import { requireWhatsAppMessageAllowance } from "./whatsapp-message-allowance";
 import type { AppEnv, RuntimeEnv } from "./env";
 import type { CommerceSupplyOrchestrator } from "../commerce/commerce-supply";
+import { isErasedPhone } from "./domain";
 import { HOMES_DOMAIN_MODULE } from "../homes/homes-domain";
 import { processHomesRewardPaymentInbox } from "../homes/homes-mover-payments";
 import { homesRewardEvidenceFromRecords } from "../homes/homes-mover-evidence";
@@ -41,7 +42,7 @@ import { HOMES_ACCESS_STANDARD_ALERT_DELAY_MINUTES } from "../homes/mobile-acces
 import { AmbiguousProviderError, DeferredCommandError, ProviderResponseError, TransientProviderError, enqueueOutboxCommand, getOutboxCommand, inboxEventPrivacyErased, isAmbiguousProviderFailure, isSentOnce, isRetryableDurablePreDispatchDatabaseError, isRetryablePostgresError, receiveInboxEvent, resolveOutboxReconciliation, REPLY_PRIORITY, refuseSecondSend, singleSendStarted, startSingleSend, type DeliveryMode, type InboxEvent, type OutboxCommand } from "./durable-queue";
 import { deliverPaymentInitializationCommand, recoverPaymentInitializationCommand, type PaymentInitializeCommandPayload, type PaymentProvider, type PaymentProviderInitiation, type PaymentWebhookEvent } from "./payments";
 import { deliverPaymentRefundCommand, processPaymentAdjustmentInboxEvent, type PaymentRefundCommandPayload } from "../commerce/payment-adjustments";
-import type { PaymentAdjustmentWebhookEvent, PaymentProviderEvent } from "./payments";
+import { withoutErasedPayer, type PaymentAdjustmentWebhookEvent, type PaymentProviderEvent } from "./payments";
 import { closeCancelledPayoutCommand, deliverPayoutTransferCommand, type PayoutTransferCommandPayload } from "./payout-execution";
 import { processPayoutCallbackEvent } from "./payout-reconciliation";
 import { disabledPayoutProvider, type PayoutProvider, type PayoutTransferProviderEvent } from "./payout-provider";
@@ -256,6 +257,10 @@ export async function deliverWhatsAppOutboxCommand(
     [queuedReference, `%\"commandId\":\"${command.id}\"%`],
   );
   if (alreadyDelivered) return { providerReference: alreadyDelivered.provider_message_id, response: alreadyDelivered.raw_payload ? JSON.parse(alreadyDelivered.raw_payload) : undefined };
+
+  // The recipient's data was erased, so nobody is left to write to. Erasure empties a command that was already queued and marks its key.
+  const wasEmptied = !command.payload.message && isErasedPhone(command.idempotencyKey);
+  if (wasEmptied || isErasedPhone(command.payload.message.toPhoneNumber)) return { providerReference: `cancelled:${command.id}`, response: { reasonCode: "recipient_erased" } };
 
   let homesMediaUrl: string | undefined;
   if (command.domain === "homes" && command.payload.message.mediaUrl) {
@@ -1039,8 +1044,8 @@ export function parseVerifiedPaymentCallback(provider: PaymentProvider, payload:
 }
 
 export async function receivePaymentCallback(db: AppDatabase, input: { provider: PaymentProvider; payload: unknown; rawBody: string; traceId?: string; now?: string }) {
-  const event = parseVerifiedPaymentCallback(input.provider, input.payload);
-  const redacted = { ...event, rawPayload: redactProviderPayload(event.rawPayload) };
+  const event = await withoutErasedPayer(db, input.provider.name, parseVerifiedPaymentCallback(input.provider, input.payload));
+  const redacted = { ...event, ...("rawPayload" in event && { rawPayload: redactProviderPayload(event.rawPayload) }) };
   return await receiveInboxEvent(db, {
     provider: input.provider.name,
     eventType: event.kind === "adjustment" ? "payment_adjustment_callback" : "payment_callback",

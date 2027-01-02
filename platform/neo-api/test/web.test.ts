@@ -2,7 +2,7 @@ import "./support/block-network";
 import { createBuyerOrderAuthChallenge } from "../src/commerce/buyer-auth";
 import { createCreatorAuthChallenge } from "../src/shared/creator-auth";
 import { mkdtempSync, rmSync } from "node:fs";
-import { createHmac } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createGroupDeal } from "../src/commerce/group-deals";
@@ -33,7 +33,8 @@ import { createAppServer } from "../src/entry/dev-server";
 import { canTransitionReturnCaseStatus, resolveReturnCase } from "../src/commerce/disputes";
 import { readEnv, type RuntimeEnv } from "../src/shared/env";
 import { reconcileFinancialPeriod } from "../src/shared/finance/reconciliation";
-import { latestPaymentReceiptForPayment, mockPaymentProvider, paymentForOrder, processPaymentWebhook, submitPaymentReceipt, type PaymentProvider } from "../src/shared/payments";
+import { processPaymentAdjustmentEvent } from "../src/commerce/payment-adjustments";
+import { latestPaymentReceiptForPayment, mockPaymentProvider, paymentForOrder, processPaymentWebhook, processPaymentWebhookEvent, submitPaymentReceipt, type PaymentProvider } from "../src/shared/payments";
 import { createMockPayoutProvider } from "../src/shared/payout-provider";
 import { refreshPayoutVerification, reviewPayoutVerification, startPayoutVerification } from "../src/shared/payout-verification";
 import { riskFlagsForMerchantContext } from "../src/shared/risk";
@@ -77,6 +78,7 @@ import {
   submitSellerOrderAction,
   submitSellerCatalogueAction,
   submitCheckout,
+  submitCheckoutForEnv,
   submitOrderDispute,
   webResponseForRequest,
 } from "../src/entry/web";
@@ -991,6 +993,344 @@ test("checkout uses Paystack hosted checkout when payment mock mode is disabled"
     } finally {
       globalThis.fetch = originalFetch;
       await close(server);
+    }
+  });
+});
+
+test("the checkout form sent twice makes one order with one payment, and a new page makes another order", async () => {
+  await withWebDbAsync(async (db) => {
+    const fixture = await createStoreFixture(db);
+    const path = `/stores/${fixture.storeSlug}/products/${fixture.productId}/checkout`;
+    const originalFetch = globalThis.fetch;
+    const count = async () => (await db.queryOne<{ orders: number; payments: number; reserved: number; addresses: number }>(
+      `SELECT (SELECT COUNT(*)::int FROM orders) orders, (SELECT COUNT(*)::int FROM payments) payments,
+              (SELECT COALESCE(SUM(reserved_quantity), 0)::int FROM product_variants) reserved, (SELECT COUNT(*)::int FROM addresses) addresses`))!;
+    for (const mock of [true, false]) {
+      const before = await count();
+      const server = createAppServer({ db, env: { ...testEnv, MOCK_PAYMENT_PROVIDER: mock, PAYSTACK_SECRET_KEY: "sk_test_paystack" } });
+      try {
+        globalThis.fetch = (async (url, init) => {
+          if (String(url) !== "https://api.paystack.co/transaction/initialize") return originalFetch(url, init);
+          await new Promise((resolve) => setTimeout(resolve, 100));
+          const { reference } = JSON.parse(await new Response(init?.body).text()) as { reference: string };
+          return Response.json({ status: true, data: { authorization_url: `https://checkout.paystack.test/pay/${reference}`, reference } });
+        }) as typeof fetch;
+        const baseUrl = await listen(server);
+        const openPage = async () => (await (await fetch(baseUrl + path)).text()).match(/name="checkoutKey" value="([^"]+)"/)![1]!;
+        const send = async (checkoutKey: string | undefined, changed: Record<string, string> = {}) => {
+          const response = await fetch(baseUrl + path, { method: "POST", body: new URLSearchParams({ buyerName: "Ada Buyer", phoneNumber: mock ? "08090001111" : "08090002222", line1: "4 Buyer Street",
+            city: "Yaba", state: "Lagos", paymentMethod: "bank_transfer", ...(checkoutKey && { checkoutKey }), ...changed }) });
+          const body = await response.text();
+          return { status: response.status, order: body.match(/NEO-[A-Z0-9-]+/)?.[0], body };
+        };
+        const key = await openPage();
+        const taps = [...await Promise.all([send(key), send(key), send(key)]), await send(key)];
+        assert.deepEqual(taps.map((tap) => tap.status), [201, 201, 201, 201], taps.find((tap) => tap.status !== 201)?.body.match(/role="alert"[^>]*>([^<]+)/)?.[1] ?? "a tap was refused");
+        assert.equal(new Set(taps.map((tap) => tap.order)).size, 1, "every tap shows the same order");
+        assert.deepEqual(await count(), { orders: before.orders + 1, payments: before.payments + 1, reserved: before.reserved + 1, addresses: before.addresses + 1 });
+        const order = await latestOrder(db);
+
+        const changed = await send(key, { line1: "9 Other Street" });
+        assert.equal(changed.status, 201);
+        assert.notEqual(changed.order, order.orderNumber, "a changed form is another order");
+        const again = await send(await openPage());
+        assert.ok(again.status === 201 && ![order.orderNumber, changed.order].includes(again.order), "so is a new page");
+
+        await db.execute("UPDATE orders SET status = 'paid' WHERE id = $1", [order.id]);
+        const paid = await send(key);
+        assert.equal(paid.status, 400);
+        assert.match(paid.body, new RegExp(`You already sent this form, and it made order ${order.orderNumber}, which is now paid\\. No new order was made\\.`));
+        assert.doesNotMatch(paid.body, /checkout\.paystack\.test/, "no link to pay for it a second time");
+        assert.equal((await count()).orders, before.orders + 3);
+        if (mock) await db.execute("UPDATE product_variants SET quantity_available = quantity_available + 5");
+      } finally {
+        globalThis.fetch = originalFetch;
+        await close(server);
+      }
+    }
+  });
+});
+
+/** Two taps of one form, each held at the provider until the test answers it. With `earlier`, the order already had a payment that ended that way. */
+async function twoTapsAtProvider(db: AppDatabase, earlier?: "failed" | "expired") {
+  const fixture = await createStoreFixture(db);
+  await db.execute("UPDATE product_variants SET quantity_available = 1");
+  const page = await getPublicProductPage(db, fixture.storeSlug, fixture.productId);
+  assert.ok(page);
+  const input = { buyerName: "Ada Buyer", phoneNumber: "+2348090001111", line1: "4 Buyer Street", city: "Yaba", state: "Lagos", paymentMethod: "bank_transfer" as const, checkoutKey: "one-page" };
+  const env: RuntimeEnv = { ...testEnv, MOCK_PAYMENT_PROVIDER: false, PAYSTACK_SECRET_KEY: "sk_test_paystack" };
+  if (earlier) {
+    const first = await submitCheckoutForEnv(db, env, page, input, { ...mockPaymentProvider, name: "paystack", initiatePayment: async () => ({ providerReference: "old", method: "payment_link", status: "pending", checkoutUrl: "https://checkout.paystack.test/pay/old" }) });
+    await db.execute("UPDATE payments SET status = $1 WHERE id = $2", [earlier, first.payment.id]);
+  }
+  const tap = async () => {
+    let asked!: () => void, answer!: (link?: string) => void;
+    const atProvider = new Promise<void>((resolve) => { asked = resolve; });
+    const answered = new Promise<string | undefined>((resolve) => { answer = resolve; });
+    const provider: PaymentProvider = { ...mockPaymentProvider, name: "paystack", initiatePayment: async () => {
+      asked();
+      const link = await answered;
+      if (!link) throw new Error("Duplicate Transaction Reference");
+      return { providerReference: link, method: "payment_link", status: "pending", checkoutUrl: `https://checkout.paystack.test/pay/${link}` };
+    } };
+    const state = { ended: false, answer, page: submitCheckoutForEnv(db, env, page, input, provider).then((shown) => shown.payment.checkoutUrl, (error: Error) => error.message).finally(() => { state.ended = true; }) };
+    await atProvider;
+    return state;
+  };
+  const state = async () => await db.queryOne(`SELECT (SELECT string_agg(status, ',') FROM orders) orders, (SELECT COUNT(*)::int FROM payments) payments, (SELECT SUM(reserved_quantity)::int FROM product_variants WHERE product_id = $1) reserved`, [fixture.productId]);
+  return { taps: [await tap(), await tap()] as const, tap, state };
+}
+
+for (const failing of [0, 1] as const) {
+  test(`when tap ${failing + 1} of 2 fails while the other is still at the provider, both show the other one's link`, async () => {
+    await withWebDbAsync(async (db) => {
+      const { taps, state } = await twoTapsAtProvider(db);
+      taps[failing].answer();
+      await new Promise((resolve) => setTimeout(resolve, 600));
+      assert.deepEqual(await state(), { orders: "awaiting_payment", payments: 0, reserved: 1 }, "the order is kept for the other tap");
+      taps[1 - failing]!.answer("open");
+      const link = "https://checkout.paystack.test/pay/open";
+      assert.deepEqual(await Promise.all(taps.map((tap) => tap.page)), [link, link]);
+      assert.deepEqual(await state(), { orders: "payment_pending", payments: 1, reserved: 1 });
+    });
+  });
+}
+
+test("when one tap has its link before the other fails, both show it", async () => {
+  await withWebDbAsync(async (db) => {
+    const { taps, state } = await twoTapsAtProvider(db);
+    taps[1].answer("open");
+    await taps[1].page;
+    taps[0].answer();
+    const link = "https://checkout.paystack.test/pay/open";
+    assert.deepEqual(await Promise.all(taps.map((tap) => tap.page)), [link, link]);
+    assert.deepEqual(await state(), { orders: "payment_pending", payments: 1, reserved: 1 });
+  });
+});
+
+test("when both taps fail the order is cancelled once and its stock is free, and a tap that ended in a restart does not hold it", async () => {
+  await withWebDbAsync(async (db) => {
+    const { taps, state } = await twoTapsAtProvider(db);
+    taps[0].answer();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    taps[1].answer();
+    assert.deepEqual(await Promise.all(taps.map((tap) => tap.page)), ["Duplicate Transaction Reference", "Duplicate Transaction Reference"]);
+    assert.deepEqual(await state(), { orders: "cancelled", payments: 0, reserved: 0 });
+  });
+  await withWebDbAsync(async (db) => {
+    const { taps, state } = await twoTapsAtProvider(db);
+    // The first tap's server stopped a minute ago, so it never answers.
+    await db.execute("UPDATE audit_logs SET created_at = $1 WHERE id = (SELECT id FROM audit_logs WHERE action = 'checkout.payment_asked' ORDER BY created_at, id LIMIT 1)", [new Date(Date.now() - 60_000).toISOString()]);
+    taps[1].answer();
+    assert.equal(await taps[1].page, "Duplicate Transaction Reference");
+    assert.deepEqual(await state(), { orders: "cancelled", payments: 0, reserved: 0 });
+    taps[0].answer();
+    await taps[0].page;
+  });
+});
+
+for (const earlier of ["failed", "expired"] as const) {
+  for (const failing of [0, 1] as const) {
+    test(`after a payment ${earlier}, when retry ${failing + 1} of 2 is refused while the other is at the provider, both show the new link`, async () => {
+      await withWebDbAsync(async (db) => {
+        const { taps, state } = await twoTapsAtProvider(db, earlier);
+        taps[failing].answer();
+        await new Promise((resolve) => setTimeout(resolve, 600));
+        assert.deepEqual(await state(), { orders: "payment_pending", payments: 1, reserved: 1 });
+        taps[1 - failing]!.answer("new");
+        const link = "https://checkout.paystack.test/pay/new";
+        assert.deepEqual(await Promise.all(taps.map((tap) => tap.page)), [link, link]);
+        assert.deepEqual(await state(), { orders: "payment_pending", payments: 2, reserved: 1 });
+      });
+    });
+  }
+
+  test(`after a payment ${earlier}, a refused retry shows the link that the other one already has, and when both fail the order and its stock are kept for another try`, async () => {
+    await withWebDbAsync(async (db) => {
+      const { taps, state } = await twoTapsAtProvider(db, earlier);
+      taps[1].answer("new");
+      await taps[1].page;
+      taps[0].answer();
+      const link = "https://checkout.paystack.test/pay/new";
+      assert.deepEqual(await Promise.all(taps.map((tap) => tap.page)), [link, link]);
+      assert.deepEqual(await state(), { orders: "payment_pending", payments: 2, reserved: 1 });
+    });
+    await withWebDbAsync(async (db) => {
+      const { taps, tap, state } = await twoTapsAtProvider(db, earlier);
+      const started = Date.now();
+      taps[0].answer();
+      await new Promise((resolve) => setTimeout(resolve, 300));
+      taps[1].answer();
+      for (const shown of await Promise.all(taps.map((each) => each.page))) assert.match(shown ?? "", /^We could not get a payment link for order NEO-[A-Z0-9-]+\. Your order is kept\./);
+      assert.ok(Date.now() - started < 5_000, "no wait for a tap that has already ended");
+      assert.deepEqual(await state(), { orders: "payment_pending", payments: 1, reserved: 1 });
+      const again = await tap();
+      again.answer("third");
+      assert.equal(await again.page, "https://checkout.paystack.test/pay/third");
+      assert.deepEqual(await state(), { orders: "payment_pending", payments: 2, reserved: 1 }, "still the one order");
+    });
+  });
+}
+
+test("a tap that waits is told when the old link was paid meanwhile, and gets no other link", async () => {
+  await withWebDbAsync(async (db) => {
+    const { taps } = await twoTapsAtProvider(db, "expired");
+    taps[0].answer();
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    await db.execute("UPDATE orders SET status = 'paid'");
+    assert.match(await taps[0].page ?? "", /You already sent this form, and it made order NEO-[A-Z0-9-]+, which is now paid\./);
+    taps[1].answer();
+    await taps[1].page;
+  });
+});
+
+test("the page after a refused retry sends the same form again and gets a link for the same order, also for the last item", async () => {
+  await withWebDbAsync(async (db) => {
+    const fixture = await createStoreFixture(db);
+    await db.execute("UPDATE product_variants SET quantity_available = 1");
+    let works = true, asked = 0;
+    const provider: PaymentProvider = { ...mockPaymentProvider, name: "paystack", initiatePayment: async () => {
+      if (!works) throw new Error("Duplicate Transaction Reference");
+      return { providerReference: `link-${++asked}`, method: "payment_link", status: "pending", checkoutUrl: `https://checkout.paystack.test/pay/link-${asked}` };
+    } };
+    const server = createAppServer({ db, env: { ...testEnv, MOCK_PAYMENT_PROVIDER: false, PAYSTACK_SECRET_KEY: "sk_test_paystack" }, paymentProvider: provider });
+    try {
+      const url = `${await listen(server)}/stores/${fixture.storeSlug}/products/${fixture.productId}/checkout`;
+      const hidden = (html: string) => Object.fromEntries([...html.matchAll(/<input type="hidden" name="([^"]+)" value="([^"]*)">/g)].map((match) => [match[1]!, match[2]!]));
+      const send = async (fields: Record<string, string>) => {
+        const response = await fetch(url, { method: "POST", body: new URLSearchParams(fields) });
+        const html = await response.text();
+        return { status: response.status, cache: response.headers.get("cache-control"), html, order: html.match(/NEO-[A-Z0-9-]+/)?.[0], link: html.match(/https:\/\/checkout\.paystack\.test\/pay\/[^"]+/)?.[0] };
+      };
+      const sent = { ...hidden(await (await fetch(url)).text()), buyerName: "Ada Buyer", phoneNumber: "08090001111", line1: "4 Buyer Street", city: "Yaba", state: "Lagos", quantity: "1", paymentMethod: "bank_transfer" };
+      const first = await send(sent);
+      await db.execute("UPDATE payments SET status = 'failed'");
+      works = false;
+      const refused = await send(sent);
+      assert.deepEqual([refused.status, refused.order, refused.link, refused.cache], [400, first.order, undefined, "private, no-store"]);
+      assert.match(refused.html, /Your order is kept\./);
+      assert.deepEqual(hidden(refused.html), sent, "nothing to type again, and no new key");
+      assert.doesNotMatch(refused.html, /Create order/);
+      works = true;
+      const again = await send(hidden(refused.html));
+      assert.deepEqual([again.status, again.order, again.link], [201, first.order, "https://checkout.paystack.test/pay/link-2"]);
+      assert.deepEqual(await db.queryOne("SELECT (SELECT COUNT(*)::int FROM orders) orders, (SELECT SUM(reserved_quantity)::int FROM product_variants) reserved"), { orders: 1, reserved: 1 });
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("a form sent to another store's address shows nothing of its order, also when the product or the store changed hands", async () => {
+  await withWebDbAsync(async (db) => {
+    const fixture = await createStoreFixture(db);
+    const seller = await createUser(db, { phoneNumber: "+2348077777777", roles: ["merchant_owner"], name: "Other Seller" });
+    const merchant = await createMerchant(db, { ownerUserId: seller.id, businessName: "Trusted Shop", category: "beauty", whatsappNumber: seller.phoneNumber, verificationStatus: "verified", kycLevel: "basic", status: "active" });
+    const own = (await db.queryOne<{ id: string; merchant_id: string }>("SELECT id, merchant_id FROM stores WHERE slug = $1", [fixture.storeSlug]))!;
+    const other = await createStore(db, { merchantId: merchant.id, name: "Trusted Shop", slug: "trusted-shop", status: "active" });
+    // A seller can have only one store, so the store's next owner is somebody without one.
+    const buyer = await createUser(db, { phoneNumber: "+2348066666666", roles: ["merchant_owner"], name: "Next Owner" });
+    const nextOwner = await createMerchant(db, { ownerUserId: buyer.id, businessName: "Next Owner", category: "beauty", whatsappNumber: buyer.phoneNumber, verificationStatus: "verified", kycLevel: "basic", status: "active" });
+    for (const mock of [true, false]) {
+      const provider: PaymentProvider = { ...mockPaymentProvider, name: "paystack", initiatePayment: async (request) => ({ providerReference: request.orderNumber, method: "payment_link", status: "pending", checkoutUrl: `https://checkout.paystack.test/pay/${request.orderNumber}` }) };
+      const server = createAppServer({ db, env: { ...testEnv, MOCK_PAYMENT_PROVIDER: mock, PAYSTACK_SECRET_KEY: "sk_test_paystack" }, ...(!mock && { paymentProvider: provider }) });
+      try {
+        const base = await listen(server);
+        const url = (slug: string) => `${base}/stores/${slug}/products/${fixture.productId}/checkout`;
+        const counts = async () => await db.queryOne("SELECT (SELECT COUNT(*)::int FROM orders) orders, (SELECT COUNT(*)::int FROM payments) payments, (SELECT SUM(reserved_quantity)::int FROM product_variants) reserved");
+        const send = async (slug: string, fields: Record<string, string>) => {
+          const response = await fetch(url(slug), { method: "POST", body: new URLSearchParams(fields) });
+          const html = await response.text();
+          return { status: response.status, order: html.match(/NEO-[A-Z0-9-]+/)?.[0], link: html.match(/https:\/\/checkout\.paystack\.test\/pay\/[^"]+/)?.[0] };
+        };
+        const sent = { ...Object.fromEntries([...(await (await fetch(url(fixture.storeSlug))).text()).matchAll(/<input type="hidden" name="([^"]+)" value="([^"]*)">/g)].map((match) => [match[1]!, match[2]!])),
+          buyerName: "Ada Buyer", phoneNumber: mock ? "08090001111" : "08090002222", line1: "4 Buyer Street", city: "Yaba", state: "Lagos", quantity: "1", paymentMethod: "bank_transfer" };
+        const first = await send(fixture.storeSlug, sent);
+        assert.equal(first.status, 201);
+        const after = await counts();
+        const hides = async (slug: string, status: number, why: string) => {
+          assert.deepEqual(await send(slug, sent), { status, order: undefined, link: undefined }, why);
+          assert.deepEqual(await counts(), after, why);
+        };
+        const repeats = async (why: string) => assert.deepEqual(await send(fixture.storeSlug, sent), first, why);
+        for (const free of [1, 0]) {
+          await db.execute("UPDATE product_variants SET quantity_available = reserved_quantity + $1", [free]);
+          await hides(other.slug, 404, "another seller");
+          await repeats("its own store");
+        }
+        await db.execute("UPDATE product_variants SET quantity_available = reserved_quantity + 1");
+        await db.execute("UPDATE products SET store_id = $1 WHERE id = $2", [other.id, fixture.productId]);
+        await hides(other.slug, 400, "the product is for sale in another store now");
+        await hides(fixture.storeSlug, 404, "the product left the store");
+        await db.execute("UPDATE products SET store_id = $1 WHERE id = $2", [own.id, fixture.productId]);
+        await db.execute("UPDATE stores SET merchant_id = $1 WHERE id = $2", [nextOwner.id, own.id]);
+        await hides(fixture.storeSlug, 400, "the store has another seller now");
+        await db.execute("UPDATE product_variants SET quantity_available = reserved_quantity");
+        await hides(fixture.storeSlug, 404, "and nothing left");
+        await db.execute("UPDATE stores SET merchant_id = $1 WHERE id = $2", [own.merchant_id, own.id]);
+        await repeats("back in its own store");
+        await db.execute("UPDATE product_variants SET quantity_available = reserved_quantity + 1");
+      } finally {
+        await close(server);
+      }
+    }
+  });
+});
+
+test("the form that took the last item shows its order again, and nobody else's form does", async () => {
+  await withWebDbAsync(async (db) => {
+    const fixture = await createStoreFixture(db);
+    const path = `/stores/${fixture.storeSlug}/products/${fixture.productId}/checkout`;
+    const counts = async () => await db.queryOne("SELECT (SELECT COUNT(*)::int FROM orders) orders, (SELECT COUNT(*)::int FROM payments) payments, (SELECT COUNT(*)::int FROM users) users, (SELECT SUM(reserved_quantity)::int FROM product_variants) reserved");
+    const links = new Map<string, string>();
+    const provider: PaymentProvider = { ...mockPaymentProvider, name: "paystack", initiatePayment: async (request) => {
+      const reference = request.idempotencyKey ?? request.orderNumber;
+      assert.ok(!links.has(reference), "one request for each payment");
+      links.set(reference, `https://checkout.paystack.test/pay/${reference}`);
+      return { providerReference: reference, method: "payment_link", status: "pending", checkoutUrl: links.get(reference) };
+    } };
+    for (const mock of [true, false]) {
+      const server = createAppServer({ db, env: { ...testEnv, MOCK_PAYMENT_PROVIDER: mock, PAYSTACK_SECRET_KEY: "sk_test_paystack" }, ...(!mock && { paymentProvider: provider }) });
+      try {
+        const url = await listen(server) + path;
+        await db.execute("UPDATE product_variants SET quantity_available = reserved_quantity + 1");
+        const open = async () => Object.fromEntries([...(await (await fetch(url)).text()).matchAll(/<input type="hidden" name="([^"]+)" value="([^"]*)">/g)].map((match) => [match[1]!, match[2]!]));
+        const send = async (fields: Record<string, string>) => {
+          const response = await fetch(url, { method: "POST", body: new URLSearchParams({ buyerName: "Ada Buyer", phoneNumber: mock ? "08090001111" : "08090002222", line1: "4 Buyer Street", city: "Yaba", state: "Lagos", paymentMethod: "bank_transfer", ...fields }) });
+          const html = await response.text();
+          return { status: response.status, html, order: html.match(/NEO-[A-Z0-9-]+/)?.[0], link: html.match(/https:\/\/checkout\.paystack\.test\/pay\/[^"]+/)?.[0] };
+        };
+        const shown = await open();
+        const first = await send(shown);
+        assert.equal(first.status, 201);
+        assert.equal(first.link === undefined, mock);
+        const after = await counts();
+        const again = await send(shown);
+        assert.deepEqual([again.status, again.order, again.link], [201, first.order, first.link]);
+
+        // Another phone, address or page is another form. It learns nothing about this order.
+        for (const other of [{ ...shown, phoneNumber: "08090003333" }, { ...shown, line1: "9 Other Street" }, { ...shown, checkoutKey: randomUUID() }, { ...shown, checkoutKey: "" }]) {
+          const refused = await send(other);
+          assert.equal(refused.status, 404);
+          assert.match(refused.html, /We could not find that product for checkout\./);
+          assert.deepEqual([refused.order, refused.link], [undefined, undefined]);
+        }
+        assert.deepEqual(await counts(), after);
+
+        await db.execute("UPDATE orders SET status = 'paid' WHERE order_number = $1", [first.order]);
+        const paid = await send(shown);
+        assert.equal(paid.status, 404);
+        assert.match(paid.html, new RegExp(`You already sent this form, and it made order ${first.order}, which is now paid\\. No new order was made\\.`));
+        assert.doesNotMatch(paid.html, /Create order|checkout\.paystack\.test/, "nothing to order and nothing to pay twice");
+        assert.deepEqual(await counts(), after);
+
+        await db.execute("UPDATE product_variants SET quantity_available = quantity_available + 1");
+        const fresh = await send(await open());
+        assert.equal(fresh.status, 201);
+        assert.notEqual(fresh.order, first.order, "a new page is a new order once there is stock");
+      } finally {
+        await close(server);
+      }
     }
   });
 });
@@ -3761,6 +4101,42 @@ test("ops admins queue approved refunds through the protected adjustment outbox"
       const sellerCookie = await sellerCookieFor(db, baseUrl, fixture.sellerPhone);
       const sellerPage = await fetch(`${baseUrl}/seller/payouts`, { headers: { cookie: sellerCookie } });
       assert.match(await sellerPage.text(), /Order has a dispute or refund review/);
+    } finally {
+      await close(server);
+    }
+  });
+});
+
+test("ops admins answer the questions about a payment link that was charged twice", async () => {
+  await withWebDbAsync(async (db) => {
+    const { checkout } = await createPaidCheckoutFixture(db);
+    const { payment } = checkout;
+    const webhook = (event: Record<string, unknown>) => processPaymentWebhookEvent(db, { provider: "mock", event: { eventId: randomUUID(), providerReference: payment.providerReference, rawPayload: {}, ...event } as never });
+    await db.execute("UPDATE payments SET provider_transaction_id = 'tx-1' WHERE id = $1", [payment.id]);
+    await webhook({ status: "confirmed", providerTransactionId: "tx-2" });
+    await processPaymentAdjustmentEvent(db, { provider: "mock", event: { kind: "adjustment", eventId: randomUUID(), providerReference: payment.providerReference, providerCaseReference: "case-1", adjustmentType: "chargeback", amount: payment.amount, currency: "NGN", status: "lost", occurredAt: new Date().toISOString(), rawPayload: {} } });
+    await createUser(db, { phoneNumber: "+2348077770302", roles: ["ops_admin"], name: "Refund Operator" });
+    const server = createAppServer({ db, env: testEnv, paymentProvider: mockPaymentProvider });
+    try {
+      const baseUrl = await listen(server);
+      await fetch(`${baseUrl}/admin/claim`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ phoneNumber: "+2348077770302" }) });
+      const cookie = await adminCookieFor(db, baseUrl);
+      const read = async () => await (await fetch(`${baseUrl}/admin/payment-adjustments`, { headers: { cookie } })).text();
+      const alertId = async (type: string) => (await db.queryOne<{ id: string }>("SELECT id FROM financial_operations_alerts WHERE alert_type = $1 AND status = 'open'", [type]))!.id;
+      const body = await read();
+      for (const label of ["Count it against the order", "Leave the order as it is", "Close this alert"]) assert.ok(body.includes(`>${label}</button>`), label);
+      const csrfToken = extractCsrfToken(body);
+      const answer = (values: Record<string, string>, as = cookie) => fetch(`${baseUrl}/admin/payment-adjustments`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", cookie: as }, body: new URLSearchParams({ action: "decide", ...values }), redirect: "manual" });
+      const held = await alertId("payment_adjustment_held");
+      assert.equal((await answer({ alertId: held, decision: "leave", note: "Second charge." })).status, 403, "a form without the page's token is refused");
+      assert.equal((await answer({ csrfToken, alertId: held, decision: "leave", note: "Second charge." }, "")).status, 403);
+      assert.equal((await answer({ csrfToken, alertId: held, decision: "refund", note: "Second charge." })).status, 400);
+      assert.equal((await answer({ csrfToken, alertId: held, decision: "leave", note: " " })).status, 400, "staff must say what the provider showed");
+      assert.equal(await alertId("payment_adjustment_held"), held);
+      assert.equal((await answer({ csrfToken, alertId: held, decision: "leave", note: "The case is about tx-2." })).status, 303);
+      assert.equal((await answer({ csrfToken, alertId: await alertId("payment_charged_twice"), decision: "close", note: "tx-2 went back." })).status, 303);
+      assert.doesNotMatch(await read(), /name="decision"/);
+      assert.equal((await getOrder(db, checkout.order.id)).status, "paid");
     } finally {
       await close(server);
     }

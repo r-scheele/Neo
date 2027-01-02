@@ -405,6 +405,10 @@ export const REPLY_PRIORITY = 50;
 const REPLY_TURNS = 5;
 let outboxClaims = 0;
 
+/**
+ * Claims the next due command. Commands of one aggregate run in order, and an unresolved one holds back the later ones. A courier quote does not
+ * wait for payment requests: its handler needs a paid order, and an old request that was skipped or lost its answer says nothing about that.
+ */
 export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, options: {
   now?: string; leaseMs?: number; includeScheduledActions?: boolean; browserWorkspaceId?: string; includeNotifications?: boolean | ItemAlertScope; includeTaskWakes?: boolean;
   /** Aggregates and people the other lanes of this process hold. When given, the claim also keeps clear of other processes. */
@@ -455,6 +459,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
                    AND COALESCE(earlier.error_type IN ('ProviderOutcomeClosedUnknown', 'ErasedAttemptClosedUnknown'), FALSE)
                  )))
                AND NOT (command.command_type = 'whatsapp_send' AND earlier.status = 'dead_letter')
+               AND NOT (command.command_type = 'logistics_quote' AND earlier.command_type = 'payment_initialize')
                AND NOT (earlier.status = 'reconciling' AND ${sentOnce("earlier")})
                AND NOT ${HELD_BY_ANOTHER_LANE_UNKNOWN}
            )`;
@@ -530,6 +535,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
            AND NOT (earlier.status = 'pending' AND earlier.next_attempt_at > $1)
            AND NOT (earlier.status = 'dead_letter' AND earlier.reconciliation_status = 'failed')
            AND NOT (command.command_type = 'whatsapp_send' AND earlier.status = 'dead_letter')
+           AND NOT (command.command_type = 'logistics_quote' AND earlier.command_type = 'payment_initialize')
            AND NOT (earlier.status = 'reconciling' AND ${sentOnce("earlier")})
            AND NOT ${HELD_BY_ANOTHER_LANE_UNKNOWN}
        )

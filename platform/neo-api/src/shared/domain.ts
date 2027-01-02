@@ -132,6 +132,11 @@ export type Currency = (typeof SUPPORTED_CURRENCIES)[number];
 export const AUDIT_ACTOR_TYPES = ["system", "user", "admin", "provider"] as const;
 export type AuditActorType = (typeof AUDIT_ACTOR_TYPES)[number];
 
+/** Privacy erasure replaces a phone number with "deleted:<id>". The digits in it are not a phone number. */
+export function isErasedPhone(value: string): boolean {
+  return value.trim().startsWith("deleted:");
+}
+
 export function isUserRole(value: string): value is UserRole {
   return includes(USER_ROLES, value);
 }

@@ -531,6 +531,35 @@ The buyer receives `Payment confirmed` only after the provider evidence passes. 
 
 Payment initialization uses a stable key tied to the order and attempt. Duplicate callbacks converge on one event and one legal state.
 
+An order has one open checkout. Two requests at the same moment get the same one, and only a failed or expired one can be replaced.
+
+The web order form has a key that is new on every page. The same form sent twice, by a second tap or a reload, makes one order and shows its payment again, also when it took the last item. If the provider refuses one of two taps, that tap waits for the other one, for 30 seconds at most. When neither gets a payment, a new order is cancelled. An order that had a payment before is kept, and the buyer can try again for the same order. The order is shown only under its own store. If that order is already paid or cancelled, the buyer is told so and gets a new form. A changed form or a newly opened page makes another order.
+
+A payment request that waits in the queue is saved before the provider is asked. If the provider made the payment but its answer was lost, a later signed success still counts: it is matched by the key of that one request, and only once a worker has tried it. Flutterwave gets that key with dashes instead of colons, and its events do not name the order. So its late success must also carry the exact amount and currency. The amount must be written as a plain number of naira, such as `10000`, `10000.50` or `"10000.50"`. Nothing is rounded or converted: a part of a kobo, an exponent, a list or any other form is refused. A refused confirmation leaves the payment pending. Staff can see and replay failed events only if they reached the inbox. Some invalid currencies are rejected before storage, so staff cannot see or replay those events. A web payment that is not queued has no saved request, so a success after a lost answer is refused.
+
+An order can be paid or cancelled while the provider is asked for its link. The buyer then gets no link for it. The provider's reference is kept, so money sent to it can be traced. `test/double-payment.test.ts` covers these rules.
+
+A buyer can still pay an old link at the provider. If the order is unpaid, that money pays it. If another payment already paid the order, the new one is an extra payment: it is recorded as confirmed and booked as owed to the buyer, never to the seller, and the order does not change. Operations sees a critical alert under Refunds and chargebacks and decides on the refund, and the buyer is told once that the extra money is held and being checked. Nothing is refunded automatically. A refund or chargeback of an extra payment does not touch the order or the seller's payout.
+
+Four cases need a person or have to wait:
+
+- **The order was marked paid by hand.** If the provider then confirms another payment, that one may be the buyer's only real payment. Operations is asked to check the first payment before any refund, and the buyer is not told. If the provider confirms the first payment later, the check closes, the other payment becomes an ordinary extra payment, and the buyer is told.
+- **One link was charged twice.** The provider usually names only the link in a refund or chargeback, not the charge. So one that Neo did not send, and that does not name the order's own transaction, is recorded and given to operations under Refunds and chargebacks. It does not change the order or the payout until they choose:
+  - *Count it against the order*: it was about the order's own charge. It then takes effect in the normal way.
+  - *Leave the order as it is*: it was about the second charge, or is already counted. If the chargeback had opened before Neo knew of the second charge, the order and the payout return to what they were.
+
+  Each refund or chargeback has one open question. If its result arrives before the answer, a new question replaces it, and an answer from a page that still shows the old one is refused. Later news follows the last answer, but operations is asked again when the provider then names the other charge. A chargeback that is won needs no choice. *Close this alert* only ends the notice about the second charge itself; later refunds and chargebacks are still asked about.
+- **A refund or chargeback arrives before its payment.** It is recorded and changes nothing. When the payment is confirmed, it is applied. The buyer is told only about the part that Neo still holds, and hears nothing extra when all of it already went back.
+- **The payment was refunded by an earlier version before it was confirmed.** Nothing is held, and operations is asked to have the records checked.
+
+A refund that Neo sent is counted once, whether Neo learns the result from the provider's answer, from a poll or from the provider's event. The provider sends one event for each refund, so an event without a reference that Neo knows belongs to a refund that still waits for its event. Another refund of the same payment counts with its own event. A refund that fails first and then succeeds keeps the split that operations chose.
+
+An "opened" event that arrives after the result of its chargeback is only recorded.
+
+The payment that paid an order is always stored as its newest one: its creation time is moved after the others when it is confirmed, and the audit log keeps the real time. Payouts, refunds and order lists rely on this.
+
+A buyer whose data was erased gets no payment or refund message, and a late provider event does not store the payer's name or the provider's payload again. Operations still sees the alert.
+
 ## Delivery
 
 `src/shipments.ts` owns current quotes, booking commands, shipment state, and tracking events.
