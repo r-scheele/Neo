@@ -208,7 +208,7 @@ test("a failed download answers a short request in words alone", async () => {
   assert.deepEqual(seen.slice(from).map((call) => call.image), [false]);
 });
 
-test("when planning fails, words that plainly point at the photo still get it", async () => {
+test("when planning fails, words that point at the photo are not acted on", async () => {
   const conversationPlanner = { ...planner, plan: async () => { throw new Error("planner down"); } } as ConversationPlanner;
   // “track shoes” is not an order to track.
   for (const [index, body] of ["Find track shoes like this on Jumia", "Find shoes like this on Jumia"].entries()) {
@@ -217,8 +217,8 @@ test("when planning fails, words that plainly point at the photo still get it", 
     await send(undefined, phone, "image");
     const [calls, reads] = [seen.length, downloads.length];
     await send(body, phone, "text", { conversationPlanner });
-    assert.deepEqual(seen.slice(calls).map((call) => call.image), [true], body);
-    assert.deepEqual(downloads.slice(reads), ["media-1"], body);
+    assert.deepEqual(seen.slice(calls), [], body);
+    assert.deepEqual(downloads.slice(reads), [], body);
   }
 });
 

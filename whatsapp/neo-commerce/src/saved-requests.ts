@@ -441,7 +441,7 @@ async function review(tx: AppDatabase, turn: Turn, request: DemandRequest, now: 
     // Confirming saves it silent, whatever an older draft carried.
     `Private request, not saved yet:\n${describe(request.requirements)}\nExpires ${until(request.expiresAt)}. Alerts: off.`
       + (alerting(request.requirements) ? " Confirming turns off its earlier alert choice." : "")
-      + (missing.length ? `\nStill needed: ${missing.join("; ")}. Reply with them, separated by commas.` : "\nConfirm to save it."),
+      + (missing.length ? `\nStill needed: ${missing[0]}.${missing.length > 1 ? " I’ll ask for the rest next." : ""}` : "\nConfirm to save it."),
     [...(missing.length ? [] : [control("confirm", held.id, "Confirm")]), control("discard", held.id, "Discard")],
     held.id,
   );

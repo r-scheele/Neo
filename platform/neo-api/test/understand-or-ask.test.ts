@@ -40,7 +40,7 @@ async function send(phone: string, body: string, options: { plan?: Partial<Conve
   });
   const controls = (result.outboundMessage?.rawPayload as WhatsAppOutboundMessagePayload | undefined)?.interactive;
   const buttons = controls?.type === "button" ? controls.buttons : [];
-  return { text: result.outboundMessage?.body ?? "", state: result.session.state, id: (title: string) => {
+  return { text: result.outboundMessage?.body ?? "", state: result.session.state, supportCase: result.supportCase, id: (title: string) => {
     const button = buttons.find((item) => item.title === title);
     assert.ok(button, `${title} in: ${result.outboundMessage?.body}`);
     return button.id;
@@ -156,7 +156,7 @@ test("a home rule gives up a message the planner could not read", async () => {
     const reply = await send(phone, body, { plan: UNCLEAR, seen });
     assert.equal(seen.length, 1, body);
     assert.doesNotMatch(reply.text, /rent, buy or book/, body);
-    assert.match(reply.text, body === LATER ? /change your price/ : /haven’t done the rest/, body);
+    assert.match(reply.text, /change your price/, body);
   }
 });
 
@@ -168,4 +168,73 @@ test("a bare yes to Neo's question does not answer an earlier sale prompt", asyn
   const reply = await send(phone, "yes", { plan: { intent: "unknown", conversationalAct: "chat", needsClarification: false }, seen });
   assert.doesNotMatch(reply.text, /Nothing was listed/);
   assert.equal(seen[0]?.neoAsked, ASK);
+});
+
+test("with the model down, commands and asked-for answers still work, and other words do nothing", async () => {
+  for (const body of ["Turn off all", "My reminders", "Notification settings", "Return help"]) {
+    assert.doesNotMatch((await send(person(), body, { fails: true })).text, /couldn’t read that/, body);
+  }
+  const reminder = person();
+  await send(reminder, "Remind me to call Mum");
+  assert.doesNotMatch((await send(reminder, "tomorrow at 5pm", { fails: true })).text, /couldn’t read that/);
+  assert.ok((await send(person(), "I want to talk to a person", { fails: true })).supportCase);
+  assert.match((await send(person(), "I want to sell my generator", { fails: true })).text, /couldn’t read that/);
+});
+
+test("an unread message does not bring back a chat that had gone quiet", async () => {
+  const phone = person();
+  await send(phone, "Save request: iPhone 13");
+  await db.execute("UPDATE chat_sessions SET last_message_at = $1 WHERE user_id IN (SELECT id FROM users WHERE phone_number = $2)",
+    [new Date(Date.now() - 3 * 86_400_000).toISOString(), phone]);
+  await send(phone, "abeg the thing", { plan: UNCLEAR });
+  assert.doesNotMatch((await send(phone, "What is a good name for a cat?", { plan: { intent: "unknown", conversationalAct: "chat", needsClarification: false } })).text, /can’t save these conditions/);
+});
+
+test("identity numbers never reach the planner, however they are written", async () => {
+  for (const body of ["Remind me tomorrow at 9am to renew passport B50123456", "Remind me to submit my national identity number 1234 5678 901",
+    "Remind me to send my ID number 12345678901 to Ada", "Remind me to renew my passport (A12345678)"]) {
+    const seen: ConversationPlannerInput[] = [];
+    await send(person(), body, { seen });
+    assert.doesNotMatch(JSON.stringify(seen), /50123456|5678 901|12345678/, body);
+  }
+});
+
+test("a wish that ends in “tell me when you find one” is read, and customer service reaches a person", async () => {
+  const seen: ConversationPlannerInput[] = [];
+  await send(person(), "I need a 2 bedroom flat in Lekki under 3 million, let me know when you see one", { seen });
+  assert.ok(seen.length >= 1);
+  for (const body of ["customer service", "Can I speak to customer support please"]) {
+    assert.ok((await send(person(), body, { fails: true })).supportCase, body);
+  }
+});
+
+test("dates, phone numbers and prices beside the word passport are kept; commands Neo asks for need no reading", async () => {
+  for (const body of ["Remind me to renew my passport on 2027-03-15 at 5pm", "I need passport photographs, call me on 08012345678",
+    "Sell my passport cover for ₦1500000", "My order ID number 12345678 has not arrived"]) {
+    const seen: ConversationPlannerInput[] = [];
+    await send(person(), body, { seen });
+    assert.doesNotMatch(JSON.stringify(seen), /REDACTED/, body);
+  }
+  for (const body of ["Remind me tomorrow at 9am to send identity number 12345678901 to Ada", "note that B50123456 is my passport number",
+    "Remind me to send 12345678901, my national ID, to Ada"]) {
+    const seen: ConversationPlannerInput[] = [];
+    await send(person(), body, { seen });
+    assert.doesNotMatch(JSON.stringify(seen), /12345678901|50123456/, body);
+  }
+  for (const body of ["Cancel property watch", "Show pending reminders", "Forget this", "Any updates on the apartment?", "Show my job matches"]) {
+    assert.doesNotMatch((await send(person(), body, { fails: true })).text, /couldn’t read that/, body);
+  }
+});
+
+test("a price in dollars is read first, and more ways of naming an ID are withheld", async () => {
+  const down = await send(person(), "I'm looking for a 3 bedroom apartment in Ikoyi, budget $20,000", { fails: true });
+  assert.match(down.text, /couldn’t read that/);
+  for (const body of ["Remind me to send my driver's licence number ABC12345AB12 to Ada", "Remind me to submit my ID 12345678901", "Remind me: my ID card 12345678901"]) {
+    const seen: ConversationPlannerInput[] = [];
+    await send(person(), body, { seen });
+    assert.doesNotMatch(JSON.stringify(seen), /12345/, body);
+  }
+  const seen: ConversationPlannerInput[] = [];
+  await send(person(), "Remind me to verify the seller's identity, phone 08012345678", { seen });
+  assert.doesNotMatch(JSON.stringify(seen), /REDACTED/);
 });

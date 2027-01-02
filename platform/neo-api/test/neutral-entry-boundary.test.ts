@@ -50,7 +50,8 @@ async function send(phone: string, body: string, options: { plan?: Script; forwa
 test("a request Neo's own workflow takes reaches no model, and writes only on the confirmation tap", async () => {
   const phone = customer();
   const review = await send(phone, "Remind me in 2 hours to call Mum");
-  assert.deepEqual(review.calls, { planner: 0, assistant: 0 });
+  // Read first, so that nothing acts on words alone. The workflow still writes the review; no assistant does.
+  assert.deepEqual(review.calls, { planner: 1, assistant: 0 });
   assert.equal(await count("neo_reminders"), 0);
   // Changing the subject leaves the review waiting.
   await send(phone, "What is a good name for a cat?");
@@ -84,11 +85,12 @@ test("a forwarded request is not acted on and reaches no assistant", async () =>
   assert.equal(await count("neo_reminders"), before);
 });
 
-test("a casual question is still answered, also when planning fails", async () => {
-  for (const plan of [undefined, "fail"] as const) {
-    const turn = await send(customer(), "What is a good name for a cat?", { plan });
-    assert.deepEqual(turn.calls, { planner: 1, assistant: 1 });
-  }
+test("a casual question is answered when it was read, and not guessed at when it was not", async () => {
+  const read = await send(customer(), "What is a good name for a cat?");
+  assert.deepEqual(read.calls, { planner: 1, assistant: 1 });
+  const unread = await send(customer(), "What is a good name for a cat?", { plan: "fail" });
+  assert.deepEqual(unread.calls, { planner: 1, assistant: 0 });
+  assert.match(unread.body, /couldn’t read that/);
 });
 
 // ---- `purpose` is the planner field named by Release B. It is a hint: it may choose a review or a question, never a write.

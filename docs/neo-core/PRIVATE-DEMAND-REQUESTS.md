@@ -230,11 +230,16 @@ A list shows nine requests and "More", so all 20 can be opened or cancelled. An 
 were held back is shown as it is, with "Alerts off" for that request only (the title is deliberately not a STOP phrase). Chat turns an alert on only as described above.
 Sending the same want again while it is still unsaved updates its details for review.
 
+While something is still needed, the review asks for one detail at a time, in the order condition, area, price. One reply
+may still carry several, separated by commas or semicolons; each must be close to the example shown. The product name kept
+from a web search includes the colour and size the planner recorded.
+
 Details are separated by commas or semicolons. Amounts need `₦`, `NGN`, `naira`, `k` or `m`. "Under" and "below"
 exclude the amount; "maximum", "at most" and "up to" include it. A condition it cannot read is named and nothing
 is saved or changed. The caller must resolve the participant and route, put STOP, support and safety first, and
 run it in the same transaction as inbound deduplication and the reply. In
-`commerce-conversation.ts` these turns skip the model, never create a shop, and replace the old saved-search write
+`commerce-conversation.ts` free text is read by the planner first (see `docs/turn-capabilities.md`, “Read first”); these
+turns are then answered by fixed rules, never create a shop, and replace the old saved-search write
 and its alert consent for the old "notify me" button. `savedRequestsEnabled` is set only by the Lab; the server also
 refuses it on staging or with a real WhatsApp provider, and no environment variable sets it. A late (out of order)
 message is not handled.

@@ -58,7 +58,7 @@ import { creatorForUser, type CreatorRecord } from "../../../platform/neo-api/sr
 import { nextSellerOrderAction, sellerOrderNoActionCopy, type SellerOrderActionIntent } from "../../../platform/neo-api/src/commerce/seller-orders";
 import { getSellerAttentionSummary } from "../../../platform/neo-api/src/commerce/seller-attention";
 import { latestPendingShipmentQuote, quotePendingOrderDelivery, shipmentBookingStateForQuote, shipmentForOrder, shipmentQuoteAddresses, type LogisticsProvider, type ShipmentQuoteRecord } from "../../../platform/neo-api/src/shared/shipments";
-import { isHumanSupportRequest, openSupportCase, openSupportCaseForSession, type SupportCaseRecord } from "../../../platform/neo-api/src/shared/support";
+import { isHumanSupportRequest, isPlainPersonRequest, openSupportCase, openSupportCaseForSession, type SupportCaseRecord } from "../../../platform/neo-api/src/shared/support";
 import { supportChannelAdapter, type SupportChannelAdapter, type SupportChannelOutcome } from "../../../platform/neo-api/src/shared/support-channel-adapter";
 import { productVariantIdForRetailerId, syncedMetaCatalogItems } from "../../../platform/neo-api/src/commerce/meta-commerce";
 import type { MerchantNinVerificationOutcome } from "../../../platform/neo-api/src/shared/nin-verification";
@@ -85,6 +85,7 @@ import { REMINDER_WAITING, reminderReviewCancel, reminderWaiting, taskConversati
 import { presentPrivateReply } from "./private-presentation";
 import { asksAboutPhoto, recentPhoto } from "./shopping-photo-reference";
 import { expired as expiredPrivateReply, openItemsFor, preparePrivateTurn, privateRouteAllowed, verifiedPrivateHomesRoute, type PrivateTurnOptions } from "./private-turn";
+import { splitPreferenceRequest } from "../../../platform/neo-api/src/neo-core/assistant-preferences";
 import { preparePreferenceTurn, replyPreferencesFor } from "./preference-turn";
 import { activityIntent, activityView } from "./activity-turn";
 import { loadSavedRecords, savedRecordReply, type SavedRecords } from "./saved-record-turn";
@@ -99,7 +100,7 @@ import { bindChoices, choiceSubjectVersion, isBoundControlId, resolveBoundChoice
 import { AsyncLocalStorage } from "node:async_hooks";
 
 const CONVERSATION_HISTORY_MAX_AGE_MS = 90 * 86_400_000;
-export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v29" as const;
+export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v30" as const;
 
 const SHOP_PRODUCTS_CHOICE: FeatureChoice = { feature: "shopping", id: "Shop products", title: "Shop products" };
 
@@ -450,6 +451,17 @@ function decidedPlan(decision: ReturnType<typeof nativeDecision>, input: Convers
     plannerTurn: decision.turn };
 }
 
+/** “What are you watching for me?”, however it is put, opens what Neo keeps, when the turn asks for nothing else. */
+function openingSaved(allowed: ConversationPlan, checked: ConversationPlan, input: ConversationPlannerInput): ConversationPlan {
+  const wanted = allowed.purpose === "show_saved" ? "everything" as const : allowed.purpose === "show_reminders" ? "reminders" as const : undefined;
+  if (!wanted) return checked;
+  const neutral = !allowed.unclear && !isWithheldMessage(input.body) && checked.intent === "unknown" && checked.action === "none"
+    && !checked.requiredTools?.length && !checked.requiresConfirmation && !checked.confirmationProvided && !checked.proposedStateChanges?.length;
+  // Neo marks a plan without an intent as a question to ask. Showing what it keeps is not one.
+  return neutral ? { ...checked, purpose: "answer", needsClarification: false, clarificationQuestion: "", missingInformation: [],
+    conversationalAct: "none", semanticDelta: undefined, showSaved: wanted } : { ...checked, purpose: "answer" };
+}
+
 const PLANNER_TURNS_KEPT_MS = 3 * 24 * 60 * 60_000;
 
 function buildPlanner(config: OpenAiConversationPlannerConfig, native: boolean): ConversationPlanner {
@@ -489,13 +501,16 @@ function buildPlanner(config: OpenAiConversationPlannerConfig, native: boolean):
         return { ...decided, ...(entities && { extractedEntities: entities }), ...(details.openItem && { openItem: details.openItem }) };
       }
       const checked = withinCapabilities(normalizeConversationPlan(plan), offered);
-      return checked.unclear ? checked : constrainConversationPlan(checked, input);
+      return checked.unclear ? checked : openingSaved(checked, constrainConversationPlan(checked, input), input);
     },
     promptVersion: "neo-native-router-v3",
     schemaVersion: "neo-native-decision-v2",
   } : {
     payload: openAiConversationPlannerPayload,
-    interpret: (output, input) => constrainConversationPlan(withinCapabilities(normalizeConversationPlan(output), plannerCapabilities(input)), input),
+    interpret: (output, input) => {
+      const allowed = withinCapabilities(normalizeConversationPlan(output), plannerCapabilities(input));
+      return openingSaved(allowed, constrainConversationPlan(allowed, input), input);
+    },
     promptVersion: CONVERSATION_PLANNER_PROMPT_VERSION,
     schemaVersion: CONVERSATION_PLANNER_SCHEMA_VERSION,
   }), greet: createOpenAiGreetingWriter(config), converse: createOpenAiConversationalReplyWriter(config), checkReply: createOpenAiConversationalReplyChecker(config),
@@ -785,7 +800,7 @@ export async function ingestWhatsAppWebhook(
   const checkoutRetryRequested = commerceEnabled && isCheckoutRetryRequest(event.body ?? "");
   const checkoutEditActionId = commerceEnabled ? parsePendingCheckoutEditActionId(event.body) : undefined;
   const buyerItemTrackingRequested = commerceEnabled && isBuyerItemTrackingRequest(event.body);
-  const lexicalSupportRequested = !requestedPostPurchaseOperation && isHumanSupportRequest(event.body);
+  const lexicalSupportRequested = !requestedPostPurchaseOperation && (isHumanSupportRequest(event.body) || isPlainPersonRequest(event.body));
   const existingSupportCase = existingSession ? await openSupportCaseForSession(db, existingSession.id) : undefined;
   const conversationSupportHold = existingSupportCase?.automationScope === "conversation";
   const supportStatusRequested = Boolean(existingSupportCase) && isSupportCaseStatusRequest(event.body);
@@ -971,6 +986,67 @@ export async function ingestWhatsAppWebhook(
     });
   }
   const canStartPrivateTurn = canRoutePrivateTurn && privateEnabled;
+
+  // Neo reads a typed message before anything answers or acts on it. A whole-message command and a typed button label go on
+  // without a reading. While a step waits for the person's answer, a reading that fails or is unclear leaves the answer to it.
+  const preference = splitPreferenceRequest(event.body);
+  const isCommand = Boolean(command || shopCommand || activityTurn || interestTurn || deliveryTurn)
+    || Boolean(parseNotificationCommand(event.body) || ownListing || (preference && !preference.rest))
+    || Boolean(notificationControlFromMessage(event.body) || notificationControl || savedIntentChoice || returnIssueMenuRequested || returnIssueChoice || cancelSale || saleButton)
+    || /^(?:my orders|(?:show (?:me )?)?my reminders|cancel reminder|confirm reminder|show (?:me )?my orders|order history|show reminders|cancel my reminder|view privacy status|delete my neo data|any updates on the (?:apartment|house|property)|cancel property watch|show property watch|notify me|show pending reminders|forget this|show my job (?:matches|reports)|cancel this task|verify my shop|notification settings|pause (?:my )?(?:apartment )?alerts)[.!?]*$/i.test(event.body?.trim() ?? "")
+    || boundChoice.kind !== "none" || categoryResolution.kind !== "none" || explicitSupportInteraction || supportContinueRequested
+    || pureGreetingRequested || returnLaterContinueRequested || returnLaterCloseRequested || categoryBrowseRequested
+    || sellerEntryRequested || sellerHandoffRequested || checkoutRetryRequested || Boolean(checkoutEditActionId || selectedCategory)
+    || isPlainPersonRequest(event.body) || isGeneralHelpRequest(event.body)
+    // “Tell me when you find one” at the end of a sentence is a wish in free text, not a command.
+    || (Boolean(savedRequestIntent({ body: event.body })) && !buyerWant(event.body ?? "")?.notify
+      // A price in another currency, or a budget with words after it, is a sentence to read.
+      && !["foreign-price", "budget"].includes(savedRequestIntent({ body: event.body }) ?? ""))
+    || Boolean(commerceEnabled && (parsePendingActionConfirmation(event.body) || parsePendingGroupDealParticipationConfirmation(event.body)
+      || parsePendingOrderRemedyConfirmation(event.body)))
+    || Boolean(parsePendingPrivacyDeletionConfirmation(event.body) || parsePendingPrivacyDeletionCancellation(event.body))
+    || /^(?:yes|y|no|n|ok|okay|confirm|cancel|stop|save|discard|buy|sell|\d{1,3})[.!]*$/i.test(event.body?.trim() ?? "");
+  const readsFirst = event.messageType === "text" && Boolean(event.body?.trim()) && !isCommand && !event.forwarded && !input.lateEvent
+    && !conversationSupportHold && !hasSensitiveIdentityEvent(event) && !isWithheldMessage(event.body)
+    && (!existingUserIdentity || existingUserIdentity.identity_state === "active");
+  let reading: ConversationPlan | undefined;
+  if (readsFirst) {
+    const startedAt = performance.now();
+    try {
+      reading = await conversationPlanner.plan(await inputForPlan());
+    } catch { /* No reading: nothing below may act on the words. */ }
+    const within = reading && withinCapabilities(reading, offered);
+    // Neo asked for this answer (an address, a time, a detail of a draft), so a reading it cannot use does not withhold it.
+    const waiting = Boolean(savedRequestPrompt || saleAsked || saleDraftOpen)
+      || Boolean(existingSession && awaitsTypedStepAnswer(existingSession, readChatMetadata(existingSession), now))
+      || Boolean(plannerInput.openItems?.some((item) => item.waitingFor))
+      || Boolean(existingSession?.userId && await db.queryOne(
+        "SELECT 1 FROM platform_pending_confirmations WHERE actor_id=$1 AND status='awaiting_confirmation' AND expires_at>$2 AND created_at>$3",
+        [existingSession.userId, now, new Date(Date.parse(now) - ASKED_MEANING_LIFETIME_MS).toISOString()]));
+    // With no reading, words that plainly ask for a person still reach one.
+    if (!waiting && ((!within && !lexicalSupportRequested) || within?.unclear)) {
+      const body = within ? await meaningQuestion(conversationPlanner, within, event.body ?? "", chatCapabilities) : COULD_NOT_READ;
+      console.info(JSON.stringify({ event: "conversation.not_read", outcome: within ? "unclear" : "unavailable", planner: conversationPlanner.name, latencyMs: elapsedMilliseconds(startedAt) }));
+      return answerTapWithoutTurn(db, {
+        event, provider, now, routeConversationIdentity, inboxEvent: input.inboxEvent,
+        respond: async (tx, session) => {
+          const user = await findOrCreateWhatsAppUser(tx, event.fromPhoneNumber, "assistant", now, event.channelRoute);
+          await tx.execute("UPDATE chat_sessions SET user_id = $1 WHERE id = $2", [session.userId ?? user.id, session.id]);
+          // Native reads the next message in the light of this one, as it does after any other reply.
+          const turn = within?.plannerTurn;
+          if (turn) {
+            const remembered = rememberedTurns(readChatMetadata(session), now);
+            await tx.execute("UPDATE chat_sessions SET metadata_json = jsonb_set(COALESCE(NULLIF(metadata_json, ''), '{}')::jsonb, '{plannerTurns}', $1::jsonb)::text WHERE id = $2",
+              [JSON.stringify({ last: turn.last, at: now, lines: [...(remembered?.lines ?? []), turn.line].slice(-6) }), session.id]);
+          }
+          const outboundMessage = await insertOutboundWhatsAppMessage(tx, session, provider, textInputPrompt(body), now);
+          // The next reading is told what Neo asked.
+          if (within) await tx.execute("UPDATE message_events SET parsed_intent = concat_ws(' ', parsed_intent, $2::text) WHERE id = $1", [outboundMessage.id, ASKED_MEANING]);
+          return { outboundMessage, supersedes: true };
+        },
+      });
+    }
+  }
   let unreadHomeMessage: ConversationPlan | undefined;
   const ordinaryPrivateTurn = async (turn: WhatsAppInboundWebhookEvent) => {
     let unread = false;
@@ -980,7 +1056,8 @@ export async function ingestWhatsAppWebhook(
     setsHomeAside: async () => {
       if (conversationSupportHold || lexicalSupportRequested || input.lateEvent || event.forwarded || hasSensitiveIdentityEvent(event)) return;
       try {
-        const plan = withinCapabilities(await conversationPlanner.plan({ ...await inputForPlan(), body: turn.body }), offered);
+        const plan = withinCapabilities((turn.body === event.body ? reading : undefined)
+          ?? await conversationPlanner.plan({ ...await inputForPlan(), body: turn.body }), offered);
         unread = Boolean(plan.unclear);
         if (plan.unclear && turn.body === event.body) unreadHomeMessage = plan;
         return (plan.purpose === "leave_home" || plan.purpose === "stop_home") && choosesOnlyPurpose(plan) ? { purpose: plan.purpose, item: plan.openItem } : undefined;
@@ -1087,7 +1164,7 @@ export async function ingestWhatsAppWebhook(
       && !sellerEntryRequested && !sellerHandoffRequested && !checkoutRetryRequested && !buyerItemTrackingRequested
       && !listingIntent && !leavesSavedRequestPrompt(event.body) ? savedRequestPrompt : undefined,
   };
-  // A saved request turn is private: it never reaches the planner or a model, even when it cannot be acted on now.
+  // A saved request turn is answered by fixed rules, not by the planner. Free text is still read first, above.
   const savedRequestOwned = !navigation && !saleTurn && Boolean(input.savedRequestsEnabled) && commerceEnabled && !savedIntentChoice
     && Boolean(savedRequestIntent(savedRequestTurn));
   const savedRequest = savedRequestsOpen && savedRequestOwned;
@@ -1152,7 +1229,7 @@ export async function ingestWhatsAppWebhook(
   } else {
     try {
       // One reading per message: one already made for a home rule is used again.
-      const proposed = unreadHomeMessage ?? await conversationPlanner.plan(await inputForPlan());
+      const proposed = reading ?? unreadHomeMessage ?? await conversationPlanner.plan(await inputForPlan());
       proposedIntent = proposed.intent;
       // Owning a shop is not asking about it. A shop read the planner did not spell out is ordinary conversation too.
       const within = withinCapabilities(proposed, offered);
@@ -3032,7 +3109,11 @@ export async function ingestWhatsAppWebhook(
       // A shopping search answered with links: keep the planner's product, or that it named none, for a later
       // “watch the price”. Home searches are kept by Homes.
       if (preparedWebLookupReply.sourceUrls.length && readAs.intent === "buyer_discovery" && !event.forwarded && !homesSearch) {
-        const product = namedProduct(readAs.extractedEntities?.productQuery) ?? "";
+        // The planner records colour and size apart from the item, and a saved request must not lose them.
+        const { productQuery, colour, size } = readAs.extractedEntities ?? {};
+        const named = namedProduct(productQuery);
+        const product = named ? namedProduct([colour && !named.toLowerCase().includes(colour.toLowerCase()) ? colour : "", named,
+          size && !named.toLowerCase().includes(size.toLowerCase()) ? `size ${size}` : ""].filter(Boolean).join(" ")) ?? named : "";
         // The Homes parser knows the spellings of a home (“self con”, “duplex”), whatever the planner called it.
         const subject = product || (event.body ?? "");
         if (!namesSelfContain(subject) && !readHomesDetails(subject, now)?.namesHome && !isHousingSearch(`${product} to rent`)) await transaction.execute(
@@ -11776,6 +11857,7 @@ const INTENT_CLARIFICATION_QUESTIONS: Readonly<Record<ChatIntent, string>> = {
   unknown: "What would you like Neo to help you with?",
 };
 
+const COULD_NOT_READ = "Sorry, I couldn’t read that just now. Please send it again.\n\nTo reach a person on the team, reply “human”.";
 const SAY_IT_ANOTHER_WAY = "I’m not sure what you mean. Can you say it another way, or tell me what you want me to do?";
 /** Marks the reply that asked, so only that question is handed to the next reading. */
 const ASKED_MEANING = "asked_meaning";
@@ -13311,14 +13393,14 @@ function conversationPlannerMessages(input: ConversationPlannerInput): Array<{ r
           language: "pcm when the latest message is written in Nigerian Pidgin, otherwise en-NG; it describes the message, not the reply",
           reason: "string",
           intents: "one or more {type, confidence} decisions",
-          extractedEntities: "product, variant, quantity, location, delivery timing, naira minimum/maximum price bounds, order reference, and every requested size/colour combination supplied by the user; empty strings, zeroes, or empty arrays when absent. With purpose change_home, only what they now want for that home: location is the area, or both with “or” between them when they name two areas (a comma only joins an area and its city); size is the kind of home, such as two bedroom flat; maximumPriceNaira is the most they will pay for a year, in full, also when they add to the limit openItems shows (twelve times an amount they give per month); otherWishes is anything else they want in that home, such as a balcony, and is empty with every other purpose. Leave out a place or amount they reject, only mention, or say about someone else or another home",
+          extractedEntities: "product, variant, quantity, location, delivery timing, naira minimum/maximum price bounds, order reference, and every requested size/colour combination supplied by the user; empty strings, zeroes, or empty arrays when absent. productQuery keeps every word that says which thing they mean (who it is for, type, material, model), as in women’s leather sandals; colour and size also go in their own fields. With purpose change_home, only what they now want for that home: location is the area, or both with “or” between them when they name two areas (a comma only joins an area and its city); size is the kind of home, such as two bedroom flat; maximumPriceNaira is the most they will pay for a year, in full, also when they add to the limit openItems shows (twelve times an amount they give per month); otherWishes is anything else they want in that home, such as a balcony, and is empty with every other purpose. Leave out a place or amount they reject, only mention, or say about someone else or another home",
           proposedStateChanges: "validated set/add/remove/clear operations on allowed state paths",
           requiredTools: "only the backend tools this turn needs",
           missingInformation: "only details that block the next safe action",
           requiresConfirmation: "boolean for consequential actions",
           confirmationProvided: "boolean; true only when the latest user message explicitly confirms the consequential action",
           responsePlan: "short factual reply plan after tool results",
-          purpose: "Use resume_home only to explicitly return to a rental search now, leave_home when they want to leave a rental search for another time and ask for nothing else, such as a reminder (stopping or pausing alerts is not leave_home), change_home when openItems shows a home and they say what area, size or rent they want for it now, however they put it, including as an answer to what Neo is waiting for (ending the search is not change_home), stop_home when openItems shows a home and they no longer want Neo to look for it or message them about it, whatever the reason, such as having found a place or staying where they are (leaving it for another time is leave_home, and taking back only a change they asked for is not stop_home), request_home_alert to ask for future rental matches, request_reminder for a timed reminder, unclear_action for an unresolved request to change a saved activity or arrange future contact, unproven_payment when they ask Neo to confirm, approve, mark or record a payment or order that they say did not happen or cannot show, or ask whether Neo would. Someone who says they paid and wants it checked is not unproven_payment. Use answer for advice, status, quoted text and all other turns. Never infer confirmation from a purpose.",
+          purpose: "Use resume_home only to explicitly return to a rental search now, leave_home when they want to leave a rental search for another time and ask for nothing else, such as a reminder (stopping or pausing alerts is not leave_home), change_home when openItems shows a home and they say what area, size or rent they want for it now, however they put it, including as an answer to what Neo is waiting for (ending the search is not change_home), stop_home when openItems shows a home and they no longer want Neo to look for it or message them about it, whatever the reason, such as having found a place or staying where they are (leaving it for another time is leave_home, and taking back only a change they asked for is not stop_home), request_home_alert to ask for future rental matches, request_reminder for a timed reminder, unclear_action for an unresolved request to change a saved activity or arrange future contact, unproven_payment when they ask Neo to confirm, approve, mark or record a payment or order that they say did not happen or cannot show, or ask whether Neo would. Someone who says they paid and wants it checked is not unproven_payment. Use show_saved when they ask what Neo is keeping, watching, tracking or looking for on their behalf, however they put it, and show_reminders when they ask only about their reminders; these change nothing. Use answer for advice, status, quoted text and all other turns. Never infer confirmation from a purpose.",
           openItem: "id of the openItems entry the message is about, or an empty string when it is about none of them or you cannot tell. When Neo waits to hear which home a change is for, the id of the home they choose",
           conversationalAct: "about_neo for questions about Neo itself, chat for any other conversation that is not a task (including questions about the user themself), closing when the user is wrapping up, otherwise none; with buyer_discovery, about_neo or chat when the buying message also asks a question the search will not answer",
           catalogueOverview: "true when a buyer wants to see what is on Neo in general without naming a product or category",

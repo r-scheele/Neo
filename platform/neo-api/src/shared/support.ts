@@ -127,6 +127,13 @@ const SLA_MS: Record<SupportCaseSeverity, number> = {
   urgent: 30 * 60 * 1000,
 };
 
+const PERSON_REQUEST = /^(?:(?:please|pls|abeg|hello|hi)[, ]+)*(?:(?:(?:can|could|may) (?:i|you)|i (?:want|need|wan|would like)(?: to)?|i[’']d like(?: to)?|let me|make i)\s+)?(?:(?:please|abeg) )?(?:(?:get|give|connect|transfer) (?:me )?(?:(?:to|with) )?)?(?:(?:speak|talk|chat)(?: (?:to|with))? )?(?:(?:a|an) )?(?:(?:real|live) )?(?:human(?: support)?(?: (?:agent|being))?|support agent|customer (?:care|service|support)(?: agent)?)(?:[, ]+(?:please|pls|abeg|now))*[.!?]*$/i;
+
+/** A whole message that only asks for a person. It needs no reading. */
+export function isPlainPersonRequest(body: string | undefined): boolean {
+  return PERSON_REQUEST.test(body?.trim() ?? "");
+}
+
 export function isHumanSupportRequest(body: string | undefined): boolean {
   return /\b(?:human|person|support agent|customer care|speak to someone|talk to someone|real agent|live agent)\b/i.test(body ?? "");
 }

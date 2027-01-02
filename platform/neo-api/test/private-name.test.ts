@@ -19,7 +19,7 @@ test("a name question without assistant tools reads only the verified sender pro
     const result = await ingestWhatsAppWebhook(db, {
       verifiedEvent: { eventId, providerMessageId: eventId, fromPhoneNumber, channelRoute, body, messageType: "text", rawPayload: {} },
       privateTurnsEnabled: true,
-      conversationPlanner: { ...mockConversationPlanner, plan() { throw new Error("No planner needed"); } },
+      conversationPlanner: mockConversationPlanner,
     });
     assert.equal(result.outboundMessage?.messageType, "text");
     return result.outboundMessage?.body;

@@ -213,6 +213,26 @@ A planner answer that is wrong but complete still shows an owner their own shop'
 every part, or naming shop setup as both intent and decision, which shows the shop's status. It gives no role, changes nothing and never shows another shop's records. How often a model does this has not been
 measured: the tests use scripted plans.
 
+## Read first
+
+Neo reads a typed message with the planner before anything answers or acts on it. Whole-message commands (such as STOP, "My
+orders", "My reminders", a confirmation, a category name, "yes" or a number), typed button labels, taps, forms, photos, voice
+notes and forwarded messages go on without a reading. When the reading says it is unclear, Neo asks one question and does
+nothing else. When no reading can be had, Neo asks for the message again, says how to reach a person, and does nothing else.
+While a step is waiting for the person's answer (an address, a reminder time, a detail of a draft; a question asked in the
+last 30 minutes), an unclear or failed reading leaves the message to the ordinary steps. This is wider than the one step
+that asked: an unrelated sentence sent then can still be taken by a word rule. With no reading, a message that asks for a person still opens a case. The same
+reading is used by everything later in the turn. Where the sections below say that fixed rules answer when the planner fails,
+or before it, this section comes first.
+
+This means text that earlier stayed away from the AI provider, such as a correction to a sale or a reminder request, is now
+sent to it. Passwords, PINs and identity numbers are still withheld. The privacy page must say this before production.
+
+Both planners can ask for the overview of what Neo keeps. The standard planner uses the purposes `show_saved` and
+`show_reminders`, offered only with private activities; they change nothing. Price watches are not in the overview yet.
+
+Word rules still choose between steps once a message has been read; removing them is the next work.
+
 ## Check it
 
 ```bash
