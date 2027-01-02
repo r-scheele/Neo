@@ -5,7 +5,7 @@ import { redactSecrets } from "./secret-redaction";
 import { HISTORY_INSTRUCTION, claimsNeoDidOrMadeSomething, redactedConversationHistory, replyPreferenceInstruction, type ConversationHistory, type ReplyPreferences } from "./conversation-about-neo";
 
 export type AssistantTool = {
-  name: "web_search" | "search_neo_catalogue" | "list_my_orders";
+  name: "web_search" | "search_neo_catalogue" | "list_my_orders" | "search_older_messages";
   description: string;
   /** The single string argument the tool takes, when it takes one. */
   argument?: { name: string; description: string };

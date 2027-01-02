@@ -106,6 +106,8 @@ export type ConversationHistory = {
   olderLeftOut?: true;
   /** Oldest first, without the message being answered. */
   recent: ReadonlyArray<{ from: "person" | "neo"; text: string }>;
+  /** When the newest message that was left out was sent. For searching from there back; it never goes to a model. */
+  olderThan?: string;
 };
 
 /** Six or more digits, however they are spaced. */
@@ -138,12 +140,13 @@ const ACCESS_KEY = /\b(?:(?:sk|pk|rk|tok)[_-](?:(?:live|test|proj)[_-])?[\w-]{8,
  * Links, keys and long numbers (phones, accounts, codes) never travel back to the model with old messages. An amount with a joined currency sign does.
  * A bare site name such as jumia.com stays: it opens nothing private, and it is how people say which shop they mean.
  */
+export const cleanPastMessage = (text: string) => maskLongNumbers(redactSecrets(text)
+  .replace(ACCESS_KEY, "[key]")
+  .replace(/(?:https?:\/\/|www\.)\S+|\b[\w-]+(?:\.[\w-]+)+(?:(?::\d+)?[\/?#]\S+|:\d{3,5}\b)/giu, "[link]"));
+
 export function promptHistory({ recent, olderLeftOut }: ConversationHistory) {
-  const clean = (text: string) => maskLongNumbers(redactSecrets(text)
-    .replace(ACCESS_KEY, "[key]")
-    .replace(/(?:https?:\/\/|www\.)\S+|\b[\w-]+(?:\.[\w-]+)+(?:(?::\d+)?[\/?#]\S+|:\d{3,5}\b)/giu, "[link]"));
   return {
-    history: recent.map(({ from, text }) => ({ from, text: clean(text) })),
+    history: recent.map(({ from, text }) => ({ from, text: cleanPastMessage(text) })),
     ...(olderLeftOut ? { olderLeftOut } : {}),
   };
 }
