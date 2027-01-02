@@ -14,7 +14,10 @@ import {
 import {
   compileNeoDocumentPolicy, NeoDocumentPolicyError, projectNeoDocumentRequirements, type NeoDocumentRule,
 } from "./document-policy";
-import { isNeoBrowserCorrectionAccessUnavailable, neoCurrentDocument, neoExpiredRecoveredDocument, readNeoDocumentCorrections } from "./document-review-state";
+import {
+  isNeoBrowserCorrectionAccessUnavailable, listNeoBrowserCorrectionAccessUnavailable, neoCurrentDocument, neoExpiredRecoveredDocument,
+  readNeoDocumentCorrectionsBySubmission,
+} from "./document-review-state";
 import type { NeoFormUploadLookup } from "./form-drafts";
 import { neoDocumentUploadTokenScope, readNeoPublicDocumentUploadReceipt, resolveNeoPublicAccessToken, resolveNeoRegistrationFormAccess } from "./public-access";
 import {
@@ -350,42 +353,46 @@ export async function listNeoDocumentApplicants(db: AppDatabase, actorUserId: st
     const now = new Date().toISOString();
     const policy = await loadDocumentPolicyDefinition(tx, input.workspaceId, instance.version_id);
     const page = rows.slice(0, limit);
-    const items: ApplicantCompletion[] = [];
-    let canManage: boolean | undefined;
-    for (const row of page) {
-      const request = { ...input, requestId: row.id, submissionId: row.submission_id };
-      const submission = await loadDocumentSubmission(tx, request, false);
-      const requirements = projectDocumentRequirements(policy, submission);
-      const fields = await checklist(tx, request, requirements, now);
-      const completion = fields.some(({ required, status, scan }) => required && (status !== "accepted" || scan)) ? "incomplete" : "complete";
-      if (input.completion === undefined || input.completion === completion) {
-        const item: ApplicantCompletion = { requestId: row.id, submissionId: row.submission_id, completion };
-        if (submission.submission_status === "changes_requested" && submission.form_key && instance.programme_status === "open") {
-          const corrections = await readNeoDocumentCorrections(tx, request);
-          if (corrections) {
-            const blockers = neoDocumentResubmissionBlockers(fields, JSON.parse(submission.answers_json));
-            if ((!corrections.canResubmit || blockers.length) && await isNeoBrowserCorrectionAccessUnavailable(tx, request, now)) {
-              item.browserAccessUnavailable = true;
-            }
-            if (blockers.length) item.documentBlockers = blockers;
-            if (canManage === undefined) {
-              try {
-                await resolveNeoProgrammeTenantContext(tx, { workspaceId: input.workspaceId, actorUserId, permission: "programme.manage" },
-                  { instanceId: input.instanceId });
-                canManage = true;
-              } catch (error) {
-                if (!(error instanceof NeoTenantIsolationError)) throw error;
-                canManage = false;
-              }
-            }
-            if (canManage && corrections.recovery && corrections.canResubmit && !blockers.length) item.canResubmitRecoveredForm = true;
-          }
-        }
-        items.push(item);
-      }
-    }
+    const submissions = await loadDocumentSubmissions(tx, input, page.map((row) => row.submission_id));
+    const files = await loadChecklistFiles(tx, input.workspaceId, page.map((row) => row.id), now);
+    const listed = page.flatMap((row) => {
+      const submission = submissions.get(row.submission_id);
+      if (!submission) throw unavailable();
+      const fields = checklistFields(files.get(row.id)!, projectDocumentRequirements(policy, submission), now);
+      const completion: DocumentCompletion = fields.some(({ required, status, scan }) => required && (status !== "accepted" || scan)) ? "incomplete" : "complete";
+      return input.completion === undefined || input.completion === completion ? [{ row, submission, fields, completion }] : [];
+    });
+
+    const returned = listed.filter(({ submission }) =>
+      submission.submission_status === "changes_requested" && submission.form_key && instance.programme_status === "open");
+    const corrections = await readNeoDocumentCorrectionsBySubmission(tx, input, returned.map(({ row }) => row.submission_id));
+    const blockers = new Map(returned.filter(({ row }) => corrections.has(row.submission_id)).map(({ row, submission, fields }) =>
+      [row.submission_id, neoDocumentResubmissionBlockers(fields, JSON.parse(submission.answers_json))]));
+    const withoutAccess = await listNeoBrowserCorrectionAccessUnavailable(tx, input,
+      [...blockers].filter(([id, found]) => found.length || !corrections.get(id)!.canResubmit).map(([id]) => id), now);
+    const canManage = blockers.size > 0 && await canManageProgramme(tx, actorUserId, input);
+
+    const items = listed.map(({ row, completion }) => {
+      const item: ApplicantCompletion = { requestId: row.id, submissionId: row.submission_id, completion };
+      const correction = corrections.get(row.submission_id);
+      const found = blockers.get(row.submission_id) ?? [];
+      if (withoutAccess.has(row.submission_id)) item.browserAccessUnavailable = true;
+      if (found.length) item.documentBlockers = found;
+      if (canManage && correction?.recovery && correction.canResubmit && !found.length) item.canResubmitRecoveredForm = true;
+      return item;
+    });
     return { items, nextCursor: rows.length > limit ? page.at(-1)?.submission_id : undefined };
   });
+}
+
+async function canManageProgramme(db: AppDatabase, actorUserId: string, { workspaceId, instanceId }: { workspaceId: string; instanceId: string }) {
+  try {
+    await resolveNeoProgrammeTenantContext(db, { workspaceId, actorUserId, permission: "programme.manage" }, { instanceId });
+    return true;
+  } catch (error) {
+    if (!(error instanceof NeoTenantIsolationError)) throw error;
+    return false;
+  }
 }
 
 export async function exportNeoDocumentChecklist(db: AppDatabase, actorUserId: string, input: RequestRef) {
@@ -402,23 +409,36 @@ export async function exportNeoDocumentChecklist(db: AppDatabase, actorUserId: s
   });
 }
 
+type ChecklistFile = Omit<DocumentRevisionSummary, "valid_until"> & LegacyScanFields & {
+  request_id: string; valid_until: string | null; submission_status: string; expired_recovery: boolean;
+};
+
 async function checklist(
   db: AppDatabase, input: RequestRef, requirements: ReturnType<typeof projectNeoDocumentRequirements>, now: string,
 ) {
+  const files = await loadChecklistFiles(db, input.workspaceId, [input.requestId], now);
+  return checklistFields(files.get(input.requestId)!, requirements, now);
+}
+
+async function loadChecklistFiles(db: AppDatabase, workspaceId: string, requestIds: string[], now: string) {
   const expiredRecovery = neoExpiredRecoveredDocument("$3");
-  const files = await db.query<Omit<DocumentRevisionSummary, "valid_until"> & LegacyScanFields & {
-    valid_until: string | null; submission_status: string; expired_recovery: boolean;
-  }>(
-    `SELECT revision.id, revision.field_key, revision.review_sequence, revision.scan_state, revision.legacy_scan_reason,
+  const files = await db.query<ChecklistFile>(
+    `SELECT revision.request_id, revision.id, revision.field_key, revision.review_sequence, revision.scan_state, revision.legacy_scan_reason,
        submission.status AS submission_status, COALESCE(${expiredRecovery}, FALSE) AS expired_recovery,
        CASE WHEN revision.status IN ('purge_pending', 'purged') OR ${expiredRecovery} THEN 'replacement_requested' ELSE revision.status END AS status,
        CASE WHEN revision.status NOT IN ('purge_pending', 'purged') THEN revision.valid_until END AS valid_until
      FROM neo_document_revisions revision
      JOIN neo_document_requests request ON request.workspace_id = revision.workspace_id AND request.id = revision.request_id
      JOIN neo_programme_submissions submission ON submission.workspace_id = request.workspace_id AND submission.id = request.submission_id
-     WHERE revision.workspace_id = $1 AND revision.request_id = $2 AND (${neoCurrentDocument} OR ${expiredRecovery})`,
-    [input.workspaceId, input.requestId, now],
+     WHERE revision.workspace_id = $1 AND revision.request_id = ANY($2::text[]) AND (${neoCurrentDocument} OR ${expiredRecovery})`,
+    [workspaceId, requestIds, now],
   );
+  const byRequest = new Map<string, ChecklistFile[]>(requestIds.map((id) => [id, []]));
+  for (const file of files) byRequest.get(file.request_id)!.push(file);
+  return byRequest;
+}
+
+function checklistFields(files: ChecklistFile[], requirements: ReturnType<typeof projectNeoDocumentRequirements>, now: string) {
   const byField = new Map(files.map((file) => [file.field_key, file]));
   return requirements.filter(({ applicable }) => applicable).map((requirement) => {
     const file = byField.get(requirement.fieldKey);
@@ -454,11 +474,21 @@ async function loadDocumentProgramme(db: AppDatabase, input: Pick<SubmissionRef,
   return instance;
 }
 
-async function loadDocumentSubmission(db: AppDatabase, input: SubmissionRef, lock: boolean) {
-  const submission = await db.queryOne<Pick<SubmissionDocumentFacts, "record_key" | "answers_json" | "submission_status" | "submitted_at" | "form_key">>(
-    `SELECT s.record_key, s.answers_json, s.status AS submission_status, s.submitted_at, draft.form_key FROM neo_programme_submissions s
+type DocumentSubmission = Pick<SubmissionDocumentFacts, "record_key" | "answers_json" | "submission_status" | "submitted_at" | "form_key">;
+const documentSubmissionSql = `s.record_key, s.answers_json, s.status AS submission_status, s.submitted_at, draft.form_key FROM neo_programme_submissions s
      LEFT JOIN neo_form_drafts draft ON draft.workspace_id = s.workspace_id AND draft.instance_id = s.instance_id AND draft.submission_id = s.id
-     WHERE s.workspace_id = $1 AND s.instance_id = $2 AND s.id = $3${lock ? " FOR UPDATE OF s" : ""}`,
+     WHERE s.workspace_id = $1 AND s.instance_id = $2 AND s.id =`;
+
+async function loadDocumentSubmissions(db: AppDatabase, input: Pick<SubmissionRef, "workspaceId" | "instanceId">, submissionIds: string[]) {
+  const rows = await db.query<DocumentSubmission & { id: string }>(
+    `SELECT s.id, ${documentSubmissionSql} ANY($3::text[])`, [input.workspaceId, input.instanceId, submissionIds],
+  );
+  return new Map(rows.map((row) => [row.id, row]));
+}
+
+async function loadDocumentSubmission(db: AppDatabase, input: SubmissionRef, lock: boolean) {
+  const submission = await db.queryOne<DocumentSubmission>(
+    `SELECT ${documentSubmissionSql} $3${lock ? " FOR UPDATE OF s" : ""}`,
     [input.workspaceId, input.instanceId, input.submissionId],
   );
   if (!submission) throw unavailable();

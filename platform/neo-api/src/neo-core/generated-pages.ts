@@ -72,13 +72,22 @@ async function readTable(db: AppDatabase, scope: { workspaceId: string; instance
   const columns = fields.map(({ key, type, options }) => ({
     key, type, ...(options ? { labels: Object.fromEntries(options.map(({ value, label }) => [value, label])) } : {}),
   }));
-  return await db.query<TableRow>(
-    `WITH entries AS (
-       SELECT id, created_at, status, answers_json::jsonb AS data FROM neo_programme_submissions
+  const entries = (data: "::jsonb AS data" | " AS data") => `
+       SELECT id, created_at, status, answers_json${data} FROM neo_programme_submissions
        WHERE workspace_id = $1 AND instance_id = $2 AND record_key = $3 AND kind = 'application'
        UNION ALL
-       SELECT id, created_at, NULL AS status, data_json::jsonb AS data FROM neo_records
-       WHERE workspace_id = $1 AND instance_id = $2 AND record_type = $3 AND archived_at IS NULL
+       SELECT id, created_at, NULL AS status, data_json${data} FROM neo_records
+       WHERE workspace_id = $1 AND instance_id = $2 AND record_type = $3 AND archived_at IS NULL`;
+  // A search must format every record to match it. Without one, choose the page first and parse only its rows,
+  // once each: MATERIALIZED keeps PostgreSQL from repeating the parse for every cell.
+  const source = search ? entries("::jsonb AS data") : `
+       SELECT id, created_at, status, data::jsonb AS data FROM (
+         SELECT * FROM (${entries(" AS data")}
+         ) stored WHERE $9::text IS NULL OR status = $9
+         ORDER BY created_at DESC, id LIMIT $6 OFFSET $7
+       ) chosen`;
+  return await db.query<TableRow>(
+    `WITH entries AS ${search ? "" : "MATERIALIZED "}(${source}
      ), fields AS (
        SELECT item->>'key' AS key, item->>'type' AS kind, item->'labels' AS labels, position
        FROM jsonb_array_elements($4::jsonb) WITH ORDINALITY AS column_field(item, position)
@@ -101,7 +110,7 @@ async function readTable(db: AppDatabase, scope: { workspaceId: string; instance
        END AS display) cell
      ) projected
      WHERE ($5 = '' OR projected.matched) AND ($9::text IS NULL OR entries.status = $9)
-     ORDER BY created_at DESC, id LIMIT $6 OFFSET $7`,
+     ORDER BY created_at DESC, id${search ? " LIMIT $6 OFFSET $7" : ""}`,
     [scope.workspaceId, scope.instanceId, recordKey, JSON.stringify(columns), search, PAGE_SIZE + 1, offset, searchFields, status ?? null],
   );
 }

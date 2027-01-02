@@ -38,20 +38,42 @@ export function canSubmitNeoDocumentCorrections(corrections: {
 export async function isNeoBrowserCorrectionAccessUnavailable(db: AppDatabase, scope: {
   workspaceId: string; instanceId: string; submissionId: string;
 }, now: string) {
-  return Boolean(await db.queryOne(
-    `SELECT 1 FROM neo_public_registration_starts start
+  return (await listNeoBrowserCorrectionAccessUnavailable(db, scope, [scope.submissionId], now)).has(scope.submissionId);
+}
+
+export async function listNeoBrowserCorrectionAccessUnavailable(db: AppDatabase, scope: {
+  workspaceId: string; instanceId: string;
+}, submissionIds: string[], now: string): Promise<Set<string>> {
+  if (!submissionIds.length) return new Set();
+  const starts = await db.query<{ submission_id: string }>(
+    `SELECT start.submission_id FROM neo_public_registration_starts start
      JOIN neo_public_access_tokens form ON form.workspace_id = start.workspace_id AND form.id = start.form_grant_id
      JOIN neo_public_access_tokens status ON status.workspace_id = start.workspace_id AND status.id = start.status_grant_id
-     WHERE start.workspace_id = $1 AND start.instance_id = $2 AND start.submission_id = $3
+     WHERE start.workspace_id = $1 AND start.instance_id = $2 AND start.submission_id = ANY($3::text[])
        AND start.whatsapp_origin_event_id IS NULL
        AND (form.status <> 'active' OR form.expires_at <= $4 OR status.status <> 'active' OR status.expires_at <= $4)`,
-    [scope.workspaceId, scope.instanceId, scope.submissionId, now],
-  ));
+    [scope.workspaceId, scope.instanceId, submissionIds, now],
+  );
+  return new Set(starts.map(({ submission_id }) => submission_id));
 }
+
+type NeoDocumentCorrections = {
+  canResubmit: boolean; pendingDocumentIds: string[]; expiredDocumentIds: string[]; submittedAt: string;
+  recovered: boolean; replacementUploaded: boolean; recovery: boolean;
+};
 
 export async function readNeoDocumentCorrections(db: AppDatabase, input: {
   workspaceId: string; instanceId: string; submissionId: string;
 }, formGrantId?: string) {
+  return (await readNeoDocumentCorrectionsBySubmission(db, input, [input.submissionId], formGrantId)).get(input.submissionId);
+}
+
+// Only applications with recorded corrections have an entry. The query names the ids twice, so that it stays fast on a table without planner statistics.
+export async function readNeoDocumentCorrectionsBySubmission(db: AppDatabase, input: {
+  workspaceId: string; instanceId: string;
+}, submissionIds: string[], formGrantId?: string): Promise<Map<string, NeoDocumentCorrections>> {
+  const corrections = new Map<string, NeoDocumentCorrections>();
+  if (!submissionIds.length) return corrections;
   const recovery = `COALESCE(${recoveryForSubmission}
     AND (revision.replaced_at IS NULL OR revision.replaced_at >= submission.submitted_at)
     AND instance.status = 'open' AND (instance.closes_at IS NULL OR instance.closes_at > $5), FALSE)`;
@@ -59,9 +81,9 @@ export async function readNeoDocumentCorrections(db: AppDatabase, input: {
     AND revision.status IN ('awaiting_review', 'accepted') AND revision.valid_until > $5)`;
   const recovered = `(${current} AND revision.scan_state = 'accepted' AND revision.legacy_copy_satisfied_at >= revision.finalized_at)`;
   const replacement = `(${current} AND revision.legacy_copy_satisfied_at < revision.finalized_at)`;
-  const revisions = await db.query<{ id: string; pending: boolean; expired: boolean; recovered: boolean;
+  const rows = await db.query<{ submission_id: string; id: string; pending: boolean; expired: boolean; recovered: boolean;
     replacement: boolean; recovery: boolean; submitted_at: string }>(
-    `SELECT revision.id, (revision.replaced_at IS NULL AND NOT COALESCE(${recovered} OR ${replacement}, FALSE)) AS pending,
+    `SELECT submission.id AS submission_id, revision.id, (revision.replaced_at IS NULL AND NOT COALESCE(${recovered} OR ${replacement}, FALSE)) AS pending,
        COALESCE(${recovery} AND revision.replaced_at IS NULL AND revision.valid_until <= $5, FALSE) AS expired,
        COALESCE(${recovered}, FALSE) AS recovered, COALESCE(${replacement}, FALSE) AS replacement,
        ${recovery} AS recovery, submission.submitted_at
@@ -70,7 +92,8 @@ export async function readNeoDocumentCorrections(db: AppDatabase, input: {
      JOIN neo_document_requests request ON request.workspace_id = submission.workspace_id
        AND request.instance_id = submission.instance_id AND request.submission_id = submission.id
      JOIN neo_document_revisions revision ON revision.workspace_id = request.workspace_id AND revision.request_id = request.id
-     WHERE submission.workspace_id = $1 AND submission.instance_id = $2 AND submission.id = $3
+     WHERE submission.workspace_id = $1 AND submission.instance_id = $2 AND submission.id = ANY($3::text[])
+       AND request.submission_id = ANY($3::text[])
        AND submission.status = 'changes_requested' AND submission.submitted_at IS NOT NULL
        AND instance.status = 'open' AND (instance.closes_at IS NULL OR instance.closes_at > $5)
        AND ($4::text IS NULL OR EXISTS (
@@ -79,15 +102,19 @@ export async function readNeoDocumentCorrections(db: AppDatabase, input: {
        ))
        AND (${recovery} OR (${neoDocumentReplacementRequested} AND
          (revision.replaced_at IS NULL OR revision.replaced_at >= submission.submitted_at)))`,
-    [input.workspaceId, input.instanceId, input.submissionId, formGrantId ?? null, new Date().toISOString()],
+    [input.workspaceId, input.instanceId, submissionIds, formGrantId ?? null, new Date().toISOString()],
   );
-  return revisions.length ? {
-    canResubmit: !revisions.some(({ pending }) => pending),
-    pendingDocumentIds: revisions.filter(({ pending }) => pending).map(({ id }) => id),
-    expiredDocumentIds: revisions.filter(({ expired }) => expired).map(({ id }) => id),
-    submittedAt: revisions[0]!.submitted_at,
-    recovered: revisions.some(({ recovered }) => recovered),
-    replacementUploaded: revisions.some(({ replacement }) => replacement),
-    recovery: revisions.some(({ recovery }) => recovery),
-  } : undefined;
+  for (const submissionId of new Set(rows.map(({ submission_id }) => submission_id))) {
+    const revisions = rows.filter(({ submission_id }) => submission_id === submissionId);
+    corrections.set(submissionId, {
+      canResubmit: !revisions.some(({ pending }) => pending),
+      pendingDocumentIds: revisions.filter(({ pending }) => pending).map(({ id }) => id),
+      expiredDocumentIds: revisions.filter(({ expired }) => expired).map(({ id }) => id),
+      submittedAt: revisions[0]!.submitted_at,
+      recovered: revisions.some(({ recovered }) => recovered),
+      replacementUploaded: revisions.some(({ replacement }) => replacement),
+      recovery: revisions.some(({ recovery }) => recovery),
+    });
+  }
+  return corrections;
 }

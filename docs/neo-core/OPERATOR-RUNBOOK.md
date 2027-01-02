@@ -140,6 +140,13 @@ connection drops, reopen the page to check for the file or retry the same
 submission. The upload reuses its receipt when replayed with the same
 operation and file. A retry sends the whole file.
 
+Staff pages read answers and files only for the rows they show. The applicant
+documents page reads the applications, files and corrections of a page in one
+statement each. A record table sorts the records and chooses its page before it
+reads any answers. Only a search reads the answers of every record. A report
+reads the permissions for each application definition once, and that single read
+must contain every permission the report needs.
+
 ## Local browser fixture execution (#171)
 
 The browser control plane is opt-in. A local or test workspace owner can start
