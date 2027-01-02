@@ -286,7 +286,8 @@ const listed = new Intl.ListFormat("en-GB");
 function missingDetails(given: HomeDetails) {
   return [!given.areaLabel && "area", !given.apartmentType && "apartment type", !given.maxRentMinorUnits && "yearly rent limit"].filter(part => typeof part === "string");
 }
-const yes = /^(?:yes|yeah|yep|correct|sure|ok|okay|that['’]?s right)(?:[\s,]+(?:please|pls|abeg|it is|o|sir|ma|thanks|thank you))*[\s.!]*$/i, no = /^(?:no|nope)(?:,? (?:please|thanks|thank you))?[.!]*$/i;
+// “Ok thanks” may only be polite, so it is not a yes.
+const yes = /^(?!ok(?:ay)?\b.*\bthank)(?:yes|yeah|yep|correct|sure|ok|okay|that['’]?s right)(?:[\s,]+(?:please|pls|abeg|it is|o|sir|ma|thanks|thank you))*[\s.!]*$/i, no = /^(?:no|nope)(?:,? (?:please|thanks|thank you))?[.!]*$/i;
 const yesButton = (token: string) => ({ title: "Yes", id: "pw:" + hash(token, "Yes").slice(0, 32) });
 /** “50k a month” right after Neo asked is about the home too, and gets the answer that only yearly rent can be checked. */
 const shorterRent = (text: string, now: string | undefined) => unsupportedRent(text) && !!readHomesDetails(text.replace(shortPeriod, ""), now)?.maxRentMinorUnits;
@@ -311,7 +312,7 @@ async function stopAnswered(db: AppDatabase, input: Intent | Turn, userId: strin
   const { search, other } = question.confirmation.payload, one = !(search && other);
   const button = stopButtons(question.token, question.confirmation.payload).find(c => input.choiceId ? c.id === input.choiceId : c.title.toLowerCase() === text);
   const answer = button?.title ?? (input.choiceId ? undefined : no.test(text) || (!one && /^keep (?:both|looking)$/.test(text)) ? "Keep looking"
-    : !one && text === "both" ? "Stop both" : one && agreed ? "Stop looking" : one && yes.test(text) && !/^ok(?:ay)?\b.*\bthank/.test(text) ? "Stop looking" : undefined);
+    : !one && text === "both" ? "Stop both" : one && agreed ? "Stop looking" : one && yes.test(text) ? "Stop looking" : undefined);
   return answer && (input.choiceId || await justAsked(db, input, questionMark(question.confirmation.id))) ? { question, answer } : undefined;
 }
 

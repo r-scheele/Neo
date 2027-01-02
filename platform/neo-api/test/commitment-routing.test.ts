@@ -892,12 +892,12 @@ test("signed planner hints can open a review but never grant consent", async t =
     WHERE p.canonical_phone=$1`, [phone])).map(row => row.area);
   const leavingHome = "I want to move out of my parents’ house by March, maybe a one bedroom in Yaba for about 1.2m", yaba = { area: "Yaba", kind: "one bedroom", rent: 1_200_000 };
   generated.length = 0;
-  for (const answer of ["Yes", "no", "a question"]) {
+  for (const answer of ["Yes", "Ok", "no", "a question", "Ok thanks"]) {
     const phone = person();
     assert.equal(await starts(phone, leavingHome, yaba), "Should I look for this: one bedroom, Yaba, up to ₦1,200,000 a year?");
     assert.deepEqual([await areas(phone), titles(), generated], [[], ["Yes"], []]);
-    if (answer === "Yes") await press(phone, "Yes"); else await tell(phone, answer === "no" ? "no" : "What would you suggest?");
-    assert.deepEqual(await areas(phone), answer === "Yes" ? ["Yaba"] : [], answer);
+    if (answer === "Yes") await press(phone, "Yes"); else await tell(phone, answer === "a question" ? "What would you suggest?" : answer, answer === "Ok thanks" ? "answer" : undefined);
+    assert.deepEqual(await areas(phone), ["Yes", "Ok"].includes(answer) ? ["Yaba"] : [], answer);
     generated.length = 0;
   }
   // The last details come as plain words, but one came from the planner, so the whole home is shown first.
