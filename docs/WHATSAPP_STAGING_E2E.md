@@ -373,7 +373,7 @@ Give the details of a home in any order and over several messages: “I need an 
 Neo asks only for what is missing, for example “So far I have: two bedroom flat, Abuja. What yearly rent limit should I check?”.
 The details wait with that question for a day. Nothing is saved until the area, type and rent are there, and the saved search starts as a draft with no alerts.
 “I meant Ilorin” or “Change the area to Ilorin” corrects that home, also when another search is saved, and “don’t save this” drops the details.
-After “The flat in No 5 Allen Avenue was 3m” Neo asks about the home without the street address.
+After “The flat in No 5 Allen Avenue was 3m” Neo says it can’t search by exact address, keeps what you gave before and asks its question again.
 “500k” or “Ilorin” alone counts only while the question is Neo’s last message, or as a reply to it, and only when the message says nothing else.
 So “Increase the second budget by ₦10,000” after two shopping budgets, “Samsung 500k”, “Pay Ojo 50k” and “Thanks, Ojo” never become home details. Neither does “I need 2 beds, 100k” after another topic; right after the home question “2 bed” is an answer.
 After another topic, name the home again (“two bedroom flat, 900k per annum”): Neo still has the area. A home in another area (“a duplex in Ojo”) is another home and starts again.
