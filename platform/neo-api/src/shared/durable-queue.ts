@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { AsyncLocalStorage } from "node:async_hooks";
 import { setTimeout as delay } from "node:timers/promises";
 
+import { messageHasProviderId } from "./message-delivery-lookup";
 import { insertAuditLogAsync, type AuditActor } from "./audit";
 import type { AppDatabase } from "./db";
 import { newExecutionTraceId, parentExecutionTraceId, queuedExecutionTraceId, storedExecutionTraceId, withExecutionTrace } from "./request-correlation";
@@ -1642,7 +1643,7 @@ async function hasLocalProviderEvidence(db: AppDatabase, command: OutboxCommand,
     return Boolean(orderId && await db.queryOne("SELECT id FROM shipment_quotes WHERE order_id = $1 AND provider_reference = $2", [orderId, providerReference]));
   }
   if (command.commandType === "whatsapp_send") {
-    return Boolean(await db.queryOne("SELECT id FROM message_events WHERE provider_message_id = $1 AND raw_payload LIKE $2", [providerReference, `%\"commandId\":\"${command.id}\"%`]));
+    return Boolean(await db.queryOne(`SELECT id FROM message_events WHERE ${messageHasProviderId("$1")} AND raw_payload LIKE $2`, [providerReference, `%\"commandId\":\"${command.id}\"%`]));
   }
   return false;
 }

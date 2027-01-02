@@ -526,6 +526,12 @@ Locally, run `node --import tsx --test test/whatsapp-reply-costs.test.ts` in `pl
   (such as `127.0.0.1:5549/neo_test`) or a dedicated per-worktree database (`neo_test_<issue>`).
 - CI skips the PostgreSQL and WhatsApp Lab jobs when a pull request changes only Markdown in `docs/` or
   the repository root. `Verify` still checks that content. `.github/scripts/docs-only.sh` holds the rule.
+- Before a queued WhatsApp message is sent, the worker looks for a delivery it already recorded, so nobody gets it twice.
+  The first attempt skips that look, because only an earlier attempt can have recorded one. A command that was claimed
+  twice, retried, deferred or replayed still searches every outbound row of `message_events`, which is slow on a large
+  table (`platform/neo-api/src/shared/message-delivery-lookup.ts`). Code that lowers `attempts` must
+  therefore also move `next_attempt_at` or write the `outbox.replayed` audit record, or a message can go out twice. For the
+  same reason a worker may send a command only once for each claim, and those audit records must be kept.
 - For the sharded CI command locally, start the test database first and run
   `npm run test:postgres:sharded` in `platform/neo-api`. Set `NEO_TEST_POSTGRES_WORKERS`
   to 1–4 (local default 2). Each worker creates and drops its own test database.
