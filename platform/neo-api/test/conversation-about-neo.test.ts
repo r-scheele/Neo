@@ -21,6 +21,8 @@ import {
   checkClarificationQuestion,
   type ConversationalReplyChecker,
   type NeoCapability,
+  maskLongNumbers,
+  redactedConversationHistory,
 } from "../src/shared/conversation-about-neo";
 import { commerceChatCapabilities, type CommerceCapabilitySwitches } from "../../../whatsapp/neo-commerce/src/commerce-capabilities";
 
@@ -600,6 +602,34 @@ test("chat prompts carry earlier messages without their links or long numbers", 
   }
   const closing = JSON.stringify(openAiConversationalReplyPayload("gpt-test", { kind: "closing", body: "bye", capabilities: [], history }));
   assert.doesNotMatch(closing, /Call me on/);
+});
+
+test("an earlier amount stays readable only with a currency sign joined to its front", () => {
+  const earlier = (text: string) => redactedConversationHistory({ recent: [{ from: "person", text }] }).recent[0]!.text;
+  for (const text of ["My budget for a phone is ₦150,000.", "Actually, increase it to ₦250,000.", "₦150,000-₦250,000", "*₦250,000*", "₦150000", "$1,500.00", "£25,000 or €30,000", "Total ₦185,500.00"]) assert.equal(earlier(text), text);
+  const changed: Array<[string, string]> = [
+    ["₦150,000, call 08031234567", "₦150,000, call [number]"], ["₦150,000\n0803 123 4567", "₦150,000\n[number]"], ["₦350,000, 2 bedrooms", "₦350,000, [number] bedrooms"],
+    ["Order #482913 Naira 500", "Order #[number] Naira 500"], ["5,000.00 NGN 482913", "[number] NGN [number]"], ["5,000₦482913", "5,000₦[number]"],
+    ...["₦ 150,000", "₦08031234567", "₦8031234567", "₦803 123 4567", "₦803,123 4567", "₦803,123,4567", "₦2,001,234,567"].map((text): [string, string] => [text, text.replace(/\d.*/, "[number]")]),
+    ...["NGN 150,000", "N150,000"].map((text): [string, string] => [text, text.replace("150,000", "[number]")]), ["150,000 naira", "[number] naira"], ["my budget is 150000", "my budget is [number]"],
+  ];
+  for (const [text, expected] of changed) assert.equal(earlier(text), expected);
+});
+
+test("no digit that used to be hidden is shown without a joined currency sign", () => {
+  const before = (text: string) => text.replace(/\p{Nd}(?:[\s.,:•*()+_\/\p{Pd}-]*\p{Nd}){5,}/gu, "[number]");
+  const joined = /[₦$£€](?:\[number\]|[1-9][\d,]*(?:\.\d{2})?)/gu;
+  const unmarked = (text: string) => text.replace(joined, "").replace(/\P{Nd}/gu, "");
+  const parts = ["₦", "NGN ", " naira", "$", " ", "\n", ", ", " - ", "-", " +", "*", "0", "08031234567", "0803 123 4567", "4567", "482913", "482,913", "150,000", "1,250,000.00", "2012345678", "2", "128GB", " order "];
+  let kept = 0;
+  for (const a of parts) for (const b of parts) for (const c of parts) for (const d of parts) {
+    const text = a + b + c + d;
+    const now = maskLongNumbers(text);
+    if (now === before(text)) continue;
+    kept += 1;
+    assert.equal(unmarked(now), unmarked(before(text)), JSON.stringify(text));
+  }
+  assert.ok(kept > 1_000);
 });
 
 test("questions about goods and services with web words are not questions about web access", () => {

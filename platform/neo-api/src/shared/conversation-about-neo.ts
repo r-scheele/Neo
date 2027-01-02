@@ -106,11 +106,27 @@ export type ConversationHistory = {
   recent: ReadonlyArray<{ from: "person" | "neo"; text: string }>;
 };
 
-/** Links and long numbers (phones, accounts, codes) never travel back to the model with old messages. */
+/** Six or more digits, however they are spaced. */
+const LONG_NUMBER = /\p{Nd}(?:[\s.,:•*()+_\/\p{Pd}-]*\p{Nd}){5,}/gu;
+const JOINED_SYMBOL = /(?<![\p{L}\p{Nd}₦$£€])[₦$£€]$/u;
+/** At most nine digits, because ten is an account number, and then nothing that could be more of the same number. */
+const AMOUNT = /^(?:[1-9]\d{0,2}(?:,\d{3}){1,2}(?:\.\d{2})?|[1-9]\d{0,8})(?=$|[.,]\s|[ \t]*\n)/;
+
+/**
+ * Hides phone, account, card, ID and order numbers and codes. An amount stays only when ₦, $, £ or € is joined to its
+ * front, as in "₦150,000". Anything else the number runs into stays hidden.
+ */
+export function maskLongNumbers(text: string): string {
+  return text.replace(LONG_NUMBER, (run: string, at: number) => {
+    const amount = JOINED_SYMBOL.test(text.slice(Math.max(0, at - 3), at)) ? AMOUNT.exec(run)?.[0] : undefined;
+    return amount ? amount + run.slice(amount.length).replace(/\p{Nd}[\s\S]*/u, "[number]") : "[number]";
+  });
+}
+
+/** Links and long numbers never travel back to the model with old messages. An amount with a joined currency sign does. */
 function promptHistory(history: ConversationHistory) {
-  const clean = (text: string) => Array.from(redactSecrets(text)
-    .replace(/(?:https?:\/\/|www\.)\S+|\b[\w-]+(?:\.[\w-]+)+[\/?]\S+/giu, "[link]")
-    .replace(/\p{Nd}(?:[\s.,:•*()+_\/\p{Pd}-]*\p{Nd}){5,}/gu, "[number]"))
+  const clean = (text: string) => Array.from(maskLongNumbers(redactSecrets(text)
+    .replace(/(?:https?:\/\/|www\.)\S+|\b[\w-]+(?:\.[\w-]+)+[\/?]\S+/giu, "[link]")))
     .slice(0, 300).join("");
   return {
     ...(history.firstMessage ? { firstMessage: clean(history.firstMessage) } : {}),
