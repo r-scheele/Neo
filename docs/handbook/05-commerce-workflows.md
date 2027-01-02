@@ -513,6 +513,9 @@ Provider confirmation must match:
 
 Uploaded payment evidence is private review material. It never confirms payment by itself.
 
+When someone asks what Neo can do, it lists paying in WhatsApp only while the payment provider is certified and checkout is open to
+them. The messages inside checkout do not read the certification; the payment itself is stopped by it. Asked to confirm a payment that was not made, it answers "No" and changes nothing.
+
 The buyer receives `Payment confirmed` only after the provider evidence passes. The order is then confirmed and an order-bound tracking action is shown.
 
 ### Idempotency

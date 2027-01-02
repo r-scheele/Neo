@@ -140,6 +140,7 @@ test("certified wrappers block new side effects while leaving callbacks, reads, 
     assert.equal((await storage.get("existing")).toString(), "safe-read");
     await storage.remove("cleanup");
     await assert.rejects(async () => await payment.initiatePayment({ orderId: "order", orderNumber: "NEO-1", amount: 100, currency: "NGN", method: "payment_link" }), /disabled because/);
+    assert.equal(await payment.acceptsPayment!("+2348000000001"), false);
     await assert.rejects(() => storage.put("new", { contentType: "image/png", data: Buffer.from("x") }), /disabled because/);
     assert.equal(paymentCalls, 0);
     assert.equal(storagePuts, 0);
@@ -147,6 +148,9 @@ test("certified wrappers block new side effects while leaving callbacks, reads, 
     assert.equal(storageRemoves, 1);
 
     await recordProviderCertification(db, passedInput(target, "cert-wrapper"));
+    // Asking whether a payment would be let through never starts one.
+    assert.equal(await payment.acceptsPayment!("+2348000000001"), true);
+    assert.equal(paymentCalls, 0);
     await payment.initiatePayment({ orderId: "order", orderNumber: "NEO-1", amount: 100, currency: "NGN", method: "payment_link" });
     assert.equal(paymentCalls, 1);
   });
@@ -181,6 +185,7 @@ test("closed beta bypasses missing certification only for invited test writes", 
       uploadMedia() { whatsappUploads += 1; return { mediaId: `beta-media-${whatsappUploads}` }; },
     }, { required: true, target: { ...target, capability: "whatsapp", provider: "meta", adapterVersion: "meta-v1" } }, beta);
 
+    assert.deepEqual([await payment.acceptsPayment!("+2348000000001"), await payment.acceptsPayment!("+2348000000002"), paymentCalls], [true, false, 0]);
     await payment.initiatePayment({ orderId: "order", orderNumber: "NEO-BETA", amount: 100, currency: "NGN", method: "payment_link", customerPhone: "+2348000000001" });
     await payment.createRefund!({ providerTransactionId: "1", providerReference: "pay", amount: 100, currency: "NGN", reason: "beta", idempotencyKey: "refund-beta" });
     await whatsapp.sendMessage({ toPhoneNumber: "+2348000000001", messageType: "text", body: "Beta" });

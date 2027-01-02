@@ -52,11 +52,11 @@ test("one planner call supplies a bounded hint and old plans still work", async 
     calls++;
     const schema = JSON.parse(String(init.body)).text.format.schema;
     assert.ok(schema.required.includes("purpose"));
-    assert.deepEqual(schema.properties.purpose.enum, ["answer", "unclear_action", "resume_home", "request_home_alert", "request_reminder"]);
+    assert.deepEqual(schema.properties.purpose.enum, ["answer", "unclear_action", "unproven_payment", "resume_home", "request_home_alert", "request_reminder"]);
     return Response.json({ output_text: JSON.stringify({ ...plan, purpose: "request_home_alert" }) });
   });
   const planner = createOpenAiConversationPlanner({ apiKey: "test", baseUrl: "https://model.invalid", maximumAttempts: 1 });
-  assert.equal(planner.promptVersion, "neo-whatsapp-planner-prompt-v9");
+  assert.equal(planner.promptVersion, "neo-whatsapp-planner-prompt-v14");
   assert.equal(planner.schemaVersion, "neo-whatsapp-conversation-plan-v5");
   assert.equal((await planner.plan({ messageType: "text", body: "Keep me posted", offered: capabilitiesForTurn({ commerceEnabled: true, privateTurns: true, homes: true }) })).purpose, "request_home_alert");
   assert.equal(calls, 1);

@@ -487,10 +487,22 @@ export function createCertifiedWhatsAppProvider(db: AppDatabase, provider: Whats
 }
 
 export function createCertifiedPaymentProvider(db: AppDatabase, provider: PaymentProvider, gates: { payment: ProviderCertificationGate; refund: ProviderCertificationGate }, closedBeta?: ClosedBetaPolicy): PaymentProvider {
+  const assertPayment = async (phone?: string) => {
+    if (!await isClosedBetaPhoneAuthorized(db, closedBeta, phone)) await assertProviderCertification(db, gates.payment);
+  };
   return {
     name: provider.name,
+    async acceptsPayment(phone) {
+      try {
+        await assertPayment(phone);
+        return true;
+      } catch (error) {
+        if (error instanceof ProviderCertificationRequiredError) return false;
+        throw error;
+      }
+    },
     async initiatePayment(request) {
-      if (!await isClosedBetaPhoneAuthorized(db, closedBeta, request.customerPhone)) await assertProviderCertification(db, gates.payment);
+      await assertPayment(request.customerPhone);
       return await provider.initiatePayment(request);
     },
     createRefund: provider.createRefund ? async (request) => {

@@ -106,7 +106,7 @@ test("switched-off actions and private purposes are not in the answer format, an
     intents: [{ type: "seller_action", confidence: 0.9 }, { type: "general_conversation", confidence: 0.5 }], purpose: "request_reminder",
   }, { body: "How far", offered: plain });
   for (const tool of ["create_order", "initiate_payment", "create_reorder_cart", "save_buyer_intent"]) assert.ok(!closed.schema.requiredTools.items.enum.includes(tool), tool);
-  assert.deepEqual(closed.schema.purpose.enum, ["answer", "unclear_action"]);
+  assert.deepEqual(closed.schema.purpose.enum, ["answer", "unclear_action", "unproven_payment"]);
   assert.deepEqual(closed.schema.action.enum, ["none", "share_group_deal"]);
   assert.ok(!closed.schema.intents.items.properties.type.enum.includes("start_checkout"));
   const paid = await planned(t, { intent: "buyer_discovery", roleContext: "buyer", action: "payment_mark_paid", extractedEntities: { productQuery: "nice weather" } } as never, { body: "nice weather", offered: plain });

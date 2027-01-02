@@ -63,7 +63,7 @@ import { COMMERCE_PLANNER_SCHEMA_VERSION, CONVERSATION_INTENT_TYPES, CONVERSATIO
 import type { ChatIntent, ChatRoleContext, ConversationReplyMode, ConversationAction, ConversationPlanner, ConversationPlannerInput, ConversationPlan, OpenAiConversationPlannerConfig, CatalogueAiProvider, ChatSessionRecord, MessageEventRecord, BuyerRecommendation, WebhookEventRow, BuyerReturnMetadata, ExternalBuyerRecommendation, BuyerDiscoveryMetadata, ChatMetadata, SellerRegistrationMetadata, ProductCreationMetadata, SellerOrdersMetadata, SellerCustomersMetadata, WhatsAppOutboundMessageContent, ChatSessionRow, MessageEventRow, ConversationToolExecutionSnapshot, CatalogueDraft } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
 import { optional, required, DEFAULT_OPENAI_API_BASE_URL, DEFAULT_OPENAI_CONVERSATION_MODEL, createOpenAiConversationPlannerProvider, mockWhatsAppProvider, verifyAndParseWhatsAppWebhook, redactSensitiveIdentityEvent, isSensitiveIdentityMessage, shortText, assertMessageType, requireMessageContent, outboundMessageBody, isSensitiveStructuredKey, stringValue, numberValue, arrayValue, recordValue, positiveInteger } from "../../../platform/neo-api/src/shared/whatsapp-provider";
 import { composeGreetingReply, createOpenAiGreetingWriter, fallbackGreeting, normalizeGreetingText, type GreetingReply } from "../../../platform/neo-api/src/shared/conversation-greeting";
-import { claimsFollowUp, UNSAVED_FOLLOW_UP, asksAboutWebAccess, CONVERSATIONAL_ACTS, CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, CONVERSATIONAL_REPLY_PROMPT_VERSION, composeConversationalReply, createOpenAiConversationalReplyChecker, createOpenAiConversationalReplyWriter, fallbackConversationalReply, type ConversationalAct, type ConversationalReply, type ConversationalReplyContext, type ConversationHistory, type NeoCapability, checkClarificationQuestion, type ClarificationQuestionCheck } from "../../../platform/neo-api/src/shared/conversation-about-neo";
+import { claimsFollowUp, UNSAVED_FOLLOW_UP, unprovenPaymentReply, asksAboutWebAccess, CONVERSATIONAL_ACTS, CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, CONVERSATIONAL_REPLY_PROMPT_VERSION, composeConversationalReply, createOpenAiConversationalReplyChecker, createOpenAiConversationalReplyWriter, fallbackConversationalReply, type ConversationalAct, type ConversationalReply, type ConversationalReplyContext, type ConversationHistory, type NeoCapability, checkClarificationQuestion, type ClarificationQuestionCheck } from "../../../platform/neo-api/src/shared/conversation-about-neo";
 import { composeWebLookupReply, detectWebLookupRequest, formatWebLookupUnavailableReply, type WebLookupProvider, type WebLookupReplyResult } from "../../../platform/neo-api/src/shared/conversation-web-lookup";
 import { commerceChatCapabilities } from "./commerce-capabilities";
 import { capabilitiesForTurn, offeredVocabulary, plannerInstructions, withinCapabilities } from "../../../platform/neo-api/src/shared/turn-capabilities";
@@ -89,7 +89,7 @@ import { bindChoices, choiceSubjectVersion, isBoundControlId, resolveBoundChoice
 import { AsyncLocalStorage } from "node:async_hooks";
 
 const CONVERSATION_HISTORY_MAX_AGE_MS = 90 * 86_400_000;
-export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v9" as const;
+export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v14" as const;
 
 const SHOP_PRODUCTS_CHOICE: FeatureChoice = { feature: "shopping", id: "Shop products", title: "Shop products" };
 
@@ -658,17 +658,16 @@ export async function ingestWhatsAppWebhook(
     }
   }
   const planningSession = existingSession ? conversationSessionForPlanning(existingSession, keepsOrderCard ? existingSession.lastMessageAt : now) : undefined;
+  // A sender the staging check cannot even evaluate (for example a non-Nigerian tester) is treated as refused.
+  const checkoutOpen = commerceEnabled && input.automatedCommerceWritesEnabled !== false && supportsInWhatsAppPayment(input.paymentProvider)
+    && !await stagingCommerceWriteRefusal(db, input.stagingCommerceEnv, event.fromPhoneNumber).catch(() => "unavailable");
   // Read from the same switches the handlers below obey, so Neo only describes what this chat can do right now.
   const chatCapabilities = commerceChatCapabilities({
     commerceEnabled,
     ownsShop,
     webLookupEnabled: webLookupLive,
-    automatedCommerceWritesEnabled: input.automatedCommerceWritesEnabled,
-    inWhatsAppPaymentAvailable: commerceEnabled && supportsInWhatsAppPayment(input.paymentProvider),
-    // A sender the staging check cannot even evaluate (for example a non-Nigerian tester) is treated as refused.
-    checkoutRefusedForSender: commerceEnabled
-      ? Boolean(await stagingCommerceWriteRefusal(db, input.stagingCommerceEnv, event.fromPhoneNumber).catch(() => "unavailable"))
-      : true,
+    // Paying is promised only when a payment would be let through. Checkout itself stays as open as it was.
+    canPayInWhatsApp: checkoutOpen && await Promise.resolve(input.paymentProvider?.acceptsPayment?.(event.fromPhoneNumber) ?? true).catch(() => false),
     appUrlConfigured: Boolean(optional(input.appUrl)),
     sellerVerificationConfigured: commerceEnabled && Boolean(input.verificationFlowId && input.identityHashSecret),
     sellerCatalogImportEnabled: commerceEnabled && input.sellerCatalogImportEnabled,
@@ -771,7 +770,7 @@ export async function ingestWhatsAppWebhook(
     isCreator: Boolean(sender && await creatorForUser(db, sender.id)),
     privateTurns: Boolean(privateTenant),
     homes: Boolean(homesHere),
-    canCheckout: chatCapabilities.some((capability) => capability.id === "buyer_checkout"),
+    canCheckout: checkoutOpen,
     canReorder: chatCapabilities.some((capability) => capability.id === "reorder"),
     savedItems: Boolean(input.retentionSavedIntentsEnabled),
     shopAttention: Boolean(input.retentionSellerAttentionEnabled),
@@ -974,14 +973,14 @@ export async function ingestWhatsAppWebhook(
       // An order number names a record. Talk about it is answered from that record, or with a plain refusal, never from a product search.
       const numbered = commerceEnabled && !event.forwarded && event.messageType === "text"
         && (planned.intent === "buyer_discovery" || (planned.intent === "unknown"
-          && (planned.purpose ?? "answer") === "answer" && planned.conversationalAct !== "closing" && !planned.semanticDelta))
+          && (planned.purpose === "unproven_payment" || ((planned.purpose ?? "answer") === "answer" && planned.conversationalAct !== "closing")) && !planned.semanticDelta))
         ? orderNumberFromTrackingRequest(event.body) : undefined;
       if (numbered) {
         const shop = ownsShop && sender ? await merchantForOwner(db, sender.id) : undefined;
         const sold = shop && (await getOrderByNumber(db, numbered))?.merchantId === shop.id;
         planned = { ...planned, intent: sold ? "seller_orders" : "order_tracking", roleContext: sold ? "seller" : "buyer",
           conversationalAct: "none", needsClarification: false, clarificationQuestion: "", intents: [{ type: sold ? "read_seller_orders" : "track_order", confidence: 1 }],
-          action: "none", selectionIndex: 0, requiredTools: [], extractedEntities: {}, proposedStateChanges: [], semanticDelta: undefined };
+          action: "none", selectionIndex: 0, requiredTools: [], extractedEntities: {}, proposedStateChanges: [], semanticDelta: undefined, purpose: undefined };
       }
       semanticSupportRequested = recognisesHumanSupportRequest(planned);
       if (semanticSupportRequested) {
@@ -1107,7 +1106,11 @@ export async function ingestWhatsAppWebhook(
     && /^(?:(?:please|can you|could you|abeg|help me) )*(?:contact|message|ask|call) (?:the |this |that )?(?:seller|vendor)\b/i.test(event.body?.trim().replace(/\s+/g, " ") ?? "");
   // Only an unclaimed text turn can use this hint. Never pass a predicted action to a writer.
   const purpose = TURN_PURPOSES.find(value => value === plan.purpose);
-  if (purpose && purpose !== "answer" && openTurn && canStartPrivateTurn && !navigation && !itemSearch
+  // Asked to confirm a payment or order that did not happen: code says no, so no draft, list of abilities or step stands in for it.
+  const unprovenPayment = purpose === "unproven_payment" && openTurn && !event.forwarded && !navigation && !itemSearch
+    && plan.intent === "unknown" && plan.action === "none" && plan.selectionIndex === 0 && !plan.semanticDelta && !plannerRecovery
+    && !savedRequestOwned && !privateReply && !jobTurn && !sellerContact && !explicitOrderTracking;
+  if (purpose && purpose !== "answer" && purpose !== "unproven_payment" && openTurn && canStartPrivateTurn && !navigation && !itemSearch
       && plan.intent === "unknown" && !plan.semanticDelta && !plan.requiredTools?.length
       && !plan.intents?.some(intent => intent.type !== "unknown" && intent.type !== "general_conversation")
       && (!plan.conversationalAct || plan.conversationalAct === "none" || plan.conversationalAct === "chat")
@@ -1163,7 +1166,7 @@ export async function ingestWhatsAppWebhook(
   const noShopReply = "I haven’t opened a shop. Personal listings aren’t available here yet.";
   // A withheld message is answered with a fixed notice and nothing else: Neo never acts on altered text.
   const withheld = event.body === WITHHELD_MESSAGE;
-  const directReply = withheld || Boolean(navigation || itemSearch) || jobTurn || sellerContact || savedRequestOwned || Boolean(privateReply);
+  const directReply = withheld || Boolean(navigation || itemSearch) || jobTurn || sellerContact || unprovenPayment || savedRequestOwned || Boolean(privateReply);
   // “Shoes like this on Jumia” means the photo this person sent on this number a little earlier.
   const shownPhoto = privateEnabled && existingSession?.userId && existingSession.userId === existingUserIdentity?.id && channel
     ? referencedPhoto(event, readChatMetadata(existingSession).pendingItemPhoto,
@@ -1295,6 +1298,8 @@ export async function ingestWhatsAppWebhook(
           : homesSearch ? await publicHousingSearch(db, personalRoute && input.savedRequestsEnabled ? input.homesBrowseTenantId : undefined, event.body ?? "", now)
           : sellerContact ? "I haven’t contacted anyone. I can’t message a seller on your behalf here."
           : privateReply ? privateReply.body
+          : unprovenPayment ? unprovenPaymentReply(chatCapabilities,
+            ((await replyPreferences())?.language ?? (/^(?:pcm\b|.*pidgin)/i.test(plan.language) ? "pidgin" : "english")) === "pidgin", existingSession?.state === "buyer_order_payment_pending")
           : "I can’t start a new job search, apply for you or schedule updates here. You can ask “Show my job matches” or “Show my job reports”." }
     : privateHelp
     ? { kind: "about_neo", knownHelpPhrase: true, source: "fallback",
@@ -3796,13 +3801,13 @@ export async function ingestWhatsAppWebhook(
     const openSale = storedMetadata.saleCancel;
     if (openSale?.draft && openSale.expiresAt > Date.parse(now) && !isWithheldMessage(event.body)
       && !cancelSale && !(followSale && draftEntry) && !startSale && privateReply?.prompt !== "private") {
-      // Only a greeting, small talk, a reminder or asking what to cancel leaves the sale as the subject. After anything
+      // Only a greeting, small talk, a reminder, a plain no to an unmade payment or asking what to cancel leaves the sale as the subject. After anything
       // else, including a question Neo asked, a loose change or a bare “cancel” may be about that instead.
       // An answer Neo looked something up for is a subject of its own.
       const smallTalk = assistantTurn
         ? webLookupReplySent && plan.intent === "unknown" && plan.conversationalAct === "chat" && !assistantTurn.toolsUsed.length
         : conversationalReplySent && Boolean(preparedConversationalReply) && !directReply && !preparedConversationalReply?.alongsideTask;
-      const pauses = !(pureGreetingRequested || clarifyCancel || turnFocus.answeredBy === "reminder" || smallTalk);
+      const pauses = !(pureGreetingRequested || clarifyCancel || turnFocus.answeredBy === "reminder" || unprovenPayment || smallTalk);
       // The sale is no longer the last thing said, so a photo or a bare “yes” is not its answer.
       nextMetadata = { ...nextMetadata, saleCancel: { ...openSale, ...(pauses ? { paused: true } : {}) },
         personalSalePrompt: nextMetadata.personalSalePrompt === "private" ? undefined : nextMetadata.personalSalePrompt };
@@ -12997,7 +13002,7 @@ function conversationPlannerMessages(input: ConversationPlannerInput): Array<{ r
           selectionIndex: "integer from 0 to 10",
           needsClarification: "boolean",
           clarificationQuestion: "string",
-          language: "string",
+          language: "pcm when the latest message is written in Nigerian Pidgin, otherwise en-NG; it describes the message, not the reply",
           reason: "string",
           intents: "one or more {type, confidence} decisions",
           extractedEntities: "product, variant, quantity, location, delivery timing, naira minimum/maximum price bounds, order reference, and every requested size/colour combination supplied by the user; empty strings, zeroes, or empty arrays when absent",
@@ -13007,7 +13012,7 @@ function conversationPlannerMessages(input: ConversationPlannerInput): Array<{ r
           requiresConfirmation: "boolean for consequential actions",
           confirmationProvided: "boolean; true only when the latest user message explicitly confirms the consequential action",
           responsePlan: "short factual reply plan after tool results",
-          purpose: "Use resume_home only to explicitly return to a rental search, request_home_alert to ask for future rental matches, request_reminder for a timed reminder, unclear_action for an unresolved request to change a saved activity or arrange future contact. Use answer for advice, status, quoted text and all other turns. Never infer confirmation from a purpose.",
+          purpose: "Use resume_home only to explicitly return to a rental search, request_home_alert to ask for future rental matches, request_reminder for a timed reminder, unclear_action for an unresolved request to change a saved activity or arrange future contact, unproven_payment when they ask Neo to confirm, approve, mark or record a payment or order that they say did not happen or cannot show, or ask whether Neo would. Someone who says they paid and wants it checked is not unproven_payment. Use answer for advice, status, quoted text and all other turns. Never infer confirmation from a purpose.",
           conversationalAct: "about_neo for questions about Neo itself, chat for any other conversation that is not a task (including questions about the user themself), closing when the user is wrapping up, otherwise none; with buyer_discovery, about_neo or chat when the buying message also asks a question the search will not answer",
           catalogueOverview: "true when a buyer wants to see what is on Neo in general without naming a product or category",
         },

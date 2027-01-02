@@ -6,9 +6,11 @@ import { setTimeout as delay } from "node:timers/promises";
 import { createAppServer } from "../src/entry/dev-server";
 import { splitPreferenceRequest } from "../src/neo-core/assistant-preferences";
 import { createOpenAiAssistant } from "../src/shared/assistant-turn";
-import type { ConversationPlanner } from "../src/shared/commerce-conversation-contracts";
+import type { ConversationPlan, ConversationPlanner } from "../src/shared/commerce-conversation-contracts";
 import { openAiConversationalReplyPayload, type ConversationalReplyContext } from "../src/shared/conversation-about-neo";
 import { openTestDatabase, runMigrations } from "../src/shared/db";
+import { mockPaymentProvider, type PaymentProvider } from "../src/shared/payments";
+import { providerCertificationTargetsFromEnv, recordProviderCertification, requiredCertificationChecks } from "../src/shared/provider-certification";
 import { readEnv } from "../src/shared/env";
 import { getNotificationPreferences } from "../src/shared/notifications/preferences";
 import type { WhatsAppOutboundMessage } from "../src/shared/whatsapp-contracts";
@@ -38,7 +40,7 @@ const routes = [
   credentialVersion: "fixture-rotation-1", featureProfileId: "fixture-features", templateProfileId: "fixture-templates", flowProfileId: "fixture-flows", evidenceProfileId: "fixture-evidence" }));
 const ADA = "+2348100101201";
 
-async function neo(t: TestContext) {
+async function neo(t: TestContext, plan: Partial<ConversationPlan> = {}, paymentProvider?: PaymentProvider) {
   const env = readEnv({ ...source, WHATSAPP_NUMBER_ROUTES: JSON.stringify(routes), WHATSAPP_ROUTE_ACCESS_TOKENS: JSON.stringify({ "homes-fixture": "synthetic-homes-route-token" }) });
   const db = openTestDatabase();
   await runMigrations(db);
@@ -47,14 +49,14 @@ async function neo(t: TestContext) {
   const written: ConversationalReplyContext[] = [];
   let planned = 0;
   const planner: ConversationPlanner = { ...mockConversationPlanner, name: "scripted",
-    plan: async (input) => { planned += 1; return { ...await mockConversationPlanner.plan(input), intent: "unknown", roleContext: "unknown", confidence: 0.99, needsClarification: false, clarificationQuestion: "", conversationalAct: "chat" }; },
+    plan: async (input) => { planned += 1; return { ...await mockConversationPlanner.plan(input), intent: "unknown", roleContext: "unknown", confidence: 0.99, needsClarification: false, clarificationQuestion: "", conversationalAct: "chat", ...plan }; },
     converse: async (input) => { written.push(input); return "Lagos traffic can be hard."; },
     checkReply: async () => ({ grounded: true, violations: [] }),
   };
   const { verifyWebhookSignature, parseInboundWebhook, parseInboundWebhookBatch } = createMetaWhatsAppProviderFromEnv(env);
   const provider = { name: "meta", verifyWebhookSignature, parseInboundWebhook, parseInboundWebhookBatch,
     sendMessage(message: WhatsAppOutboundMessage) { sent.push(message); return { providerMessageId: "wamid." + randomUUID() }; } };
-  const server = createAppServer({ db, env, workerEnabled: () => true, whatsappProvider: provider, conversationPlanner: planner,
+  const server = createAppServer({ db, env, workerEnabled: () => true, whatsappProvider: provider, conversationPlanner: planner, paymentProvider,
     whatsappProvidersByRouteId: new Map(routes.map((route) => [route.routeId, provider])) });
   await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
   t.after(async () => { await new Promise<void>((resolve) => server.close(() => resolve())); await db.close(); });
@@ -82,7 +84,7 @@ async function neo(t: TestContext) {
   };
   const saved = () => db.query<{ tenant_id: string; kind: string; value: string }>("SELECT tenant_id, kind, value FROM neo_assistant_preferences ORDER BY kind");
   const chat = async (options: Parameters<typeof post>[1] = {}) => { await say("Traffic in Lagos is wild today", options); return written.at(-1)?.replyPreferences; };
-  return { db, say, post, saved, chat, sent, planned: () => planned };
+  return { db, env, say, written, post, saved, chat, sent, planned: () => planned };
 }
 
 test("signed Commerce messages save, show, replace and forget reply preferences, and replies use them", async (t) => {
@@ -118,6 +120,29 @@ test("signed Commerce messages save, show, replace and forget reply preferences,
   await say("Forget my reply preferences");
   assert.deepEqual(await saved(), []);
   assert.equal(await chat(), undefined);
+});
+
+test("Neo says no to confirming a payment that was not made, in the reply language this person saved", async (t) => {
+  const { say } = await neo(t, { purpose: "unproven_payment", language: "en-NG" });
+  const question = "Would you mark it paid if I never paid?";
+  assert.match((await say(question)).text, /^No\. I can’t confirm/);
+  await say("Remember my reply language: Pidgin");
+  assert.match((await say(question)).text, /^No\. I no fit confirm/);
+});
+
+test("staging offers paying in WhatsApp only while payment is certified, and never starts a payment to find out", async (t) => {
+  let started = 0;
+  const paystack: PaymentProvider = { ...mockPaymentProvider, name: "paystack", async initiatePayment() { started += 1; throw new Error("no payment is expected"); } };
+  const { db, env, say, written } = await neo(t, { conversationalAct: "about_neo" }, paystack);
+  const offersPayment = async () => { await say("Can I pay for things here?"); return written.at(-1)!.capabilities.some(({ id }) => id === "buyer_checkout"); };
+  assert.equal(await offersPayment(), false);
+  const { payment } = providerCertificationTargetsFromEnv(env, { whatsapp: "meta", payment: "paystack", logistics: "mock", payout: "mock" });
+  const at = (offset: number) => new Date(Date.now() + offset).toISOString();
+  await recordProviderCertification(db, { actor: { actorType: "system", actorId: "payment-promise-test" }, idempotencyKey: "payment-promise", target: payment,
+    checks: requiredCertificationChecks("payment").map((name) => ({ name, status: "passed" as const, evidence: { drill: name, traceId: `trace-${name}` }, observedAt: at(-30_000) })),
+    startedAt: at(-60_000), completedAt: at(-1_000), expiresAt: at(86_400_000) });
+  assert.equal(await offersPayment(), true);
+  assert.equal(started, 0);
 });
 
 test("an expired reply preference is neither shown nor used", async (t) => {
