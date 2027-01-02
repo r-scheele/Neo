@@ -254,6 +254,36 @@ The signed-in `/sell` page lists the person's web items and adds new ones. The p
 
 **Change a saved price.** After “Show me my listings”, select a listing if several are shown. For a private draft saved in chat, say “Please make the price 370k.” Check the listing number, item and old and new prices, then tap or type “Confirm price” or “Keep old price”. Nothing is published. A new turn on another topic, a changed draft or a 15-minute timeout invalidates the review. Open My listings again to check the saved price. The signed chat-photo test covers owner checks, stale buttons and multiple drafts. A tapped button ID that happens to look like a card number is kept, because `ACTION_ID` in `whatsapp-provider.ts` lists its exact shape. That is the only thing the list changes: what is hidden everywhere else, such as card digits written in groups, stays the same. Add every new kind of button ID to that list.
 
+**Change an item in your own words.** While an item is for sale here and not listed yet, the planner sees it in `openItems` and can answer
+with the purpose `change_sale`. Its `saleChange` holds only what should be different: name, full new price, condition, storage, battery,
+area, or the whole list of faults. No word list reads these values. Code checks each one (`saleDetails` in `private-sale.ts`), shows the old
+and new details and asks.
+
+- **Not saved yet:** Neo shows “Price: ₦350,000.00 to ₦330,000.00” and the whole item, and offers “Save private draft” again. Until then the
+  value is kept in the chat session, for that message, and in the text of Neo's reply. If the fault list makes that reply too long for
+  buttons, it is sent as text and the person types one of the choices.
+- **Saved private draft:** it goes through the same review as a typed price, with the same owner, number, version and 15-minute checks. A
+  price alone keeps “Confirm price” and “Keep old price”; anything else gets “Confirm change” and “Keep old details”. A plain yes or no
+  counts only as the very next message.
+- **Which item:** only the one the planner names in `openItem`. `openItems` tells it which saved draft is open in this chat: the one opened
+  last, or else the one saved last. If it names none, nothing changes and Neo asks which one. If it names a saved draft that is not the open
+  one, Neo asks the person to open it first. When the open one has been listed or removed, no other draft counts as open.
+- **An item that is not there:** if the planner names an item that was not among the ones for sale this turn, or says it is `not_listed`, Neo
+  says it couldn't find it and changes nothing. The drafts are read again after the planner answers, so an item listed or discarded in the
+  meantime is refused too. No other item takes the change, and a review that was waiting is closed.
+- **No usable value:** Neo says nothing changed and shows the item as it is. If only part can be used, it shows that part and names the rest.
+
+While an item is for sale, a written reply that says it was changed is replaced with a fixed “I haven’t changed anything” (`claimsSaleChange`).
+This covers replies to messages and to photo captions. The reply has to be about the item: its name, its listing, its price or another detail.
+Answers about anything else are sent as written.
+
+Known limits: the planner can misread a message or miss a change, so the old and new values are always shown. The reply check reads the
+wording of Neo's reply, so it misses an indirect claim, such as “330 it is” or “I applied the discount”. It can also replace an answer that says it changed a price or
+listing in some other text. Wordings that code already read, such as “Price 330k” right after saving, still change that private
+draft at once. An item not saved before it expires has to be described again. Web drafts are changed on the website. To check: run
+`node --import tsx --test test/sale-change.test.ts test/sale-change-signed.test.ts` from `platform/neo-api` against isolated PostgreSQL, one file at a
+time. The second sends signed callbacks through both planners. Both give the model's answer themselves, so they do not measure how well a model understands people.
+
 | Step | Rule |
 | --- | --- |
 | New item | The form carries a server-issued key. Sending it again returns the same draft; sending it with other details is refused. |

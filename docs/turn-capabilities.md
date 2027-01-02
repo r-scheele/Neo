@@ -46,6 +46,9 @@ also fails when this table and the code differ.
   read the message as a goodbye. Neo says the search is still saved, says so when its alerts are still on, shows no buttons and
   changes nothing. It names the search only when there is exactly one it can mean, and not while Neo is asking about another home.
   This covers home searches only.
+- Changing a detail of an item they are selling here, before it is listed, has the purpose `change_sale`, whatever the wording. The planner is
+  offered it only while `openItems` shows such an item. It gives the new values in `saleChange` and the item in `openItem`; code checks them,
+  shows old and new, and asks. See “Change an item in your own words” in `handbook/05-commerce-workflows.md`.
 - Changing an open home search, or answering Neo's question about a home, has the purpose `change_home`, whatever the wording: “Lekki is
   too far from my office, try Yaba”. It applies when the fixed rules did not already answer the message and a home is open. The planner
   gives what the person now wants (`extractedEntities`: `location`, `size`, the yearly `maximumPriceNaira`, and `otherWishes` for anything
@@ -104,7 +107,7 @@ also fails when this table and the code differ.
 | `saved_items` | Keep an item or search to come back to, and choose whether to be told about it. | Saved items are on | The verified sender, for their own saved items. | Turning messages on is confirmed. | The saved items. | Say nothing was saved. |
 | `orders` | Track, cancel, return, rate or get a refund for something they bought on Neo. | Commerce is on | The buyer of that order. | Cancelling, a refund and an address change are confirmed. | The recorded order status. | Say the order could not be found for this account. |
 | `reorder` | Buy something again from an earlier order. | Reordering is on | The buyer of that order. | The new cart is reviewed before checkout. | A cart checked against current prices and stock. | Say which items are no longer available. |
-| `sell_item` | Help someone sell something of their own. | Commerce is on | The verified sender, for their own item. It never makes them a shop owner. | Saving and listing are confirmed. | How to list the item here, or that listing is not open yet. | Say nothing was listed. |
+| `sell_item` | Help someone sell something of their own, and change the details of an item they have not listed yet. | Commerce is on | The verified sender, for their own item. It never makes them a shop owner. | Saving, changing a detail and listing are confirmed. | How to list the item here, the item with the change to confirm, or that listing is not open yet. | Say nothing was listed or changed. |
 | `shop` | Run the shop they own on Neo: its stock, orders, customers, payouts and verification. | Commerce is on and they own a shop | The owner of that shop, checked again when the record is read. | Publishing, dispatching and messaging a customer are confirmed. | The shop's own records. | Say access could not be verified. The person's role does not change. |
 | `shop_attention` | List what needs attention in the shop they own. | They own a shop and the attention list is on | The owner of that shop, checked again when the record is read. | None. It changes nothing. | The shop work that is waiting, or that nothing is. | Say access could not be verified. |
 | `creator_payouts` | Show what they have earned as a creator. | Commerce is on and they have a creator profile | The creator, for their own earnings. | Payout setup happens on a protected page. | Recorded earnings. | Say no payout was requested. |
@@ -127,18 +130,21 @@ Offering a capability is not permission to act. Each handler checks ownership, v
    updates the session. A `seller` label is not saved for someone without a shop.
 
 The planner also gets `openItems`: what this person has open with Neo on this number, read from their own records, and what Neo is
-waiting for. For now that is the home search they saved in this chat, and each question about a home while Neo still takes its answer.
+waiting for. For now that is the home search they saved in this chat, each question about a home while Neo still takes its answer, the item
+they are selling that is not saved yet, and up to five private drafts saved from chat. The draft open in this chat is marked as open.
 A search made only in the app is not listed.
 
-- **Written from the home's own fields** (type, area, rent limit). Neo's messages are not copied, because they can hold a lister's words
+- **Written from the record's own fields**: a home's type, area and rent limit, or an item's name, storage, condition, price, area, battery
+  and faults. Neo's messages are not copied, because they can hold a lister's words
   or the person's preferences. Labels are redacted, long numbers are hidden, and there are no database ids.
 - **Data only.** It is never a request or a confirmation.
 - **Not stored.** The replay record leaves it out, so a replayed turn is planned without it. The planner can still repeat part of it
-  in its own `reason` and `responsePlan`, which are stored.
+  in its own `reason` and `responsePlan`, which are stored, and so is the text of Neo's reply, which can show an item's old and new details.
 - **Read only when a plan is about to be asked for**, once in a turn. PostgreSQL stops any of its queries after 150 ms. If it cannot be read, the
   planner works without it and `whatsapp.open_items.unread` is logged, with no content.
 
-Code: `openItemsFor` in `private-turn.ts` and `openHomes` in `property-watch.ts`.
+Code: `openItemsFor` in `private-turn.ts`, `openHomes` in `property-watch.ts` and `openSales` in `private-sale.ts`. Homes and items are read
+apart, so a failed read of one leaves the other.
 
 ## When Neo does not understand
 
@@ -231,6 +237,10 @@ person. It keeps the original message and passes the decision to the existing ha
 buttons, confirmations, delivery and permissions still belong to those handlers. Native does not
 activate alerts or send reminders by itself.
 
-Check for `neo-native-router-v1` and `neo-native-decision-v1` in planner records. Run
+Native can choose `change_sale` only while `openItems` shows an item for sale. It can still start another sale then. As with the other planner, a message
+it did not understand drops `saleChange`, so nothing is changed or shown for confirmation. Both planners are told to answer `not_listed` for an
+item that `openItems` does not show. Code refuses that, any other ID not shown this turn, and a draft listed or removed since. With no ID it asks which item.
+
+Check for `neo-native-router-v2` and `neo-native-decision-v1` in planner records. Run
 `node --import tsx --test test/native-*.test.ts` from the API with an isolated test database.
 These tests simulate the model and WhatsApp. They establish routing and state handling only.

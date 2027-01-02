@@ -52,6 +52,14 @@ export async function readChatDraft(tx: AppDatabase, userId: string, reference: 
   };
 }
 
+/** Their drafts made in chat that can still be changed, newest first. */
+export async function listChatDrafts(tx: AppDatabase, userId: string, tenantId: string): Promise<{ reference: string; name: string }[]> {
+  return await tx.query<{ reference: string; name: string }>(`SELECT s.reference, i.facts->>'name' AS name FROM personal_web_submissions s
+    JOIN neo_personal_items i ON i.reference=s.reference JOIN users u ON u.id=s.user_id
+    WHERE s.user_id=$1 AND i.participant_id=$1 AND s.tenant_id=$2 AND i.state='draft' AND s.creation_key LIKE 'chat:%'
+      AND s.draft_until > clock_timestamp() AND ${eligibleOwner} ORDER BY s.created_at DESC, s.reference LIMIT 5`, [userId, tenantId]);
+}
+
 /** Only after the owner consented. `creationKey` identifies that consent, so a repeated tap saves once. */
 export async function saveChatDraft(tx: AppDatabase, context: CanonicalParticipantContext, userId: string,
   input: { creationKey: string; fields: ChatDraftFields }): Promise<ChatDraft> {

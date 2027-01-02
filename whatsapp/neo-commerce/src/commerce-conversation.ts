@@ -64,7 +64,7 @@ import { productVariantIdForRetailerId, syncedMetaCatalogItems } from "../../../
 import type { MerchantNinVerificationOutcome } from "../../../platform/neo-api/src/shared/nin-verification";
 import { createPrivateUpload, findPrivateUpload, keepUnfinishedUpload, privateUploadPath, productImageIdFromPath, productImagePath, removePrivateUpload, UploadStorageTimeoutError, type UploadStorage } from "../../../platform/neo-api/src/shared/uploads";
 import { COMMERCE_PLANNER_SCHEMA_VERSION, CONVERSATION_INTENT_TYPES, CONVERSATION_STATE_PATHS, CONVERSATION_TOOL_NAMES, applyConversationDecision, buyerSearchQuery, detectConversationFailures, emptyCommerceSessionState, insertConversationDecision, recordConversationProcessingFailure, syncCommerceSessionState, validateRequiredTools, type CommerceSessionState, type ConversationDecisionTrace, type ConversationEntities, type ConversationIntentDecision, type ConversationIntentType, type ConversationStateChange, type ConversationToolName } from "../../../platform/neo-api/src/shared/conversation-state";
-import type { ChatIntent, ChatRoleContext, ConversationReplyMode, ConversationAction, ConversationPlanner, ConversationPlannerInput, ConversationPlan, OpenAiConversationPlannerConfig, CatalogueAiProvider, ChatSessionRecord, MessageEventRecord, BuyerRecommendation, WebhookEventRow, BuyerReturnMetadata, ExternalBuyerRecommendation, BuyerDiscoveryMetadata, ChatMetadata, SellerRegistrationMetadata, ProductCreationMetadata, SellerOrdersMetadata, SellerCustomersMetadata, WhatsAppOutboundMessageContent, ChatSessionRow, MessageEventRow, ConversationToolExecutionSnapshot, CatalogueDraft } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
+import type { OpenItem, SaleChange, ChatIntent, ChatRoleContext, ConversationReplyMode, ConversationAction, ConversationPlanner, ConversationPlannerInput, ConversationPlan, OpenAiConversationPlannerConfig, CatalogueAiProvider, ChatSessionRecord, MessageEventRecord, BuyerRecommendation, WebhookEventRow, BuyerReturnMetadata, ExternalBuyerRecommendation, BuyerDiscoveryMetadata, ChatMetadata, SellerRegistrationMetadata, ProductCreationMetadata, SellerOrdersMetadata, SellerCustomersMetadata, WhatsAppOutboundMessageContent, ChatSessionRow, MessageEventRow, ConversationToolExecutionSnapshot, CatalogueDraft } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
 import { optional, required, DEFAULT_OPENAI_API_BASE_URL, DEFAULT_OPENAI_CONVERSATION_MODEL, createOpenAiConversationPlannerProvider, mockWhatsAppProvider, verifyAndParseWhatsAppWebhook, redactSensitiveIdentityEvent, isSensitiveIdentityMessage, shortText, assertMessageType, requireMessageContent, outboundMessageBody, isSensitiveStructuredKey, stringValue, numberValue, arrayValue, recordValue, positiveInteger } from "../../../platform/neo-api/src/shared/whatsapp-provider";
 import { composeGreetingReply, createOpenAiGreetingWriter, fallbackGreeting, normalizeGreetingText, type GreetingReply } from "../../../platform/neo-api/src/shared/conversation-greeting";
 import { claimsFollowUp, UNSAVED_FOLLOW_UP, unprovenPaymentReply, asksAboutWebAccess, CONVERSATIONAL_ACTS, CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, CONVERSATIONAL_REPLY_PROMPT_VERSION, composeConversationalReply, createOpenAiConversationalReplyChecker, createOpenAiConversationalReplyWriter, fallbackConversationalReply, type ConversationalAct, type ConversationalReply, type ConversationalReplyContext, type ConversationHistory, type NeoCapability, checkClarificationQuestion, type ClarificationQuestionCheck } from "../../../platform/neo-api/src/shared/conversation-about-neo";
@@ -78,8 +78,8 @@ import { DEFAULT_PRESENTATION_ROUTE_CAPABILITIES, offerIdFromControlId, renderPr
 import { TURN_PURPOSES, withoutBoundChoiceState } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
 import { namesSelfContain, readHomesDetails } from "../../../platform/neo-api/src/homes/homes-language";
 import { isWatchRequest, outsideShopIntent, outsideShopTurn } from "./outside-shop-turn";
-import { listingIntent as ownListingIntent, listingView } from "./listing-view";
-import { privateSale, saleAction, saleFollowUp, saleFields, saleDescription, type SalePhoto } from "./private-sale";
+import { listingIntent as ownListingIntent, listingView, ITEM_NOT_FOUND, type AskedChange } from "./listing-view";
+import { claimsSaleChange, privateSale, saleAction, saleFollowUp, saleFields, saleDescription, SALE_UNCHANGED, UNSAVED_SALE, type SalePhoto } from "./private-sale";
 import { reminderReviewCancel } from "./task-conversation";
 import { presentPrivateReply } from "./private-presentation";
 import { asksAboutPhoto, recentPhoto } from "./shopping-photo-reference";
@@ -96,7 +96,7 @@ import { bindChoices, choiceSubjectVersion, isBoundControlId, resolveBoundChoice
 import { AsyncLocalStorage } from "node:async_hooks";
 
 const CONVERSATION_HISTORY_MAX_AGE_MS = 90 * 86_400_000;
-export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v26" as const;
+export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v28" as const;
 
 const SHOP_PRODUCTS_CHOICE: FeatureChoice = { feature: "shopping", id: "Shop products", title: "Shop products" };
 
@@ -440,7 +440,7 @@ function buildPlanner(config: OpenAiConversationPlannerConfig, native: boolean):
       const checked = withinCapabilities(normalizeConversationPlan(plan), offered);
       return checked.unclear ? checked : constrainConversationPlan(checked, input);
     },
-    promptVersion: "neo-native-router-v1",
+    promptVersion: "neo-native-router-v2",
     schemaVersion: "neo-native-decision-v1",
   } : {
     payload: openAiConversationPlannerPayload,
@@ -841,12 +841,17 @@ export async function ingestWhatsAppWebhook(
   const readHistory = () => history ??= existingSession
     ? readConversationHistory(db, existingSession.id, event.fromPhoneNumber, now).catch(() => undefined)
     : Promise.resolve(undefined);
+  const readOpenItems = () => openItems ??= privateEnabled && (homesHere || input.ownerEntry) ? openItemsFor(db, event, now, homesHere || undefined, {
+    sessionId: existingSession?.id, inboundEventId: input.inboxEvent?.id, ...(input.ownerEntry && commerceEnabled ? { sales: { control: currentSale, found: itemsForSale,
+      opened: listingTurn.previous && listingTurn.previous.expiresAt > Date.parse(now) ? listingTurn.previous.target?.reference : currentSale?.draft?.reference } } : {}) }) : Promise.resolve(undefined);
   const inputForPlan = async () => {
     if (existingSession) plannerInput.neoAsked = await askedBecauseUnclear(db, existingSession.id, now);
-    if (privateEnabled && homesHere) plannerInput.openItems = await (openItems ??= openItemsFor(db, event, now, homesHere, { sessionId: existingSession?.id, inboundEventId: input.inboxEvent?.id }));
+    if (event.messageType === "text") plannerInput.openItems = await readOpenItems();
     // Keep history off the shared input recorded for replay.
     return conversationPlanner.usesRecentHistory ? { ...plannerInput, recent: nativeRecent(await readHistory()) } : plannerInput;
   };
+  /** What each id for an item for sale stands for, once `readOpenItems` has run. */
+  const itemsForSale = new Map<string, { name: string; reference?: string }>();
   const activityTurn = personalRoute && (input.savedRequestsEnabled || privateEnabled) && activityIntent(event, privateEnabled);
   const sale = canNavigate && existingSession
     ? activeConversationMetadata(readChatMetadata(existingSession), existingSession.lastMessageAt, now) : undefined;
@@ -870,7 +875,7 @@ export async function ingestWhatsAppWebhook(
   const heldSale = existingSession && saleButton && !choosingProduct && (existingSession.state === "buyer_checkout_discovery_flow_pending"
     || (event.messageType === "interactive" && (existingSession.state === "buyer_order_payment_pending" || awaitsTypedStepAnswer(existingSession, readChatMetadata(existingSession), now))));
   const listingControl = event.body?.trim().startsWith("listing:");
-  const listingTurn = { now, previous: privateTenant ? sale?.listingPrice : undefined, next: undefined as ChatMetadata["listingPrice"] };
+  const listingTurn: NonNullable<Parameters<typeof listingView>[4]> = { now, previous: privateTenant ? sale?.listingPrice : undefined };
   const ownListing = canRoutePrivateTurn && privateEnabled && ownListingIntent(event, listingTurn.previous);
   // Retired controls must never answer the next question in another workflow.
   if (commerceEnabled && ((listingControl && !ownListing) || heldSale || (saleControl && !saleTap && !draftTap) || (!activityTurn && event.messageType === "interactive" && event.body?.startsWith("activity:")))) {
@@ -914,12 +919,13 @@ export async function ingestWhatsAppWebhook(
     ? await preparePreferenceTurn(event, now, input.inboxEvent?.id, ordinaryPrivateTurn) ?? await ordinaryPrivateTurn(event) : undefined;
   // Read only when a model is about to write a reply.
   const replyPreferences = async () => privateTenant ? await replyPreferencesFor(db, event, now) : undefined;
+  const ownListingTurn = (entry?: string, asked?: AskedChange): NonNullable<typeof privateTurn> => async (tx, userId) => {
+    const reply = entry && await listingView(tx, event, userId, entry, listingTurn, asked);
+    return reply ? presentPrivateReply("listing", reply) : { messageType: "text", body: "I couldn’t open your listings. Please try again later." };
+  };
   if (ownListing && channel) {
     const entry = await input.ownerEntry?.(channel);
-    privateTurn = async (tx, userId) => {
-      const reply = entry && await listingView(tx, event, userId, entry, listingTurn);
-      return reply ? presentPrivateReply("listing", reply) : { messageType: "text", body: "I couldn’t open your listings. Please try again later." };
-    };
+    privateTurn = ownListingTurn(entry);
   }
   const savedRequestsOpen = Boolean(input.savedRequestsEnabled) && commerceEnabled && !input.lateEvent && !conversationSupportHold
     && !lexicalSupportRequested && !explicitSupportInteraction && !notificationControl && !hasSensitiveIdentityEvent(event)
@@ -1007,7 +1013,7 @@ export async function ingestWhatsAppWebhook(
       : sale?.personalSalePrompt === "private" && !currentSale?.draft && saleDescription(event.body ?? ""));
   // An item is open in this chat. Unless this starts another one, sending the person to the site would replace it and lose what they entered.
   if (saleDraftOpen && privateReply?.prompt === "private" && !startSale) privateReply = undefined;
-  const draftEntry = channel && (startSale || followSale || (cancelSale && currentSale?.draft && privateEnabled))
+  let draftEntry = channel && (startSale || followSale || (cancelSale && currentSale?.draft && privateEnabled))
     ? await input.ownerEntry?.(channel) : undefined;
   // “Find similar” searches from the photo alone, so a linked answer names no product.
   let photoSearched = false;
@@ -1184,8 +1190,11 @@ export async function ingestWhatsAppWebhook(
   const sellerContact = openTurn && !event.forwarded
     && /^(?:(?:please|can you|could you|abeg|help me) )*(?:contact|message|ask|call) (?:the |this |that )?(?:seller|vendor)\b/i.test(event.body?.trim().replace(/\s+/g, " ") ?? "");
   // Only an unclaimed text turn can use this hint. Never pass a predicted action to a writer.
-  // With no home open there is none to change or stop, so a plan that says so gets an ordinary answer.
-  const purpose = TURN_PURPOSES.find(value => value === plan.purpose && (!["change_home", "stop_home"].includes(value) || plannerInput.openItems?.length));
+  // With no home or item open there is none to change or stop, so a plan that says so gets an ordinary answer.
+  const isOpen = (kind: OpenItem["kind"]) => Boolean(plannerInput.openItems?.some(item => item.kind === kind));
+  const purpose = TURN_PURPOSES.find(value => value === plan.purpose && (!["change_home", "stop_home"].includes(value) || isOpen("home_search")) && (value !== "change_sale" || isOpen("item_for_sale")));
+  // The planner read a change to an item for sale. Code checks it, shows it beside the old details and asks.
+  let saleChange: { unsaved?: { change?: SaleChange } } | undefined;
   // Asked to confirm a payment or order that did not happen: code says no, so no draft, list of abilities or step stands in for it.
   const unprovenPayment = purpose === "unproven_payment" && openTurn && !event.forwarded && !navigation && !itemSearch
     && plan.intent === "unknown" && plan.action === "none" && plan.selectionIndex === 0 && !plan.semanticDelta && !plannerRecovery
@@ -1199,10 +1208,21 @@ export async function ingestWhatsAppWebhook(
       const { location: area, size: kind, maximumPriceNaira, otherWishes: others } = plan.extractedEntities ?? {};
       privateTurn = await preparePrivateTurn(db, event, now, input, purpose, { item: plan.openItem, area, kind, others, rent: maximumPriceNaira && maximumPriceNaira * 100 });
     }
-    privateTurn ??= async () => ({ messageType: "text", body: purpose === "request_reminder"
+    if (purpose === "change_sale") {
+      const entry = channel && await input.ownerEntry?.(channel), item = itemsForSale.get(plan.openItem ?? "");
+      // Only the item it named can change. An ID not shown this turn names none, and with no ID Neo asks which one.
+      const unsaved = plan.openItem === UNSAVED_SALE && Boolean(item);
+      saleChange = unsaved ? { unsaved: { change: plan.saleChange } } : {};
+      if (unsaved) {
+        draftEntry = entry;
+        privateReply = { body: "I couldn’t open this draft. Please try again later. Nothing was changed." };
+      } else privateTurn = plan.openItem && !item ? async () => presentPrivateReply("listing", ITEM_NOT_FOUND)
+        : ownListingTurn(entry, { change: plan.saleChange, reference: item?.reference, open: currentSale?.draft?.reference, unsaved: itemsForSale.has(UNSAVED_SALE) });
+    }
+    if (!saleChange?.unsaved) privateTurn ??= async () => ({ messageType: "text", body: purpose === "request_reminder"
       ? "What should I remind you about, and when? Nothing was saved."
       : "Which activity do you mean, and what should I change? Nothing was saved." });
-    navigation = true;
+    navigation = !saleChange?.unsaved;
     plan = { ...groundGreetingPlan(undefined), reason: "Review a requested activity without taking action" };
   }
   let decisionTrace = createConversationDecisionTrace(plan, event.body);
@@ -1284,7 +1304,14 @@ export async function ingestWhatsAppWebhook(
         image: photo,
       })
     : undefined;
-  const answeredTurn = assistantTurn ?? photoTurn;
+  // Only code changes an item for sale, so a written reply that says it did is never sent.
+  const falselyChanged = async (reply: string, lookedUp: boolean) => {
+    await readOpenItems();
+    return (saleDraftOpen || itemsForSale.size > 0) && claimsSaleChange(reply, [...itemsForSale.values()].map(item => item.name), lookedUp);
+  };
+  const writtenTurn = assistantTurn ?? photoTurn;
+  const answeredTurn = writtenTurn && await falselyChanged(writtenTurn.reply, writtenTurn.toolsUsed.length > 0)
+    ? { ...writtenTurn, reply: SALE_UNCHANGED, sourceUrls: [] } : writtenTurn;
   const webLookupCandidate = !directReply && !answeredTurn && (!commerceEnabled || plan.intent === "unknown") && openTurn
     ? detectWebLookupRequest({
         body: event.body,
@@ -1362,6 +1389,8 @@ export async function ingestWhatsAppWebhook(
   if (privateHelp && await input.ownerEntry?.(channel)) {
     chatCapabilities.unshift({ id: "personal_listing", summary: "Sign in to list an item you want to sell without opening a shop" });
   }
+  const keepsSaleTrue = async (reply: PreparedConversationalReply): Promise<PreparedConversationalReply> =>
+    reply.source === "model" && await falselyChanged(reply.body, false) ? { ...reply, source: "fallback", body: SALE_UNCHANGED } : reply;
   const preparedConversationalReply: PreparedConversationalReply | undefined = directReply
     ? { kind: "chat", knownHelpPhrase: false, source: "fallback",
         body: notUnderstood ? await meaningQuestion(conversationPlanner, unreadHomeMessage ?? plan, event.body ?? "", chatCapabilities)
@@ -1380,7 +1409,7 @@ export async function ingestWhatsAppWebhook(
     ? { kind: "about_neo", knownHelpPhrase: true, source: "fallback",
         body: fallbackConversationalReply({ kind: "about_neo", body: helpText, capabilities: chatCapabilities }) }
     : conversationalTurn
-    ? await prepareConversationalReply(conversationPlanner, { kind: conversationalTurn.kind, body: event.body ?? "", capabilities: chatCapabilities, history: conversationHistory, replyPreferences: await replyPreferences(), ...(conversationalTurn.alongsideTask ? { alongsideTask: true } : {}) }, conversationalTurn.knownHelpPhrase)
+    ? await keepsSaleTrue(await prepareConversationalReply(conversationPlanner, { kind: conversationalTurn.kind, body: event.body ?? "", capabilities: chatCapabilities, history: conversationHistory, replyPreferences: await replyPreferences(), ...(conversationalTurn.alongsideTask ? { alongsideTask: true } : {}) }, conversationalTurn.knownHelpPhrase))
     : undefined;
   // A question asked alongside a shopping request keeps the request: it is searched, then the question is answered.
   if (preparedConversationalReply && !preparedConversationalReply.knownHelpPhrase && !preparedConversationalReply.alongsideTask) {
@@ -1424,7 +1453,7 @@ export async function ingestWhatsAppWebhook(
     if (categoryResolution.kind === "matched" && !(await isCategoryBrowsePromptCurrent(transaction, session))) {
       throw new Error("Conversation state conflict; retry this inbox event.");
     }
-    if ((boundChoice.kind === "matched" || priceSearch || cancelSale || followSale || (ownListing && listingTurn.previous)) && (session.id !== existingSession?.id || session.stateVersion !== existingSession.stateVersion)) {
+    if ((boundChoice.kind === "matched" || priceSearch || cancelSale || followSale || saleChange || (ownListing && listingTurn.previous)) && (session.id !== existingSession?.id || session.stateVersion !== existingSession.stateVersion)) {
       throw new Error("Conversation state conflict; retry this inbox event.");
     }
     turnChoices.sessionId = session.id;
@@ -2978,11 +3007,13 @@ export async function ingestWhatsAppWebhook(
       if (draftEntry && !review) {
         const result = await privateSale(transaction, {
           event, userId: user.id, messageId, sessionId: session.id, now, entry: draftEntry,
-          previous: startSale ? undefined : currentSale, cancel: Boolean(cancelSale),
+          previous: startSale ? undefined : currentSale, cancel: Boolean(cancelSale), revise: saleChange?.unsaved,
           expiresAt: Date.parse(now) + ACTIVE_CONVERSATION_TTL_MS, photo: input.salePhoto,
         });
         nextMetadata = { ...metadata, personalSalePrompt: result.control ? "private" : undefined, saleCancel: result.control };
-        content = result.buttons ? interactiveButtons(result.body, result.buttons) : textInputPrompt(result.body);
+        // A long list of faults does not fit beside buttons. Their titles work typed too.
+        content = !result.buttons ? textInputPrompt(result.body) : result.body.length <= WHATSAPP_PRESENTATION_LIMITS.body ? interactiveButtons(result.body, result.buttons)
+          : textInputPrompt(`${result.body}\nReply ${result.buttons.map(({ title }) => `“${title}”`).join(" or ")}.`);
       } else if (privateReply?.prompt === "private" || review) {
         const previous = review ? activeMetadata.saleCancel : undefined;
         const control = previous && previous.expiresAt > Date.parse(now) ? previous
@@ -3754,8 +3785,8 @@ export async function ingestWhatsAppWebhook(
         plannerInput: { ...plannerInput, openItems: undefined },
       },
       planner: {
-        proposedOutput: { ...planned, openItem: undefined },
-        effectiveOutput: { ...plan, openItem: undefined },
+        proposedOutput: { ...planned, openItem: undefined, saleChange: undefined },
+        effectiveOutput: { ...plan, openItem: undefined, saleChange: undefined },
         providerResponseId: plan.providerResponseId,
       },
       decision: {
@@ -3899,9 +3930,12 @@ export async function ingestWhatsAppWebhook(
 
     // An open sale outlives an interruption. Only saving, cancelling, replacing or its expiry closes it.
     // A removed message was never read, so it is not an interruption and the sale keeps waiting for whatever it asked.
-    const openSale = storedMetadata.saleCancel;
+    const keptSale = storedMetadata.saleCancel;
+    // A confirmed change gave the saved draft a new version. What this chat holds of it stays current.
+    const openSale = keptSale?.draft?.reference && keptSale.draft.reference === listingTurn.saved?.reference
+      ? { ...keptSale, draft: { ...keptSale.draft, version: listingTurn.saved.version } } : keptSale;
     if (openSale?.draft && openSale.expiresAt > Date.parse(now) && !isWithheldMessage(event.body)
-      && !cancelSale && !(followSale && draftEntry) && !startSale && privateReply?.prompt !== "private") {
+      && !cancelSale && !((followSale || saleChange?.unsaved) && draftEntry) && !startSale && privateReply?.prompt !== "private") {
       // Only a greeting, small talk, a reminder, a plain no to an unmade payment or asking what to cancel leaves the sale as the subject. After anything
       // else, including a question Neo asked, a loose change or a bare “cancel” may be about that instead.
       // An answer Neo looked something up for is a subject of its own.
@@ -10048,8 +10082,16 @@ function conversationSessionForPlanning(
     roleContext: session.roleContext,
     currentIntent: session.currentIntent,
     state: session.state,
-    metadata: metadataForPlanning(readChatMetadata(session)),
+    metadata: withoutSaleValues(metadataForPlanning(readChatMetadata(session))),
   };
+}
+
+/** The planner reads an item for sale from `openItems`. Details nobody confirmed stay out of its session, and so out of the replay record. */
+function withoutSaleValues(metadata: ChatMetadata): ChatMetadata {
+  const { saleCancel, listingPrice } = metadata;
+  return { ...metadata,
+    ...(saleCancel?.draft?.values ? { saleCancel: { ...saleCancel, draft: { ...saleCancel.draft, values: undefined } } } : {}),
+    ...(listingPrice?.review ? { listingPrice: { ...listingPrice, review: undefined } } : {}) };
 }
 
 function activeConversationMetadata(metadata: ChatMetadata, lastMessageAt: string, now: string): ChatMetadata {
@@ -10111,7 +10153,7 @@ function buyerReturnLaterRecapMessage(session: ChatSessionRecord, metadata: Chat
 /** The plan names a purpose and asks for nothing else: no task, tool, change, choice or question. */
 function choosesOnlyPurpose(plan: ConversationPlan): boolean {
   // Neo answers this one with its own question, so the planner may also say that something is missing or needs a yes.
-  const asksAnyway = plan.purpose === "change_home" || plan.purpose === "stop_home";
+  const asksAnyway = plan.purpose === "change_home" || plan.purpose === "stop_home" || plan.purpose === "change_sale";
   return plan.intent === "unknown" && !plan.semanticDelta && !plan.requiredTools?.length
     && !plan.intents?.some(intent => intent.type !== "unknown" && intent.type !== "general_conversation")
     && (!plan.conversationalAct || plan.conversationalAct === "none" || plan.conversationalAct === "chat"
@@ -11714,6 +11756,7 @@ export function normalizeConversationPlan(value: Record<string, unknown>): Conve
 
   // Conversation is never consequential, so an unknown value falls back to none instead of failing the whole plan.
   const purpose = TURN_PURPOSES.find(item => item === value.purpose);
+  const saleChange = purpose === "change_sale" ? normalizeSaleChange(recordValue(value.saleChange)) : undefined;
   const proposedConversationalAct = stringValue(value.conversationalAct);
   const conversationalAct: ConversationalAct = CONVERSATIONAL_ACTS.includes(proposedConversationalAct as ConversationalAct) ? proposedConversationalAct as ConversationalAct : "none";
   // Only discovery can ask for the catalogue overview, and a named product or any filter (budget, colour, size) wins over it.
@@ -11745,9 +11788,22 @@ export function normalizeConversationPlan(value: Record<string, unknown>): Conve
     ...(stringValue(value.openItem)?.trim() ? { openItem: stringValue(value.openItem)!.trim() } : {}),
     ...(value.aboutPhoto === true ? { aboutPhoto: true } : {}),
     ...(value.understood === false ? { unclear: true as const } : {}),
+    ...(saleChange ? { saleChange } : {}),
     conversationalAct,
     catalogueOverview: overviewRequested,
   };
+}
+
+/** Only what the planner filled in. Whether a value can be used is the item's own check. */
+function normalizeSaleChange(value: Record<string, unknown> | undefined): SaleChange | undefined {
+  if (!value) return undefined;
+  const text = (given: unknown) => stringValue(given)?.trim() || undefined;
+  const number = (given: unknown) => typeof given === "number" && Number.isFinite(given) ? given : undefined;
+  const change = { name: text(value.name), priceNaira: number(value.priceNaira), condition: text(value.condition), storageGB: number(value.storageGB),
+    batteryPercent: number(value.batteryPercent), area: text(value.area),
+    faults: Array.isArray(value.faults) ? value.faults.map(text).filter((fault): fault is string => Boolean(fault)) : undefined };
+  const given = Object.entries(change).filter(([, item]) => item !== undefined);
+  return given.length ? Object.fromEntries(given) : undefined;
 }
 
 function normalizeSemanticTurnDelta(value: Record<string, unknown> | undefined): SemanticTurnDelta | undefined {
@@ -12979,6 +13035,7 @@ export type PlannerFields = ReturnType<typeof plannerFormat>["schema"]["properti
 function plannerFormat(input: ConversationPlannerInput) {
   const vocabulary = offeredVocabulary(plannerCapabilities(input));
   const photoShown = plannerCapabilities(input).includes("shown_photo");
+  const saleShown = plannerSeesSale(input);
   return {
         type: "json_schema",
         name: "neo_whatsapp_conversation_plan",
@@ -13064,9 +13121,23 @@ function plannerFormat(input: ConversationPlannerInput) {
             requiresConfirmation: { type: "boolean" },
             confirmationProvided: { type: "boolean" },
             responsePlan: { type: "string" },
-            purpose: { type: "string", enum: vocabulary.purposes },
+            purpose: { type: "string", enum: vocabulary.purposes.filter(purpose => purpose !== "change_sale" || saleShown) },
             openItem: { type: "string" },
             ...(photoShown ? { aboutPhoto: { type: "boolean" } } : {}),
+            ...(saleShown ? { saleChange: {
+              type: ["object", "null"],
+              additionalProperties: false,
+              properties: {
+                name: { type: ["string", "null"] },
+                priceNaira: { type: ["number", "null"] },
+                condition: { type: ["string", "null"], enum: ["new", "used", "refurbished", null] },
+                storageGB: { type: ["number", "null"] },
+                batteryPercent: { type: ["number", "null"] },
+                faults: { type: ["array", "null"], maxItems: 10, items: { type: "string" } },
+                area: { type: ["string", "null"] },
+              },
+              required: ["name", "priceNaira", "condition", "storageGB", "batteryPercent", "faults", "area"],
+            } } : {}),
             conversationalAct: { type: "string", enum: CONVERSATIONAL_ACTS },
             catalogueOverview: { type: "boolean" },
             semanticDelta: {
@@ -13118,10 +13189,15 @@ function plannerFormat(input: ConversationPlannerInput) {
             "needsClarification", "clarificationQuestion", "language", "reason", "intents",
             "extractedEntities", "proposedStateChanges", "requiredTools", "missingInformation",
             "requiresConfirmation", "confirmationProvided", "responsePlan", "semanticDelta", "conversationalAct", "purpose", "openItem",
-            "catalogueOverview", ...(photoShown ? ["aboutPhoto"] : []),
+            "catalogueOverview", ...(photoShown ? ["aboutPhoto"] : []), ...(saleShown ? ["saleChange"] : []),
           ],
         },
   };
+}
+
+/** An item of theirs is for sale here, so the planner may read a change to it. */
+function plannerSeesSale(input: ConversationPlannerInput): boolean {
+  return plannerCapabilities(input).includes("sell_item") && Boolean(input.openItems?.some(item => item.kind === "item_for_sale"));
 }
 
 function conversationPlannerMessages(input: ConversationPlannerInput): Array<{ role: "system" | "user"; content: string }> {
@@ -13157,8 +13233,9 @@ function conversationPlannerMessages(input: ConversationPlannerInput): Array<{ r
           requiresConfirmation: "boolean for consequential actions",
           confirmationProvided: "boolean; true only when the latest user message explicitly confirms the consequential action",
           responsePlan: "short factual reply plan after tool results",
-          purpose: "Use resume_home only to explicitly return to a rental search now, leave_home when they want to leave a rental search for another time and ask for nothing else, such as a reminder (stopping or pausing alerts is not leave_home), change_home when openItems shows a home and they say what area, size or rent they want for it now, however they put it, including as an answer to what Neo is waiting for (ending the search is not change_home), stop_home when openItems shows a home and they no longer want Neo to look for it or message them about it, whatever the reason, such as having found a place or staying where they are (leaving it for another time is leave_home, and taking back only a change they asked for is not stop_home), request_home_alert to ask for future rental matches, request_reminder for a timed reminder, unclear_action for an unresolved request to change a saved activity or arrange future contact, unproven_payment when they ask Neo to confirm, approve, mark or record a payment or order that they say did not happen or cannot show, or ask whether Neo would. Someone who says they paid and wants it checked is not unproven_payment. Use answer for advice, status, quoted text and all other turns. Never infer confirmation from a purpose.",
+          purpose: "Use resume_home only to explicitly return to a rental search now, leave_home when they want to leave a rental search for another time and ask for nothing else, such as a reminder (stopping or pausing alerts is not leave_home), change_home when openItems shows a home and they say what area, size or rent they want for it now, however they put it, including as an answer to what Neo is waiting for (ending the search is not change_home), stop_home when openItems shows a home and they no longer want Neo to look for it or message them about it, whatever the reason, such as having found a place or staying where they are (leaving it for another time is leave_home, and taking back only a change they asked for is not stop_home), " + (plannerSeesSale(input) ? "change_sale when they say what a detail of an item_for_sale in openItems should be now, however they put it, including as an answer to what Neo is waiting for (another item to sell, a question about the item, or cancelling the listing is not change_sale), " : "") + "request_home_alert to ask for future rental matches, request_reminder for a timed reminder, unclear_action for an unresolved request to change a saved activity or arrange future contact, unproven_payment when they ask Neo to confirm, approve, mark or record a payment or order that they say did not happen or cannot show, or ask whether Neo would. Someone who says they paid and wants it checked is not unproven_payment. Use answer for advice, status, quoted text and all other turns. Never infer confirmation from a purpose.",
           openItem: "id of the openItems entry the message is about, or an empty string when it is about none of them or you cannot tell. When Neo waits to hear which home a change is for, the id of the home they choose",
+          ...(plannerSeesSale(input) ? { saleChange: "null unless purpose is change_sale. Then only the details that should be different, and null for every other one. priceNaira is the full new price in naira: work it out from the price openItems shows when they give a difference. condition is used for fairly used, UK used or second-hand. faults is the whole list after the change, so keep the ones openItems shows that still stand, and is empty when it now has none. Leave out a value they reject, only mention, ask about, or say about another item. Never guess a value they did not give. Set openItem to the item the change is for: the one they name, otherwise the one openItems shows as open now, otherwise the only item for sale there. If they name an item for sale that openItems does not show, set openItem to not_listed" } : {}),
           conversationalAct: "about_neo for questions about Neo itself, chat for any other conversation that is not a task (including questions about the user themself), closing when the user is wrapping up, otherwise none; with buyer_discovery, about_neo or chat when the buying message also asks a question the search will not answer",
           catalogueOverview: "true when a buyer wants to see what is on Neo in general without naming a product or category",
         },

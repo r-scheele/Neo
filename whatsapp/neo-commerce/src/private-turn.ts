@@ -11,6 +11,7 @@ import type { RuntimeEnv } from "../../../platform/neo-api/src/shared/env";
 import { canonicalEntryFromVerifiedRoute, canonicalParticipantPhoneKeyOf, isCanonicalParticipantTenant, resolveCanonicalParticipant, type CanonicalParticipantContext } from "../../../platform/neo-api/src/shared/identity";
 import type { ChannelRoute } from "../../../platform/neo-api/src/shared/platform/channel-routing";
 import type { WhatsAppInboundWebhookEvent } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
+import { openSales } from "./private-sale";
 import { presentPrivateReply, recordPrivateTurn, type PrivateReply, type PrivateWorkflow } from "./private-presentation";
 
 type Probe = { focus?: TurnFocus; inboundEventId?: string; tenantId: string; routeId: string; phone: string; now: string; userId?: string; text?: string; choiceId?: string; homesBrowseTenantId?: string };
@@ -50,26 +51,33 @@ export function privateRouteAllowed(route: ChannelRoute, phone: string, staging?
  * PostgreSQL ends a slow query itself: a turn holds one connection, so a query left running would keep the reply waiting.
  * The read is rolled back, never committed: after a lost connection the worker retries a message only while its turn has saved nothing.
  */
-export async function openItemsFor(db: AppDatabase, event: WhatsAppInboundWebhookEvent, now: string, homesBrowseTenantId: string,
-  chat: { sessionId?: string; inboundEventId?: string } = {}): Promise<OpenItem[] | undefined> {
+export async function openItemsFor(db: AppDatabase, event: WhatsAppInboundWebhookEvent, now: string, homesBrowseTenantId: string | undefined,
+  chat: { sessionId?: string; inboundEventId?: string; sales?: Pick<Parameters<typeof openSales>[1], "control" | "opened" | "found"> } = {}): Promise<OpenItem[] | undefined> {
   const route = event.channelRoute, phone = canonicalParticipantPhoneKeyOf(event.fromPhoneNumber);
-  if (!route || !phone || event.messageType !== "text") return;
-  try {
-    let items: OpenItem[] | undefined;
-    const done = new Error("Open items were read.");
-    await db.transaction(async tx => {
-      await tx.execute("SET LOCAL statement_timeout = '150ms'");
-      const user = await tx.queryOne<{ id: string }>("SELECT id FROM users WHERE phone_number=$1 AND identity_state='active'", [phone]);
-      items = user && await openHomes(tx, { tenantId: route.tenantId, routeId: route.routeId, phone, userId: user.id, homesBrowseTenantId, now,
-        focus: chat.sessionId ? { sessionId: chat.sessionId } : undefined, inboundEventId: chat.inboundEventId });
-      throw done;
-    }, { requireTopLevel: true }).catch(error => { if (error !== done) throw error; });
-    return items?.length ? redactSecretsDeep(items).map(item => ({ ...item, label: maskLongNumbers(item.label),
-      ...(item.waitingFor ? { waitingFor: maskLongNumbers(item.waitingFor) } : {}) })) : undefined;
-  } catch (error) {
-    console.warn("whatsapp.open_items.unread", operationErrorMetadata(error));
-    return;
-  }
+  if (!route || !phone) return;
+  const read = async (open: (tx: AppDatabase, userId: string) => Promise<OpenItem[]>): Promise<OpenItem[]> => {
+    try {
+      let items: OpenItem[] = [];
+      const done = new Error("Open items were read.");
+      await db.transaction(async tx => {
+        await tx.execute("SET LOCAL statement_timeout = '150ms'");
+        const user = await tx.queryOne<{ id: string }>("SELECT id FROM users WHERE phone_number=$1 AND identity_state='active'", [phone]);
+        if (user) items = await open(tx, user.id);
+        throw done;
+      }, { requireTopLevel: true }).catch(error => { if (error !== done) throw error; });
+      return items;
+    } catch (error) {
+      console.warn("whatsapp.open_items.unread", operationErrorMetadata(error));
+      return [];
+    }
+  };
+  // Read apart, so a slow or failed read of one kind leaves the other.
+  const homes = homesBrowseTenantId ? await read((tx, userId) => openHomes(tx, { tenantId: route.tenantId, routeId: route.routeId, phone, userId, homesBrowseTenantId, now,
+    focus: chat.sessionId ? { sessionId: chat.sessionId } : undefined, inboundEventId: chat.inboundEventId })) : [];
+  const sales = chat.sales ? await read((tx, userId) => openSales(tx, { userId, tenantId: route.tenantId, routeId: route.routeId, sessionId: chat.sessionId, now, ...chat.sales! })) : [];
+  const items = [...homes, ...sales];
+  return items.length ? redactSecretsDeep(items).map(item => ({ ...item, label: maskLongNumbers(item.label),
+    ...(item.waitingFor ? { waitingFor: maskLongNumbers(item.waitingFor) } : {}) })) : undefined;
 }
 
 // Only an intent read may run before the inbox duplicate check. A tap is never inferred from typed text.
