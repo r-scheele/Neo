@@ -139,6 +139,8 @@ export type ConversationEntities = {
   minimumPriceNaira?: number;
   maximumPriceNaira?: number;
   orderReference?: string;
+  /** What else someone wants in a home, apart from its area, size and rent. */
+  otherWishes?: string;
   requestedVariants?: Array<{
     size?: string;
     colour?: string;

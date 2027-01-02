@@ -48,16 +48,20 @@ also fails when this table and the code differ.
   This covers home searches only.
 - Changing an open home search, or answering Neo's question about a home, has the purpose `change_home`, whatever the wording: “Lekki is
   too far from my office, try Yaba”. It applies when the fixed rules did not already answer the message and a home is open. The planner
-  gives what the person now wants (`extractedEntities`: `location`, `size` and the yearly `maximumPriceNaira`) and which open home they
-  mean (`openItem`). `changeHome` in `property-watch.ts` checks them, shows the result and asks. Nothing is saved or changed before a yes.
+  gives what the person now wants (`extractedEntities`: `location`, `size`, the yearly `maximumPriceNaira`, and `otherWishes` for anything
+  else) and which open home they mean (`openItem`). `changeHome` in `property-watch.ts` checks them, shows the result and asks. The words
+  of the message are not read again there. A saved search changes only after a yes. A new home with a detail from the planner is shown
+  complete before it is saved, also when a fixed rule reads the last detail. Then a yes saves it, or a correction in the person's own words.
   There are at most two homes: the saved search, and another home that Neo is asking about or that may replace the saved search. A saved
   search gets “Confirm change” and “Keep old search”; the other home gets its next question, or “Should I look for this: …?” when it is
   complete, and a no keeps what was given before. A second change, such as “and we can go up to 1.5m”, adds to the one that still waits.
   “Keep old search” and “Keep old rent” both end every waiting change.
   When both homes are open and the planner did not say which, Neo asks “Which home do you mean”, with the buttons “The new one” and “My
-  saved search”. The change waits with that question for 15 minutes and counts only in the next answer.
-  Neo checks one area at a time, cannot search by street address, does not know every kind of home and cannot save must-haves here. It
-  leaves these out and says so. A wrong reading by the planner is possible. The person sees it before anything changes.
+  saved search”. The change waits with that question for 15 minutes. A typed answer counts only right after the question, so “The new one”
+  after another topic goes to the planner. A button counts for the full 15 minutes.
+  Neo checks one area at a time, cannot search by street address, does not know every kind of home and cannot take other wishes here, such
+  as a balcony. It leaves these out and says so, and a saved preference stays. A wrong reading by the planner is possible. The person sees it
+  before anything changes.
 - Most home messages are answered by fixed rules without the planner. When someone has a home search or an open home question and
   writes ordinary words about a home, without home details alone, an amount or a command, the planner is asked first. Only `leave_home`
   changes the answer. With any other plan, or if the planner fails, the fixed rules answer as before.

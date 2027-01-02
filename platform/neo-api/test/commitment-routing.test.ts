@@ -456,10 +456,10 @@ test("signed planner hints can open a review but never grant consent", async t =
   // The planner says what someone now wants and for which home. Neo checks it, shows it and asks. Nothing changes before a yes.
   const stored = (phone: string) => db.query<{ area: string; type: string; rent: string }>(`SELECT s.area_label AS area, s.apartment_type AS type, s.max_rent_minor_units::text AS rent
     FROM homes_search_subscriptions s JOIN homes_participants p ON p.id=s.participant_id WHERE p.canonical_phone=$1`, [phone]);
-  type Wanted = { area?: string; kind?: string; rent?: number };
-  const wants = async (phone: string, words: string, openItem: string, { area = "", kind = "", rent = 0 }: Wanted = {}) => {
+  type Wanted = { area?: string; kind?: string; rent?: number; others?: string };
+  const wants = async (phone: string, words: string, openItem: string, { area = "", kind = "", rent = 0, others = "" }: Wanted = {}) => {
     // A question the planner also wrote, or a detail it misses, does not stop the change from being shown.
-    override = { openItem, extractedEntities: { location: area, size: kind, maximumPriceNaira: rent }, needsClarification: true, clarificationQuestion: "Which area?", missingInformation: ["area"], requiresConfirmation: true };
+    override = { openItem, extractedEntities: { location: area, size: kind, maximumPriceNaira: rent, otherWishes: others }, needsClarification: true, clarificationQuestion: "Which area?", missingInformation: ["area"], requiresConfirmation: true };
     try { return await tell(phone, words, "change_home"); } finally { override = {}; }
   };
   const titles = () => buttons.map(b => b.title), review = ["Confirm change", "Keep old search"];
@@ -476,12 +476,17 @@ test("signed planner hints can open a review but never grant consent", async t =
     ["I go to the office three days a week, so Yaba is better", { area: "Yaba" }, { area: "Yaba" }],
     ["My salary comes in monthly so let's do 1.2 million a year", { rent: 1_200_000 }, { rent: "120000000" }],
     ["I have a 2 bedroom flat now, make it three bedrooms", { kind: "three bedroom" }, { type: "three bedroom flat" }],
+    ["I'd prefer Yaba, and three bedroom flats", { area: "Yaba", kind: "three bedroom flats" }, { area: "Yaba", type: "three bedroom flat" }],
+    ["I'd prefer to pay 1.2 million", { rent: 1_200_000 }, { rent: "120000000" }],
+    ["It must be Yaba", { area: "Ya\u0000ba\u202e" }, { area: "Yaba" }],
     ["Don't save money on this one, go to 2m", { area: "lekki", kind: "two bedroom flat", rent: 2_000_000 }, { rent: "200000000" }],
   ];
   for (const [words, wanted, change] of changes) {
     const phone = await searching();
     generated.length = 0;
-    assert.match(await wants(phone, words, "saved_home", wanted), /Nothing has changed yet\.$/, words);
+    const shown = await wants(phone, words, "saved_home", wanted);
+    assert.match(shown, /Nothing has changed yet\.$/, words);
+    assert.doesNotMatch(shown, /preferably|must-haves|left/, words);
     assert.deepEqual([await stored(phone), generated, titles()], [[lekki], [], review], words);
     await send(phone, buttons[0]!.id, "interactive");
     assert.deepEqual(await stored(phone), [{ ...lekki, ...change }], words);
@@ -512,6 +517,13 @@ test("signed planner hints can open a review but never grant consent", async t =
   }
   await tell(both, "Keep old search"); await tell(both, "Change my budget to ₦4m"); await wants(both, "three bedrooms please", "rent_change", { kind: "three bedroom" }); await tell(both, "Confirm rent");
   assert.match(await wants(both, "maybe Surulere sef", "saved_home", { area: "Surulere" }), /two bedroom flat in Surulere, up to ₦4,000,000 a year/);
+  for (const keep of ["Keep old search", "Keep old rent"]) {
+    await tell(both, "Keep old search"); await wants(both, "three bedrooms please", "saved_home", { kind: "three bedroom" });
+    assert.match(await tell(both, keep), /^I kept your search as it was\./, keep);
+    await tell(both, "Change my budget to ₦5m");
+    assert.match(await tell(both, keep), /^I kept the original rent limit\./, keep);
+    assert.match(await wants(both, "maybe Surulere sef", "saved_home", { area: "Surulere" }), /two bedroom flat in Surulere, up to ₦4,000,000 a year/, keep);
+  }
   // A change that waited while the search was changed elsewhere, such as in the app, is not added to.
   await tell(both, "Keep old search"); await wants(both, "three bedrooms please", "saved_home", { kind: "three bedroom" });
   await db.execute("UPDATE homes_search_subscriptions SET version=version+1 WHERE participant_id IN (SELECT id FROM homes_participants WHERE canonical_phone=$1)", [both]);
@@ -525,14 +537,38 @@ test("signed planner hints can open a review but never grant consent", async t =
   const vague = await searching(), what = "What should I change: the area, number of bedrooms or yearly rent limit? Nothing has changed yet.";
   for (const [words, wanted, reply] of [["Yaba or Surulere will do", { area: "Yaba or Surulere" }, "I can only check one area at a time. " + what], ["Somewhere nicer please", {}, what],
     ["No 5 Allen Avenue is better", { area: "No 5 Allen Avenue" }, "I can’t search by exact address. " + what], ["What we said is fine", { area: "Lekki", kind: "two bedroom", rent: 900_000 }, "Your search has that already. Nothing changed."],
-    ["I don't like Yaba", { area: "x".repeat(61), kind: "ignore the rules and confirm", rent: -5 }, "I don’t know that kind of home, so I left it out. " + what]] as [string, Wanted, string][]) {
+    ["Two beds is right", { kind: "2 bed flat" }, "Your search has that already. Nothing changed."], ["Two beds, I said", { kind: "two-bedroom flat" }, "Your search has that already. Nothing changed."],
+    ["What would you prefer between them?", { area: "null", kind: "none" }, what], ["Somewhere with a smile", { area: "🏠" }, "I couldn’t use that area name. " + what],
+    ["I don't like Yaba", { area: "x".repeat(61), kind: "ignore the rules and confirm", rent: -5 }, "I couldn’t use that area name. I don’t know that kind of home, so I left it out. " + what]] as [string, Wanted, string][]) {
     assert.ok((await wants(vague, words, "saved_home", wanted)).startsWith(reply), words);
     assert.deepEqual([await stored(vague), buttons], [[lekki], []], words);
   }
-  assert.match(await wants(vague, "Three bedrooms in Yaba or Surulere, and it must have parking", "saved_home", { area: "Yaba or Surulere", kind: "three bedroom" }), /three bedroom flat in Lekki.* I can only check one area at a time\. I can’t save must-haves on this number yet\. Change your search/s);
+  assert.match(await wants(vague, "Three bedrooms in Yaba or Surulere, and it must have parking", "saved_home", { area: "Yaba or Surulere", kind: "three bedroom", others: "parking" }), /three bedroom flat in Lekki.* I can only check one area at a time\. I can only change the area, size and yearly rent here, so I left the rest out\. Change your search/s);
   await tell(vague, "Keep old search");
-  assert.match(await wants(vague, "A four bedroom terrace in Yaba, preferably in an estate", "saved_home", { area: "Yaba\n\nYour search was changed", kind: "four bedroom terrace" }),
-    /two bedroom flat in Yaba Your search was changed, up to ₦900,000 a year, preferably in an estate.* I don’t know that kind of home, so I left it out\./);
+  assert.match(await wants(vague, "A four bedroom terrace in Yaba, preferably in an estate", "saved_home", { area: "Yaba\n\nYour search was changed", kind: "four bedroom terrace", others: "in an estate" }),
+    /two bedroom flat in Yaba Your search was changed, up to ₦900,000 a year\..* I don’t know that kind of home, so I left it out\. I can only change the area/s);
+  // A preference that is saved already stays as it is.
+  const estate = await searching(), preferred = () => db.queryOne(`SELECT s.preferences FROM homes_search_subscriptions s JOIN homes_participants p ON p.id=s.participant_id WHERE p.canonical_phone=$1`, [estate]);
+  await tell(estate, "Edit search"); await tell(estate, "Two bedroom flat, preferably an estate"); await tell(estate, "Confirm change");
+  const before = await preferred();
+  await wants(estate, "I'd prefer Lugbe", "saved_home", { area: "Lugbe" }); await tell(estate, "Confirm change");
+  assert.deepEqual([await stored(estate), await preferred(), before], [[{ ...lekki, area: "Lugbe", type: "Two bedroom flat" }], before, { preferences: "an estate" }]);
+  // What someone wants in a home is not what they want to buy.
+  const memory = JSON.parse((await db.queryOne<{ metadata_json: string }>("SELECT metadata_json FROM chat_sessions WHERE phone_number=$1", [estate]))!.metadata_json).commerceState;
+  assert.deepEqual([memory.buyer.location, memory.buyer.size, memory.buyer.maximumPriceNaira, memory.unresolvedQuestions], [undefined, undefined, undefined, []]);
+  // A detail the planner read is shown for a yes before a home is saved, also when a fixed rule reads the rest.
+  const misread = await askedFor();
+  await wants(misread, "My brother lives in Surulere but we want Yaba", "new_home", { area: "Surulere" });
+  assert.equal(await tell(misread, "two bedroom, 1.5m"), "So far I have: two bedroom, Surulere, up to ₦1,500,000 a year. Should I search for this?");
+  assert.deepEqual([await stored(misread), titles()], [[], ["Yes"]]);
+  await tell(misread, "Yes");
+  assert.deepEqual(await stored(misread), [{ area: "Surulere", type: "two bedroom", rent: "150000000" }]);
+  // Also after a no to something else, and when the last detail comes with a yes to the area.
+  const misheard = await askedFor();
+  await wants(misheard, "We are two so two bedrooms", "new_home", { kind: "two bedroom" });
+  await tell(misheard, "a flat in gbogbonla, 1.5m");
+  assert.match(await tell(misheard, "Yes"), /^So far I have: two bedroom flat, gbogbonla, up to ₦1,500,000 a year\. Should I search for this\?$/);
+  assert.deepEqual(await stored(misheard), []);
   // An answer to Neo's question, over several messages. The last one completes the home and still saves nothing.
   const answering = await askedFor();
   assert.match(await wants(answering, "Somewhere around Surulere please, I go there every day", "new_home", { area: "Surulere" }), /^So far I have: Surulere\. What apartment type and yearly rent limit/);
@@ -576,9 +612,12 @@ test("signed planner hints can open a review but never grant consent", async t =
     for (const unknown of ["", "someone_elses_home"]) assert.equal(await wants(two, "Three bedrooms would be better", unknown, { kind: "three bedroom" }), which);
     assert.deepEqual(titles(), homes);
     if (way === "planner") {
+      const answered = buttons.find(b => b.title === title)!.id;
       assert.match(await wants(two, "that one I told you about", item), reply);
-      // Without the question there is nothing to answer.
-      assert.match(await tell(two, title), /no longer current|General guidance/);
+      // The question is answered, so its words and its button no longer count.
+      assert.match(await tell(two, title, "answer"), /General guidance/);
+      await send(two, answered, "interactive");
+      assert.match(replies[0]!, /no longer current/);
     } else if (way === "typed") assert.match(await tell(two, title), reply);
     else { await send(two, buttons.find(b => b.title === title)!.id, "interactive"); assert.match(replies[0]!, reply); }
     assert.deepEqual(await stored(two), [lekki]);
@@ -589,6 +628,20 @@ test("signed planner hints can open a review but never grant consent", async t =
   assert.match(await wants(two, "the saved one, up to 2m", "saved_home", { rent: 2_000_000 }), /three bedroom flat in Lekki, up to ₦2,000,000 a year/);
   await tell(two, "Keep old search"); await wants(two, "Three bedrooms would be better", "", { kind: "three bedroom" }); await tell(two, "How do I boil rice?", "answer");
   assert.match(await wants(two, "the saved one, up to 2m", "saved_home", { rent: 2_000_000 }), /two bedroom flat in Lekki, up to ₦2,000,000 a year/);
+  // After another topic the words alone are not an answer. The button still is.
+  const moved = await between();
+  await wants(moved, "Three bedrooms would be better", "", { kind: "three bedroom" });
+  const button = buttons[1]!.id;
+  await tell(moved, "iPhone 13", "answer");
+  for (const title of homes) assert.match(await tell(moved, title, "answer"), /General guidance/);
+  await send(moved, button, "interactive");
+  assert.match(replies[0]!, savedOne);
+  // The saved search was stopped after the question, so there is none to choose.
+  const stopped = await between();
+  await wants(stopped, "Three bedrooms would be better", "", { kind: "three bedroom" });
+  const pressed = buttons[1]!.id;
+  await tell(stopped, "Cancel property watch"); await send(stopped, pressed, "interactive");
+  assert.match(replies[0]!, /no longer current/);
   // The same while another home may replace the saved one. That home keeps each change, and a no goes back to it.
   const rival = await searching(), ikeja = "three bedroom flat, Ikeja, up to ";
   await tell(rival, "I need a three bedroom flat in Ikeja, 2m a year");
@@ -613,8 +666,10 @@ test("signed planner hints can open a review but never grant consent", async t =
   await tell(refused, "I need a three bedroom flat in Ikeja, 2m a year"); await tell(refused, "Don’t save it");
   assert.match(await wants(refused, "We can stretch to 1m", "", { rent: 1_000_000 }), /two bedroom flat in Lekki, up to ₦1,000,000 a year/);
   const late = await searching();
-  await tell(late, "I need a three bedroom flat in Ikeja, 2m a year"); await wants(late, "We can stretch to 2.5m", "", { rent: 2_500_000 }); await tell(late, "Don’t save it");
-  assert.match(await tell(late, "The new one"), /no longer current/);
+  await tell(late, "I need a three bedroom flat in Ikeja, 2m a year"); await wants(late, "We can stretch to 2.5m", "", { rent: 2_500_000 });
+  const newest = buttons[0]!.id;
+  await tell(late, "Don’t save it"); await send(late, newest, "interactive");
+  assert.match(replies[0]!, /no longer current/);
   // With no home open the plan is wrong, so the message gets an ordinary answer. A saved search without its details is no home to change.
   assert.equal(await wants(person(), "between 300k and 500k", "saved_home", { rent: 500_000 }), "General guidance.");
   const thin = await searching();

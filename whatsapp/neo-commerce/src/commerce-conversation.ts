@@ -1130,8 +1130,8 @@ export async function ingestWhatsAppWebhook(
       && !requestedOrderRemedy && !nativeReturnContinuation && !nativePaymentReceipt && !explicitOrderTracking
       && !plannerRecovery) {
     if (purpose === "resume_home" || purpose === "leave_home" || purpose === "change_home" || purpose === "request_home_alert") {
-      const { location: area, size: kind, maximumPriceNaira } = plan.extractedEntities ?? {};
-      privateTurn = await preparePrivateTurn(db, event, now, input, purpose, { item: plan.openItem, area, kind, rent: maximumPriceNaira && maximumPriceNaira * 100 });
+      const { location: area, size: kind, maximumPriceNaira, otherWishes: others } = plan.extractedEntities ?? {};
+      privateTurn = await preparePrivateTurn(db, event, now, input, purpose, { item: plan.openItem, area, kind, others, rent: maximumPriceNaira && maximumPriceNaira * 100 });
     }
     privateTurn ??= async () => ({ messageType: "text", body: purpose === "request_reminder"
       ? "What should I remind you about, and when? Nothing was saved."
@@ -11715,6 +11715,7 @@ function normalizeConversationEntities(value: Record<string, unknown> | undefine
     minimumPriceNaira,
     maximumPriceNaira,
     orderReference: optional(stringValue(value?.orderReference)),
+    otherWishes: optional(stringValue(value?.otherWishes)),
     requestedVariants: arrayValue(value?.requestedVariants).map((entry) => {
       const variant = recordValue(entry);
       return {
@@ -12912,6 +12913,7 @@ function openAiConversationPlannerPayload(model: string, input: ConversationPlan
                 minimumPriceNaira: { type: "integer", minimum: 0, maximum: 10000000000 },
                 maximumPriceNaira: { type: "integer", minimum: 0, maximum: 10000000000 },
                 orderReference: { type: "string" },
+                otherWishes: { type: "string" },
                 requestedVariants: {
                   type: "array",
                   maxItems: 10,
@@ -12927,7 +12929,7 @@ function openAiConversationPlannerPayload(model: string, input: ConversationPlan
                   },
                 },
               },
-              required: ["productQuery", "productId", "colour", "size", "quantity", "location", "deliveryTiming", "minimumPriceNaira", "maximumPriceNaira", "orderReference", "requestedVariants"],
+              required: ["productQuery", "productId", "colour", "size", "quantity", "location", "deliveryTiming", "minimumPriceNaira", "maximumPriceNaira", "orderReference", "otherWishes", "requestedVariants"],
             },
             proposedStateChanges: {
               type: "array",
@@ -13033,7 +13035,7 @@ function conversationPlannerMessages(input: ConversationPlannerInput): Array<{ r
           language: "pcm when the latest message is written in Nigerian Pidgin, otherwise en-NG; it describes the message, not the reply",
           reason: "string",
           intents: "one or more {type, confidence} decisions",
-          extractedEntities: "product, variant, quantity, location, delivery timing, naira minimum/maximum price bounds, order reference, and every requested size/colour combination supplied by the user; empty strings, zeroes, or empty arrays when absent. With purpose change_home, only what they now want for that home: location is the area, or both with “or” between them when they name two areas (a comma only joins an area and its city); size is the kind of home, such as two bedroom flat; maximumPriceNaira is the most they will pay for a year, in full, also when they add to the limit openItems shows. Leave out a place or amount they reject, only mention, or say about someone else or another home",
+          extractedEntities: "product, variant, quantity, location, delivery timing, naira minimum/maximum price bounds, order reference, and every requested size/colour combination supplied by the user; empty strings, zeroes, or empty arrays when absent. With purpose change_home, only what they now want for that home: location is the area, or both with “or” between them when they name two areas (a comma only joins an area and its city); size is the kind of home, such as two bedroom flat; maximumPriceNaira is the most they will pay for a year, in full, also when they add to the limit openItems shows (twelve times an amount they give per month); otherWishes is anything else they want in that home, such as a balcony, and is empty with every other purpose. Leave out a place or amount they reject, only mention, or say about someone else or another home",
           proposedStateChanges: "validated set/add/remove/clear operations on allowed state paths",
           requiredTools: "only the backend tools this turn needs",
           missingInformation: "only details that block the next safe action",
