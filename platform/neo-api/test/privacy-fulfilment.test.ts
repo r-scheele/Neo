@@ -569,8 +569,8 @@ for (const held of [false, true]) {
           (SELECT COUNT(*) FROM inbox_events WHERE conversation_key = $2 OR position($2 in payload_json) > 0)::int AS inbox,
           (SELECT COUNT(*) FROM addresses WHERE user_id = $1 AND line_1 <> 'Redacted')::int AS addresses,
           (SELECT COUNT(*) FROM private_uploads WHERE owner_user_id = $1)::int AS uploads`, [userId, phone]))!;
-      const review = (requestId: string, now: string) => reviewPrivacyRequest(db, {
-        actor: admin, requestId, status: "completed", notes: "Finish the deletion.", executionEnabled: true, uploadStorage: storage, now });
+      const review = (requestId: string, now: string, executionEnabled = true) => reviewPrivacyRequest(db, {
+        actor: admin, requestId, status: "completed", notes: "Finish the deletion.", executionEnabled, uploadStorage: storage, now });
 
       for (const user of [buyer, neighbour]) {
         await chat(user.phoneNumber, `before-${user.id}`, user.id);
@@ -595,12 +595,17 @@ for (const held of [false, true]) {
           now: "2026-07-28T01:30:00.000Z" });
       }
 
+      // While deletion is switched off, a finished step stays finished and nothing is deleted.
+      assert.equal((await review(request.id, "2026-07-28T01:40:00.000Z", false)).status, "fulfilment_blocked");
+      assert.deepEqual([(await conversationStep()).status, (await left(buyer.id, buyer.phoneNumber)).sessions], ["completed", 1]);
+
       // Still blocked: the new records go now, and a step with nothing new does not run again.
       const attempts = (await step(`meta:${buyer.id}`)).attemptCount;
       assert.equal((await review(request.id, "2026-07-28T02:00:00.000Z")).status, "fulfilment_blocked");
       const kept = held ? { ...gone, sessions: 1, messages: 1, inbox: 1, uploads: 1 } : gone;
       assert.deepEqual(await left(buyer.id, buyer.phoneNumber), kept);
       assert.equal((await step(`meta:${buyer.id}`)).attemptCount, attempts + 1);
+      assert.equal((await tasks()).find(task => task.category === "retention_preferences" && task.subjectReference === conversation)!.attemptCount, 1);
       assert.deepEqual([(await conversationStep()).status, (await conversationStep()).reasonCode, (await conversationStep()).attemptCount],
         ["completed", held ? "legal_hold_applied" : "handler_complete", held ? 1 : 2]);
 
