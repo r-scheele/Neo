@@ -150,6 +150,16 @@ test("after a web answer, an item selected earlier is not what gets watched", as
   assert.ok(!buttons(asked).some((item) => item.title === "Watch price"), text(asked));
 });
 
+test("a short stay read as chat gets a web answer and no offer; things for a hotel are still items", async () => {
+  read.set("find me a short let in Lekki", { intent: "unknown", purpose: "answer", conversationalAct: "chat", extractedEntities: {} });
+  const stay = await chat("find me a short let in Lekki");
+  const asked = await watch(stay);
+  assert.equal(buttons(asked).length, 0, text(asked));
+  assert.doesNotMatch(text(asked), /Which item|private request/);
+  const hotel = await chat("find hotel bedsheets");
+  assert.match(text(await watch(hotel)), /private request[^]*hotel bedsheets|hotel bedsheets/);
+});
+
 test("the photo Find similar button asks which item", async () => {
   const from = await chat();
   const linked = await press(from, await send(undefined, from, "image"), "Find similar");
