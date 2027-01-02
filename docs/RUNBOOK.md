@@ -60,6 +60,11 @@ npx expo start --port 8090 --host lan
 Open `exp://127.0.0.1:8090` in Expo Go on the iPhone simulator.
 `EXPO_PUBLIC_HOMES_API_URL` must point at the backend, not at Metro.
 
+Making listing photos smaller needs the native module in `expo-image-manipulator`. Expo Go has it. An installed
+build gets it only when it is built again; until then it sends the original photo, as before. The app has no
+over-the-air updates. If `expo-updates` is added, set `runtimeVersion` to the `fingerprint` policy, so that an
+update only reaches builds with the same native code.
+
 ## Sign-in for local QA
 
 The mock WhatsApp provider returns the verification code in the challenge
