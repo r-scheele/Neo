@@ -326,6 +326,80 @@ test("does not offset one instalment with another or report unused capacity and 
   ]);
 });
 
+test("balances ignore retired slots and exclude other currencies and unmatched refunds", async () => {
+  const actor = await owner("+2348016500012");
+  const academy = await programme(actor, "mixed-evidence", "Mixed evidence academy", true);
+  const pay = async (status: string, amount: number, instalment: string) => {
+    const scope = [actor.workspaceId, academy.id, await application(actor, academy.id, status, JAN)];
+    return { scope, intent: await capture(scope, amount, JAN, true, instalment) };
+  };
+  await pay("approved", 5_000_000, "retired");
+  const refunded = await pay("submitted", 5_000_000, "first");
+  await refund(refunded.scope, refunded.intent, 2_000_000);
+  const unmatched = await pay("approved", 5_000_000, "first");
+  for (const { scope, intent } of [unmatched, await pay("withdrawn", 5_000_000, "first")]) {
+    await db.execute(`INSERT INTO neo_programme_payment_refunds
+      (intent_id, workspace_id, instance_id, submission_id, provider, provider_case_reference, matched_transaction, amount_minor_units, currency, recorded_at)
+      VALUES ($1,$2,$3,$4,'synthetic',$1,FALSE,100,'NGN',$5)`, [intent, ...scope, FEB]);
+  }
+  const foreign = await application(actor, academy.id, "approved", JAN);
+  await db.execute(`INSERT INTO neo_programme_payment_intents
+    (id, workspace_id, instance_id, submission_id, rule_key, instalment_key, operation_key, provider, provider_reference, amount_minor_units, currency, status, expires_at, created_at)
+    VALUES ($1,$2,$3,$4,'tuition','first',$1,'synthetic',$1,5000000,'USD','expired',$5,$6)`,
+  [randomUUID(), actor.workspaceId, academy.id, foreign, DEADLINE, JAN]);
+
+  const result = await readNeoProgrammeInsights(db, actor, request([academy.id], ["revenue", "completion"]), { now: NOW });
+  assert.deepEqual(result.facts.filter(({ kind }) => /balance/.test(kind)).map(({ sourceCount, statement }) => [sourceCount, statement]), [
+    [4, "Excluded 2 of 4 payable applications from the balance because their payment evidence needs review."],
+    [2, "The outstanding balance across 2 applications is 27000000 NGN minor units."],
+  ]);
+});
+
+test("reading balances does not compare every payment with every other payment", async (t) => {
+  const actor = await owner("+2348016500013");
+  const league = await programme(actor, "many-payments", "Large league");
+  const scope = [actor.workspaceId, league.id];
+  const paid = 300;
+  await db.transaction(async (tx) => {
+    await tx.execute(`INSERT INTO neo_programme_submissions
+      (id, workspace_id, instance_id, kind, record_key, answers_json, status, submitted_at, decided_at, created_by_user_id, created_at, updated_at)
+      SELECT $2 || n, $1, $2, 'application', 'team', '{}', 'approved', $4, $4, $3, $4, $4 FROM generate_series(1, $5::int) n`,
+    [...scope, actor.actorUserId, JAN, paid]);
+    await tx.execute(`INSERT INTO neo_programme_payment_intents
+      (id, workspace_id, instance_id, submission_id, rule_key, operation_key, provider, provider_reference, amount_minor_units, currency, status, expires_at, created_at)
+      SELECT id, workspace_id, instance_id, id, 'team_fee', id, 'synthetic', id, 4000000, 'NGN', 'confirmed', $3, $4
+      FROM neo_programme_submissions WHERE workspace_id = $1 AND instance_id = $2`, [...scope, DEADLINE, JAN]);
+    await tx.execute(`INSERT INTO neo_programme_payment_events
+      (id, workspace_id, instance_id, submission_id, provider_event_key, status, amount_minor_units, currency, occurred_at, recorded_at)
+      SELECT id, workspace_id, instance_id, id, id, 'verified', 4000000, 'NGN', $3, $3
+      FROM neo_programme_submissions WHERE workspace_id = $1 AND instance_id = $2`, [...scope, JAN]);
+    await tx.execute(`INSERT INTO neo_programme_payment_receipts
+      (intent_id, workspace_id, instance_id, submission_id, provider, provider_event_id, provider_transaction_id, amount_minor_units, currency,
+        disposition, allocated_event_id, confirmed_at, recorded_at)
+      SELECT id, workspace_id, instance_id, id, 'synthetic', id, id, 4000000, 'NGN', 'allocated', id, $3, $3
+      FROM neo_programme_submissions WHERE workspace_id = $1 AND instance_id = $2`, [...scope, JAN]);
+  });
+
+  const queryOne = db.queryOne.bind(db);
+  let statement: [string, unknown[]] | undefined;
+  t.mock.method(db, "queryOne", (sql: string, params: unknown[] = []) => {
+    if (sql.includes("AS outstanding")) statement = [sql, params];
+    return queryOne(sql, params);
+  });
+  const result = await readNeoProgrammeInsights(db, actor, request([league.id], ["revenue", "completion"]), { now: NOW });
+  assert.equal(result.facts.find(({ kind }) => kind === "outstanding_balance")?.statement,
+    "The outstanding balance across 300 applications is 1800000000 NGN minor units.");
+
+  type Plan = { "Actual Rows": number; "Actual Loops": number; "Rows Removed by Filter"?: number; "Rows Removed by Join Filter"?: number; Plans?: Plan[] };
+  const rowsHandled = (plan: Plan): number => plan["Actual Loops"]
+    * (plan["Actual Rows"] + (plan["Rows Removed by Filter"] ?? 0) + (plan["Rows Removed by Join Filter"] ?? 0))
+    + (plan.Plans ?? []).reduce((sum, child) => sum + rowsHandled(child), 0);
+  assert.ok(statement);
+  const explained = await queryOne<{ "QUERY PLAN": [{ Plan: Plan }] }>(`EXPLAIN (ANALYZE, FORMAT JSON) ${statement[0]}`, statement[1]);
+  const rows = rowsHandled(explained!["QUERY PLAN"][0].Plan);
+  assert.ok(rows < paid * 60, `The balance statement handled ${rows} rows for ${paid} payments.`);
+});
+
 test("payment review excludes each payable application once and matches payment export", async () => {
   const actor = await owner("+2348016500009");
   const league = await programme(actor, "checkout-review", "Checkout review league");
