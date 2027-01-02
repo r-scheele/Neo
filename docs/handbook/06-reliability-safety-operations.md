@@ -299,8 +299,9 @@ being sent.
 Messages to other people are still sent. A payment request that staff run again after the deletion can still write to the number (#1140).
 
 A deletion that erases the chat closes these messages in the same way, before it empties them. It also takes the number out of the
-conversation key of the messages that name it. The conversation's counter still holds the number. A message to another spelling of the number
-is closed but keeps its text.
+conversation key of every message filed under that chat. A message to someone else in that chat, such as an order update to a buyer, keeps its
+text and is still sent, unless its text names the deleted person. The conversation's counter still holds the number (#1143). A message to
+another spelling of the number is closed but keeps its text.
 
 One limit while such a chat is kept: if the number's next owner also asks for deletion, their run deletes the held messages that are
 stored by number, because a hold counts only for its own request (#1124).

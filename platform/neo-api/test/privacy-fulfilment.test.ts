@@ -902,10 +902,10 @@ test("a hold released while the deletion is working opens the request again, and
 
 test("a deletion without a hold leaves no message open, so the number's next owner gets replies", async () => {
   await withPrivacyDb(async (db) => {
-    const phone = "+2348011100021", friend = "+2348011100022", buyer = await createUser(db, { phoneNumber: phone, roles: ["buyer"], name: "Gone Buyer" }), admin = { actorType: "admin", actorId: (await createAdmin(db, "15")).id } as const;
+    const phone = "+2348011100021", friend = "+2348011100022", other = "+2348011100025", buyer = await createUser(db, { phoneNumber: phone, roles: ["buyer"], name: "Gone Buyer" }), admin = { actorType: "admin", actorId: (await createAdmin(db, "15")).id } as const;
     await seedConversation(db, buyer.id, phone, "gone");
-    const queue = async (to: string, body: string, status: string, now: string) => {
-      const { command } = await enqueueOutboxCommand(db, { provider: "mock", orderingSequence: 0, commandType: "whatsapp_send", aggregateType: "conversation", aggregateId: `commerce-primary:${to}`, payload: { message: { body, toPhoneNumber: to } }, idempotencyKey: body, now });
+    const queue = async (to: string, body: string, status: string, now: string, chat = to) => {
+      const { command } = await enqueueOutboxCommand(db, { provider: "mock", orderingSequence: 0, commandType: "whatsapp_send", aggregateType: "conversation", aggregateId: `commerce-primary:${chat}`, payload: { message: { body, toPhoneNumber: to } }, idempotencyKey: body, now });
       await db.execute("UPDATE outbox_commands SET status = $1, lease_expires_at = CASE WHEN $1 = 'processing' THEN $3 END WHERE id = $2", [status, command.id, now]);
       return command;
     };
@@ -913,6 +913,9 @@ test("a deletion without a hold leaves no message open, so the number's next own
     for (const status of ["completed", "reconciling", "pending", "retry", "dead_letter"]) await queue(phone, `old ${status}`, status, before);
     const taken = await queue(phone, "old processing", "processing", before);
     await queue(friend, "for the friend", "pending", before);
+    // A seller's order updates to buyers are filed under the seller's chat.
+    await queue(friend, "your order is ready", "pending", before, phone);
+    await queue(other, "outcome unknown", "reconciling", before, phone);
     const { request } = await createPrivacyDeletionRequest(db, { userId: buyer.id, phoneNumber: phone });
     assert.equal((await reviewPrivacyRequest(db, { actor: admin, requestId: request.id, status: "completed", notes: "Finish the deletion.", executionEnabled: true, uploadStorage: memoryStorage(), now: "2026-07-28T01:00:00.000Z" })).status, "completed");
 
@@ -922,8 +925,11 @@ test("a deletion without a hold leaves no message open, so the number's next own
     assert.deepEqual(await db.query("SELECT id FROM outbox_commands command WHERE position($1 in command::text) > 0", [phone]), []);
     await queue(phone, "for the next owner", "pending", "2026-07-28T02:00:00.000Z");
     const sent: string[] = [];
-    for (let next; (next = await claimNextOutboxCommand(db, "worker", { now: "2026-07-28T03:00:00.000Z" }));) sent.push((next.payload as { message: { body: string } }).message.body);
-    assert.deepEqual(sent.sort(), ["for the friend", "for the next owner"]);
+    for (let next; (next = await claimNextOutboxCommand(db, "worker", { now: "2026-07-28T03:00:00.000Z" }));) {
+      sent.push((next.payload as { message: { body: string } }).message.body);
+      await completeOutboxCommand(db, next.id, {});
+    }
+    assert.deepEqual(sent.sort(), ["for the friend", "for the next owner", "your order is ready"]);
   });
 });
 

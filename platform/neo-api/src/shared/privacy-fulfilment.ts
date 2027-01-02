@@ -407,14 +407,19 @@ const conversationHandler = defineHandler({
       `UPDATE outbox_commands
        SET canonical_payload_json = '{}', response_json = CASE WHEN response_json IS NULL THEN NULL ELSE '{}' END,
            error_message = NULL, trace_id = '[erased]',
-           aggregate_id = CASE WHEN position($5 in aggregate_id) > 0 THEN 'erased:' || id ELSE aggregate_id END,
            idempotency_key = 'deleted:' || $1 || ':' || id
        WHERE aggregate_id IN (
          SELECT id FROM chat_sessions WHERE user_id = $2 OR phone_number = $3
-       ) OR ((position($5 in canonical_payload_json) > 0 OR position($5 in aggregate_id) > 0
+       ) OR ((position($5 in canonical_payload_json) > 0
          OR position($5 in COALESCE(response_json, '')) > 0) AND ($6::text IS NULL OR created_at <= $6)
          AND NOT ($4::boolean AND ${othersConversation(QUEUED_FOR, "$5")}))`,
       [subject.requestId, subject.userId, subject.phoneNumber, again, phone, until],
+    );
+    // A message to someone else can be filed under this person's chat. It loses the number, not its contents.
+    await db.execute(
+      `UPDATE outbox_commands SET aggregate_id = 'erased:' || id
+       WHERE position($2 in aggregate_id) > 0 AND ($3::text IS NULL OR created_at <= $3) AND NOT ($1::boolean AND ${othersConversation("aggregate_id", "$2")})`,
+      [again, phone, until],
     );
     await db.execute(
       `UPDATE inbox_events
@@ -443,9 +448,12 @@ const conversationHandler = defineHandler({
             OR position($4 in COALESCE(result_json, '')) > 0) AND ($5::text IS NULL OR created_at <= $5)
             AND NOT ($3::boolean AND ${othersConversation("conversation_key", "$4")}))
         + (SELECT COUNT(*) FROM outbox_commands
-          WHERE (position($4 in canonical_payload_json) > 0 OR position($4 in aggregate_id) > 0
+          WHERE (position($4 in canonical_payload_json) > 0
             OR position($4 in COALESCE(response_json, '')) > 0) AND ($5::text IS NULL OR created_at <= $5)
-            AND NOT ($3::boolean AND ${othersConversation(QUEUED_FOR, "$4")})) AS count`,
+            AND NOT ($3::boolean AND ${othersConversation(QUEUED_FOR, "$4")}))
+        + (SELECT COUNT(*) FROM outbox_commands
+          WHERE position($4 in aggregate_id) > 0 AND ($5::text IS NULL OR created_at <= $5)
+            AND NOT ($3::boolean AND ${othersConversation("aggregate_id", "$4")})) AS count`,
       [subject.userId, subject.phoneNumber, again, phone, until],
     );
     return outcomeForCount(row?.count);
