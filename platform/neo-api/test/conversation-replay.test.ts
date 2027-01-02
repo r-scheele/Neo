@@ -61,6 +61,20 @@ test("replay keeps phone-like digits only in structured privacy references", () 
   });
 });
 
+test("replay keeps phone-like digits only in the product code Neo made for that draft", () => {
+  const made = { merchantId: "merchant-1", draftCheckpointId: "whatsapp-product-draft:session-1:event-104" };
+  const sku = "WA-2A0757351206D810";
+  const hidden = "WA-2A[redacted-phone]D810";
+  assert.deepEqual(redactConversationReplayEvidence({ result: { ...made, sku, title: sku }, message: sku }), {
+    result: { ...made, sku, title: hidden }, message: hidden,
+  });
+  // A seller can type a code of the same shape, and a code says nothing without the draft it was made for.
+  const sellerCode = "WA-A08012345678BCDE";
+  for (const value of [{ ...made, sku: sellerCode }, { sku: sellerCode }, { sku }, { ...made, merchantId: "merchant-2", sku }, { ...made, sku2: sku }, { ...made, sku: `${sku} 08012345678` }, { ...made, variants: [{ sku }] }]) {
+    assert.match(JSON.stringify(redactConversationReplayEvidence(value)), /\[redacted-phone\]/, JSON.stringify(value));
+  }
+});
+
 test("replay redaction preserves opaque action and order keys that resemble phone numbers", () => {
   const actionKey = "seller-follow-up:12345678-1234-1234-1234-080123456789:buyer-id:payment_reminder";
   const orderNumber = "NEO-20260718-08012345";
@@ -887,8 +901,8 @@ test("candidate runtime replays confirmed seller product publication without cat
       intents: [{ type: "seller_action", confidence: 0.99 }], extractedEntities: {}, proposedStateChanges: [], requiredTools: [], missingInformation: [],
       requiresConfirmation: false, confirmationProvided: false, responsePlan: "Use the exact product draft.",
     };
-    const ingest = async (eventId: string, body: string) => {
-      const rawBody = JSON.stringify({ eventId, providerMessageId: eventId, fromPhoneNumber: owner.phoneNumber, messageType: "text", body });
+    const ingest = async (eventId: string, body: string, messageType = "text") => {
+      const rawBody = JSON.stringify({ eventId, providerMessageId: eventId, fromPhoneNumber: owner.phoneNumber, messageType, body });
       return await ingestWhatsAppWebhook(db, { rawBody, signature: createMockWhatsAppSignature(rawBody), conversationPlanner: { name: "seller-product-replay", plan: () => structuredClone(plan) }, applicationRelease: "seller-product-production-v1", assistantGroundedResponseEnabled: true, assistantDialoguePolicyEnabled: true, automatedCommerceWritesEnabled: false });
     };
     await ingest("seller-product-replay-draft", "Add product: Indigo linen shirt, ₦24,000, 3 pieces");
@@ -896,7 +910,7 @@ test("candidate runtime replays confirmed seller product publication without cat
     const confirmation = ((publicationReview.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [])
       .find((button) => button.title === "Confirm publish");
     assert.ok(confirmation);
-    const published = await ingest("seller-product-replay-confirm", confirmation.id);
+    const published = await ingest("seller-product-replay-confirm", confirmation.id, "interactive");
     const loaded = await loadConversationReplayTrace(db, published.session.id);
     const publishTurn = loaded.turns.find((turn) => (turn.response.composition as { purpose?: string } | undefined)?.purpose === "seller_product_published");
     assert.ok(publishTurn);
