@@ -1086,6 +1086,7 @@ test("a home they ask Neo not to save is shown and never saved, however many mes
       assert.equal(shown.test(reply), i === messages.length - 1, messages.slice(0, i + 1).join(" > ") + " → " + reply);
     }
     // No question stays open, so a later yes has nothing to save.
+    assert.deepEqual(await db.query("SELECT id FROM platform_pending_confirmations WHERE domain='homes' AND status='awaiting_confirmation'"), [], messages.join(" > "));
     await send(phone, "Yes");
     assert.equal(await state(phone), undefined, messages.join(" > "));
   }
@@ -1100,6 +1101,13 @@ test("a home they ask Neo not to save is shown and never saved, however many mes
     await send(phone, "Yes");
     assert.deepEqual(await state(phone), before, message);
   }
+  // The wish waits with “Which home do you mean?” too.
+  await send(phone, "I need a two bedroom flat in Yaba");
+  understood.set("2m a year, and don’t hold on to it", { purpose: "change_home", extractedEntities: { maximumPriceNaira: 2_000_000, doNotSave: true } });
+  await send(phone, "How do I boil rice?");
+  assert.match(await send(phone, "2m a year, and don’t hold on to it"), /^Which home do you mean/);
+  assert.match(await send(phone, "The new one"), /two bedroom flat in Yaba, up to ₦2,000,000.*Nothing was saved\. Your Karsana search is unchanged\.$/s);
+  assert.partialDeepStrictEqual(await state(phone), { area: "Karsana", rent: 3_000_000 });
   assert.equal((await db.query("SELECT 1 FROM homes_search_subscriptions")).length, 1);
 });
 
@@ -1120,6 +1128,11 @@ test("a message that says more than a plain request is shown back before anythin
     await send(phone, message);
     assert.equal(await state(phone), undefined, message);
   }
+  // The planner heard a wish that the words do not show: Neo says that it left it out, and asks.
+  const plain = "I need a one bedroom flat in Yaba for 2m a year", heard = "+2348019706160";
+  understood.set(plain, { purpose: "start_home", extractedEntities: { location: "Yaba", size: "one bedroom flat", maximumPriceNaira: 2_000_000, otherWishes: "quiet" } });
+  assert.match(await send(heard, plain), /left the rest out\. Should I look for this: one bedroom flat, Yaba, up to ₦2,000,000 a year\?$/);
+  assert.equal(await state(heard), undefined);
   // A plain request needs no second question.
   understood.set("hello, please find me a 3 bedroom duplex in Lekki, not more than ₦8,000,000 yearly", { purpose: "start_home", extractedEntities: { location: "Lekki", size: "3 bedroom duplex", maximumPriceNaira: 8_000_000 } });
   for (const [n, message] of ["I need a two bedroom flat in Yaba for 2m a year", "2 bedroom flat, Yaba, 1.5m", "hello, please find me a 3 bedroom duplex in Lekki, not more than ₦8,000,000 yearly",
