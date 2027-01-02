@@ -495,6 +495,13 @@ test("signed planner hints can open a review but never grant consent", async t =
     [["A furnished two bedroom flat in Lekki with a balcony, 100k monthly", /yearly rent/]],
     [["A furnished two bedroom flat in Lekki with a balcony, all in 2m", /yearly rent limit/]],
     [["Two bedroom flat in Lekki, 900k a year, must have parking", /must-haves/], ["Is that flat expensive?", offer("Two bedroom flat, Lekki, up to ₦900,000 a year")]],
+    [["Lekki, 900k a year", /What apartment type/], [friend, offer("two bedroom flat, Lekki, up to ₦2,000,000 a year")], ["Is that flat expensive?", offer("two bedroom flat, Lekki, up to ₦2,000,000 a year")],
+      ["No wahala, is that flat expensive?", offer("two bedroom flat, Lekki, up to ₦2,000,000 a year")], ["No, that is my friend's flat", /^So far I have: Lekki, up to ₦900,000 a year\. What apartment type/]],
+    // An area Neo does not know or two amounts keep the offer as well.
+    [[friend, offer("two bedroom flat, Lekki, up to ₦2,000,000 a year")], ["in gbogbonla", offer("two bedroom flat, gbogbonla, up to ₦2,000,000 a year")], ["1m or 2m", /^I can only check one yearly rent limit\. Should I look for this: two bedroom flat, gbogbonla, up to ₦2,000,000 a year\?$/]],
+    // The person's own home with a must-have waits for a yes too, whatever comes in between.
+    [["I need a two bedroom flat in Lekki, 900k a year, must have parking", /Should I search without that\?$/], ["Change the area", /^Should I look for this: two bedroom flat, Lekki, up to ₦900,000 a year\?$/], ["Lekki, 1m", offer("two bedroom flat, Lekki, up to ₦1,000,000 a year")], ["in Gbogbonla", offer("two bedroom flat, Gbogbonla, up to ₦1,000,000 a year")], ["No", /Should I search for this\?$/],
+      [friend, offer("two bedroom flat, Lekki, up to ₦2,000,000 a year")], ["No, that is my friend's flat", /^Should I look for this: two bedroom flat, Lekki, up to ₦900,000 a year\?$/], ["Change the area", offer("two bedroom flat, Lekki, up to ₦900,000 a year")]],
     [["3 bedroom flat in Lekki", /What yearly rent limit/], [friend, offer("two bedroom flat, Lekki, up to ₦2,000,000 a year")], ["No, that is my friend's flat", /^So far I have: 3 bedroom flat, Lekki\. What yearly rent limit/]],
   ] as [string, RegExp][][]) {
     const phone = await askedFor();
