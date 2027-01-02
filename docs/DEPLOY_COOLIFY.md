@@ -388,12 +388,15 @@ words, is still there many messages later (`readConversationHistory` in `whatsap
 
 The planner, which decides what a message asks for, gets the same chat, so "the other one" or a size given last month is
 understood without being repeated. It is told to plan only the current message: nothing in the chat counts as a new request or as a
-confirmation, and every action still goes through its own checks. A question it asks may repeat a size, number or amount the person
-gave earlier in the chat, and is checked against the same chat before it is sent. When its call fails on a long chat, or has not
-answered after five seconds, a second one with only the latest messages runs beside it and the first answer is used
-(`withShorterTry`). Both end within the 10 seconds planning has, and the one still running is stopped. `history.shorterPlan` in the
-decision record says the second one was started. The chat is not copied into the record kept for replay, so a replayed turn is
-planned without it.
+confirmation, and every action still goes through its own checks. Opening a staff case asks nothing more, so when a plan made with
+the chat asks for a person, the message is planned again by itself and that plan is used. An older or quoted request opens no case.
+A question the planner writes is checked against the same chat. It may not repeat a number, price or offer from it, because an old
+one may no longer be right.
+
+When planning fails on a long chat, or has not answered after half its time, a second call with only the latest messages runs beside
+it and the first answer is used (`withShorterTry`). Both end within the 10 seconds planning has, or the time the turn has left after
+the chat was read, and the one still running is stopped. `history.shorterPlan` in the decision record says the second one was
+started. The chat is not copied into the record kept for replay, so a replayed turn is planned without it.
 
 The assistant answers chat, any message the planner failed to read, and shopping requests Neo's catalogue cannot
 serve: no product named, nothing listed, or another shop (Jumia, Konga, Jiji, Temu, AliExpress, Amazon, Shein)

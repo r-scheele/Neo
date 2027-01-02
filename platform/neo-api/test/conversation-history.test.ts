@@ -8,6 +8,7 @@ import { HISTORY_TOKEN_CEILING, latestHistory, messageTokens, readConversationHi
 import { createOpenAiAssistant, type AssistantTurnInput } from "../src/shared/assistant-turn";
 import type { ConversationPlan, ConversationPlanner, ConversationPlannerInput } from "../src/shared/commerce-conversation-contracts";
 import { checkClarificationQuestion, createOpenAiConversationalReplyChecker, createOpenAiConversationalReplyWriter, openAiConversationalReplyCheckPayload, openAiConversationalReplyPayload, PLANNER_HISTORY_INSTRUCTION, type ConversationHistory, type ConversationalReplyContext } from "../src/shared/conversation-about-neo";
+import { SEMANTIC_TURN_DELTA_VERSION } from "../src/shared/conversation-policy";
 import { openTestDatabase, runMigrations } from "../src/shared/db";
 import { modelTokens, overRequestCeiling } from "../src/shared/model-tokens";
 import { WITHHELD_IDENTITY_MESSAGE, WITHHELD_MESSAGE } from "../src/shared/secret-redaction";
@@ -347,21 +348,49 @@ test("the planner gets the same chat, a shorter one when it fails, and the chat 
   assert.equal(calls, 1);
 });
 
-test("a question may repeat a detail the person gave long ago, and still not one only Neo mentioned", async () => {
-  const ask = async (question: string) => {
-    const phone = person();
-    const { session } = await say(phone, "my pikin dey wear size 32 o");
-    await backdate(phone, session);
-    await fill(session, 60, index => index % 2 ? "We open by 45 past" : `Line ${index}`, index => daysAgo(0, -1000 + index));
-    const checked: (ConversationHistory | undefined)[] = [];
-    const turn = await say(phone, "Find am shoe", { writer: () => {}, check: input => { if (input.kind === "clarification") checked.push(input.history); },
-      planner: () => ({ intent: "buyer_discovery", roleContext: "buyer", confidence: 0.5, conversationalAct: "none", needsClarification: true, clarificationQuestion: question, missingInformation: ["type"] }) });
-    return { text: turn.text, checked };
-  };
-  const [known, neoOnly] = await Promise.all([ask("Which type of shoe, still size 32?"), ask("Which type of shoe, size 45?")]);
-  assert.match(known.text, /still size 32\?/);
-  assert.equal(known.checked[0]!.recent.length, 122);
-  assert.doesNotMatch(neoOnly.text, /45/);
+test("a planner question is checked against the same chat, and never repeats a number, price or offer from it", async () => {
+  const phone = person();
+  const { session } = await say(phone, "I dey find shoe for my brother Tunde");
+  await backdate(phone, session);
+  await fill(session, 60, index => `Line ${index}`, index => daysAgo(0, -1000 + index));
+  const checked: (ConversationHistory | undefined)[] = [];
+  const turn = await say(phone, "Find am now", { writer: () => {}, check: input => { if (input.kind === "clarification") checked.push(input.history); },
+    planner: () => ({ intent: "buyer_discovery", roleContext: "buyer", confidence: 0.5, conversationalAct: "none", needsClarification: true, clarificationQuestion: "Which type of shoe does Tunde like?", missingInformation: ["type"] }) });
+  assert.match(turn.text, /Which type of shoe does Tunde like\?/);
+  assert.equal(checked[0]!.recent[0]!.text, "I dey find shoe for my brother Tunde");
+  // An old number, a corrected one and a refused offer are not what the person means now, even when the check would let them pass.
+  const history = { recent: ["My child wears size 32", "My old budget was ₦5000", "Correction, size 34", "I do not need free delivery"].map(text => ({ from: "person" as const, text })) };
+  for (const question of ["Is your budget ₦32?", "Still size 32?", "Do you want free delivery?"])
+    assert.equal((await checkClarificationQuestion(async () => ({ grounded: true, violations: [] }), { body: "Which shoes fit my child?", history, question, capabilities: [] })).approved, false, question);
+});
+
+test("an older or quoted request for a person opens no staff case, and the same words sent now do", async () => {
+  const words = "Could this be taken over from here?";
+  const escalation: Partial<ConversationPlan> = { conversationalAct: "none", action: "none", requiresConfirmation: false, intents: [{ type: "human_support_request", confidence: 1 }], requiredTools: ["request_human_support"],
+    semanticDelta: { schemaVersion: SEMANTIC_TURN_DELTA_VERSION, dialogueActs: ["request_support"], goal: { operation: "start", type: "human_support_escalation" }, constraints: [], reference: { type: "active_goal" }, clarification: "proceed" } };
+  const phone = person();
+  const { session } = await say(phone, `My friend wrote "${words}"`);
+  const cases = async () => (await db.query("SELECT 1 FROM support_cases WHERE chat_session_id = $1", [session])).length;
+  // A planner that mistakes words from the chat for a request.
+  const planner = (input: ConversationPlannerInput) => `${input.body} ${input.history?.recent.map(({ text }) => text).join(" ")}`.includes(words) ? escalation : undefined;
+  const turn = await say(phone, "Have any trainers?", { planner });
+  assert.equal(await cases(), 0);
+  assert.equal(turn.text, "Alright.");
+  await say(phone, words, { planner });
+  assert.equal(await cases(), 1);
+});
+
+test("time spent reading the chat counts, so no plan starts after the turn's time", async (t) => {
+  const phone = person();
+  await say(phone, "Hello");
+  const now = performance.now.bind(performance); let late = 0, asked = 0;
+  t.mock.method(performance, "now", () => now() + late);
+  const query = db.query.bind(db);
+  t.mock.method(db, "query", (async (sql: string, values?: unknown[]) => { const rows = await query(sql, values as never); if (sql.includes("body IS NOT NULL AND (created_at, id) <")) late = 30_000; return rows; }) as never);
+  const turn = await say(phone, "How you see am?", { planner: () => { asked += 1; }, assistant: () => { asked += 1; }, writer: () => { asked += 1; } });
+  assert.equal(late, 30_000);
+  assert.equal(asked, 0);
+  assert.ok(turn.text);
 });
 
 test("the planner request puts the chat first, masks it, and says it is not what to act on", async (t) => {

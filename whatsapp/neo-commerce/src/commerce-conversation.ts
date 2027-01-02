@@ -987,15 +987,21 @@ export async function ingestWhatsAppWebhook(
       intents: [{ type: "seller_action", confidence: 1 }], conversationalAct: "none", reason: "A shop command used by name" };
   } else {
     try {
-      const planMs = Math.min(PLAN_MS, timeLeftMs());
-      if (planMs <= 0) throw new Error("No time left to plan.");
       // Kept out of plannerInput, which is stored for replay: a chat must not be copied into every record about it.
       const wholeChat = await history();
-      const { proposed, chat: chatPlannedWith } = await withShorterTry(wholeChat, async (chat, signal) => {
-        if (historyTrace && chat !== wholeChat) historyTrace.shorterPlan = true;
-        return { proposed: await conversationPlanner.plan(chat ? { ...plannerInput, history: chat } : plannerInput, signal), chat };
-      }, planMs);
-      plannerChat = chatPlannedWith;
+      const planWith = (given: ConversationHistory | undefined) => {
+        const planMs = Math.min(PLAN_MS, timeLeftMs());
+        if (planMs <= 0) throw new Error("No time left to plan.");
+        return withShorterTry(given, async (chat, signal) => {
+          if (historyTrace && chat !== given) historyTrace.shorterPlan = true;
+          return { proposed: await conversationPlanner.plan(chat ? { ...plannerInput, history: chat } : plannerInput, signal), chat };
+        }, planMs);
+      };
+      let plan = await planWith(wholeChat);
+      // A staff case opens without another question, so the message has to ask for it by itself and not only an older or quoted one.
+      if (plan.chat && plan.proposed.requiredTools?.includes("request_human_support")) plan = await planWith(undefined);
+      const { proposed } = plan;
+      plannerChat = plan.chat;
       proposedIntent = proposed.intent;
       // Owning a shop is not asking about it. A shop read the planner did not spell out is ordinary conversation too.
       const within = withinCapabilities(proposed, offered);
