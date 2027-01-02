@@ -326,7 +326,7 @@ const answersKind = (text: string, now: string | undefined) => kindAnswer.test(t
 
 /** `fresh`: another home, so nothing given before counts. `other`: what the home would be after a yes, when the message may be about something else. */
 /** `loose`: a detail read from words that say more than the details of a home, so they may be a question or about someone else. */
-type Added = { loose?: boolean; criteria: Criteria; areaToConfirm?: string; other?: HomeDetails; fresh?: boolean; several?: "areas" | "rents" };
+type Added = { loose?: boolean; agreed?: true; criteria: Criteria; areaToConfirm?: string; other?: HomeDetails; fresh?: boolean; several?: "areas" | "rents" };
 const sameArea = (a: string | undefined, b: string | undefined) => a?.toLowerCase() === b?.toLowerCase();
 function merged(given: HomeDetails, { areaLabel, apartmentType, maxRentMinorUnits, preferences }: HomeDetails): HomeDetails {
   return { ...given, ...(areaLabel ? { areaLabel } : {}), ...(maxRentMinorUnits ? { maxRentMinorUnits } : {}), ...(preferences ? { preferences } : {}),
@@ -352,10 +352,14 @@ function newDetails(known: HomeDetails, wanted: HomeDetails): HomeDetails {
   const details = { ...wanted, apartmentType: type && !/^(?:flat|apartment|house|home)$/i.test(type) && !sameHomeKind(type, known.apartmentType) ? type : undefined };
   return Object.fromEntries(Object.entries(details).filter(([key, value]) => value && String(value).toLowerCase() !== String(known[key as keyof HomeDetails]).toLowerCase()));
 }
-/** What a yes to Neo's question adds. */
-const confirmedBy = ({ area, other }: PromptPayload): Added => other ? { criteria: other, fresh: true, areaToConfirm: other.areaLabel ? undefined : area } : { criteria: area ? { areaLabel: area } : {} };
+/** What a yes to Neo's question adds. `agreed`: it was a yes to the whole home. */
+const confirmedBy = ({ area, other }: PromptPayload): Added => !area && !other ? { criteria: {}, agreed: true } : other ? { criteria: other, fresh: true, areaToConfirm: other.areaLabel ? undefined : area } : { criteria: area ? { areaLabel: area } : {} };
 
-const asksOrTells = /\?|(?<!\b(?:area|location|type|budget|rent|limit|price|it)\s+)\b(?:is|costs?)\b/i;
+/**
+ * “Is” and “it's” are the only verbs that words made only of home details can have, so without one and without a question mark they just list what is wanted.
+ * “My budget is 2m” and “the area is Yaba” say what is wanted too. “The rent is 2m” may be what some home costs.
+ */
+const asksOrTells = /\?|\bit['’]?s\b|(?<!\b(?:area|location|type|budget|limit|max(?:imum)?)\s+)\b(?:is|costs?)\b/i;
 /**
  * What a message adds to the home Neo is asking about. Undefined when it is about something else.
  * After another topic only a message made of home details counts, and it must name the home.
@@ -876,9 +880,7 @@ async function askHome(db: AppDatabase, input: Turn, row: Row | undefined, given
   const kind = kindScope(input, input.userId), missing = missingDetails(given), confirms = !!area || !!other || !missing.length;
   const question = other ? "Should I look for this: " + list(other) + "?" : area ? "Is “" + area + "” the area?" : missing.length ? "What " + listed.format(missing) + " should I check?" : note ? "Should I search without that?" : "Should I search for this?";
   const body = first ?? (list(given) ? "So far I have: " + list(given) + ". " : "") + note + question;
-  // A yes to this question covers every detail it shows. Otherwise one that came from the planner still needs a yes.
-  const { unconfirmed, ...details } = given, waits = unconfirmed && (area || other || missing.length);
-  const pending = await createDomainConfirmation(db, prompts, { ...kind, payload: { version: 1, given: waits ? given : details, ...(area ? { area } : {}), ...(other ? { other } : {}) }, displayedSummary: body,
+  const pending = await createDomainConfirmation(db, prompts, { ...kind, payload: { version: 1, given, ...(area ? { area } : {}), ...(other ? { other } : {}) }, displayedSummary: body,
     expiresAt: new Date(Date.parse(input.now) + 24 * 60 * 60_000).toISOString(), now: input.now, idempotencyKey: kind.sessionId + ":" + input.eventId });
   return { body: body + (row?.complete ? " Your " + row.area + " search is unchanged." : ""), choices: confirms ? [yesButton(pending.token)] : undefined };
 }
@@ -974,15 +976,17 @@ async function changeHome(db: AppDatabase, input: Turn & { phone: string }, chos
   if (answer && (aboutOther ? !other || other.confirmation.id !== about?.other : !search || search.id !== about?.search?.id || search.version !== about.search.version)) return stale;
 
   if (other && !(search && aboutSaved)) {
-    const { given: before = {}, area, other: offered } = other.confirmation.payload, question = other.confirmation;
+    const { given: before = {}, area, other: offered } = other.confirmation.payload, question = other.confirmation, asksKind = !replaces && question.payload.version === 0;
     // “To rent please, my lease is ending” answers whether they want to rent, buy or book a short stay.
-    if (wantsToRent && question.payload.version === 0 && !Object.keys(wanted).length) return askHome(db, input, row, {}, { note });
+    if (wantsToRent && asksKind && !Object.keys(wanted).length) return askHome(db, input, row, before, { note });
     // A complete home is only offered, so a correction changes the offer and a no keeps the details given before.
     const offering = offered ?? (missingDetails(before).length ? undefined : before);
     // Another home takes nothing from this one and is only offered, so a no keeps this one.
-    const second = starts && !!(area || homeLimits(offering ?? before)), from = second ? {} : offering ?? before;
+    const second = starts && !asksKind && !!(area || homeLimits(offering ?? before)), from = second ? {} : offering ?? before;
     const said = newDetails(from, wanted), home = merged(from, said);
-    const kept = second && offering ? { ...(homeLimits(before) ? before : offering), unconfirmed: true as const } : before;
+    // The offer is the first home too, unless it is another one or changes what was given before.
+    const sameHome = offering && !Object.keys(newDetails(offering, { ...before, unconfirmed: undefined })).length;
+    const kept = second && offering ? { ...(sameHome ? offering : before), unconfirmed: true as const } : before;
     // From here this home has one question, like any other home that is not saved.
     if (replaces) await dropOther();
     if (Object.keys(said).length) return second || offering || !missingDetails(home).length ? askHome(db, input, row, kept, { area, other: home, note })
@@ -1204,7 +1208,8 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
         newSearch = true;
         ({ criteria, areaToConfirm, other, several } = change);
         // Loose words may not be what the person wants, so a home with a detail from them is shown before it is saved.
-        given = { ...(change.fresh ? {} : before), ...(change.loose && !other ? { unconfirmed: true as const } : {}) };
+        // Only a yes to the whole home ends that, never another detail.
+        given = { ...(change.fresh ? {} : before), ...(change.agreed ? { unconfirmed: undefined } : {}), ...(change.loose && !other ? { unconfirmed: true as const } : {}) };
       }
     } else if (asked) {
       // “I need a duplex” right after the question adds to the same home. A request for another area is another home.

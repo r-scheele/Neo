@@ -848,6 +848,12 @@ test("signed planner hints can open a review but never grant consent", async t =
     else assert.match(reply, /^Okay, I won’t look for that home\./);
     assert.deepEqual([await statuses(phone), (await opened(phone)).map(({ id }) => id).sort()], [["draft"], ["new_home", ...(pick === "Keep looking" ? ["replacement_home"] : []), "saved_home"]], pick);
   }
+  // The plan may note where that place is. A plan that also asks for a product is about more than stopping.
+  for (const [path, value, stops] of [["buyer.location", "Ikeja", true], ["buyer.productQuery", "a fridge", false]] as const) {
+    const phone = await searching();
+    const reply = await ends(phone, found, "", { proposedStateChanges: [{ operation: "set", path, value }] } as typeof override);
+    assert.equal(/^Should I stop looking for/.test(reply), stops, path);
+  }
   await ends(all, found);
   assert.equal(await press(all, "Stop both"), "I stopped looking for both homes. You won’t get more alerts for your saved search.");
   assert.deepEqual([await statuses(all), await opened(all)], [["deleted"], []]);
@@ -899,7 +905,8 @@ test("signed planner hints can open a review but never grant consent", async t =
     const phone = person();
     for (const words of before) assert.equal(await starts(phone, words), "What area, apartment type and yearly rent limit should I check?");
     assert.equal(await starts(phone, "Somewhere in Ibadan", { area: "Ibadan", kind: "flat" }), "So far I have: Ibadan. What apartment type and yearly rent limit should I check?");
-    assert.equal(await tell(phone, "2 bedroom, 800k"), "So far I have: 2 bedroom, Ibadan, up to ₦800,000 a year. Should I search for this?");
+    for (const [words, rent] of [["2 bedroom, 800k", "800,000"], ["900k", "900,000"]])
+      assert.equal(await tell(phone, words, "answer"), `So far I have: 2 bedroom, Ibadan, up to ₦${rent} a year. Should I search for this?`);
     assert.deepEqual(await areas(phone), []);
     await tell(phone, "yes");
     assert.deepEqual(await areas(phone), ["Ibadan"]);
@@ -909,7 +916,8 @@ test("signed planner hints can open a review but never grant consent", async t =
   const sets = (path: string, value: string) => ({ proposedStateChanges: [{ operation: "set", path, value }] }) as typeof override, entities = { location: "Yaba", size: "one bedroom", maximumPriceNaira: 1_200_000 };
   for (const [more, note] of [[sets("buyer.deliveryTiming", "by March"), leftOut], [sets("buyer.productQuery", "chairs"), leftOut], [{ requiredTools: ["search_products"] }, leftOut],
     [{ extractedEntities: { ...entities, deliveryTiming: "by March" } }, leftOut], [{ extractedEntities: { ...entities, productQuery: "a fridge" } }, leftOut], [{ extractedEntities: { ...entities, minimumPriceNaira: 800_000 } }, leftOut],
-    [{ extractedEntities: { ...entities, productQuery: "one bedroom flat in Yaba" } }, ""], [sets("buyer.productQuery", "one bedroom flat"), ""], [sets("buyer.location", "Yaba"), ""], [{ conversationalAct: "closing" }, ""]] as [typeof override, string][]) {
+    [{ extractedEntities: { ...entities, productQuery: "one bedroom flat in Yaba" } }, ""], [sets("buyer.productQuery", "one bedroom flat"), ""], [sets("buyer.location", "Yaba"), ""], [{ conversationalAct: "closing" }, ""], [{ confirmationProvided: true }, ""],
+    [{ extractedEntities: { ...entities, productQuery: "furnished one bedroom flat near Unilag" } }, ""], [{ extractedEntities: { ...entities, productQuery: "curtains for my flat" } }, leftOut]] as [typeof override, string][]) {
     assert.equal(await wants(person(), leavingHome, "", yaba, "start_home", more), note + offersYaba, JSON.stringify(more));
   }
   // A saved search stays until the person chooses to replace it.
@@ -938,6 +946,7 @@ test("signed planner hints can open a review but never grant consent", async t =
     await starts(phone, "My lease is ending, help me", first);
     assert.equal(await starts(phone, "My mum also has to move, three bedrooms for her", { kind: "three bedroom" }), `So far I have: ${details}. Should I look for this: three bedroom?`);
     assert.match(await tell(phone, "no"), new RegExp(`^So far I have: ${details}\\. `));
+    await tell(phone, "1.3m");
     assert.deepEqual(await areas(phone), []);
   }
   // A correction of the home Neo has open keeps its other details, also when the planner calls it a start.
@@ -954,6 +963,18 @@ test("signed planner hints can open a review but never grant consent", async t =
   const renting = person();
   await tell(renting, "I’m looking for an apartment");
   assert.equal(await starts(renting, "To rent please, my lease is ending", {}, "new_home"), "What area, apartment type and yearly rent limit should I check?");
+  // What they gave before that question stays.
+  for (const item of ["new_home", ""]) for (const [now, reply] of [[{}, "So far I have: two bedroom apartment. What area and yearly rent limit should I check?"], [{ area: "Yaba" }, "So far I have: two bedroom apartment, Yaba. What yearly rent limit should I check?"]] as [Wanted, string][]) {
+    const phone = person();
+    await tell(phone, "I need a two bedroom apartment");
+    assert.equal(await starts(phone, "To rent please, my lease is ending", now, item), reply);
+  }
+  // A detail that was only offered comes back with the first home.
+  const limit = person();
+  await tell(limit, "I need a two bedroom flat in Ajah");
+  assert.match(await wants(limit, "2m is the most I can do", "new_home", { rent: 2_000_000 }), /Should I look for this: two bedroom flat, Ajah, up to ₦2,000,000 a year\?/);
+  await starts(limit, "My mum also has to move, three bedrooms for her", { kind: "three bedroom" });
+  assert.match(await tell(limit, "no"), /^So far I have: two bedroom flat, Ajah, up to ₦2,000,000 a year\. /);
   // A change that waited for “Which home do you mean?” does not reach a home they start now.
   const waited = await pair();
   assert.match(await wants(waited, "1.5m is the most I can pay", "", { rent: 1_500_000 }), /^Which home do you mean/);
@@ -963,7 +984,8 @@ test("signed planner hints can open a review but never grant consent", async t =
   // Right after Neo asked, words that say more than the details may be a question or about someone else. They never save a search by themselves.
   const askedHome = async () => { const phone = person(); await tell(phone, "I’m looking for an apartment"); await tell(phone, "Rent"); return phone; };
   for (const words of ["My friend pays 2m a year for a two bedroom flat in Yaba", "Is 1.5m a year fair for a two bedroom flat in Surulere?", "My brother just rented a three bedroom flat in Ikeja for 4m",
-    "The two bedroom flat we saw in Lekki was 3m, too much", "Two bedroom flat in Yaba for 2m?", "Flat in Yaba, 2 bedroom, is 2m okay?", "Two bedroom in Lekki is 3m"]) {
+    "The two bedroom flat we saw in Lekki was 3m, too much", "Two bedroom flat in Yaba for 2m?", "Flat in Yaba, 2 bedroom, is 2m okay?", "Two bedroom in Lekki is 3m",
+    "Rent is 3m for a two bedroom in Lekki", "The price is 2m, two bedroom flat in Yaba", "It is 2m for two bedroom flat in Yaba", "Two bedroom flat, Yaba, it’s 2m"]) {
     const phone = await askedHome();
     started = calls;
     // Neo answers one of them as a question about listings. That saves nothing either.
@@ -994,8 +1016,17 @@ test("signed planner hints can open a review but never grant consent", async t =
   failure = true; handlers = runtime(true);
   assert.match(await tell(partly, "My friend rents a two bedroom flat in Yaba"), /^So far I have: two bedroom flat, Yaba\. What yearly rent limit/);
   assert.equal(await tell(partly, "1.5m a year"), "So far I have: two bedroom flat, Yaba, up to ₦1,500,000 a year. Should I search for this?");
+  // Another detail is not a yes. Only a yes to the whole home saves it.
+  assert.equal(await tell(partly, "1.6m a year"), "So far I have: two bedroom flat, Yaba, up to ₦1,600,000 a year. Should I search for this?");
   failure = false; handlers = runtime(true, true, true);
   assert.deepEqual(await areas(partly), []);
+  await tell(partly, "yes");
+  assert.deepEqual(await stored(partly), [{ area: "Yaba", type: "two bedroom flat", rent: "160000000" }]);
+  // What someone wants, as a statement, is saved as before without the planner.
+  const stated = await askedHome();
+  started = calls;
+  await tell(stated, "Two bedroom flat, the area is Yaba, my budget is 1.5m");
+  assert.deepEqual([await areas(stated), calls - started], [["Yaba"], 0]);
   // An answer about the home they want is used, also when the plan asks for something else as well.
   for (const more of [{ proposedStateChanges: [{ operation: "set", path: "buyer.productQuery", value: "a fridge" }] }, { requiredTools: ["search_products"] }] as (typeof override)[]) {
     const phone = await askedHome();
