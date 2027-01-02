@@ -2,7 +2,7 @@ import { operationErrorMetadata } from "../../../platform/neo-api/src/neo-core/o
 import { maskLongNumbers } from "../../../platform/neo-api/src/shared/conversation-about-neo";
 import { fixtureIntent, fixtureReply } from "./fixture-turn";
 import { simulatedWatchRegistration } from "./property-watch-worker";
-import { type HomeChange, type TurnFocus, homeQuestionAsked, openHomes, reviewHomeFocus, propertyWatch, propertyWatchIntent, stopMonitoring } from "./property-watch";
+import { type HomeChange, type TurnFocus, homeQuestionAsked, openHomes, reviewHomeFocus, propertyWatch, propertyWatchIntent, stopMonitoring, noteSaving } from "./property-watch";
 import { taskConversation, taskConversationIntent } from "./task-conversation";
 import { redactSecretsDeep } from "../../../platform/neo-api/src/shared/secret-redaction";
 import type { OpenItem } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
@@ -86,8 +86,9 @@ export async function openItemsFor(db: AppDatabase, event: WhatsAppInboundWebhoo
 // Only an intent read may run before the inbox duplicate check. A tap is never inferred from typed text.
 export async function preparePrivateTurn(db: AppDatabase, event: WhatsAppInboundWebhookEvent, now: string,
   options: PrivateTurnOptions & { focus?: TurnFocus; provider?: { name: string }; assistantToolsEnabled?: boolean; stagingCommerceEnv?: RuntimeEnv; homesBrowseTenantId?: string; inboxEvent?: { id: string } },
+  // `note_saving`: another answer goes out, and the open home only keeps the wish whether to save it.
   // `unread_home`: the planner failed. Neo then only asks, and only when it just asked about a home or the message mentions one.
-  review?: "start_home" | "resume_home" | "leave_home" | "change_home" | "stop_home" | "request_home_alert" | "unread_home", homeChange?: HomeChange & { mentioned?: boolean },
+  review?: "start_home" | "resume_home" | "leave_home" | "change_home" | "stop_home" | "request_home_alert" | "unread_home" | "note_saving", homeChange?: HomeChange & { mentioned?: boolean },
 ): Promise<((tx: AppDatabase, userId: string, focus?: TurnFocus) => Promise<ReturnType<typeof presentPrivateReply>>) | undefined> {
   const route = event.channelRoute;
   const phone = canonicalParticipantPhoneKeyOf(event.fromPhoneNumber);
@@ -150,6 +151,9 @@ export async function preparePrivateTurn(db: AppDatabase, event: WhatsAppInbound
             registerWatch = simulatedWatchRegistration({ route, homesTenantId: homesBrowseTenantId, userId });
         } catch { /* Keep alerts hidden when delivery cannot be verified. */ }
       }
+      // A wish about saving holds whatever else the message is about.
+      if (review && review !== "start_home" && review !== "change_home" && homeChange?.save) await noteSaving(tx, { ...probe, userId, focus }, homeChange.save);
+      if (review === "note_saving") return presentPrivateReply("property", { body: "" });
       if (review === "resume_home" || review === "leave_home" || review === "request_home_alert") return presentPrivateReply("property", await reviewHomeFocus(tx,
         { ...probe, userId, focus }, review, !!registerWatch));
       const deliveryAvailableAt = async (dueAt: string) => await options.reminderDeliveryAvailable?.(route, phone, dueAt, tx) === true;

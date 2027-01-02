@@ -60,7 +60,7 @@ test("one planner call supplies a bounded hint and old plans still work", async 
   });
   const planner = createOpenAiConversationPlanner({ apiKey: "test", baseUrl: "https://model.invalid", maximumAttempts: 1 });
   assert.equal(planner.promptVersion, "neo-whatsapp-planner-prompt-v30");
-  assert.equal(planner.schemaVersion, "neo-whatsapp-conversation-plan-v7");
+  assert.equal(planner.schemaVersion, "neo-whatsapp-conversation-plan-v8");
   assert.equal((await planner.plan({ messageType: "text", body: "Keep me posted", offered: capabilitiesForTurn({ commerceEnabled: true, privateTurns: true, homes: true }) })).purpose, "request_home_alert");
   assert.equal(calls, 1);
 });
@@ -1086,10 +1086,10 @@ test("signed planner hints can open a review but never grant consent", async t =
     await tell(phone, "yes");
     assert.deepEqual(await stored(phone), [{ area: "Yaba", type: "two bedroom flat", rent: "150000000" }]);
   }
-  // A rent per month is shown as the yearly rent the planner worked out. “Don’t save” never saves, whatever the plan says.
+  // A rent per month is shown as the yearly rent the planner worked out. A refusal that the plan missed is not saved either: Neo asks.
   const plain = await askedHome();
   assert.equal(await wants(plain, "a flat in Yaba, 50k a month", "new_home", { area: "Yaba", kind: "flat", rent: 600_000 }), "So far I have: Yaba, up to ₦600,000 a year. What apartment type should I check?");
-  assert.match(await wants(plain, "I don’t want you to save a two bedroom flat in Yaba for 1m", "new_home", { area: "Yaba", kind: "two bedroom flat", rent: 1_000_000 }), /Yaba, up to ₦1,000,000 a year\..* Nothing was saved\.$/s);
+  assert.match(await wants(plain, "I don’t want you to save a two bedroom flat in Yaba for 1m", "new_home", { area: "Yaba", kind: "two bedroom flat", rent: 1_000_000 }), /Should I look for this: two bedroom flat, Yaba, up to ₦1,000,000 a year\?$/);
   assert.deepEqual(await areas(plain), []);
   generated.length = 0;
   // With no home open the plan is wrong, so the message gets an ordinary answer. A saved search without its details is no home to change.

@@ -178,6 +178,13 @@ test("a word such as bed or home never stops a sale or saved request that the pl
   }
 });
 
+test("with the planner down, a message for a seller or about a job keeps its fixed answer", async () => {
+  assert.match((await send(person(), "Contact the seller of the bed frame", { fails: true })).text, /I haven’t contacted anyone/);
+  const phone = person();
+  await send(phone, "I need a two bedroom flat", { plan: { purpose: "start_home", intent: "unknown", extractedEntities: { size: "two bedroom flat" } } as Partial<ConversationPlan> });
+  assert.match((await send(phone, "I need a job in Lagos", { fails: true })).text, /can’t start a new job search/);
+});
+
 test("a message with an identity number, or sent while a person is helping, starts no home search", async () => {
   const seen: ConversationPlannerInput[] = [], home = { purpose: "start_home", intent: "unknown", extractedEntities: { location: "Yaba", size: "two bedroom flat" } } as Partial<ConversationPlan>;
   assert.match((await send(person(), "I need a two bedroom flat in Yaba", { plan: home })).text, /So far I have: two bedroom flat, Yaba/);

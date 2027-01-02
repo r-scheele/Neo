@@ -38,7 +38,7 @@ async function send(body: string | undefined, from: string, messageType: "text" 
   return (await ingestWhatsAppWebhook(db, {
     verifiedEvent: { eventId, providerMessageId: eventId, fromPhoneNumber: from, channelRoute, body, messageType, rawPayload: {}, forwarded,
       ...(messageType === "image" ? { media: { id: "media-1", kind: "image" as const } } : {}) },
-    provider, conversationPlanner: planner, privateTurnsEnabled: true, commerceEnabled: true, assistantToolsEnabled: true, savedRequestsEnabled: true, itemAlertsAvailable: alerts, priceAlertsAvailable,
+    provider, conversationPlanner: planner, privateTurnsEnabled: true, commerceEnabled: true, assistantToolsEnabled: true, savedRequestsEnabled: true, itemAlertsAvailable: alerts, priceAlertsAvailable, homesBrowseTenantId: "neo-homes",
   })).outboundMessage as any;
 }
 const text = (message: any) => String(message?.body);
@@ -203,4 +203,17 @@ test("with match alerts open, the confirmed request offers the alert as a separa
   assert.match(text(saved), /Alerts are separate and off until you turn them on/);
   const disclosed = await press(from, saved, "Tell me at once", true);
   assert.match(text(await press(from, disclosed, "Turn on alerts", true)), /Alerts are on/);
+});
+
+test("an open home changes nothing for a price watch that the planner could not read", async () => {
+  read.set("I need a two bedroom flat", { intent: "unknown", conversationalAct: "chat", purpose: "start_home", extractedEntities: { size: "two bedroom flat" } });
+  const from = phone();
+  assert.match(text(await send("I need a two bedroom flat", from)), /So far I have: two bedroom flat/);
+  await send("find black sneakers", from);
+  read.set("Watch the price for me.", { unclear: true, clarificationQuestion: "Which one do you mean?" });
+  try {
+    const offered = await watch(from);
+    assert.match(text(offered), /black sneakers/);
+    assert.ok(buttons(offered).some(button => button.title === "Save request"));
+  } finally { read.delete("Watch the price for me."); }
 });
