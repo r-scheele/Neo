@@ -36,8 +36,9 @@ export function recentPhoto(
 }
 
 /**
- * Whether a typed message is about that photo: the planner understood it so, or the words plainly say so. What a refusal, a sale or
- * a link means is the planner's to judge, not a word list's. The caller downloads the photo again; nothing is copied or stored here.
+ * Whether a typed message is about that photo: the planner understood it so, or the words plainly say so. Whether Neo may use the photo is
+ * settled before this (`readPhotoWords`). What a sale or a link means is the planner's to judge. The caller downloads the photo again; nothing is
+ * copied or stored here.
  */
 export function asksAboutPhoto(event: Pick<WhatsAppInboundWebhookEvent, "messageType" | "body" | "forwarded">, aboutPhoto?: boolean): boolean {
   return event.messageType === "text" && !event.forwarded && (Boolean(aboutPhoto) || pointsAtPhoto(event.body ?? ""));

@@ -81,7 +81,8 @@ import { listingIntent as ownListingIntent, listingView } from "./listing-view";
 import { privateSale, saleAction, saleFollowUp, saleFields, saleDescription, type SalePhoto } from "./private-sale";
 import { reminderReviewCancel } from "./task-conversation";
 import { presentPrivateReply } from "./private-presentation";
-import { asksAboutPhoto, recentPhoto } from "./shopping-photo-reference";
+import { LEAVE_PHOTO_OUT, PHOTO_LEFT_OUT, PHOTO_QUESTION, readPhotoWords, USE_PHOTO } from "./photo-permission";
+import { asksAboutPhoto, pointsAtPhoto, recentPhoto } from "./shopping-photo-reference";
 import { expired as expiredPrivateReply, openItemsFor, preparePrivateTurn, privateRouteAllowed, verifiedPrivateHomesRoute, type PrivateTurnOptions } from "./private-turn";
 import { preparePreferenceTurn, replyPreferencesFor } from "./preference-turn";
 import { activityIntent, activityView } from "./activity-turn";
@@ -91,7 +92,7 @@ import { publicHousingSearch } from "../../../platform/neo-api/src/homes/public-
 import { browsePersonalItem } from "../../../platform/neo-api/src/commerce/item-matching";
 import { buyerWant, handleSavedRequestTurn, priceTrackOffer, savedRequestIntent, savedRequestProduct } from "./saved-requests";
 import { applyNotificationCommand, hasAppliedNotificationStop, notificationCommandReply, parseNotificationCommand } from "../../../platform/neo-api/src/shared/notifications/preferences";
-import { bindChoices, choiceSubjectVersion, isBoundControlId, resolveBoundChoice, tappedLabel, TAP_ONLY_REPLY } from "./commerce-bound-choices";
+import { bindChoices, choiceSubjectVersion, isBoundControlId, PHOTO_ANSWER, resolveBoundChoice, tappedLabel, TAP_ONLY_REPLY } from "./commerce-bound-choices";
 import { AsyncLocalStorage } from "node:async_hooks";
 
 const CONVERSATION_HISTORY_MAX_AGE_MS = 90 * 86_400_000;
@@ -590,9 +591,21 @@ export async function ingestWhatsAppWebhook(
   // Who runs a shop is a record. Neither a message, a planner's guess nor an earlier turn can decide it.
   const sender = commerceEnabled ? await findUserByPhoneNumber(db, event.fromPhoneNumber) : undefined;
   const ownsShop = Boolean(sender && await merchantForOwner(db, sender.id));
-  const recoverSession = (session: ChatSessionRecord) => commerceEnabled && !ownsShop && !event.flowResponse
-    ? withoutShopWork(session, event.body) : recoverDeniedSellerRead(session);
-  const existingSession = previousSession && recoverSession(previousSession);
+  // Unless the words plainly let Neo use the photo, this turn doesn't offer it to a model, download it or keep the reference the photo
+  // buttons read, whatever a model says. The transaction that answers the message clears that reference on every route. When the words are
+  // unclear, Neo may ask; the photo then waits as `heldItemPhoto`, which only a yes to that question reads.
+  const photosBefore = previousSession && readChatMetadata(previousSession);
+  const photoBefore = [photosBefore?.pendingItemPhoto, photosBefore?.heldItemPhoto].find((photo) => photo && photo.expiresAt > Date.parse(now));
+  const photoWords = readPhotoWords(event.messageType === "text" || event.messageType === "image" ? event.body : undefined), { permission } = photoWords;
+  const photoUnclear = permission === "unclear" || (permission === "clear" && event.messageType === "text" && photoBefore === photosBefore?.heldItemPhoto
+    && Boolean(photoBefore) && (photoWords.named || pointsAtPhoto(event.body ?? "")));
+  const photoWithheld = permission === "refused" || photoUnclear;
+  const photoNote = photoWithheld && (event.messageType === "image" || photoBefore) ? PHOTO_LEFT_OUT : undefined;
+  const recoverSession = (stored: ChatSessionRecord, heldItemPhoto?: ChatMetadata["heldItemPhoto"]) => {
+    const session = photoWithheld ? { ...stored, metadata: { ...readChatMetadata(stored), pendingItemPhoto: undefined, heldItemPhoto } } : stored;
+    return commerceEnabled && !ownsShop && !event.flowResponse ? withoutShopWork(session, event.body) : recoverDeniedSellerRead(session);
+  };
+  const existingSession = previousSession && recoverSession(previousSession, photosBefore?.heldItemPhoto);
   // Resolve an engine-rendered category-browse offer before any planner/model work, so a matched tap or
   // typed reply (number, ordinal, exact label) performs no model call. Any later turn retires the offer.
   const openCategoryOfferId = existingSession ? readChatMetadata(existingSession).presentation?.categoryBrowseOffer?.offerId : undefined;
@@ -603,7 +616,7 @@ export async function ingestWhatsAppWebhook(
     return answerTapWithoutTurn(db, { event, provider, now, routeConversationIdentity, inboxEvent: input.lateEvent ? undefined : input.inboxEvent });
   }
   const boundChoice = commerceEnabled && categoryResolution.kind === "none"
-    ? await resolveTurnChoice(db, existingSession, event, now)
+    ? await resolveTurnChoice(db, existingSession, event, now, photoWords.answer)
     : { kind: "none" as const };
   if (boundChoice.kind === "stale_tap" || boundChoice.kind === "repeat_tap" || boundChoice.kind === "repeat_publication" || boundChoice.kind === "stale_publication" || boundChoice.kind === "expired_order_card") {
     return answerTapWithoutTurn(db, {
@@ -825,7 +838,7 @@ export async function ingestWhatsAppWebhook(
   const plannerInput: ConversationPlannerInput = {
     body: event.body,
     messageType: event.messageType,
-    mediaUrl: event.mediaUrl,
+    mediaUrl: photoWithheld ? undefined : event.mediaUrl,
     // What someone is on record is not what they are doing now: a shop owner who is just talking has no seller task open.
     session: !commerceEnabled || !planningSession ? undefined
       : chatIntentValue(planningSession.currentIntent) && planningSession.currentIntent !== "unknown" ? planningSession
@@ -875,6 +888,7 @@ export async function ingestWhatsAppWebhook(
   if (commerceEnabled && ((listingControl && !ownListing) || heldSale || (saleControl && !saleTap && !draftTap) || (!activityTurn && event.messageType === "interactive" && event.body?.startsWith("activity:")))) {
     return answerTapWithoutTurn(db, {
       event: { ...event, body: heldSale || saleControl || listingControl ? "An earlier listing option" : "An earlier activity option" }, provider, now, routeConversationIdentity,
+      photoWithheld: photoWithheld ? { note: photoNote } : undefined,
       inboxEvent: input.lateEvent ? undefined : input.inboxEvent,
       respond: async (tx, session) => conversationSupportHold || input.lateEvent
         ? { supersedes: false }
@@ -932,7 +946,7 @@ export async function ingestWhatsAppWebhook(
       && !parseBuyerProductReference(event.body) && !parseBuyerGoalTerminalRequest(event.body)
       && !parseBuyerWorkflowReference(event.body) && !parseSellerWorkflowReference(event.body)) {
     const shop = await outsideShopTurn(db, event, { userId: existingSession.userId, chatSessionId: existingSession.id }, now);
-    shopKeepsPhoto = Boolean(shop?.photoLinked);
+    shopKeepsPhoto = Boolean(shop?.photoLinked) && !photoWithheld;
     if (shop) privateTurn = async (_tx, userId) => userId === existingSession.userId
       ? presentPrivateReply("shopping", shop) : expiredPrivateReply("shopping");
   }
@@ -980,7 +994,8 @@ export async function ingestWhatsAppWebhook(
   const savedRequest = savedRequestsOpen && savedRequestOwned;
   const photoChoice = privateEnabled && boundChoice.kind === "matched" && boundChoice.reply.startsWith("photo:")
     ? boundChoice.reply.slice("photo:".length) : undefined;
-  let privateReply = followSale ? { body: draftTap === "save"
+  const photoAnswer = boundChoice.kind === "matched" && PHOTO_ANSWER.test(boundChoice.reply) ? boundChoice : undefined;
+  let privateReply: Awaited<ReturnType<typeof personalSaleGuidance>> = photoAnswer ? undefined : followSale ? { body: draftTap === "save"
     ? "I couldn’t save this draft because sign-in is unavailable. Please try again later."
     : "I couldn’t open this draft. Please try again later." }
     : cancelSale ? { body: "I’ve closed this prompt. Nothing was listed." }
@@ -998,7 +1013,7 @@ export async function ingestWhatsAppWebhook(
     ? await input.ownerEntry?.(channel) : undefined;
   if (photoChoice === "Find similar" || photoChoice === "Identify item") {
     const pending = existingSession && readChatMetadata(existingSession).pendingItemPhoto;
-    const allowed = pending && channel && pending.tenantId === channel.tenantId && pending.routeId === channel.routeId
+    const allowed = pending && channel && !input.lateEvent && pending.tenantId === channel.tenantId && pending.routeId === channel.routeId
       && pending.userId === existingSession.userId && pending.userId === existingUserIdentity?.id
       && pending.expiresAt > Date.parse(now) && input.assistantToolsEnabled && conversationPlanner.assist;
     const image = allowed ? await downloadPhoto(provider, { id: pending.mediaId, kind: "image" }) : undefined;
@@ -1008,6 +1023,32 @@ export async function ingestWhatsAppWebhook(
     });
     privateReply = { body: answer?.reply ?? "I can’t read that photo now. Send it again with your question." };
   }
+  // The answer to “Should I use your photo?” goes back to the message Neo asked about, with the photo only after a yes.
+  let photoAnswerNote: string | undefined;
+  if (photoAnswer) {
+    const yes = photoAnswer.reply === "photo:yes", held = existingSession && readChatMetadata(existingSession).heldItemPhoto;
+    const mediaId = yes && held && privateEnabled && channel && !input.lateEvent && existingUserIdentity?.identity_state === "active" && existingSession.userId === existingUserIdentity.id
+      ? recentPhoto(held, { userId: existingUserIdentity.id, tenantId: channel.tenantId, routeId: channel.routeId }, now) : undefined;
+    const question = held && await db.queryOne<{ body: string | null }>("SELECT body FROM message_events WHERE id = $1 AND chat_session_id = $2 AND direction = 'inbound'", [held.messageId, existingSession.id]);
+    const assist = question?.body && input.assistantToolsEnabled ? conversationPlanner.assist : undefined;
+    const image = mediaId && assist ? await downloadPhoto(provider, { id: mediaId, kind: "image" }) : undefined;
+    const answer = assist && (image || !yes) ? await answerWithAssistant(db, assist, {
+      event: { ...event, body: question!.body! }, commerceEnabled, now, replyPreferences: await replyPreferences(),
+      chatSessionId: existingSession?.id, image, webLookupProvider: webLookupLive ? input.webLookupProvider : undefined,
+    }) : undefined;
+    if (!yes && answer) photoAnswerNote = PHOTO_LEFT_OUT;
+    privateReply = { body: answer?.reply ?? (yes ? "I can’t read that photo now. Send it again with your question." : PHOTO_LEFT_OUT) };
+  }
+  // Asked only where the planner would otherwise read the message, so it never takes over a command, a form or another step.
+  const askable = photoUnclear && privateEnabled && channel && !photoAnswer && (event.body?.length ?? 0) <= 900 && provider.downloadMedia && input.assistantToolsEnabled && conversationPlanner.assist
+    && !input.lateEvent && !hasSensitiveIdentityEvent(event) && !privacyDeletionStatusRequested && (!existingUserIdentity || existingUserIdentity.identity_state === "active")
+    && leavesWorkflowsAlone(existingSession, event.body, now);
+  const ownPhotoBefore = askable && assistantMayAnswer && sender && existingSession?.userId === sender.id
+    && recentPhoto(photoBefore, { userId: sender.id, tenantId: channel.tenantId, routeId: channel.routeId }, now);
+  const photoInQuestion = !askable ? undefined
+    : event.messageType === "image" ? event.media?.kind === "image" && event.media.id ? { mediaId: event.media.id, expiresAt: Date.parse(now) + ACTIVE_CONVERSATION_TTL_MS } : undefined
+    : ownPhotoBefore && photoBefore ? { mediaId: ownPhotoBefore, expiresAt: photoBefore.expiresAt } : undefined;
+  let heldPhoto: typeof photoInQuestion;
   let plannerRecovery: { planner: string } | undefined;
   let planned: ConversationPlan;
   let proposedIntent: ChatIntent | undefined;
@@ -1033,6 +1074,10 @@ export async function ingestWhatsAppWebhook(
   } else if (shopCommand) {
     planned = { ...groundGreetingPlan(undefined), intent: shopCommand, roleContext: "seller", needsClarification: false, clarificationQuestion: "",
       intents: [{ type: "seller_action", confidence: 1 }], conversationalAct: "none", reason: "A shop command used by name" };
+  } else if (photoInQuestion) {
+    heldPhoto = photoInQuestion;
+    privateReply = { body: PHOTO_QUESTION };
+    planned = groundGreetingPlan(planningSession);
   } else {
     try {
       // One reading per message: one already made for a home rule is used again.
@@ -1251,7 +1296,7 @@ export async function ingestWhatsAppWebhook(
       })
     : undefined;
   // A photo no step is waiting for is something to talk about. Receipts, return evidence and product photos are not.
-  const photoCandidate = !privateReply && input.assistantToolsEnabled && conversationPlanner.assist
+  const photoCandidate = !privateReply && !photoWithheld && input.assistantToolsEnabled && conversationPlanner.assist
     && event.messageType === "image" && event.media && !event.forwarded && !input.lateEvent
     && !supportRequested && !conversationSupportHold && !awaitingTypedStep && !nativePaymentReceipt && !nativeReturnContinuation
     && (!existingUserIdentity || existingUserIdentity.identity_state === "active")
@@ -1386,7 +1431,8 @@ export async function ingestWhatsAppWebhook(
     ? { question: plannedClarificationQuestion, ...await checkClarificationQuestion(conversationPlanner.checkReply, { body: event.body ?? "", question: plannedClarificationQuestion, capabilities: chatCapabilities, seller: SELLER_INTENTS.has(plan.intent) }) }
     : undefined;
 
-  const turnChoices: TurnChoices = { eventId: event.eventId, sends: 0, messageIds: [] };
+  const turnChoices: TurnChoices = { eventId: event.eventId, sends: 0, messageIds: [],
+    note: photoAnswer ? photoAnswerNote : heldPhoto ? undefined : photoNote };
   try {
     return await choicesByTurn.run(turnChoices, () => db.transaction(async (transaction) => {
     const duplicate = await transaction.queryOne<WebhookEventRow>(
@@ -1401,6 +1447,8 @@ export async function ingestWhatsAppWebhook(
     }
 
     const session = recoverSession(await getOrCreateWhatsAppSession(transaction, event.fromPhoneNumber, now, routeConversationIdentity));
+    if (photoWithheld) await forgetPhoto(transaction, session.id);
+    turnChoices.noteSessionId = session.id;
     // The reply was resolved before this transaction; retry if the conversation moved on since then.
     if (categoryResolution.kind === "matched" && !(await isCategoryBrowsePromptCurrent(transaction, session))) {
       throw new Error("Conversation state conflict; retry this inbox event.");
@@ -2096,6 +2144,11 @@ export async function ingestWhatsAppWebhook(
     if (metadata.pendingItemPhoto && !shownPhoto && !shopKeepsPhoto) {
       metadata = { ...metadata };
       delete metadata.pendingItemPhoto;
+    }
+    // A question about a photo is open for one turn. Whatever is said next answers it or ends it.
+    if (metadata.heldItemPhoto) {
+      metadata = { ...metadata };
+      delete metadata.heldItemPhoto;
     }
     let nextMetadata = metadata;
     let outboundMessage: MessageEventRecord | undefined;
@@ -2964,7 +3017,7 @@ export async function ingestWhatsAppWebhook(
         content = interactiveButtons(body, buttons);
       }
       if (privateEnabled && channel && privateReply?.prompt === "intent" && event.messageType === "image") {
-        if (event.media?.kind === "image" && event.media.id && input.assistantToolsEnabled && conversationPlanner.assist && provider.downloadMedia) {
+        if (!photoWithheld && event.media?.kind === "image" && event.media.id && input.assistantToolsEnabled && conversationPlanner.assist && provider.downloadMedia) {
           nextMetadata = { ...nextMetadata, pendingItemPhoto: {
             mediaId: event.media.id, userId: user.id, tenantId: channel.tenantId, routeId: channel.routeId,
             expiresAt: Date.parse(now) + ACTIVE_CONVERSATION_TTL_MS,
@@ -2976,6 +3029,10 @@ export async function ingestWhatsAppWebhook(
         } else {
           content = interactiveButtons("Do you want to buy or sell this item?", [{ id: "photo:Buy", title: "Buy" }, { id: "photo:Sell", title: "Sell" }]);
         }
+      }
+      if (heldPhoto && channel) {
+        nextMetadata = { ...nextMetadata, heldItemPhoto: { ...heldPhoto, userId: user.id, tenantId: channel.tenantId, routeId: channel.routeId, messageId } };
+        content = interactiveButtons(PHOTO_QUESTION, [{ id: "photo:yes", title: USE_PHOTO }, { id: "photo:no", title: LEAVE_PHOTO_OUT }]);
       }
       outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, content, now);
       conversationalReplySent = true;
@@ -9737,6 +9794,7 @@ async function insertOutboundWhatsAppMessage(
     ? bindChoices(message, { sessionId: session.id, seed: `${turn.eventId}:${++turn.sends}`, now, ttlMs: ACTIVE_CONVERSATION_TTL_MS })
     : undefined;
   const outboundMessage = normalizeOutboundMessage(session, bound?.content ?? message);
+  if (turn?.note && turn.noteSessionId === session.id && addNote(outboundMessage, turn.note)) turn.note = undefined;
   const delivery = await provider.sendMessage(outboundMessage);
   const messageId = createSortableId(new Date(now));
   if (turn && bound) turn.sent = { offer: bound.offer, messageId };
@@ -9977,6 +10035,12 @@ async function readConversationHistory(db: AppDatabase, chatSessionId: string, p
   };
 }
 
+/** What the planner may see of the stored chat. It learns that there is a photo only from `shown_photo`, never which photo. */
+function metadataForPlanning(metadata: ChatMetadata): ChatMetadata {
+  const { pendingItemPhoto, heldItemPhoto, ...rest } = withoutBoundChoiceState(metadata);
+  return rest;
+}
+
 function conversationSessionForPlanning(
   session: ChatSessionRecord,
   now: string,
@@ -9986,7 +10050,7 @@ function conversationSessionForPlanning(
       roleContext: "unknown",
       currentIntent: "unknown",
       state: "identified",
-      metadata: withoutBoundChoiceState(resetEphemeralConversationMetadata(readChatMetadata(session))),
+      metadata: metadataForPlanning(resetEphemeralConversationMetadata(readChatMetadata(session))),
     };
   }
 
@@ -9994,7 +10058,7 @@ function conversationSessionForPlanning(
     roleContext: session.roleContext,
     currentIntent: session.currentIntent,
     state: session.state,
-    metadata: withoutBoundChoiceState(readChatMetadata(session)),
+    metadata: metadataForPlanning(readChatMetadata(session)),
   };
 }
 
@@ -13120,6 +13184,18 @@ function booleanValue(value: unknown): boolean | undefined {
   return typeof value === "boolean" ? value : undefined;
 }
 
+/** False when this message has no words or no room for it, so the next one can carry it. */
+function addNote(message: WhatsAppOutboundMessage, note: string): boolean {
+  const { interactive } = message, body = interactive?.body ?? message.body;
+  if (!body || message.template || message.mediaUrl || message.location || interactive?.type === "product") return false;
+  const noted = body + "\n\n" + note;
+  const { body: short, listBody, textBody } = WHATSAPP_PRESENTATION_LIMITS;
+  if (noted.length > (!interactive ? textBody : interactive.type === "list" ? listBody : short)) return false;
+  if (interactive) message.interactive = { ...interactive, body: noted };
+  if (!interactive || message.body === body) message.body = noted;
+  return true;
+}
+
 function normalizeOutboundMessage(session: ChatSessionRecord, message: WhatsAppOutboundMessageContent): WhatsAppOutboundMessage {
   const outboundMessage =
     typeof message === "string"
@@ -13581,7 +13657,8 @@ function renderCategoryBrowseOffer(session: ChatSessionRecord, overview: Catalog
 }
 
 /** What each inbound turn's transaction sends to its own chat; the bound offer is stored when the turn commits. */
-type TurnChoices = { sessionId?: string; eventId: string; sends: number; sent?: { offer: PresentationOffer; messageId: string }; messageIds: string[] };
+/** `note` is added once, to the first reply with words that goes to `noteSessionId`, the sender's own chat. */
+type TurnChoices = { note?: string; noteSessionId?: string; sessionId?: string; eventId: string; sends: number; sent?: { offer: PresentationOffer; messageId: string }; messageIds: string[] };
 const choicesByTurn = new AsyncLocalStorage<TurnChoices>();
 const STALE_CHOICE_REPLY = "That option is out of date, so I did not change anything. Ask again for a fresh one, or type what you want to do.";
 
@@ -13600,6 +13677,8 @@ async function resolveTurnChoice(
   session: ChatSessionRecord | undefined,
   event: WhatsAppInboundWebhookEvent,
   now: string,
+  /** The button a typed answer to an open photo question stands for. */
+  photoAnswer?: string,
 ): Promise<TurnChoice> {
   const body = event.body?.trim() ?? "";
   const tapped = isBoundControlId(body);
@@ -13631,7 +13710,8 @@ async function resolveTurnChoice(
   const offer = tapped
     ? offers.find((item) => item.offerId === offerIdFromControlId(body))
     : await isLatestReply(db, session!.id, presentation?.choiceMessageId) ? current : undefined;
-  const choice = session && metadata && offer ? resolveBoundChoice(offer, { sessionId: session.id, metadata, body, now }) : undefined;
+  const typed = !tapped && !event.forwarded && metadata?.heldItemPhoto ? photoAnswer : undefined;
+  const choice = session && metadata && offer ? resolveBoundChoice(offer, { sessionId: session.id, metadata, body: typed ?? body, now }) : undefined;
   if (choice?.status === "resolved" && choice.reply.startsWith("photo:")
       && (event.forwarded || (choice.tapped && event.messageType !== "interactive"))) return { kind: "stale_tap", label };
   // Delivery and saved request controls act on the chat's own tap only: typed titles stay ordinary words and commands, and a
@@ -13863,6 +13943,11 @@ async function isCategoryBrowsePromptCurrent(db: AppDatabase, session: ChatSessi
   return latest !== undefined && latest !== null && latest.id === metadata.presentation?.categoryBrowseMessageId;
 }
 
+/** In the transaction that answers the message, so no route can leave a refused photo behind. */
+async function forgetPhoto(db: AppDatabase, sessionId: string): Promise<void> {
+  await db.execute("UPDATE chat_sessions SET metadata_json = (metadata_json::jsonb - 'pendingItemPhoto' - 'heldItemPhoto')::text WHERE id = $1", [sessionId]);
+}
+
 /** Records the inbound tap (for redelivery dedupe) and replies, leaving the conversation state untouched. */
 async function answerTapWithoutTurn(
   db: AppDatabase,
@@ -13873,6 +13958,8 @@ async function answerTapWithoutTurn(
     routeConversationIdentity?: string;
     inboxEvent?: { id: string; occurredAt: string; providerSequence?: string; receiptOrder: number };
     respond?: (transaction: AppDatabase, session: ChatSessionRecord) => Promise<TapReply>;
+    /** The message didn't let Neo use their photo. `note` says so in the reply. */
+    photoWithheld?: { note?: string };
   },
 ): Promise<{ session: ChatSessionRecord; message: MessageEventRecord; duplicate: boolean; outboundMessage?: MessageEventRecord }> {
   const { event, provider, now } = input;
@@ -13900,8 +13987,10 @@ async function answerTapWithoutTurn(
        VALUES ($1, $2, $3, $4, $5, $6)`,
       [randomUUID(), messageId, provider.name, required(event.eventId, "Provider event id"), JSON.stringify(event.rawPayload), now],
     );
-    const { outboundMessage, supersedes } = input.respond
-      ? await input.respond(transaction, session)
+    if (input.photoWithheld) await forgetPhoto(transaction, session.id);
+    const respond = input.respond;
+    const { outboundMessage, supersedes } = respond
+      ? await choicesByTurn.run({ eventId: event.eventId, sends: 0, messageIds: [], note: input.photoWithheld?.note, noteSessionId: session.id }, () => respond(transaction, session))
       : await sendOutOfDateReply(transaction, session, provider, "That list is out of date, so I did not change anything. Type a product, or \"browse categories\" for a fresh list.", now);
     // Outbox delivery drops a reply whose source is not the session's latest processed event.
     if (input.inboxEvent && supersedes) {

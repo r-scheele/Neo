@@ -6,6 +6,9 @@ import { isGenericActionLabel, normalizeLabel, offerIdFromControlId, renderPrese
 import { WHATSAPP_PRESENTATION_LIMITS as L } from "../../../platform/neo-api/src/shared/presentation/limits";
 import type { WhatsAppOutboundMessage } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
 
+/** The answers to whether Neo may use a photo. They are tied to the one photo it was asked about. */
+export const PHOTO_ANSWER = /^photo:(?:yes|no)$/;
+
 /**
  * Some Commerce rows and buttons carry an id that names no record: a position ("2") or a bare verb ("mark_ready").
  * A tap on an old message would then act on whatever is selected by now. Those ids are swapped for engine control
@@ -15,6 +18,7 @@ import type { WhatsAppOutboundMessage } from "../../../platform/neo-api/src/shar
  */
 const BOUND_REPLIES: ReadonlyArray<readonly [RegExp, CapabilityEffect]> = [
   [/^photo:(?:Buy|Sell|Find similar|Identify item)$/, "read"],
+  [PHOTO_ANSWER, "consequential"],
   [/^delivery:status:/, "read"],
   [/^delivery:cancel:/, "consequential"],
   [/^saved-request:(?:page|pick):/, "read"],
@@ -112,6 +116,9 @@ function isOrderCard(offer: PresentationOffer): boolean {
 export function choiceSubjectVersion(metadata: ChatMetadata, offer: PresentationOffer): string {
   const { sellerOrders, sellerCustomers, buyerDiscovery, buyerReturn, buyerRetention, orderTracking, productCreation } = metadata;
   if (isOrderCard(offer)) return `${ORDER_VERSION}${sellerOrders?.selectedOrderId}`;
+  if (offer.interaction.choices.some((choice) => PHOTO_ANSWER.test(String(choice.action.args.reply)))) {
+    return `photo:${createHash("sha256").update(JSON.stringify(metadata.heldItemPhoto ?? null)).digest("hex").slice(0, 16)}`;
+  }
   return createHash("sha256").update(JSON.stringify([
     sellerOrders?.selectedOrderId, sellerOrders?.orderIds,
     sellerCustomers?.selectedBuyerId, sellerCustomers?.buyerIds,

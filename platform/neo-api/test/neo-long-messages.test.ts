@@ -2,6 +2,7 @@ import "./support/block-network";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { createOpenAiConversationPlanner, ingestWhatsAppWebhook, mockCatalogueAiProvider } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
+import { photoPermission } from "../../../whatsapp/neo-commerce/src/photo-permission";
 import { createProduct, createProductVariant, publishProduct, searchPublishedProducts } from "../src/commerce/catalog";
 import { createMerchant, createStore, createUser } from "../src/commerce/commerce";
 import { extractHomesFollowUpDemandCriteria, isHomesSupplyIntent, type HomesDemandContext } from "../src/homes/homes-language";
@@ -138,6 +139,9 @@ test("the work to read a message grows in step with its length", () => {
     ["products named again and again", product, (length) => repeat("I asked for shoes ")(length * 4)],
     ["dots inside a question", asksAboutWebAccess, (length) => `a${".".repeat(length)}b`],
     ["words that start a request", isHomesSupplyIntent, repeat("list ")],
+    ["words that could refuse a photo", photoPermission, repeat("stop avoid never ")],
+    ["a photo named again and again", photoPermission, repeat("use my photo and it ")],
+    ["things that cannot be found", photoPermission, repeat("i can't find the one ")],
   ];
   // CPU time of this thread, not time on the clock, so a busy machine does not count. Some machines count it in steps of a millisecond or
   // more, so both sides read the same number of characters: one long message, or sixteen short ones. The best of a few runs leaves out one-off work.
