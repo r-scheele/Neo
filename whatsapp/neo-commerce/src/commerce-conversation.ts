@@ -4937,6 +4937,7 @@ async function sellerOrderListReply(
 ): Promise<{ sellerOrders: SellerOrdersMetadata; state: string; outboundMessage: MessageEventRecord; merchant: MerchantRecord }> {
   const orders: OrderRecord[] = [];
   for (const order of await ordersForMerchant(db, merchant.id)) {
+    if (!nextSellerOrderAction(order)) continue;
     const quote = await latestPendingShipmentQuote(db, order.id);
     const booking = quote ? await shipmentBookingStateForQuote(db, quote.id) : undefined;
     if (booking && ["pending", "processing", "retry", "reconciling"].includes(booking.status)) continue;
@@ -11015,7 +11016,8 @@ function sellerCustomerSummaryFact(customer: SellerCustomerRecord): SellerCustom
 async function sellerOrderWorkListFacts(db: AppDatabase, merchant: MerchantRecord): Promise<SellerOrderSummaryToolFact[]> {
   const facts: SellerOrderSummaryToolFact[] = [];
   for (const order of await ordersForMerchant(db, merchant.id)) {
-    const action = nextSellerOrderAction(order, await latestPendingShipmentQuote(db, order.id));
+    // A quote can only remove or rename an action, so an order without one needs no quote read.
+    const action = nextSellerOrderAction(order) && nextSellerOrderAction(order, await latestPendingShipmentQuote(db, order.id));
     if (!action) continue;
     facts.push({
       orderId: order.id,
@@ -14385,7 +14387,7 @@ async function sellerOrderListMessage(db: AppDatabase, orders: OrderRecord[]): P
     {
       title: "Needs action",
       rows: await Promise.all(orders.map(async (order, index) => {
-        const action = nextSellerOrderAction(order, await latestPendingShipmentQuote(db, order.id));
+        const action = nextSellerOrderAction(order) && nextSellerOrderAction(order, await latestPendingShipmentQuote(db, order.id));
 
         return {
           id: String(index + 1),

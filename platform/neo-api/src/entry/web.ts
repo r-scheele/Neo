@@ -98,7 +98,7 @@ import {
   updateProductForStore,
   updateProductVariantForStore,
 } from "../commerce/catalog";
-import { addUserRole, addressForUser, createAddress, createUser, findUserByPhoneNumber, getMerchant, getStore, getUser, setMerchantPickupAddress, storeForMerchant, type AddressRecord, type MerchantRecord, type StoreRecord, type UserRecord } from "../commerce/commerce";
+import { addUserRole, addressForUser, createAddress, createUser, findUserByPhoneNumber, getMerchant, getStore, getUser, getUsers, setMerchantPickupAddress, storeForMerchant, type AddressRecord, type MerchantRecord, type StoreRecord, type UserRecord } from "../commerce/commerce";
 import {
   sellerCustomerForMerchant,
   sellerCustomersForMerchant,
@@ -139,6 +139,7 @@ import {
   getMerchantOrderByNumber,
   getOrder,
   getOrderByNumber,
+  orderStatusCountsForMerchant,
   ordersForMerchant,
   transitionOrderStatus,
   type OrderRecord,
@@ -150,6 +151,7 @@ import {
   queuePaymentInitialization,
   latestPaymentReceiptForPayment,
   paymentForOrder,
+  paymentsForOrders,
   reconcilePaymentManually,
   reviewPaymentReceipt,
   submitPaymentReceipt,
@@ -208,7 +210,7 @@ import {
 } from "../commerce/seller-catalog-import";
 import { queueSellerCustomerFollowUpAction } from "../commerce/seller-conversation-actions";
 import { getSellerAttentionSummary, type SellerAttentionSummary } from "../commerce/seller-attention";
-import { createLogisticsProviderFromEnv, latestPendingShipmentQuote, shipmentBookingStateForQuote, shipmentForOrder, shipmentQuoteAddresses, trackingEventsForShipment, type LogisticsAddress, type LogisticsProvider, type ShipmentQuoteRecord, type ShipmentRecord, type TrackingEventRecord } from "../shared/shipments";
+import { createLogisticsProviderFromEnv, latestPendingShipmentQuote, shipmentBookingStateForQuote, shipmentForOrder, shipmentQuoteAddresses, shipmentsForOrders, trackingEventsForShipment, type LogisticsAddress, type LogisticsProvider, type ShipmentQuoteRecord, type ShipmentRecord, type TrackingEventRecord } from "../shared/shipments";
 import { assignSupportCase, resumeSupportCase, supportQueueItems, type SupportQueueItem } from "../shared/support";
 import { conversationShadowTrace, type ConversationShadowTrace } from "../shared/conversation-shadow";
 import { conversationQualityDashboard, type ConversationQualityDashboard } from "../shared/conversation-quality-operations";
@@ -2600,14 +2602,13 @@ export async function getSellerOrdersPage(
   options: { filterStatus?: OrderStatus } = {},
 ): Promise<SellerOrdersPage> {
   const dashboard = await getSellerDashboardPage(db, session);
-  const allOrders = await ordersForMerchant(db, session.merchant.id);
-  const orders = options.filterStatus ? await ordersForMerchant(db, session.merchant.id, { status: options.filterStatus }) : allOrders;
+  const orders = await ordersForMerchant(db, session.merchant.id, { status: options.filterStatus });
 
   return {
     ...dashboard,
     filterStatus: options.filterStatus,
-    orders: await Promise.all(orders.map((order) => sellerOrderListItem(db, order))),
-    statusCounts: statusCounts(allOrders),
+    orders: await sellerOrderListItems(db, orders),
+    statusCounts: options.filterStatus ? await orderStatusCountsForMerchant(db, session.merchant.id) : statusCounts(orders),
   };
 }
 
@@ -2628,7 +2629,7 @@ export async function getSellerOrderDetailPage(
 
   return {
     ...dashboard,
-    ...await sellerOrderListItem(db, order),
+    ...(await sellerOrderListItems(db, [order]))[0]!,
     orderStore: await getStore(db, order.storeId),
     trackingEvents: shipment ? await trackingEventsForShipment(db, shipment.id) : [],
     pendingQuote,
@@ -2684,7 +2685,7 @@ export async function getSellerCustomersPage(
   return {
     ...await getSellerDashboardPage(db, session),
     counts: sellerCustomerSegmentCounts(allCustomers),
-    customers: await sellerCustomersForMerchant(db, session.merchant.id, { segment: options.segment }),
+    customers: options.segment ? allCustomers.filter((customer) => customer.segments.includes(options.segment!)) : allCustomers,
     segment: options.segment,
   };
 }
@@ -5542,15 +5543,19 @@ function payoutStatusCard(attempt: PayoutTransferAttempt, neoWhatsAppPhoneNumber
   `;
 }
 
-async function sellerOrderListItem(db: AppDatabase, order: OrderRecord): Promise<SellerOrderListItem> {
-  const shipment = await shipmentForOrder(db, order.id);
+async function sellerOrderListItems(db: AppDatabase, orders: OrderRecord[]): Promise<SellerOrderListItem[]> {
+  if (orders.length === 0) return [];
+  const orderIds = orders.map((order) => order.id);
+  const shipments = await shipmentsForOrders(db, orderIds);
+  const buyers = await getUsers(db, orders.map((order) => order.buyerId));
+  const payments = await paymentsForOrders(db, orderIds);
 
-  return {
+  return orders.map((order) => ({
     order,
-    buyer: await getUser(db, order.buyerId),
-    payment: await paymentForOrder(db, order.id),
-    shipment,
-  };
+    buyer: buyers.get(order.buyerId)!,
+    payment: payments.get(order.id),
+    shipment: shipments.get(order.id),
+  }));
 }
 
 function statusCounts(orders: OrderRecord[]): Partial<Record<OrderStatus, number>> {
