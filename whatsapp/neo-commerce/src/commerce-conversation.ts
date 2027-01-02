@@ -825,7 +825,7 @@ export async function ingestWhatsAppWebhook(
     if (planMs <= 0) throw new Error("No time left to plan.");
     return withShorterTry(given, async (chat, signal) => {
       if (historyTrace && chat !== given) historyTrace.shorterPlan = true;
-      return { proposed: await conversationPlanner.plan(chat ? { ...asked, history: chat } : asked, signal), chat };
+      return { proposed: chat ? withoutChatWords(await conversationPlanner.plan({ ...asked, history: chat }, signal)) : await conversationPlanner.plan(asked, signal), chat };
     }, planMs);
   };
   const activityTurn = personalRoute && (input.savedRequestsEnabled || privateEnabled) && activityIntent(event, privateEnabled);
@@ -875,11 +875,12 @@ export async function ingestWhatsAppWebhook(
   const ordinaryPrivateTurn = (turn: WhatsAppInboundWebhookEvent) => preparePrivateTurn(db, turn, now, {
     ...input, focus: existingSession && { sessionId: existingSession.id, current: sale?.commerceState?.focus },
     // The planner only says whether the person is leaving their home search for later. Otherwise, or when it fails, the home answer stands.
+    // Leaving closes an open question at once, so an older “later” in the chat must not count: this plan does not get the chat.
     leavesHome: async () => {
       if (conversationSupportHold || lexicalSupportRequested || input.lateEvent || event.forwarded || hasSensitiveIdentityEvent(event)) return false;
       try {
         await readOpenItems();
-        const plan = withinCapabilities((await planWith({ ...plannerInput, body: turn.body }, await history())).proposed, offered);
+        const plan = withinCapabilities((await planWith({ ...plannerInput, body: turn.body }, undefined)).proposed, offered);
         return plan.purpose === "leave_home" && choosesOnlyPurpose(plan);
       } catch { return false; }
     },
@@ -1018,9 +1019,10 @@ export async function ingestWhatsAppWebhook(
       await readOpenItems();
       const wholeChat = await history();
       let plan = await planWith(plannerInput, wholeChat);
-      // A staff case opens without another question, so the message has to ask for it by itself and not only an older or quoted one.
-      if (plan.chat && plan.proposed.requiredTools?.includes("request_human_support")) {
-        staffRequestUnread = true;
+      // Opening a staff case and leaving a home search ask nothing more, so the message has to say so by itself, not only an older one.
+      const staffAsked = plan.proposed.requiredTools?.includes("request_human_support");
+      if (plan.chat && (staffAsked || plan.proposed.purpose === "leave_home")) {
+        staffRequestUnread = Boolean(staffAsked);
         plan = await planWith(plannerInput, undefined);
         staffRequestUnread = false;
       }
@@ -3635,6 +3637,9 @@ export async function ingestWhatsAppWebhook(
         result: buyerActionReplayEvidence,
       }, required(input.identityHashSecret, "Conversation action replay attestation key"));
     }
+    // A question made with the chat is kept only once it passed its check. Otherwise Neo's own question stands in for it, as it does in the reply.
+    const storedQuestion = (question: string) => !plannerChat || !question.trim() || plannedClarification?.approved || isCodeWrittenClarificationQuestion(question.trim(), event.body)
+      ? question : clarificationQuestion(parsedIntent);
     const persistedToolTrace = {
       ...toolValidation,
       plan: readPlan.plan,
@@ -3657,7 +3662,7 @@ export async function ingestWhatsAppWebhook(
         : {}),
       ...(plannedClarification
         // The judged question and Neo's own fallback are kept so a replay applies the verdict only to that exact question.
-        ? { clarificationCheck: { question: plannedClarification.question, fallback: clarificationQuestion(parsedIntent), asked: clarificationQuestionAsked, approved: plannedClarification.approved, failure: plannedClarification.failure, rejection: plannedClarification.rejection, violations: plannedClarification.violations, latencyMs: plannedClarification.latencyMs, checkPromptVersion: CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION } }
+        ? { clarificationCheck: { question: storedQuestion(plannedClarification.question), fallback: clarificationQuestion(parsedIntent), asked: clarificationQuestionAsked, approved: plannedClarification.approved, failure: plannedClarification.failure, rejection: plannedClarification.rejection, violations: plannedClarification.violations, latencyMs: plannedClarification.latencyMs, checkPromptVersion: CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION } }
         : {}),
     };
     await insertConversationDecision(transaction, {
@@ -3705,8 +3710,8 @@ export async function ingestWhatsAppWebhook(
         plannerInput: { ...plannerInput, openItems: undefined },
       },
       planner: {
-        proposedOutput: planned,
-        effectiveOutput: plan,
+        proposedOutput: { ...planned, clarificationQuestion: storedQuestion(planned.clarificationQuestion) },
+        effectiveOutput: { ...plan, clarificationQuestion: storedQuestion(plan.clarificationQuestion) },
         providerResponseId: plan.providerResponseId,
       },
       decision: {
@@ -9876,6 +9881,12 @@ function leavesWorkflowsAlone(session: ChatSessionRecord | undefined, body: stri
 
 /** How long models may take over one message. Another worker may pick the message up after 30 seconds, so this leaves four to save and send. */
 const TURN_MODEL_MS = 26_000;
+/**
+ * A plan's explanations can repeat the chat it was made with. Nothing acts on them, and the plan is stored, so their words are dropped.
+ * How many details are missing still counts.
+ */
+const withoutChatWords = (plan: ConversationPlan): ConversationPlan => ({ ...plan, reason: "Planned with the chat", responsePlan: "Planned with the chat",
+  missingInformation: (plan.missingInformation ?? (plan.needsClarification && plan.clarificationQuestion ? [plan.clarificationQuestion] : [])).map(() => "A detail from the person") });
 /** What it offers to send opens a case without a plan, so asking again does not depend on the planner. */
 const STAFF_REQUEST_UNREAD = "I couldn’t finish reading that message, so I have not asked anyone to help you. If you want someone from the Neo team, send “talk to someone”. If you wanted something else, please send your message again.";
 /** Planning, with its retries. A plan that takes longer counts as failed, and the assistant answers from the message itself. */

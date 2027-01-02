@@ -506,10 +506,12 @@ test("signed planner hints can open a review but never grant consent", async t =
   await tell(left, "Edit search");
   openItems = [];
   await tell(left, later, "leave_home");
-  // The call that asks whether they are leaving the search reads the same list and the same chat.
-  assert.deepEqual(heard!.filter(({ from }) => from === "person").map(({ text }) => text), [question, "Edit search"]);
+  // The call that asks whether they are leaving the search reads the same list. Leaving closes the open question, so an older “later”
+  // must not count: that call does not get the chat, and the next one does.
+  assert.equal(heard, undefined);
   assert.deepEqual(openItems, [{ kind: "home_search", ...home("off", details) }]);
   assert.deepEqual(await opened(left), [home("off")]);
+  assert.deepEqual(heard!.filter(({ from }) => from === "person").slice(0, 3).map(({ text }) => text), [question, "Edit search", later]);
   await tell(left, lugbe);
   assert.deepEqual(await opened(left, { forwarded: true }), []);
   handlers = runtime(true, true, true, undefined);

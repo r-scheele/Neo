@@ -10,6 +10,7 @@ import type { ConversationPlan, ConversationPlanner, ConversationPlannerInput } 
 import { checkClarificationQuestion, createOpenAiConversationalReplyChecker, createOpenAiConversationalReplyWriter, openAiConversationalReplyCheckPayload, openAiConversationalReplyPayload, PLANNER_HISTORY_INSTRUCTION, type ConversationHistory, type ConversationalReplyContext } from "../src/shared/conversation-about-neo";
 import { SEMANTIC_TURN_DELTA_VERSION } from "../src/shared/conversation-policy";
 import { openTestDatabase, runMigrations } from "../src/shared/db";
+import { withinDeadline } from "../src/shared/deadline";
 import { modelTokens, overRequestCeiling } from "../src/shared/model-tokens";
 import { WITHHELD_IDENTITY_MESSAGE, WITHHELD_MESSAGE } from "../src/shared/secret-redaction";
 import { alertRoute } from "./neo-demand-receipt-fixture";
@@ -402,12 +403,13 @@ test("an older or quoted request for a person opens no staff case, and the same 
   assert.equal(await cases(), 1);
 });
 
-test("planning a request for a person again shares the time of the first plan, and when none is left the person is told nobody was asked", async (t) => {
+test("planning a request for a person again shares the time of the first plan, and when it can't finish the person is told nobody was asked", async (t) => {
   const escalation: Partial<ConversationPlan> = { conversationalAct: "none", action: "none", requiresConfirmation: false, intents: [{ type: "human_support_request", confidence: 1 }], requiredTools: ["request_human_support"],
     semanticDelta: { schemaVersion: SEMANTIC_TURN_DELTA_VERSION, dialogueActs: ["request_support"], goal: { operation: "start", type: "human_support_escalation" }, constraints: [], reference: { type: "active_goal" }, clarification: "proceed" } };
   const now = performance.now.bind(performance); let late = 0;
   t.mock.method(performance, "now", () => now() + late);
-  for (const [firstTook, plans] of [[9_900, 2], [10_000, 1]] as const) {
+  // A first plan that itself comes too late is not used, so nothing says a person was asked for: it is answered like any failed plan.
+  for (const [firstTook, calls, reply] of [[9_900, [true, false], /I have not asked anyone to help you/], [10_000, [true], /^Alright\.$/]] as const) {
     const phone = person();
     const { session } = await say(phone, "Hello");
     const cases = async () => (await db.query("SELECT 1 FROM support_cases WHERE chat_session_id = $1", [session])).length;
@@ -417,9 +419,10 @@ test("planning a request for a person again shares the time of the first plan, a
     const options: NonNullable<Parameters<typeof say>[2]> = { planner: (input) => { withChat.push(Boolean(input.history)); if (withChat.length === 1) late += firstTook; else options.planMs = 20_000; return escalation; } };
     const turn = await say(phone, "Please connect me with your team.", options);
     assert.ok(now() - startedAt < 5_000, "the second plan had only what the first one left");
-    assert.deepEqual(withChat, [true, false].slice(0, plans));
-    assert.match(turn.text, /I have not asked anyone to help you/);
+    assert.deepEqual(withChat, calls);
+    assert.match(turn.text, reply);
     assert.equal(await cases(), 0);
+    if (calls.length === 1) continue;
     // What the reply offers works without a plan, even when planning fails again.
     const offered = turn.text.match(/send “(.+?)”/)![1]!;
     await say(phone, offered, { planner: () => { throw new Error("down"); } });
@@ -442,6 +445,11 @@ test("a request whose time ran out while it was being prepared is never sent", a
   t.mock.method(globalThis, "fetch", async () => { sent += 1; return new Promise((_resolve, reject) => { fail = reject; }); });
   await assert.rejects(plan([], 1));
   assert.equal(sent, 0);
+  // An answer that comes after the time is not used, even when it is there before any timer could fire.
+  const fetching = globalThis.fetch;
+  globalThis.fetch = (async () => { late += 20_000; return Response.json({ output_text: "{}" }); }) as never;
+  await assert.rejects(withinDeadline(async (signal) => { await (await fetch("https://model.invalid", { signal })).json(); return "late"; }, 10_000), /deadline/);
+  globalThis.fetch = fetching;
   // The whole chat is sent in time and is slow. The shorter one is not ready in time.
   const second: number[] = [];
   const both = assert.rejects(plan(second, 2));
@@ -463,6 +471,31 @@ test("time spent reading the chat counts, so no plan starts after the turn's tim
   assert.equal(late, 30_000);
   assert.equal(asked, 0);
   assert.ok(turn.text);
+});
+
+test("a plan that repeats old words leaves none of them in a stored record", async () => {
+  const phone = person(), old = "The green velvet sample is called Meadow Canary";
+  await say(phone, old);
+  const stored = async (message: string) => JSON.stringify(await Promise.all(["conversation_replay_envelopes", "conversation_decisions"].map(table => db.query(`SELECT * FROM ${table} WHERE message_event_id = $1`, [message]))));
+  const said = (input: ConversationPlannerInput) => input.history!.recent[0]!.text;
+  const chat = await say(phone, "How you see am?", { planner: input => ({ reason: said(input), responsePlan: said(input), missingInformation: [said(input)], clarificationQuestion: `${said(input)}?` }) });
+  // A question that is refused, here because it repeats a number from the chat.
+  await say(phone, "It costs 45000");
+  const asked = await say(phone, "Find am shoe", { planner: input => ({ intent: "buyer_discovery", roleContext: "buyer", confidence: 0.5, conversationalAct: "none", needsClarification: true,
+    clarificationQuestion: `Is it ${said(input)} at 45000?`, reason: said(input), missingInformation: [said(input)] }) });
+  for (const { message, text } of [chat, asked]) {
+    const record = await stored(message);
+    assert.match(record, /Planned with the chat/);
+    assert.doesNotMatch(record + text, /Meadow Canary|45000/);
+  }
+});
+
+test("an older wish to leave something for later is not taken from the chat", async () => {
+  const phone = person();
+  await say(phone, "Let us come back to this apartment search later");
+  const given: boolean[] = [];
+  await say(phone, "I saw a nice apartment near my office", { planner: input => { given.push(Boolean(input.history)); return input.history ? { purpose: "leave_home" } : undefined; } });
+  assert.deepEqual(given, [true, false], "planned again from the message alone");
 });
 
 test("the planner request puts the chat first, masks it, and says it is not what to act on", async (t) => {

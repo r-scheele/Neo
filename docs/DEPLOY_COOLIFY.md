@@ -392,19 +392,24 @@ words, is still there many messages later (`readConversationHistory` in `whatsap
   keeps beyond that is set by its own terms and was not checked.
 
 The planner, which decides what a message asks for, gets the same chat, so "the other one" or a size given last month is
-understood without being repeated. It is told to plan only the current message: nothing in the chat counts as a new request or as a
-confirmation, and every action still goes through its own checks. Opening a staff case asks nothing more, so when a plan made with
-the chat asks for a person, the message is planned again by itself and that plan is used. A request found only in the older chat
-opens no case. When the second plan fails or has no time left, no case is opened either: the person is told that nobody was asked,
-and that sending “talk to someone” asks for a person without needing a plan. This does not cover a message that itself quotes
-someone else's request: that still depends on the planner reading it correctly, as it did before.
+understood without being repeated. It is told to plan only the current message: nothing in the chat counts as a new request or as
+a confirmation, and every action still goes through its own checks. Two things ask nothing more before they happen: opening a
+staff case, and leaving a home search for later, which closes a question Neo had open about it. So when a plan made with the chat
+asks for either, the message is planned again by itself and that plan is used. The earlier check for "leave this for later", made
+while Neo is talking about a home, does not get the chat at all. When the second plan for a staff case fails or has no time left,
+no case is opened: the person is told that nobody was asked, and that sending “talk to someone” asks for a person without needing
+a plan. This does not cover a message that itself quotes someone else's request: that still depends on the planner reading it
+correctly, as it did before.
 A question the planner writes is checked against the same chat. It may not repeat a number, price or offer from it, because an old
 one may no longer be right.
 
-When planning fails on a long chat, or has not answered after half its time, a second call with only the latest messages runs beside
-it and the first answer is used (`withShorterTry`). Both end within the 10 seconds planning has, or the time the turn has left after
-the chat was read, and the one still running is stopped. `history.shorterPlan` in the decision record says the second one was
-started. The chat is not copied into the record kept for replay, so a replayed turn is planned without it.
+When planning fails on a long chat, or has not answered after half its time, a second call with only the latest messages runs
+beside it and the first answer is used (`withShorterTry`). Both end within the 10 seconds planning has, or the time the turn has
+left after the chat was read, and the one still running is stopped. `history.shorterPlan` in the decision record says the second
+one was started. No answer that comes after that time is used. The chat is not copied into the record kept for replay, so a
+replayed turn is planned without it. The planner's explanations of a plan made with the chat, and a question of its that was not
+approved, are not stored either, because they can repeat old words. What the turn acts on is stored as before, and may come from
+the chat: the product, size or colour to look for, a changed detail, and the reply itself.
 
 The assistant answers chat, any message the planner failed to read, and shopping requests Neo's catalogue cannot
 serve: no product named, nothing listed, or another shop (Jumia, Konga, Jiji, Temu, AliExpress, Amazon, Shein)
