@@ -355,8 +355,9 @@ reply. The two product beta flags alone cannot establish public staging access.
 
 ## WhatsApp assistant: what it remembers and sees
 
-The model reads only messages since this person's account was made. A new account is stamped with the time of its first message,
-so words kept from an erased account on the same number, such as under a legal hold, are never read, however recent.
+The model reads only messages since this person's account was made. A new account is stamped with the time Neo stores for its first
+message, so words kept from an erased account on the same number, such as under a legal hold, are never read, however recent. For an account made before this rule, the message it started with
+is not read either.
 
 With `ASSISTANT_TOOLS_ENABLED=true` the model reads this person's first message, the last 30 messages of the chat
 (both sides, up to 90 days old) and the last three messages in which they said what to call them ("my name is …",

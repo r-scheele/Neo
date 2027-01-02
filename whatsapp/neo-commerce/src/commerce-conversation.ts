@@ -9896,42 +9896,40 @@ const NAME_STATEMENTS = ["my name is ", "my name's ", "my name’s ", "my name n
 const NAME_STATEMENT = /\bmy name(?: is|'s|’s| na) |\bi(?: am|'m|’m) called |\bcall me (?!(?:back|later|now|today|tonight|tomorrow|please|pls|asap|when|if|on|at|in|by|before|after|again|once|instead)\b)\p{L}+(?: \p{L}+)?[.!]*$/iu;
 
 async function readConversationHistory(db: AppDatabase, chatSessionId: string, phoneNumber: string, now: string): Promise<ConversationHistory | undefined> {
-  const owner = await db.queryOne<{ created_at: string; started_at: string }>(
-    `SELECT users.created_at, chat_sessions.started_at FROM chat_sessions JOIN users ON users.id = chat_sessions.user_id
+  const owner = await db.queryOne<{ created_at: string }>(
+    `SELECT users.created_at FROM chat_sessions JOIN users ON users.id = chat_sessions.user_id
      WHERE chat_sessions.id = $1 AND users.phone_number = $2 AND users.identity_state = 'active'`,
     [chatSessionId, phoneNumber],
   );
   if (!owner) return undefined;
-  // Messages kept from before this account, such as under a legal hold, belong to nobody now. A new account is stamped with the
-  // time of its first message. Older accounts were stamped a little later, so the moment their own chat started counts as well.
-  const oldest = Date.parse(now) - CONVERSATION_HISTORY_MAX_AGE_MS, started = Date.parse(owner.started_at), made = Date.parse(owner.created_at);
-  const since = new Date(Math.max(made, oldest)).toISOString();
-  const firstContact = started >= oldest && started <= made && made - started <= 60_000 ? owner.started_at : since;
+  // Messages kept from before this account, such as under a legal hold, belong to nobody now. An account is stamped with the time
+  // of its first message, so nothing older is its own. Accounts stamped before this rule came a moment later, and that one message of theirs is not read.
+  const since = new Date(Math.max(Date.parse(owner.created_at), Date.parse(now) - CONVERSATION_HISTORY_MAX_AGE_MS)).toISOString();
   // History goes to a model, so a withheld message is left out together with Neo's reply to it. A reply carries its message's
   // timestamp and a later id, so it belongs to the last message before it even when two turns share a millisecond.
   const withheld = [WITHHELD_MESSAGE, WITHHELD_IDENTITY_MESSAGE];
   const notWithheld = `COALESCE((SELECT said.body FROM message_events said WHERE said.chat_session_id = message_events.chat_session_id
          AND said.created_at = message_events.created_at AND said.direction = 'inbound' AND said.id <= message_events.id
-         ORDER BY said.id DESC LIMIT 1), '') <> ALL($4::text[])`;
+         ORDER BY said.id DESC LIMIT 1), '') <> ALL($3::text[])`;
   const [first, latest, named] = await Promise.all([
     db.queryOne<{ body: string }>(
       `SELECT body FROM message_events
-       WHERE chat_session_id = $1 AND (created_at >= $2 OR created_at = $3) AND direction = 'inbound' AND body IS NOT NULL AND ${notWithheld}
+       WHERE chat_session_id = $1 AND created_at >= $2 AND direction = 'inbound' AND body IS NOT NULL AND ${notWithheld}
        ORDER BY created_at ASC, id ASC LIMIT 1`,
-      [chatSessionId, since, firstContact, withheld],
+      [chatSessionId, since, withheld],
     ),
     db.query<{ direction: string; body: string }>(
       `SELECT direction, body FROM message_events
-       WHERE chat_session_id = $1 AND (created_at >= $2 OR created_at = $3) AND body IS NOT NULL AND ${notWithheld}
+       WHERE chat_session_id = $1 AND created_at >= $2 AND body IS NOT NULL AND ${notWithheld}
        ORDER BY created_at DESC, id DESC LIMIT 30`,
-      [chatSessionId, since, firstContact, withheld],
+      [chatSessionId, since, withheld],
     ),
     db.query<{ body: string }>(
       `SELECT body FROM message_events
-       WHERE chat_session_id = $1 AND (created_at >= $2 OR created_at = $3) AND direction = 'inbound'
-         AND (${NAME_STATEMENTS.map((_, index) => `lower(body) LIKE $${index + 4}`).join(" OR ")})
+       WHERE chat_session_id = $1 AND created_at >= $2 AND direction = 'inbound'
+         AND (${NAME_STATEMENTS.map((_, index) => `lower(body) LIKE $${index + 3}`).join(" OR ")})
        ORDER BY created_at DESC, id DESC LIMIT 20`,
-      [chatSessionId, since, firstContact, ...NAME_STATEMENTS.map((phrase) => `%${phrase}%`)],
+      [chatSessionId, since, ...NAME_STATEMENTS.map((phrase) => `%${phrase}%`)],
     ),
   ]);
   if (!latest.length) return undefined;
