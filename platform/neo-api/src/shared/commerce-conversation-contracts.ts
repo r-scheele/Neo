@@ -413,7 +413,8 @@ export type ConversationPlanner = {
   promptVersion?: string;
   schemaVersion?: string;
   providerRequestsPerPlan?: number;
-  plan(input: ConversationPlannerInput): MaybePromise<ConversationPlan>;
+  /** `signal` ends the plan, and any retry of it, when the message has no more time for planning. */
+  plan(input: ConversationPlannerInput, signal?: AbortSignal): MaybePromise<ConversationPlan>;
   capturePlan?(input: ConversationPlannerInput): MaybePromise<ConversationPlannerCapture>;
   /** Writes a short reply to a pure greeting in the customer's own style. Optional; a deterministic mirrored reply is used without it. */
   greet?: GreetingWriter;

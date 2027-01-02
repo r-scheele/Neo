@@ -162,7 +162,7 @@ for (const words of ORDINARY) test(`leaves ordinary words: ${words}`, () => asse
 
 test("old history is cleaned before it reaches a prompt", () => {
   for (const [words, secret] of SECRETS) {
-    const history = redactedConversationHistory({ firstMessage: words, aboutThemselves: [words], recent: [{ from: "person", text: words }] });
+    const history = redactedConversationHistory({ recent: [{ from: "person", text: words }] });
     assert.ok(!JSON.stringify(history).includes(JSON.stringify(secret).slice(1, -1)), "value still present");
   }
 });

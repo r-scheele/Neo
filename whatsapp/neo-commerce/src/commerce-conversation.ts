@@ -1,4 +1,4 @@
-import { isWithheldMessage, WITHHELD_IDENTITY_MESSAGE, WITHHELD_MESSAGE } from "../../../platform/neo-api/src/shared/secret-redaction";
+import { isWithheldMessage, WITHHELD_MESSAGE } from "../../../platform/neo-api/src/shared/secret-redaction";
 import { jobMatchesReply, jobRequest, latestJobReportReply } from "./job-report-presentation";
 import { createOpenAiAssistant, type AssistantTool, type AssistantTurnInput, type AssistantTurnResult, type AssistantTurnRunner }from "../../../platform/neo-api/src/shared/assistant-turn";
 import { assertStagingCommerceWrite, stagingCommerceWriteRefusal } from "../../../platform/neo-api/src/commerce/staging-writes";
@@ -63,7 +63,7 @@ import { COMMERCE_PLANNER_SCHEMA_VERSION, CONVERSATION_INTENT_TYPES, CONVERSATIO
 import type { ChatIntent, ChatRoleContext, ConversationReplyMode, ConversationAction, ConversationPlanner, ConversationPlannerInput, ConversationPlan, OpenAiConversationPlannerConfig, CatalogueAiProvider, ChatSessionRecord, MessageEventRecord, BuyerRecommendation, WebhookEventRow, BuyerReturnMetadata, ExternalBuyerRecommendation, BuyerDiscoveryMetadata, ChatMetadata, SellerRegistrationMetadata, ProductCreationMetadata, SellerOrdersMetadata, SellerCustomersMetadata, WhatsAppOutboundMessageContent, ChatSessionRow, MessageEventRow, ConversationToolExecutionSnapshot, CatalogueDraft } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
 import { optional, required, DEFAULT_OPENAI_API_BASE_URL, DEFAULT_OPENAI_CONVERSATION_MODEL, createOpenAiConversationPlannerProvider, mockWhatsAppProvider, verifyAndParseWhatsAppWebhook, redactSensitiveIdentityEvent, isSensitiveIdentityMessage, shortText, assertMessageType, requireMessageContent, outboundMessageBody, isSensitiveStructuredKey, stringValue, numberValue, arrayValue, recordValue, positiveInteger } from "../../../platform/neo-api/src/shared/whatsapp-provider";
 import { composeGreetingReply, createOpenAiGreetingWriter, fallbackGreeting, normalizeGreetingText, type GreetingReply } from "../../../platform/neo-api/src/shared/conversation-greeting";
-import { claimsFollowUp, UNSAVED_FOLLOW_UP, unprovenPaymentReply, asksAboutWebAccess, CONVERSATIONAL_ACTS, CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, CONVERSATIONAL_REPLY_PROMPT_VERSION, composeConversationalReply, createOpenAiConversationalReplyChecker, createOpenAiConversationalReplyWriter, fallbackConversationalReply, type ConversationalAct, type ConversationalReply, type ConversationalReplyContext, type ConversationHistory, type NeoCapability, checkClarificationQuestion, type ClarificationQuestionCheck } from "../../../platform/neo-api/src/shared/conversation-about-neo";
+import { claimsFollowUp, UNSAVED_FOLLOW_UP, unprovenPaymentReply, asksAboutWebAccess, CONVERSATIONAL_ACTS, CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, CONVERSATIONAL_REPLY_PROMPT_VERSION, composeConversationalReply, CONVERSATIONAL_REPLY_MIN_MS, withinDeadline, createOpenAiConversationalReplyChecker, createOpenAiConversationalReplyWriter, fallbackConversationalReply, type ConversationalAct, type ConversationalReply, type ConversationalReplyContext, type ConversationHistory, type NeoCapability, checkClarificationQuestion, type ClarificationQuestionCheck } from "../../../platform/neo-api/src/shared/conversation-about-neo";
 import { composeWebLookupReply, detectWebLookupRequest, formatWebLookupUnavailableReply, type WebLookupProvider, type WebLookupReplyResult } from "../../../platform/neo-api/src/shared/conversation-web-lookup";
 import { commerceChatCapabilities } from "./commerce-capabilities";
 import { capabilitiesForTurn, offeredVocabulary, plannerInstructions, withinCapabilities } from "../../../platform/neo-api/src/shared/turn-capabilities";
@@ -74,6 +74,7 @@ import { isWatchRequest, outsideShopIntent, outsideShopTurn } from "./outside-sh
 import { listingIntent as ownListingIntent, listingView } from "./listing-view";
 import { privateSale, saleAction, saleFollowUp, saleFields, saleDescription, type SalePhoto } from "./private-sale";
 import { reminderReviewCancel } from "./task-conversation";
+import { historySize, latestHistory, readConversationHistory } from "./conversation-history";
 import { presentPrivateReply } from "./private-presentation";
 import { referencedPhoto } from "./shopping-photo-reference";
 import { expired as expiredPrivateReply, openItemsFor, preparePrivateTurn, privateRouteAllowed, verifiedPrivateHomesRoute, type PrivateTurnOptions } from "./private-turn";
@@ -88,7 +89,6 @@ import { applyNotificationCommand, hasAppliedNotificationStop, notificationComma
 import { bindChoices, choiceSubjectVersion, isBoundControlId, resolveBoundChoice, tappedLabel, TAP_ONLY_REPLY } from "./commerce-bound-choices";
 import { AsyncLocalStorage } from "node:async_hooks";
 
-const CONVERSATION_HISTORY_MAX_AGE_MS = 90 * 86_400_000;
 export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v17" as const;
 
 const SHOP_PRODUCTS_CHOICE: FeatureChoice = { feature: "shopping", id: "Shop products", title: "Shop products" };
@@ -509,6 +509,9 @@ export async function ingestWhatsAppWebhook(
   privacyRequest?: PrivacyRequestRecord;
   supportCase?: SupportCaseRecord;
 }> {
+  const turnStartedAt = performance.now();
+  // Planning, answering and a second try share one allowance, so the message is finished before its inbox lease runs out.
+  const timeLeftMs = () => TURN_MODEL_MS - (performance.now() - turnStartedAt);
   const provider = input.provider ?? mockWhatsAppProvider;
   const privacyChannelAdapter = input.privacyChannelAdapter ?? privacyDeletionChannelAdapter;
   const selectedSupportChannelAdapter = input.supportChannelAdapter ?? supportChannelAdapter;
@@ -538,7 +541,6 @@ export async function ingestWhatsAppWebhook(
   const merchantSystemSellerReadRequest = commerceEnabled && input.merchantSystemConnectorRegistry
     ? parseMerchantSystemSellerReadRequest(event.body ?? "")
     : undefined;
-  const turnStartedAt = performance.now();
   const lifecycleRecorder = createPlatformLifecycleRecorder(db, {
     traceId: input.inboxEvent?.traceId ?? (input.inboxEvent ? `inbox:${input.inboxEvent.id}` : `whatsapp:${event.eventId}`),
     tenantId: input.inboxEvent?.tenantId ?? "neo",
@@ -945,6 +947,19 @@ export async function ingestWhatsAppWebhook(
   if (saleDraftOpen && privateReply?.prompt === "private" && !startSale) privateReply = undefined;
   const draftEntry = channel && (startSale || followSale || (cancelSale && currentSale?.draft && privateEnabled))
     ? await input.ownerEntry?.(channel) : undefined;
+  // Read once, and only on a turn in which a model gets the chat.
+  let chatHistory: Promise<ConversationHistory | undefined> | undefined;
+  let historyTrace: (ReturnType<typeof historySize> & { readMs: number; failed?: true; retry?: ReturnType<typeof historySize> }) | undefined;
+  const history = () => chatHistory ??= (async () => {
+    const startedAt = performance.now();
+    if (!existingSession) return undefined;
+    let failed = false;
+    const read = await readConversationHistory(db, existingSession.id, event.fromPhoneNumber).catch(() => { failed = true; return undefined; });
+    historyTrace = { ...historySize(read), readMs: Math.round(performance.now() - startedAt), ...(failed ? { failed: true } : {}) };
+    return read;
+  })();
+  let assistantAskedAt: number | undefined;
+  const assistantHistory = () => { assistantAskedAt = performance.now(); return history(); };
   if (photoChoice === "Find similar" || photoChoice === "Identify item") {
     const pending = existingSession && readChatMetadata(existingSession).pendingItemPhoto;
     const allowed = pending && channel && pending.tenantId === channel.tenantId && pending.routeId === channel.routeId
@@ -952,7 +967,7 @@ export async function ingestWhatsAppWebhook(
       && pending.expiresAt > Date.parse(now) && input.assistantToolsEnabled && conversationPlanner.assist;
     const image = allowed ? await downloadPhoto(provider, { id: pending.mediaId, kind: "image" }) : undefined;
     const answer = image && conversationPlanner.assist && await answerWithAssistant(db, conversationPlanner.assist, {
-      event: { ...event, body: photoChoice }, commerceEnabled, now, replyPreferences: await replyPreferences(), chatSessionId: existingSession?.id, image,
+      event: { ...event, body: photoChoice }, commerceEnabled, now, replyPreferences: await replyPreferences(), chatSessionId: existingSession?.id, history: assistantHistory, timeLeftMs, image,
       webLookupProvider: photoChoice === "Find similar" && webLookupLive ? input.webLookupProvider : undefined,
     });
     privateReply = { body: answer?.reply ?? "I can’t read that photo now. Send it again with your question." };
@@ -985,7 +1000,9 @@ export async function ingestWhatsAppWebhook(
   } else {
     try {
       await readOpenItems();
-      const proposed = await conversationPlanner.plan(plannerInput);
+      const planMs = Math.min(PLAN_MS, timeLeftMs());
+      if (planMs <= 0) throw new Error("No time left to plan.");
+      const proposed = await withinDeadline(Promise.resolve(conversationPlanner.plan(plannerInput, AbortSignal.timeout(Math.ceil(planMs)))), planMs);
       proposedIntent = proposed.intent;
       // Owning a shop is not asking about it. A shop read the planner did not spell out is ordinary conversation too.
       const within = withinCapabilities(proposed, offered);
@@ -1195,7 +1212,7 @@ export async function ingestWhatsAppWebhook(
             && !(await searchPublishedProducts(db, plan.extractedEntities.productQuery.trim(), 1, now)).length))))
     ? await answerWithAssistant(db, conversationPlanner.assist, {
         event, commerceEnabled, now, replyPreferences: await replyPreferences(),
-        chatSessionId: existingSession?.id,
+        chatSessionId: existingSession?.id, history: assistantHistory, timeLeftMs,
         webLookupProvider: webLookupLive ? input.webLookupProvider : undefined,
         image: shownPhoto ? await downloadPhoto(provider, { id: shownPhoto, kind: "image" }) : undefined,
       })
@@ -1213,12 +1230,13 @@ export async function ingestWhatsAppWebhook(
   const photoTurn = photo && conversationPlanner.assist
     ? await answerWithAssistant(db, conversationPlanner.assist, {
         event, commerceEnabled, now, replyPreferences: await replyPreferences(),
-        chatSessionId: existingSession?.id,
+        chatSessionId: existingSession?.id, history: assistantHistory, timeLeftMs,
         webLookupProvider: webLookupLive ? input.webLookupProvider : undefined,
         image: photo,
       })
     : undefined;
   const answeredTurn = assistantTurn ?? photoTurn;
+  const assistantFailure = assistantAskedAt !== undefined && !answeredTurn && !privateReply ? { failed: true, latencyMs: Math.round(performance.now() - assistantAskedAt) } : undefined;
   const webLookupCandidate = !directReply && !answeredTurn && (!commerceEnabled || plan.intent === "unknown") && openTurn
     ? detectWebLookupRequest({
         body: event.body,
@@ -1287,9 +1305,7 @@ export async function ingestWhatsAppWebhook(
           || returnLaterContinueRequested
           || (commerceEnabled && isReturnLaterCancelRequest(event.body)),
       });
-  const conversationHistory = conversationalTurn?.kind === "chat" && existingSession
-    ? await readConversationHistory(db, existingSession.id, event.fromPhoneNumber, now).catch(() => undefined)
-    : undefined;
+  const conversationHistory = conversationalTurn?.kind === "chat" ? await history() : undefined;
   const helpText = event.body?.trim() ?? "";
   const privateHelp = conversationalTurn?.knownHelpPhrase && privateTenant
     && (WHAT_CAN_YOU_DO.test(helpText) || /^(?:help|menu)[!.?]*$/i.test(helpText));
@@ -1313,8 +1329,9 @@ export async function ingestWhatsAppWebhook(
     ? { kind: "about_neo", knownHelpPhrase: true, source: "fallback",
         body: fallbackConversationalReply({ kind: "about_neo", body: helpText, capabilities: chatCapabilities }) }
     : conversationalTurn
-    ? await prepareConversationalReply(conversationPlanner, { kind: conversationalTurn.kind, body: event.body ?? "", capabilities: chatCapabilities, history: conversationHistory, replyPreferences: await replyPreferences(), ...(conversationalTurn.alongsideTask ? { alongsideTask: true } : {}) }, conversationalTurn.knownHelpPhrase)
+    ? await prepareConversationalReply(conversationPlanner, { kind: conversationalTurn.kind, body: event.body ?? "", capabilities: chatCapabilities, history: conversationHistory, replyPreferences: await replyPreferences(), ...(conversationalTurn.alongsideTask ? { alongsideTask: true } : {}) }, conversationalTurn.knownHelpPhrase, Boolean(assistantFailure), timeLeftMs)
     : undefined;
+  if (historyTrace && preparedConversationalReply?.retriedWith) historyTrace.retry = preparedConversationalReply.retriedWith;
   // A question asked alongside a shopping request keeps the request: it is searched, then the question is answered.
   if (preparedConversationalReply && !preparedConversationalReply.knownHelpPhrase && !preparedConversationalReply.alongsideTask) {
     // Conversation asks for no tool, state change or goal, whatever the planner proposed alongside it.
@@ -1334,7 +1351,7 @@ export async function ingestWhatsAppWebhook(
     // A web lookup answer or the shopping-is-off reply replaces the question, so there is nothing to check.
     && !preparedWebLookupReply
     && (commerceEnabled || !isCommerceDisabledRequest({ body: event.body, routeIntent: route.intent, hasCommercePayload: Boolean(parsedEvent.flowResponse || event.catalogOrder || event.referredProduct) }))
-    ? { question: plannedClarificationQuestion, ...await checkClarificationQuestion(conversationPlanner.checkReply, { body: event.body ?? "", question: plannedClarificationQuestion, capabilities: chatCapabilities, seller: SELLER_INTENTS.has(plan.intent) }) }
+    ? { question: plannedClarificationQuestion, ...await checkClarificationQuestion(conversationPlanner.checkReply, { body: event.body ?? "", question: plannedClarificationQuestion, capabilities: chatCapabilities, seller: SELLER_INTENTS.has(plan.intent) }, timeLeftMs()) }
     : undefined;
 
   const turnChoices: TurnChoices = { eventId: event.eventId, sends: 0, messageIds: [] };
@@ -3603,9 +3620,10 @@ export async function ingestWhatsAppWebhook(
       paymentId: payment?.id,
       ...(greetingSource ? { greeting: { source: greetingSource, modelFailure: preparedGreeting?.failure ?? (preparedGreeting && greetingSource === "fallback" ? "state_changed" : undefined), modelLatencyMs: preparedGreeting?.latencyMs } } : {}),
       ...(preparedConversationalReply
-        ? { conversationalReply: { kind: preparedConversationalReply.kind, used: conversationalReplySent, ...(preparedConversationalReply.alongsideTask ? { alongsideTask: true } : {}), source: preparedConversationalReply.source, modelFailure: preparedConversationalReply.failure, modelRejection: preparedConversationalReply.rejection, modelViolations: preparedConversationalReply.violations, redrafted: preparedConversationalReply.redrafted, modelLatencyMs: preparedConversationalReply.latencyMs, promptVersion: CONVERSATIONAL_REPLY_PROMPT_VERSION, checkPromptVersion: CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, capabilityIds: chatCapabilities.map((capability) => capability.id) } }
+        ? { conversationalReply: { kind: preparedConversationalReply.kind, used: conversationalReplySent, ...(preparedConversationalReply.alongsideTask ? { alongsideTask: true } : {}), source: preparedConversationalReply.source, modelFailure: preparedConversationalReply.failure, modelRejection: preparedConversationalReply.rejection, modelViolations: preparedConversationalReply.violations, redrafted: preparedConversationalReply.redrafted, modelLatencyMs: preparedConversationalReply.latencyMs, firstTry: preparedConversationalReply.firstTry, promptVersion: CONVERSATIONAL_REPLY_PROMPT_VERSION, checkPromptVersion: CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, capabilityIds: chatCapabilities.map((capability) => capability.id) } }
         : {}),
-      ...(answeredTurn ? { assistant: { tools: answeredTurn.toolsUsed, latencyMs: answeredTurn.latencyMs } } : {}),
+      ...(answeredTurn ? { assistant: { tools: answeredTurn.toolsUsed, latencyMs: answeredTurn.latencyMs } } : assistantFailure ? { assistant: assistantFailure } : {}),
+      ...(historyTrace ? { history: historyTrace } : {}),
       ...(preparedWebLookupReply
         ? { webLookup: { used: webLookupReplySent, provider: input.webLookupProvider?.name ?? "unconfigured", source: preparedWebLookupReply.source, reason: preparedWebLookupReply.reason, sourceCount: preparedWebLookupReply.sourceUrls.length, sourceUrls: preparedWebLookupReply.sourceUrls } }
         : {}),
@@ -3676,7 +3694,8 @@ export async function ingestWhatsAppWebhook(
       },
       tools: {
         compiledPlan: readPlan.plan,
-        trace: persistedToolTrace,
+        // The chat's size and reading time differ on every run, so they stay in the decision record and out of the replay.
+        trace: { ...persistedToolTrace, history: undefined },
         actionBinding: actionReplayBinding,
       },
       response: {
@@ -9830,12 +9849,21 @@ function leavesWorkflowsAlone(session: ChatSessionRecord | undefined, body: stri
   return !waiting && !shown && (BUYER_BROWSE_IDLE_STATES.has(session.state) || isInactiveConversation(session.lastMessageAt, now));
 }
 
+/** How long models may take over one message. Another worker may pick the message up after 30 seconds, so this leaves four to save and send. */
+const TURN_MODEL_MS = 26_000;
+/** Planning, with its retries. A plan that takes longer counts as failed, and the assistant answers from the message itself. */
+const PLAN_MS = 10_000;
+/** Kept back from the assistant for the short reply that follows when it fails. */
+const SHORT_REPLY_MS = 8_000;
+
 /** Runs one assistant turn with the tools this chat is allowed, bound to the person who sent the message. */
 async function answerWithAssistant(db: AppDatabase, assist: AssistantTurnRunner, turn: {
   event: { eventId: string; body?: string; fromPhoneNumber: string; channelRoute?: Parameters<typeof findOrCreateWhatsAppUser>[4] };
   commerceEnabled: boolean;
   now: string;
   chatSessionId?: string;
+  history: () => Promise<ConversationHistory | undefined>;
+  timeLeftMs: () => number;
   webLookupProvider?: WebLookupProvider;
   image?: AssistantTurnInput["image"];
   replyPreferences?: AssistantTurnInput["replyPreferences"];
@@ -9846,9 +9874,7 @@ async function answerWithAssistant(db: AppDatabase, assist: AssistantTurnRunner,
   const owner = await findOrCreateWhatsAppUser(db, turn.event.fromPhoneNumber, "assistant", turn.now, turn.event.channelRoute);
   const identity = await db.queryOne<{ identity_state: string }>("SELECT identity_state FROM users WHERE id = $1", [owner.id]);
   if (identity?.identity_state !== "active") return undefined;
-  const history = turn.chatSessionId
-    ? await readConversationHistory(db, turn.chatSessionId, turn.event.fromPhoneNumber, turn.now).catch(() => undefined)
-    : undefined;
+  const history = await turn.history();
   const provider = turn.webLookupProvider;
   let searches = 0;
   const tools: AssistantTool[] = [
@@ -9886,7 +9912,9 @@ async function answerWithAssistant(db: AppDatabase, assist: AssistantTurnRunner,
       },
     }] : []),
   ];
-  const answer = await assist({ message, history, tools, now: turn.now, ...(turn.image ? { image: turn.image } : {}), ...(turn.replyPreferences ? { replyPreferences: turn.replyPreferences } : {}) });
+  // Whatever this leaves unanswered still gets a short reply, so that reply's time is kept back.
+  const timeLeftMs = turn.timeLeftMs() - SHORT_REPLY_MS;
+  const answer = timeLeftMs <= 0 ? undefined : await withinDeadline(assist({ message, history, tools, now: turn.now, timeLeftMs, ...(turn.image ? { image: turn.image } : {}), ...(turn.replyPreferences ? { replyPreferences: turn.replyPreferences } : {}) }), timeLeftMs).catch(() => undefined);
   return answer && claimsFollowUp(answer.reply) ? { ...answer, reply: UNSAVED_FOLLOW_UP, sourceUrls: [] } : answer;
 }
 
@@ -9899,57 +9927,6 @@ const PHOTO_TYPES = new Set(["image/jpeg", "image/png", "image/webp"]);
 async function downloadPhoto(provider: Pick<WhatsAppProvider, "downloadMedia">, media: NonNullable<WhatsAppInboundWebhookEvent["media"]>): Promise<AssistantTurnInput["image"]> {
   const file = await provider.downloadMedia?.(media, { maxBytes: 5_000_000 }).catch(() => undefined);
   return file && PHOTO_TYPES.has(file.contentType) ? { contentType: file.contentType, data: file.data } : undefined;
-}
-
-/** How people say what to call them. A question such as "what is my name?" matches none of these. */
-const NAME_STATEMENTS = ["my name is ", "my name's ", "my name’s ", "my name na ", "call me ", "i am called ", "i'm called ", "i’m called "];
-// "call me Ada" is a name; "call me tomorrow" and "can the rider call me when he arrives" are not.
-const NAME_STATEMENT = /\bmy name(?: is|'s|’s| na) |\bi(?: am|'m|’m) called |\bcall me (?!(?:back|later|now|today|tonight|tomorrow|please|pls|asap|when|if|on|at|in|by|before|after|again|once|instead)\b)\p{L}+(?: \p{L}+)?[.!]*$/iu;
-
-async function readConversationHistory(db: AppDatabase, chatSessionId: string, phoneNumber: string, now: string): Promise<ConversationHistory | undefined> {
-  const owner = await db.queryOne<{ created_at: string }>(
-    `SELECT users.created_at FROM chat_sessions JOIN users ON users.id = chat_sessions.user_id
-     WHERE chat_sessions.id = $1 AND users.phone_number = $2 AND users.identity_state = 'active'`,
-    [chatSessionId, phoneNumber],
-  );
-  if (!owner) return undefined;
-  // Messages kept from before this account, such as under a legal hold, belong to nobody now. An account is stamped with the time
-  // of its first message, so nothing older is its own. Accounts stamped before this rule came a moment later, and that one message of theirs is not read.
-  const since = new Date(Math.max(Date.parse(owner.created_at), Date.parse(now) - CONVERSATION_HISTORY_MAX_AGE_MS)).toISOString();
-  // History goes to a model, so a withheld message is left out together with Neo's reply to it. A reply carries its message's
-  // timestamp and a later id, so it belongs to the last message before it even when two turns share a millisecond.
-  const withheld = [WITHHELD_MESSAGE, WITHHELD_IDENTITY_MESSAGE];
-  const notWithheld = `COALESCE((SELECT said.body FROM message_events said WHERE said.chat_session_id = message_events.chat_session_id
-         AND said.created_at = message_events.created_at AND said.direction = 'inbound' AND said.id <= message_events.id
-         ORDER BY said.id DESC LIMIT 1), '') <> ALL($3::text[])`;
-  const [first, latest, named] = await Promise.all([
-    db.queryOne<{ body: string }>(
-      `SELECT body FROM message_events
-       WHERE chat_session_id = $1 AND created_at >= $2 AND direction = 'inbound' AND body IS NOT NULL AND ${notWithheld}
-       ORDER BY created_at ASC, id ASC LIMIT 1`,
-      [chatSessionId, since, withheld],
-    ),
-    db.query<{ direction: string; body: string }>(
-      `SELECT direction, body FROM message_events
-       WHERE chat_session_id = $1 AND created_at >= $2 AND body IS NOT NULL AND ${notWithheld}
-       ORDER BY created_at DESC, id DESC LIMIT 30`,
-      [chatSessionId, since, withheld],
-    ),
-    db.query<{ body: string }>(
-      `SELECT body FROM message_events
-       WHERE chat_session_id = $1 AND created_at >= $2 AND direction = 'inbound'
-         AND (${NAME_STATEMENTS.map((_, index) => `lower(body) LIKE $${index + 3}`).join(" OR ")})
-       ORDER BY created_at DESC, id DESC LIMIT 20`,
-      [chatSessionId, since, ...NAME_STATEMENTS.map((phrase) => `%${phrase}%`)],
-    ),
-  ]);
-  if (!latest.length) return undefined;
-  const names = named.map((row) => row.body).filter((body) => NAME_STATEMENT.test(body.trim())).slice(0, 3).reverse();
-  return {
-    firstMessage: first?.body,
-    ...(names.length ? { aboutThemselves: names } : {}),
-    recent: latest.reverse().map((row) => ({ from: row.direction === "inbound" ? "person" as const : "neo" as const, text: row.body })),
-  };
 }
 
 function conversationSessionForPlanning(
@@ -10049,7 +10026,9 @@ function isReturnLaterCloseRequest(body: string | undefined): boolean {
 }
 
 type PreparedGreeting = GreetingReply & { firstContact: boolean; activeWorkflow: boolean };
-type PreparedConversationalReply = ConversationalReply & { kind: ConversationalReplyContext["kind"]; knownHelpPhrase: boolean; alongsideTask?: boolean };
+type PreparedConversationalReply = ConversationalReply & { kind: ConversationalReplyContext["kind"]; knownHelpPhrase: boolean; alongsideTask?: boolean;
+  /** Set when the latest messages alone were sent: their size, and what came of the try with the whole chat if this same model made it. */
+  retriedWith?: ReturnType<typeof historySize>; firstTry?: Pick<ConversationalReply, "failure" | "latencyMs"> };
 
 /**
  * A turn is conversation only when nothing else is going on: no greeting, support hold, late event or structured
@@ -10117,8 +10096,22 @@ async function prepareConversationalReply(
   planner: Pick<ConversationPlanner, "converse" | "checkReply">,
   input: ConversationalReplyContext,
   knownHelpPhrase: boolean,
+  afterFailure: boolean,
+  timeLeftMs: () => number,
 ): Promise<PreparedConversationalReply> {
-  return { ...await composeConversationalReply(planner.converse, input, planner.checkReply), kind: input.kind, knownHelpPhrase, ...(input.alongsideTask ? { alongsideTask: true } : {}) };
+  // The assistant may already have run out of time on a long chat, so this shorter call starts with the latest messages.
+  const latest = input.history && latestHistory(input.history);
+  let retried = false;
+  const retry = () => composeConversationalReply(planner.converse && ((draft) => { retried = true; return planner.converse!(draft); }), { ...input, history: latest }, planner.checkReply, timeLeftMs());
+  // The first try with a long chat leaves the shorter one its time.
+  let reply = latest && afterFailure ? await retry() : await composeConversationalReply(planner.converse, input, planner.checkReply, timeLeftMs() - (latest ? SHORT_REPLY_MS : 0));
+  let firstTry: PreparedConversationalReply["firstTry"];
+  // A long chat that was too slow must not cost the person their answer.
+  if (latest && !afterFailure && (reply.failure === "provider_error" || reply.failure === "check_error") && timeLeftMs() >= CONVERSATIONAL_REPLY_MIN_MS) {
+    firstTry = { failure: reply.failure, latencyMs: reply.latencyMs };
+    reply = await retry();
+  }
+  return { ...reply, kind: input.kind, knownHelpPhrase, ...(input.alongsideTask ? { alongsideTask: true } : {}), ...(latest && retried ? { retriedWith: historySize(latest) } : {}), ...(firstTry ? { firstTry } : {}) };
 }
 
 async function prepareModelGreeting(

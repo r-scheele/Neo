@@ -6,6 +6,7 @@ import { isBuyerCheckoutFlowKey } from "./whatsapp-flow-contracts";
 import type { MessageType, WhatsAppProvider, WhatsAppInboundWebhookEvent, MetaWhatsAppProviderConfig, WhatsAppOutboundMessage, WhatsAppInteractiveMessage } from "./whatsapp-contracts";
 import type { OpenAiConversationPlannerConfig, ConversationPlannerInput, ConversationPlan, ConversationPlanner, ConversationPlannerCapture } from "./commerce-conversation-contracts";
 import { sensitiveCheckoutFields } from "./checkout-address-privacy";
+import { overRequestCeiling } from "./model-tokens";
 import { sendOnce } from "./send-once";
 
 export function isMetaWhatsAppNonMessageWebhook(rawBody: string): boolean {
@@ -290,6 +291,8 @@ export function createOpenAiJsonPlannerTransport(config: OpenAiConversationPlann
   }
 
   const generate = async (buildPayload: (model: string) => unknown, signal?: AbortSignal) => {
+    const body = JSON.stringify(redactUserInput(buildPayload(model)));
+    if (overRequestCeiling(body)) throw new Error("The model request is too large.");
     for (let attempt = 0; attempt < maximumAttempts; attempt += 1) {
       const response = await fetchWithTimeout(
         `${baseUrl}/responses`,
@@ -299,7 +302,7 @@ export function createOpenAiJsonPlannerTransport(config: OpenAiConversationPlann
             authorization: `Bearer ${apiKey}`,
             "content-type": "application/json",
           },
-          body: JSON.stringify(redactUserInput(buildPayload(model))),
+          body,
           signal,
         },
         requestTimeoutMs,
@@ -333,14 +336,14 @@ export function createOpenAiJsonPlannerTransport(config: OpenAiConversationPlann
 
 export function createOpenAiConversationPlannerProvider(config: OpenAiConversationPlannerConfig, bindings: { payload: (model: string, input: ConversationPlannerInput) => unknown; interpret: (output: Record<string, unknown>, input: ConversationPlannerInput) => ConversationPlan; promptVersion: string; schemaVersion: string }): ConversationPlanner {
   const { model, maximumAttempts, generate } = createOpenAiJsonPlannerTransport(config);
-  const capturePlan = async (input: ConversationPlannerInput): Promise<ConversationPlannerCapture> => {
+  const capturePlan = async (input: ConversationPlannerInput, signal?: AbortSignal): Promise<ConversationPlannerCapture> => {
     // Replay capture comes straight here with the stored body, so the webhook's own guard does not cover it.
     if (isWithheldMessage(input.body)) {
       const proposedOutput = { intent: "unknown", roleContext: "unknown", confidence: 1, replyMode: "text", action: "none", selectionIndex: 0,
         needsClarification: false, clarificationQuestion: "", language: "en-NG", reason: "The message was withheld before planning" };
       return { proposedOutput, effectiveOutput: bindings.interpret(proposedOutput, input) };
     }
-    const { proposedOutput, providerResponseId, providerUsage } = await generate((model) => bindings.payload(model, input));
+    const { proposedOutput, providerResponseId, providerUsage } = await generate((model) => bindings.payload(model, input), signal);
     return {
       proposedOutput,
       effectiveOutput: { ...bindings.interpret(proposedOutput, input), providerResponseId, providerUsage },
@@ -354,9 +357,9 @@ export function createOpenAiConversationPlannerProvider(config: OpenAiConversati
     promptVersion: bindings.promptVersion,
     schemaVersion: bindings.schemaVersion,
     providerRequestsPerPlan: maximumAttempts,
-    capturePlan,
-    async plan(input) {
-      return (await capturePlan(input)).effectiveOutput;
+    capturePlan: (input) => capturePlan(input),
+    async plan(input, signal) {
+      return (await capturePlan(input, signal)).effectiveOutput;
     },
   };
 }
