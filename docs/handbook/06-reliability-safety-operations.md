@@ -388,6 +388,8 @@ Do not interpret a green test suite as proof of production completion, abandonme
 - `/admin/operations/queues`: durable counts by queue state, oldest age, expired leases and reconciliation age. A worker is stale after 30 seconds without a successful checkpoint. Provider counts and mean call duration cover the latest 60 minute buckets. Skipped work does not count as a call. Missing observations indicate unknown availability;
 - `/health/providers`: safe provider/certification and strict operational-closure view.
 
+Each `/health` request reads all certification runs and revocations for its environment in one query and their checks in a second query when runs exist.
+
 Health responses deliberately omit secrets, private evidence, customer data, and provider payloads.
 
 ## Testing strategy
