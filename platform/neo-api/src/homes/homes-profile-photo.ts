@@ -8,7 +8,7 @@ import { insertAuditLogAsync } from "../shared/audit";
 import type { AppDatabase } from "../shared/db";
 import type { UploadStorage } from "../shared/uploads";
 import type { HomesMobileSession } from "./homes-mobile-auth";
-import { safePhoto } from "./homes-media-variants";
+import { safePhoto, storeRecordedFile } from "./homes-media-variants";
 
 const run = promisify(execFile);
 const MAX_BYTES = 5_000_000;
@@ -52,9 +52,9 @@ export async function saveProfilePhoto(db: AppDatabase, storage: UploadStorage, 
   return await db.withAdvisoryLock(`homes-derived:${key}`, async () => {
     const now = new Date().toISOString();
     await db.execute("INSERT INTO homes_media_cleanup (storage_key,tenant_id,media_id,created_at) VALUES ($1,$2,$3,$4)", [key, owner.tenantId, version, now]);
+    await storeRecordedFile(db, storage, key, { contentType: "image/jpeg", data: photo });
     let previous: PhotoRow | undefined;
     try {
-      await storage.put(key, { contentType: "image/jpeg", data: photo });
       await db.transaction(async tx => {
         // The participant lock also serialises first uploads and replacements.
         const participant = await tx.queryOne("SELECT p.id FROM homes_participants p JOIN homes_mobile_sessions s ON s.participant_id=p.id AND s.tenant_id=p.tenant_id AND s.canonical_phone=p.canonical_phone WHERE p.tenant_id=$1 AND p.id=$2 AND s.id=$3 AND s.revoked_at IS NULL AND s.expires_at>$4 FOR UPDATE OF p,s", [owner.tenantId, owner.participantId, owner.sessionId, new Date().toISOString()]);

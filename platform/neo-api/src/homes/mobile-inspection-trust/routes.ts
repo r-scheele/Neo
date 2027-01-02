@@ -1,7 +1,7 @@
 import { queueInspectionOpportunityAlerts } from "./alerts";
 import { INSPECTION_MARKETPLACE_ROUTES } from "./marketplace-routes";
 import type { AppDatabase } from "../../shared/db";
-import type { UploadStorage } from "../../shared/uploads";
+import { UploadStorageTimeoutError, type UploadStorage } from "../../shared/uploads";
 import { InspectionTrustError, resolveInspectionActor, requireStaff, inspectionNotFound } from "./authorization";
 import { listEligibleInspectionAgents, listInspectionAgentSlots } from "./agents";
 import { disputeInspection, getInspectionReport, listInspectionEvidence, readInspectionEvidencePhoto, rateInspectionAgent, submitInspectionEvidence, submitInspectionReport } from "./evidence";
@@ -409,6 +409,7 @@ async function runRoute(
     if (error instanceof InspectionTrustError) {
       return Response.json({ error: error.code, message: error.message }, { status: error.status });
     }
+    if (error instanceof UploadStorageTimeoutError) return Response.json({ error: "upload_storage_timeout", message: error.message }, { status: 503 });
     return Response.json({ error: "unexpected_error", message: "Homes could not complete this request." }, { status: 500 });
   }
 }

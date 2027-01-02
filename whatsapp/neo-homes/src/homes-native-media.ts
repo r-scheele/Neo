@@ -5,6 +5,7 @@ import { homesReply, type HomesChoice } from "./homes-replies";
 import { chapterCount, preparedChapters, preparedPhoto } from "../../../platform/neo-api/src/homes/homes-media-variants";
 import { homesPreviewTask, homesPropertyDetail, homesStaffOwnsConversation, requestHomesOperation, type HomesPropertyDetail, type HomesRenterScope } from "../../../platform/neo-api/src/homes/homes-renter-journey";
 import type { HomesSupplyConversationResult } from "./homes-conversation";
+import { UploadStorageTimeoutError } from "../../../platform/neo-api/src/shared/uploads";
 import type { MediaRow, MediaInput, Preference } from "../../../platform/neo-api/src/homes/homes-native-media";
 import { preference, permissionedMedia, settings, signedUrl, propertyRoute, uuid, recordDispatch, homesNativeMediaAllowed } from "../../../platform/neo-api/src/homes/homes-native-media";
 
@@ -54,7 +55,9 @@ export async function homesMediaPreview(db: AppDatabase, input: Omit<MediaInput,
     const caption = `${description}\n\n${sourceLabel(cover, prepared.captureDate ?? null)}`;
     if (caption.length > 1024) return fallback('homes_property_text_preview', `${body}\nFull details are shown here.`);
     return { outcome: 'homes_property_photo_preview', writes: 0, message: mediaReply('image', caption, signedUrl(config, { ...scope, matchId: detail.id, listingId: detail.listingId, mediaId: cover.id, routeId: input.routeId ?? await propertyRoute(db, detail), expiry: Date.now() + 5 * 60_000 }), propertyButtons(detail.id)) };
-  } catch {
+  } catch (error) {
+    // The photo is fine. Storage is not, so staff cannot help with another one.
+    if (error instanceof UploadStorageTimeoutError) return fallback('homes_property_photo_later', `${body}\nPhotos can't be loaded right now. Please try again in a few minutes.`);
     await requestHomesOperation(db, scope, { kind: 'question', matchId: detail.id, question: homesPreviewTask(detail.listingId), sourceEventId: input.sourceEventId });
     return text('homes_property_photo_failed', `${body}\nPhoto failed to prepare. Staff has a replacement request; the text details remain available.`, 1, propertyButtons(detail.id));
   }
@@ -139,8 +142,9 @@ export async function homesNativeMediaConversation(db: AppDatabase, input: Media
         const prepared = await withinInboxLease(preparedPhoto(db, config.storage, item));
         captureDate = prepared.captureDate;
         await db.execute("UPDATE homes_media_dispatches SET status='prepared' WHERE tenant_id=$1 AND participant_id=$2 AND source_event_id=$3 AND status='failed'", [scope.tenantId, scope.participantId, input.sourceEventId]);
-      } catch {
+      } catch (error) {
         await db.execute("UPDATE homes_media_dispatches SET status='failed' WHERE tenant_id=$1 AND participant_id=$2 AND source_event_id=$3", [scope.tenantId, scope.participantId, input.sourceEventId]);
+        if (error instanceof UploadStorageTimeoutError) return text('homes_gallery_later', `${propertyLabel(detail)}: this photo can't be loaded right now. Please try again in a few minutes.`, 1, recover(category));
         await requestHomesOperation(db, scope, { kind: 'question', matchId, question: `Approved ${category} photo for ${propertyLabel(detail)} failed native preparation. Obtain a compatible permitted replacement.`, sourceEventId: input.sourceEventId });
         return text('homes_gallery_failed', `${propertyLabel(detail)}: this photo could not be prepared. Staff has a replacement request.`, 1, [{ id: `homes:media:photos:${matchId}:${category}`, title: 'More photos' }, ...homeControls]);
       }
@@ -187,8 +191,9 @@ export async function homesNativeMediaConversation(db: AppDatabase, input: Media
       chapter = (await withinInboxLease(preparedChapters(db, config.storage, video, requestedIndex)))[0];
       if (!chapter) throw new Error('Walkthrough chapter unavailable');
       await db.execute("UPDATE homes_media_dispatches SET status='prepared' WHERE tenant_id=$1 AND participant_id=$2 AND source_event_id=$3 AND status='failed'", [scope.tenantId, scope.participantId, input.sourceEventId]);
-    } catch {
+    } catch (error) {
       await db.execute("UPDATE homes_media_dispatches SET status='failed' WHERE tenant_id=$1 AND participant_id=$2 AND source_event_id=$3", [scope.tenantId, scope.participantId, input.sourceEventId]);
+      if (error instanceof UploadStorageTimeoutError) return text('homes_tour_later', `${propertyLabel(detail)}: this video can't be loaded right now. Please try again in a few minutes.`, 1, recover('tour'));
       await requestHomesOperation(db, scope, { kind: 'question', matchId, question: `Approved walkthrough of ${propertyLabel(detail)} failed native video preparation. Obtain a compatible permitted replacement.`, sourceEventId: input.sourceEventId });
       return text('homes_tour_failed', `${propertyLabel(detail)}: walkthrough clip ${videos.indexOf(video) + 1} could not be prepared. Staff has a replacement request.`, 1, [{ id: `homes:media:tour:${matchId}`, title: 'Next part' }, ...homeControls]);
     }

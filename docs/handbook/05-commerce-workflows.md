@@ -544,17 +544,46 @@ A buyer can still pay an old link at the provider. If the order is unpaid, that 
 Four cases need a person or have to wait:
 
 - **The order was marked paid by hand.** If the provider then confirms another payment, that one may be the buyer's only real payment. Operations is asked to check the first payment before any refund, and the buyer is not told. If the provider confirms the first payment later, the check closes, the other payment becomes an ordinary extra payment, and the buyer is told.
-- **One link was charged twice.** The provider usually names only the link in a refund or chargeback, not the charge. So one that Neo did not send, and that does not name the order's own transaction, is recorded and given to operations under Refunds and chargebacks. It does not change the order or the payout until they choose:
+- **One link was charged twice.** The provider usually names only the link in a refund or chargeback, not the charge. So one that Neo did not send, and that does not name the order's own transaction, is recorded and given to operations under Refunds and chargebacks. It does not change the order, but no payout of this payment can be asked for or sent until they choose:
   - *Count it against the order*: it was about the order's own charge. It then takes effect in the normal way.
   - *Leave the order as it is*: it was about the second charge, or is already counted. If the chargeback had opened before Neo knew of the second charge, the order and the payout return to what they were.
 
-  Each refund or chargeback has one open question. If its result arrives before the answer, a new question replaces it, and an answer from a page that still shows the old one is refused. Later news follows the last answer, but operations is asked again when the provider then names the other charge. A chargeback that is won needs no choice. *Close this alert* only ends the notice about the second charge itself; later refunds and chargebacks are still asked about.
+  Each refund or chargeback has one open question. If its result arrives before the answer, a new question replaces it, and an answer from a page that still shows the old one is refused. Later news follows the last answer, but operations is asked again when the provider then names the other charge. A chargeback that is won needs no choice, unless operations have not answered yet about an earlier loss in the same case. When a chargeback ended and opened again before the answer, *Count it against the order* counts everything from its first loss. *Close this alert* only ends the notice about the second charge itself; later refunds and chargebacks are still asked about.
 - **A refund or chargeback arrives before its payment.** It is recorded and changes nothing. When the payment is confirmed, it is applied. The buyer is told only about the part that Neo still holds, and hears nothing extra when all of it already went back.
 - **The payment was refunded by an earlier version before it was confirmed.** Nothing is held, and operations is asked to have the records checked.
 
-A refund that Neo sent is counted once, whether Neo learns the result from the provider's answer, from a poll or from the provider's event. The provider sends one event for each refund, so an event without a reference that Neo knows belongs to a refund that still waits for its event. Another refund of the same payment counts with its own event. A refund that fails first and then succeeds keeps the split that operations chose.
+A refund that Neo sent is counted once, whether Neo learns the result from the provider's answer, from a poll or from the provider's event. The provider sends one event for each refund, so an event without a reference that Neo knows belongs to a refund that still waits for its event. Another refund of the same payment counts with its own event. A refund that fails first and then succeeds keeps the split that operations chose, if that still fits.
 
-An "opened" event that arrives after the result of its chargeback is only recorded.
+Just before Neo sends a refund, it checks again what is left of the payment:
+
+- **A chargeback on the payment is open, or a question about it, or an amount that Neo could not count.** The refund waits, and Refunds and chargebacks shows why. Neo looks again every 15 minutes. The same alerts hold the seller's payout, also when nothing of the payment was lost yet.
+- **Neo cannot send it at this moment,** for example because the provider does not show its balance or answers that there are too many requests. Nothing reached the buyer, so Neo tries again every 15 minutes for two hours.
+- **It repeats a refund that failed, and that one succeeded after all.** Neo does not send the repeat, and operations get a critical alert.
+- **Less is left than the refund.** Neo does not send it. The same goes for too little balance, refunds that are switched off, a request that the provider refuses, and two hours without a chance to send it. The refund ends as failed, what it held is given back, and operations get a critical alert. Operations can then ask for the same or another amount again.
+
+Neo asks the provider for one refund only once. When the answer is a clear refusal (a 4xx status other than 408, 409 and 429), no refund was made. After every other failure, such as a 5xx status, a time-out, a lost connection or a worker that stopped during the call, the provider may have made the refund. Neo then never sends it again. The refund stays open, keeps its hold, and operations get the critical alert `refund_outcome_unknown`, which closes by itself when the result is known.
+
+Paystack can be searched: for one day Neo looks every 15 minutes for a refund with its own note, the same amount and the same currency, and takes over the result. A refund that is not in the list may still exist, so Neo does not conclude anything from that. Flutterwave's version 3 documentation promises neither a search by our note nor protection against a second refund, so there Neo waits for the provider's event. If no result comes, a person must check with the provider.
+
+If a chargeback takes money while a refund is already at the provider, Neo records all that the buyer got. The part that was too much is not taken from the seller. It is shown as owed by the buyer, and operations get the critical alert `refund_exceeded_payment`.
+
+An error of Neo's own database does not end a refund. Before the call, Neo sends the refund later. From the call on, it only looks for the refund. If the error cannot be saved, the next run of the worker decides from what is stored. When that goes on for two hours, operations get the critical alert `refund_stuck`, and a developer must look at it.
+
+Once an hour, and when the worker starts, Neo takes up at most five old refunds that an earlier version left without a result and without an alert. One that was certainly never sent ends as failed, with an alert, and operations can repeat it. Any other may have been sent, so Neo looks for it like for a new one and never sends it. A refund that ended, also as failed, is no finding for the scan of operations, so the scan does not hold back a repeat. The scan only reports by default (`shadow`). Its schedule runs only when `OPERATIONS_SCAN_MODE` is set to `shadow` or `blocking`.
+
+A search holds no lock on the payment and takes at most ten seconds, so events and operations go on meanwhile. If the refund changed during the search, that change stays.
+
+A chargeback that is lost for a part of the amount takes only that part. When nothing else is open on the payment, the order goes back to the status it had before the chargeback, and the seller's payout becomes the recorded share that is left. If a refund by Neo was still running then, this happens when that refund fails. A chargeback that ends after all of the payment already went back gives back its reserve and changes nothing else. If it was lost, operations also get the alert `payment_adjustment_conflict`. The reserve of a loss that Neo could not count ends when the rest of the payment goes back another way. The usual checks before a payout still apply. The order stays disputed while another chargeback, a refund, a return case or a question to operations is open, or when the order was changed after the chargeback opened. When all of the payment is lost, the order becomes refunded and nothing is paid out. A payment that Neo refunded in part is different: its payout stays held.
+
+After such a partial loss the buyer can still ask for a refund of the rest, and operations can refund it in any order status, but never more than what is left. The payout is held from the moment the refund is queued, and it stays held after the refund.
+
+When the rest of a payment goes back while the seller prepares the order, the order becomes refunded. When a courier is already booked, the order keeps its status so that tracking goes on, but the seller cannot complete it. In both cases operations get the alert `order_lost_its_payment`. When a chargeback opens while the seller prepares the order or the courier has it, the order keeps its status, and the payout waits until the chargeback ends. While any chargeback on the payment is open, or a refund or chargeback message about it is not processed, the seller cannot go on with the order, on the web or in WhatsApp. Neo looks again in the same transaction that changes the status of the order, so a chargeback that opens at that moment comes either before the step and stops it, or after it. The seller can take the same step again when the hold is over. A message that failed for good counts too, until staff replay it.
+
+If an order stayed disputed after such a loss, operations can release its payout under Payout execution, Stopped payouts, with a note.
+
+When the first "opened" event of a chargeback arrives after its result, Neo records it, tells operations and holds nothing. When a chargeback that opened and ended opens again, Neo holds the seller's payout until the provider reports the new result, and tells operations. A loss after that counts as a second loss. The same loss reported again without a new opening counts once, and operations are told.
+
+A result that Neo cannot count, such as a loss of more than is left or a win after a counted loss, raises the alert `payment_adjustment_conflict`, which names the order, the payment and the amount. If a part of the payment was lost, before or after the alert, the payout stays held while it is open. Operations have no button to close it.
 
 The payment that paid an order is always stored as its newest one: its creation time is moved after the others when it is confirmed, and the audit log keeps the real time. Payouts, refunds and order lists rely on this.
 
@@ -567,6 +596,14 @@ A buyer whose data was erased gets no payment or refund message, and a late prov
 Neo never derives delivery speed from catalogue copy or stock. A delivery claim requires a current provider quote with service, fee, window, and expiry.
 
 Courier booking happens after the relevant confirmation and through the provider command boundary. Unknown outcomes reconcile rather than blindly booking again.
+
+Right before Neo asks the courier, it looks at the payment again, under the lock that a chargeback opens under. While the payment is on hold, or while a refund or chargeback message about it is not processed, a booking in the queue waits and looks again after 10 minutes. A message that failed for good counts too, until staff replay it. This costs it no attempt. When the chargeback has ended and the order goes on, the courier is booked once, for the price that the seller confirmed, also when that price is no longer valid by then. Neo does not ask for a new price or tell the seller. When the order lost all of its money, the booking ends without a courier. A booking waits in the same way while an open operations case blocks it.
+
+Neo stores that it asks the courier before it does so, and it stores when an attempt certainly did not ask. Without such a note, which older releases do not leave, the courier may have the booking. Only a clear refusal (a 4xx status other than 408, 409 and 429) proves that there is no booking, and after a 429 Neo tries again. After every other failure, such as a 5xx status, a time-out or a worker that stopped during the call, the courier may have the booking. It then waits for reconciliation, and Neo does not ask again by itself, also not when the seller takes a new price for the same order. When another booking of the order has saved its shipment by then, a booking ends with that shipment and Neo does not ask the courier. A booking that an older release ended blocks a new price in the same way, unless its error proves that the courier has nothing. Staff look at the courier, and then end that booking or send it again. A chargeback that opens after the courier was asked does not cancel the booking.
+
+A queued payout transfer and a queued refund also wait while such a message is not processed. A chargeback then cancels the transfer, and the refund waits for the end of the chargeback.
+
+Tracking does not depend on the payment. It goes on during a hold, and after the money went back the order keeps its status while the shipment moves on.
 
 Address-change and rescheduling requests in post-purchase support are human-reviewed support subjects. They do not directly mutate a live courier booking.
 
@@ -688,7 +725,7 @@ Every journal balances. Corrections use reversals or compensating entries rather
 
 Refunds, reversals, and chargebacks trace back to the original allocation. Neo can place holds, create reserves, freeze payouts, record negative balances, and offset future settlements without rewriting old journals.
 
-Opening a refund or chargeback holds the payout and cancels a transfer that has not started, in one transaction. A transfer that may have reached the provider keeps its state until the provider's result is known. If it was paid after all, the amount no longer covered becomes a negative balance for the seller.
+Opening a refund or chargeback, or a question about one, holds the payout and cancels a transfer that has not started, in one transaction. The seller sees the payout as held, with the reason, on the web and in WhatsApp. A transfer that may have reached the provider keeps its state until the provider's result is known. If it was paid after all, the amount no longer covered becomes a negative balance for the seller.
 
 Winning a chargeback returns the order to its earlier status only when no other chargeback, refund, or return holds it. The payout then goes through the normal checks again. Neo sends nothing until the owner asks for it again.
 

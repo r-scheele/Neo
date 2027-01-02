@@ -1,3 +1,4 @@
+import { UploadStorageTimeoutError } from "../../shared/uploads";
 import { HomesListingsError } from "./types";
 
 /**
@@ -17,6 +18,7 @@ const CONFIRMATION_CODES = new Set([
 
 export function mapHomesListingsError(error: unknown): HomesListingsError {
   if (error instanceof HomesListingsError) return error;
+  if (error instanceof UploadStorageTimeoutError) return new HomesListingsError("server_error", error.message, 503);
   const message = error instanceof Error ? error.message : String(error);
   // The platform confirmation failure carries a stable code, so it is matched
   // on the code rather than on wording that may change.

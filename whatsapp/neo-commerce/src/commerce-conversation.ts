@@ -62,7 +62,7 @@ import { isHumanSupportRequest, openSupportCase, openSupportCaseForSession, type
 import { supportChannelAdapter, type SupportChannelAdapter, type SupportChannelOutcome } from "../../../platform/neo-api/src/shared/support-channel-adapter";
 import { productVariantIdForRetailerId, syncedMetaCatalogItems } from "../../../platform/neo-api/src/commerce/meta-commerce";
 import type { MerchantNinVerificationOutcome } from "../../../platform/neo-api/src/shared/nin-verification";
-import { createPrivateUpload, findPrivateUpload, privateUploadPath, productImageIdFromPath, productImagePath, removePrivateUpload, type UploadStorage } from "../../../platform/neo-api/src/shared/uploads";
+import { createPrivateUpload, findPrivateUpload, keepUnfinishedUpload, privateUploadPath, productImageIdFromPath, productImagePath, removePrivateUpload, UploadStorageTimeoutError, type UploadStorage } from "../../../platform/neo-api/src/shared/uploads";
 import { COMMERCE_PLANNER_SCHEMA_VERSION, CONVERSATION_INTENT_TYPES, CONVERSATION_STATE_PATHS, CONVERSATION_TOOL_NAMES, applyConversationDecision, buyerSearchQuery, detectConversationFailures, emptyCommerceSessionState, insertConversationDecision, recordConversationProcessingFailure, syncCommerceSessionState, validateRequiredTools, type CommerceSessionState, type ConversationDecisionTrace, type ConversationEntities, type ConversationIntentDecision, type ConversationIntentType, type ConversationStateChange, type ConversationStatePath, type ConversationToolName } from "../../../platform/neo-api/src/shared/conversation-state";
 import type { ChatIntent, ChatRoleContext, ConversationReplyMode, ConversationAction, ConversationPlanner, ConversationPlannerInput, ConversationPlan, OpenAiConversationPlannerConfig, CatalogueAiProvider, ChatSessionRecord, MessageEventRecord, BuyerRecommendation, WebhookEventRow, BuyerReturnMetadata, ExternalBuyerRecommendation, BuyerDiscoveryMetadata, ChatMetadata, SellerRegistrationMetadata, ProductCreationMetadata, SellerOrdersMetadata, SellerCustomersMetadata, WhatsAppOutboundMessageContent, ChatSessionRow, MessageEventRow, ConversationToolExecutionSnapshot, CatalogueDraft } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
 import { optional, required, DEFAULT_OPENAI_API_BASE_URL, DEFAULT_OPENAI_CONVERSATION_MODEL, createOpenAiConversationPlannerProvider, mockWhatsAppProvider, verifyAndParseWhatsAppWebhook, redactSensitiveIdentityEvent, isSensitiveIdentityMessage, shortText, assertMessageType, requireMessageContent, outboundMessageBody, isSensitiveStructuredKey, stringValue, numberValue, arrayValue, recordValue, positiveInteger } from "../../../platform/neo-api/src/shared/whatsapp-provider";
@@ -3911,6 +3911,7 @@ export async function ingestWhatsAppWebhook(
     return { session: updatedSession, message, duplicate: false, outboundMessage, merchant, store, product, variant, recommendations, selectedRecommendation, order, payment, privacyRequest, supportCase };
     }));
   } catch (error) {
+    await keepUnfinishedUpload(db, error).catch(() => undefined);
     await recordConversationProcessingFailure(db, {
       provider: provider.name,
       providerEventId: event.eventId,
@@ -4441,7 +4442,7 @@ async function sellerPayoutReadReply(
     : undefined;
   const body = empty
     ? `Estimated net payout summary: no persisted payout items or settlement balance. ${fact.eligibilityReason} Continue in the protected flow for account-name confirmation, recipient version and cooling checks, eligibility, kill switch, provider evidence, reconciliation, and ledger controls. This read did not start verification, change an account or recipient, queue a transfer, contact a provider, or move money. Sandbox evidence is never live money movement.`
-    : `${transferUpdate ? `${transferUpdate} ` : ""}You have ${formatSellerNaira(fact.availableBalance)} available for payout and ${formatSellerNaira(fact.heldBalance)} on hold.${totals ? ` Recorded statuses: ${totals}.` : ""} ${fact.eligibilityReason} Continue in the protected flow for account-name confirmation, recipient version and cooling checks, eligibility, kill switch, provider evidence, reconciliation, and ledger controls. This read did not start verification, change an account or recipient, queue a transfer, contact a provider, or prove funds moved. Sandbox evidence is never live money movement.`;
+    : `${transferUpdate ? `${transferUpdate} ` : ""}You have ${formatSellerNaira(fact.availableBalance)} available for payout and ${formatSellerNaira(fact.heldBalance)} on hold.${fact.waitingReason ? ` ${fact.waitingReason}` : ""}${totals ? ` Recorded statuses: ${totals}.` : ""} ${fact.eligibilityReason} Continue in the protected flow for account-name confirmation, recipient version and cooling checks, eligibility, kill switch, provider evidence, reconciliation, and ledger controls. This read did not start verification, change an account or recipient, queue a transfer, contact a provider, or prove funds moved. Sandbox evidence is never live money movement.`;
   const purpose = empty ? "seller_payouts_empty" as const : "seller_payout_summary" as const;
   const responseComposition = input.groundedResponseEnabled
     ? composeGroundedSellerPayoutResponse({ purpose, fact, body })
@@ -8117,11 +8118,11 @@ async function advanceOrderTracking(
             orderNumber: order.orderNumber,
             expectedOrderStatus: order.status,
             expectedPaymentId: eligibility.payment!.id,
-            expectedPaymentStatus: "confirmed",
+            expectedPaymentStatus: eligibility.payment!.status === "partially_refunded" ? "partially_refunded" : "confirmed",
             reason,
             expiresAt,
           },
-          displayedSummary: orderRemedyRefundSummary(order, expiresAt),
+          displayedSummary: orderRemedyRefundSummary(order, payment, expiresAt),
           now: input.now,
         });
     const body = action.displayedSummary;
@@ -8863,7 +8864,8 @@ async function sellerProductMediaAvailable(db: AppDatabase, storage: UploadStora
   try {
     await storage.get(upload.storageKey);
     return true;
-  } catch {
+  } catch (error) {
+    if (error instanceof UploadStorageTimeoutError) throw error;
     return false;
   }
 }
@@ -10292,6 +10294,7 @@ async function sellerReturnLaterRecapMessage(
           ? "Payout completed."
           : `Latest payout status: ${titleCase(latest.status === "queued" ? "submitted" : latest.status === "cancelled" ? "reversed" : latest.status)}.`
       : `You have ${formatSellerNaira(ledger.availableBalance)} available for payout and ${formatSellerNaira(ledger.heldBalance)} on hold.`;
+    if (ledger.waitingReason) changedFact += ` ${ledger.waitingReason}`;
   }
 
   const link = trackingLink(input.appUrl, path);

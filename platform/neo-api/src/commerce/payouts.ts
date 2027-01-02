@@ -17,18 +17,21 @@ import {
   type SettlementAllocation,
 } from "../shared/finance/settlement-policy";
 import {
+  payoutWaitReason,
   calculateCreatorCommission,
   correctOverRelease,
   debtsRepaidByPayment,
   isSettlementPosted,
   ensurePaymentSettlement,
   recipientSettlementBalance,
+  chargebackLosses,
   recipientSettlementBeforePayouts,
+  UNSURE_MONEY_SQL,
   restoreStoredDebts,
   settlementAllocationForPayment,
 } from "../shared/finance/ledger";
 import { getOrder, type OrderRecord, ordersForMerchant } from "./orders";
-import { type PaymentRecord, paymentForOrder } from "../shared/payments";
+import { getPayment, type PaymentRecord, paymentForOrder } from "../shared/payments";
 import { payoutHoldReasonForMerchant } from "../shared/risk";
 
 /** A release before #798 wrote this for a payout stopped by a chargeback or refund. It means `held`. */
@@ -87,6 +90,8 @@ export type MerchantPayoutReadSnapshot = {
   totals: Partial<Record<PayoutStatus, number>>;
   heldBalance: number;
   availableBalance: number;
+  /** Why money that was released before is on hold now. */
+  waitingReason?: string;
 };
 
 export { calculateCreatorCommission } from "../shared/finance/ledger";
@@ -101,7 +106,7 @@ export async function payoutLedgerForMerchant(db: AppDatabase, merchantId: strin
     const payment = await paymentForOrder(db, order.id);
 
     if (!payment) continue;
-    const payout = payment.status === "confirmed"
+    const payout = await chargebackLosses(db, payment)
       ? await ensureMerchantPayout(db, order, payment, riskHoldReason)
       : await paidPayoutForOrder(db, "merchant", merchantId, order.id, payment.id);
     if (payout) items.push({ order, payment, payout });
@@ -153,13 +158,32 @@ export async function merchantPayoutReadSnapshot(db: AppDatabase, merchantId: st
     if (!Number.isSafeInteger(amount) || amount < 0) throw new Error("Persisted merchant settlement balance is invalid.");
     return amount;
   };
+  const waiting = await waitingPayments(db, merchantId);
+  const available = balance("merchant_payable_available");
+  const onHold = Math.min(available, waiting.reduce((sum, row) => sum + Math.max(0, Number(row.available)), 0));
   return {
     currency: "NGN",
     itemCount,
     totals,
-    heldBalance: balance("merchant_payable_held"),
-    availableBalance: balance("merchant_payable_available"),
+    heldBalance: balance("merchant_payable_held") + onHold,
+    availableBalance: available - onHold,
+    ...(waiting.length ? { waitingReason: "Neo is checking a refund or chargeback on one of your payments. That payout can be sent after that." } : {}),
   };
+}
+
+/** The merchant's payments that payoutWaitReason holds, with the released money that is still on each. An extra payment is not one: only an order's newest payment pays out. */
+async function waitingPayments(db: AppDatabase, merchantId: string): Promise<Array<{ id: string; available: number }>> {
+  return await db.query<{ id: string; available: number }>(
+    `SELECT payments.id, COALESCE((SELECT SUM(CASE WHEN entry.direction = 'credit' THEN entry.amount ELSE -entry.amount END) FROM financial_journal_entries entry
+         JOIN financial_accounts account ON account.id = entry.account_id JOIN financial_journal_transactions journal ON journal.id = entry.journal_transaction_id
+         WHERE journal.source_type = 'payment' AND journal.source_id = payments.id AND account.owner_type = 'merchant' AND account.owner_id = $1 AND account.account_code = 'merchant_payable_available'), 0) AS available
+     FROM payments JOIN orders ON orders.id = payments.order_id
+     WHERE orders.merchant_id = $1 AND payments.currency = 'NGN' AND payments.status <> 'refunded'
+       AND payments.id = (SELECT id FROM payments newest WHERE newest.order_id = orders.id ORDER BY created_at DESC, id DESC LIMIT 1) AND payments.id IN (
+       SELECT payment_id FROM (${UNSURE_MONEY_SQL}) unsure
+       UNION SELECT payment_id FROM settlement_reserve_lots WHERE status = 'active')`,
+    [merchantId],
+  );
 }
 
 export async function creatorPayoutForOrder(db: AppDatabase, orderId: string): Promise<PayoutRecord | undefined> {
@@ -173,12 +197,12 @@ export async function creatorPayoutForOrder(db: AppDatabase, orderId: string): P
 
   if (!payment) return undefined;
   const link = await getAffiliateLink(db, order.attributionId);
-  if (payment.status !== "confirmed") {
+  if (!await chargebackLosses(db, payment)) {
     return await paidPayoutForOrder(db, "creator", link.creatorId, order.id, payment.id);
   }
   const campaign = await getAffiliateCampaign(db, link.campaignId);
   const hasReturnCase = await latestReturnCaseForOrder(db, order.id) !== undefined;
-  const inferred = inferCreatorPayout(order, hasReturnCase);
+  const inferred = await heldWhileOpen(db, payment.id, inferCreatorPayout(order, hasReturnCase));
   const owner = { recipientType: "creator" as const, recipientId: link.creatorId };
   const settled = await settleRecipient(db, order, payment, inferred.status, owner, "Creator", () => calculateCreatorCommission(campaign, order));
 
@@ -217,7 +241,7 @@ export async function creatorPayoutsForCreator(db: AppDatabase, creatorId: strin
 
 async function ensureMerchantPayout(db: AppDatabase, order: OrderRecord, payment: PaymentRecord, riskHoldReason: string | undefined): Promise<PayoutRecord> {
   const hasReturnCase = await latestReturnCaseForOrder(db, order.id) !== undefined;
-  const inferred = inferPayout(order, hasReturnCase, riskHoldReason);
+  const inferred = await heldWhileOpen(db, payment.id, inferPayout(order, hasReturnCase, riskHoldReason));
   const owner = { recipientType: "merchant" as const, recipientId: order.merchantId };
   const settled = await settleRecipient(db, order, payment, inferred.status, owner, "Merchant", (allocation) => allocation.netOwners.merchant);
 
@@ -252,7 +276,7 @@ async function settleRecipient(
   return await db.transaction(async (transaction) => {
     const releaseState = status === "eligible" ? "releasable" : "held";
     const nothingAvailable = async () => ({ allocation: (await settlementAllocationForPayment(transaction, { order, payment })).allocation, available: 0 });
-    if (!await isSettlementPosted(transaction, payment.id, releaseState) && !await lockConfirmedPayment(transaction, payment.id)) return await nothingAvailable();
+    if (!await isSettlementPosted(transaction, payment.id, releaseState) && !await lockPayablePayment(transaction, payment)) return await nothingAvailable();
     const { allocation } = await ensurePaymentSettlement(transaction, { order, payment, releaseState });
     const owned = { ...owner, paymentId: payment.id, currency: payment.currency };
     // One release covers both owners, so either owner's sync corrects both.
@@ -262,15 +286,16 @@ async function settleRecipient(
     const balance = await recipientSettlementBalance(transaction, owned);
     const total = await recipientSettlementBeforePayouts(transaction, owned);
     // Without the lock, a refund can change the total between these reads.
-    if (total !== expected(allocation) - recoveryOffset && !await lockConfirmedPayment(transaction, payment.id)) return await nothingAvailable();
+    if (total !== expected(allocation) - recoveryOffset && !await lockPayablePayment(transaction, payment)) return await nothingAvailable();
     assertRecipientLedgerBalance(total, expected(allocation) - recoveryOffset, label);
     return { allocation, available: balance.available };
   });
 }
 
-/** Whether the payment is confirmed now. The row lock makes a refund or lost chargeback wait until this transaction ends. */
-async function lockConfirmedPayment(transaction: AppDatabase, paymentId: string): Promise<boolean> {
-  return (await transaction.queryOne<{ status: string }>("SELECT status FROM payments WHERE id = $1 FOR SHARE", [paymentId]))?.status === "confirmed";
+/** Whether the same payment is still payable. The row lock makes a refund or lost chargeback wait until this transaction ends. */
+async function lockPayablePayment(transaction: AppDatabase, payment: PaymentRecord): Promise<boolean> {
+  const row = await transaction.queryOne<{ status: string }>("SELECT status FROM payments WHERE id = $1 FOR SHARE", [payment.id]);
+  return row?.status === payment.status && Boolean(await chargebackLosses(transaction, payment));
 }
 
 /** Whether the order is completed now. Read after the payment lock, so it sees a chargeback that has just opened. */
@@ -304,6 +329,7 @@ async function correctRefundedPayouts(db: AppDatabase, recipientType: PayoutReci
   for (const payment of payments) {
     await db.transaction(async (transaction) => {
       await correctOverRelease(transaction, { paymentId: payment.id, recipientType, recipientId, currency: payment.currency });
+      if (await chargebackLosses(transaction, await getPayment(transaction, payment.id))) return;
       const before = await transaction.queryOne<PayoutRow>(
         "SELECT * FROM payouts WHERE recipient_type = $1 AND recipient_id = $2 AND payment_id = $3 AND status IN ('pending', 'eligible') FOR UPDATE",
         [recipientType, recipientId, payment.id],
@@ -349,8 +375,14 @@ async function ensureOrderPayout(
       && (await latestPayoutSettlementPolicy(transaction, stored.id))?.policyVersion === settlementPolicy.policyVersion))) return stored;
 
     // Something will be written, so check the payment and order again under the lock.
-    const isStillDue = await lockConfirmedPayment(transaction, requested.payment.id)
-      && (requested.status !== "eligible" || await isOrderCompleted(transaction, requested.order.id));
+    const isStillDue = await lockPayablePayment(transaction, requested.payment)
+      && (requested.status !== "eligible" || await isOrderCompleted(transaction, requested.order.id))
+      // Another partial loss can reduce the balance without changing the payment status.
+      && (requested.payment.status !== "partially_refunded" || requested.status !== "eligible"
+        || (await recipientSettlementBalance(transaction, {
+          paymentId: requested.payment.id, recipientType: requested.recipientType,
+          recipientId: requested.recipientId, currency: requested.payment.currency,
+        })).available === requested.amount);
     const input = isStillDue
       ? requested
       : { ...requested, amount: 0, reason: REFUND_REVIEW_REASON, scheduledFor: undefined, status: "held" as const };
@@ -499,6 +531,12 @@ async function latestPayoutSettlementPolicy(
   } catch {
     return undefined;
   }
+}
+
+/** The page must not offer a payout that would be refused, so it shows it as held and says why. */
+async function heldWhileOpen(db: AppDatabase, paymentId: string, inferred: ReturnType<typeof inferPayout>): Promise<ReturnType<typeof inferPayout>> {
+  const reason = inferred.status === "eligible" ? await payoutWaitReason(db, paymentId) : undefined;
+  return reason ? { status: "held", reason } : inferred;
 }
 
 function inferPayout(

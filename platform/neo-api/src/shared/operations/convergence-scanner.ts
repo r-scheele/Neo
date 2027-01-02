@@ -251,6 +251,9 @@ export async function operationsConvergenceCases(
   return rows.map(mapCase);
 }
 
+/** The effect did not start. It can go on when the case is resolved. */
+export class OperationalEffectBlockedError extends Error {}
+
 export async function assertOperationalEffectClear(
   db: AppDatabase,
   input: { effectType: OperationsDependentEffect; scopeType: string; scopeId: string },
@@ -262,7 +265,7 @@ export async function assertOperationalEffectClear(
     [input.effectType, required(input.scopeType, "Effect scope type", 80), required(input.scopeId, "Effect scope ID", 180)],
   );
   if (block) {
-    throw new Error(`The ${input.effectType} effect is temporarily blocked by unresolved operations convergence case ${block.case_id}.`);
+    throw new OperationalEffectBlockedError(`The ${input.effectType} effect is temporarily blocked by unresolved operations convergence case ${block.case_id}.`);
   }
 }
 
@@ -328,6 +331,10 @@ export async function operationsConvergenceScannerSnapshot(db: AppDatabase, now 
   };
 }
 
+/** A refund that ended has its result, also when it failed. How its command ended says nothing more, and staff may repeat the refund. */
+const NOT_AN_ENDED_REFUND = `NOT (command_type = 'payment_refund' AND EXISTS (SELECT 1 FROM payment_adjustment_attempts refund
+         WHERE refund.outbox_command_id = outbox_commands.id AND refund.status IN ('succeeded', 'failed', 'cancelled')))`;
+
 async function detectFindings(
   db: AppDatabase,
   thresholds: OperationsConvergenceThresholds,
@@ -355,6 +362,7 @@ async function detectFindings(
        status = 'dead_letter' AND updated_at <= $1
      )) AND (NOT (command_type = ANY($4::text[])) OR
        (privacy_erased_at IS NULL AND error_type IS DISTINCT FROM 'ProviderOutcomeClosedUnknown'))
+       AND ${NOT_AN_ENDED_REFUND}
      ORDER BY updated_at, id
      LIMIT 500`,
     [agedCommandCutoff, agedCommandCutoff, now, DURABLE_DISPATCH_COMMAND_TYPES],
@@ -411,6 +419,7 @@ async function detectFindings(
      WHERE status = 'reconciling'
        AND (updated_at <= $1 OR (command_type = ANY($2::text[]) AND error_type = 'LateProviderReferenceConflict'))
        AND (NOT (command_type = ANY($2::text[])) OR privacy_erased_at IS NULL)
+       AND ${NOT_AN_ENDED_REFUND}
      ORDER BY updated_at, id
      LIMIT 500`,
     [callbackCutoff, DURABLE_DISPATCH_COMMAND_TYPES],
@@ -622,7 +631,7 @@ async function detectFindings(
     `SELECT id, command_type, aggregate_type, aggregate_id, provider, canonical_payload_json, updated_at
      FROM outbox_commands
      WHERE command_type IN ('payment_initialize', 'payment_refund', 'payout_transfer')
-       AND status = 'completed' AND updated_at <= $1
+       AND status = 'completed' AND updated_at <= $1 AND ${NOT_AN_ENDED_REFUND}
      ORDER BY updated_at, id LIMIT 500`,
     [callbackCutoff],
   );
@@ -642,7 +651,7 @@ async function detectFindings(
         "SELECT status FROM payment_adjustment_attempts WHERE outbox_command_id = $1",
         [row.id],
       );
-      converged = attempt?.status === "succeeded";
+      converged = false;
       localStatus = attempt?.status;
     } else {
       const attempt = await db.queryOne<{ status: string }>(

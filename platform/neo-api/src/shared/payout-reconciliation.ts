@@ -2,7 +2,7 @@ import { randomUUID } from "node:crypto";
 
 import { insertAuditLogAsync, type AuditActor } from "./audit";
 import { getUser } from "../commerce/commerce";
-import { restoreOrderAfterWonChargeback } from "../commerce/payment-adjustments";
+import { orderStatusBeforeChargeback, restoreOrderAfterChargeback } from "../commerce/payment-adjustments";
 import { getPayout, type PayoutRecord } from "../commerce/payouts";
 import type { AppDatabase } from "./db";
 import type { InboxEvent } from "./durable-queue";
@@ -170,8 +170,8 @@ export async function reopenPayoutTransfer(
     if (attempts.some((attempt) => ["queued", "processing", "reconciling"].includes(attempt.status))) throw new Error("This payout still has an active transfer attempt.");
     const now = new Date().toISOString();
     await closeNeverSentPayoutCommands(transaction, attempts, now);
-    // A chargeback won before #798 left its order disputed, which holds the payout for good.
-    const orderRestored = await restoreOrderAfterWonChargeback(transaction, paymentId, input.actor);
+    // An earlier release left the order disputed after a chargeback was won or lost in part, which holds the payout for good.
+    const orderRestored = await restoreOrderAfterChargeback(transaction, paymentId, input.actor);
     const stopped = ["failed", "processing"].includes(payout.status) && attempts.length > 0;
     if (!stopped && !(payout.status === "held" && orderRestored)) throw new Error("This payout is not waiting for operations to reopen it.");
     await transaction.execute(
@@ -184,19 +184,23 @@ export async function reopenPayoutTransfer(
   }));
 }
 
-/** Payouts that will not move again without staff: failed, processing with nothing live, or held after an old win. */
+/** Payouts that will not move again without staff: failed, processing with nothing live, or held after a chargeback that ended. */
 async function stoppedPayouts(db: AppDatabase): Promise<StoppedPayout[]> {
-  const rows = await db.query<{ id: string }>(
-    `SELECT payout.id FROM payouts payout INNER JOIN orders order_record ON order_record.id = payout.order_id
+  const rows = await db.query<{ id: string; lost_payment_id: string | null }>(
+    `SELECT payout.id, CASE WHEN payout.status IN ('held', 'dispute_held') AND payment.status = 'partially_refunded' THEN payment.id END AS lost_payment_id
+     FROM payouts payout INNER JOIN orders order_record ON order_record.id = payout.order_id LEFT JOIN payments payment ON payment.id = payout.payment_id
      WHERE payout.status = 'failed'
         OR (payout.status = 'processing' AND NOT EXISTS (SELECT 1 FROM payout_transfer_attempts attempt
               WHERE attempt.payout_id = payout.id AND attempt.status IN ('queued', 'processing', 'reconciling')))
         OR (payout.status IN ('held', 'dispute_held') AND order_record.status = 'disputed' AND EXISTS (SELECT 1 FROM payment_adjustment_evidence evidence
-              WHERE evidence.payment_id = payout.payment_id AND evidence.provider_status = 'won' AND evidence.outcome = 'applied'))
-     ORDER BY payout.updated_at, payout.id LIMIT 200`,
+              WHERE evidence.payment_id = payout.payment_id AND evidence.provider_status IN ('won', 'lost') AND evidence.outcome = 'applied'))
+     ORDER BY payout.updated_at, payout.id`,
   );
   const stopped: StoppedPayout[] = [];
-  for (const { id } of rows) {
+  for (const { id, lost_payment_id: lostPaymentId } of rows) {
+    // Counted after the check below, so orders that something else still holds cannot hide one that staff can release.
+    if (stopped.length === 200) break;
+    if (lostPaymentId && !await orderStatusBeforeChargeback(db, lostPaymentId)) continue;
     const payout = await getPayout(db, id);
     const attempts = await payoutTransferAttemptsForPayout(db, id);
     stopped.push({ payout, canReopen: attempts.every((attempt) => attempt.neverSent) && (attempts.length > 0 || payout.status === "held") });

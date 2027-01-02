@@ -3,6 +3,7 @@ import { randomUUID } from "node:crypto";
 import { type AuditActor, insertAuditLogAsync } from "../shared/audit";
 import { getProductVariant, lockVariantStock, releaseReservedInventory, reserveInventory } from "./catalog";
 import type { AppDatabase } from "../shared/db";
+import { isPartlyLost } from "../shared/finance/ledger";
 import {
   type CartStatus,
   type Currency,
@@ -597,7 +598,7 @@ export async function buyerOrderRefundEligibility(
   const order = await getOrder(db, orderId);
   assertBuyerOwnsOrder(order, buyerId);
   const payment = await latestOrderPaymentSnapshot(db, order.id);
-  const reason = refundIneligibilityReason(order, payment);
+  const reason = await refundIneligibilityReason(db, order, payment);
   return reason ? { eligible: false, order, payment, reason } : { eligible: true, order, payment };
 }
 
@@ -654,7 +655,7 @@ export async function requestOrderRefundByBuyer(
     buyerId: string;
     expectedOrderStatus: OrderStatus;
     expectedPaymentId: string;
-    expectedPaymentStatus: "confirmed";
+    expectedPaymentStatus: "confirmed" | "partially_refunded";
     reason: string;
   },
 ): Promise<{ order: OrderRecord; payment: OrderPaymentSnapshot; alreadyApplied: boolean; providerRefund: "not_initiated" }> {
@@ -673,13 +674,13 @@ export async function requestOrderRefundByBuyer(
     const transfers = await linkedPayoutTransferRows(transaction, before.id);
     const cancellableTransfers = assertRefundPayoutState(payouts, transfers, payment.id);
     if (before.status === "refund_requested") {
-      if (payment.id !== input.expectedPaymentId || payment.status !== "confirmed") {
+      if (payment.id !== input.expectedPaymentId || payment.status !== input.expectedPaymentStatus) {
         throw new BuyerOrderRemedyError("state_changed", "The refund-requested order no longer matches the confirmed payment snapshot.");
       }
       return { order: before, payment, alreadyApplied: true, providerRefund: "not_initiated" };
     }
     assertExpectedOrderRemedyState(before, payment, input);
-    const ineligible = refundIneligibilityReason(before, payment);
+    const ineligible = await refundIneligibilityReason(transaction, before, payment);
     if (ineligible) throw new BuyerOrderRemedyError("not_eligible", ineligible);
 
     const now = new Date().toISOString();
@@ -927,8 +928,8 @@ function cancellationIneligibilityReason(order: OrderRecord, payment: OrderPayme
   return undefined;
 }
 
-function refundIneligibilityReason(order: OrderRecord, payment: OrderPaymentSnapshot | undefined): string | undefined {
-  if (!payment || payment.status !== "confirmed") return "A captured payment is required before a refund can be requested.";
+async function refundIneligibilityReason(db: AppDatabase, order: OrderRecord, payment: OrderPaymentSnapshot | undefined): Promise<string | undefined> {
+  if (!payment || (payment.status !== "confirmed" && !await isPartlyLost(db, payment))) return "A captured payment is required before a refund can be requested.";
   if (!["paid", "disputed"].includes(order.status)) {
     return "This order cannot enter the refund queue from its current state; open a support case instead.";
   }

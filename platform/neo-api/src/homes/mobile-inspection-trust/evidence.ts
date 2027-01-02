@@ -2,7 +2,7 @@ import { inspectionMutation } from "./mutation";
 import { createHash, randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "../../shared/db";
-import type { UploadStorage } from "../../shared/uploads";
+import { UploadStorageTimeoutError, type UploadStorage } from "../../shared/uploads";
 import { preparedPhoto, safePhoto } from "../homes-media-variants";
 import { inspectionBadRequest, inspectionConflict, inspectionForbidden, inspectionNotFound, requireRole, requireActiveInspector } from "./authorization";
 import { boundedInteger, boundedText, optionalText } from "./support";
@@ -156,7 +156,10 @@ async function storeInspectionEvidence(
       await storage.put(uploadedKey, { contentType: input.photo.contentType, data: photo });
       try {
         await preparedPhoto(db, storage, { id, tenant_id: actor.tenantId, storage_key: uploadedKey, content_type: input.photo.contentType, byte_size: photo.length, content_sha256: createHash("sha256").update(photo).digest("hex") });
-      } catch { throw inspectionBadRequest("That photo could not be decoded. Choose a JPEG or PNG up to 5 MB."); }
+      } catch (error) {
+        if (error instanceof UploadStorageTimeoutError) throw error;
+        throw inspectionBadRequest("That photo could not be decoded. Choose a JPEG or PNG up to 5 MB.");
+      }
     }
     await db.execute(
       `INSERT INTO homes_inspection_evidence (id, tenant_id, request_id, booking_id, listing_id, kind, listing_media_id,
@@ -192,7 +195,14 @@ export async function drainInspectionPhotoCleanup(db: AppDatabase, storage: Uplo
   for (const row of rows) {
     try {
       if (await reconcileInspectionPhoto(db, storage, row.tenant_id, row.storage_key)) resolved++;
-    } catch { /* The record remains available for the next cleanup attempt. */ }
+    } catch (error) {
+      // The record remains available for the next cleanup attempt. Storage that is not answering would hold up every row,
+      // so stop, and let the other rows go first next time.
+      if (error instanceof UploadStorageTimeoutError) {
+        await db.execute("UPDATE homes_inspection_photo_cleanup SET created_at=$1 WHERE tenant_id=$2 AND storage_key=$3", [new Date().toISOString(), row.tenant_id, row.storage_key]);
+        break;
+      }
+    }
   }
   return resolved;
 }
@@ -206,8 +216,11 @@ export async function submitInspectionEvidence(db: AppDatabase, actor: ResolvedI
   const id = randomUUID();
   const key = `homes-inspections/${actor.tenantId}/${id}`;
   await db.execute("INSERT INTO homes_inspection_photo_cleanup (storage_key,tenant_id,created_at) VALUES ($1,$2,$3)", [key, actor.tenantId, new Date().toISOString()]);
+  // A file that storage did not confirm may still arrive, so its record waits for a later cleanup.
+  let waiting = false;
   try { return await storeInspectionEvidence(db, actor, input, storage, { id, key }); }
-  finally { await reconcileInspectionPhoto(db, storage, actor.tenantId, key).catch(() => undefined); }
+  catch (error) { waiting = error instanceof UploadStorageTimeoutError; throw error; }
+  finally { if (!waiting) await reconcileInspectionPhoto(db, storage, actor.tenantId, key).catch(() => undefined); }
 }
 
 /**

@@ -211,6 +211,8 @@ export type PaymentProvider = {
   }): PaymentRefundResult | Promise<PaymentRefundResult>;
   getRefundBalance?(currency: Currency): PaymentProviderBalance | Promise<PaymentProviderBalance>;
   getRefundStatus?(request: { providerReference: string; idempotencyKey: string; timeoutMs?: number }): PaymentRefundStatusResult | Promise<PaymentRefundStatusResult>;
+  /** Looks for a refund whose answer never arrived. Only for a provider that documents how. Finding nothing does not prove that there is none. */
+  findRefund?(request: { idempotencyKey: string; amount: number; currency: Currency; startedAt: string }): Promise<PaymentRefundStatusResult | undefined>;
   parseWebhook(payload: unknown): PaymentProviderEvent;
 };
 
@@ -411,12 +413,31 @@ export function createPaystackPaymentProvider(input: { secretKey: string; baseUr
       if (response.status === 404) return { providerReference: request.providerReference, status: "not_found", observedAt: new Date().toISOString(), rawPayload: { status: 404 } };
       const body = await response.json().catch(() => undefined) as { status?: boolean; message?: string; data?: { id?: number | string; refund_reference?: string; status?: string; amount?: number; currency?: string } } | undefined;
       if (!response.ok || !body?.status || !body.data) throw new Error(`Paystack refund status failed: ${body?.message ?? response.statusText}`);
-      const status = body.data.status === "processed" ? "succeeded" : body.data.status === "failed" || body.data.status === "needs-attention" ? "failed" : "pending";
+      const status = paystackRefundStatus(body.data.status);
       const currency = body.data.currency?.toUpperCase();
       // Neo may have asked by the refund's id. The answer can carry another reference as well.
       const reference = String(body.data.id) === request.providerReference ? request.providerReference : String(body.data.refund_reference ?? request.providerReference);
       return { providerReference: reference, status, amount: body.data.amount,
         currency: currency && isCurrency(currency) ? currency : undefined, observedAt: new Date().toISOString(), rawPayload: body };
+    },
+    async findRefund(request) {
+      // Paystack documents no filter by transaction. It does return our merchant note, which is different for every refund by Neo.
+      // One day on each side is enough for other clocks and time zones, and keeps the list short. The whole search takes at most ten seconds.
+      const [from, to] = [-1, 1].map((days) => new Date(Date.parse(request.startedAt) + days * 24 * 60 * 60_000).toISOString()) as [string, string];
+      const signal = AbortSignal.timeout(10_000);
+      const found: PaymentRefundStatusResult[] = [];
+      for (let page = 1; page <= 20; page++) {
+        const response = await fetch(`${baseUrl}/refund?${new URLSearchParams({ from, to, perPage: "100", page: String(page) })}`, { headers: { authorization: `Bearer ${required(input.secretKey, "Paystack secret key")}` }, signal });
+        const body = await response.json().catch(() => undefined) as { status?: boolean; message?: string; data?: Array<{ id?: number | string; status?: string; amount?: number | string; currency?: string; merchant_note?: string }> } | undefined;
+        if (!response.ok || !body?.status || !Array.isArray(body.data)) throw new Error(`Paystack refund list failed: ${body?.message ?? response.statusText}`);
+        for (const item of body.data) {
+          if (item.id === undefined || item.merchant_note !== request.idempotencyKey || Number(item.amount) !== request.amount || item.currency?.toUpperCase() !== request.currency) continue;
+          found.push({ providerReference: String(item.id), status: paystackRefundStatus(item.status), amount: request.amount, currency: request.currency, observedAt: new Date().toISOString(), rawPayload: item });
+        }
+        if (body.data.length < 100) break;
+      }
+      // An earlier version of Neo could send one refund twice. Then a person must look.
+      return new Set(found.map((refund) => refund.providerReference)).size === 1 ? found[0] : undefined;
     },
     parseWebhook(payload) {
       const { rawBody, signature } = paystackWebhookPayload(payload);
@@ -1432,6 +1453,13 @@ export async function getPayment(db: AppDatabase, id: string): Promise<PaymentRe
   return mapPayment(row);
 }
 
+/** Neo received a refund or chargeback of this payment and did not process it: it waits behind older messages, or it failed for good and staff did not replay it yet. */
+export async function hasUnreadAdjustment(db: AppDatabase, payment: PaymentRecord): Promise<boolean> {
+  return Boolean(await db.queryOne(
+    `SELECT 1 AS unread FROM inbox_events WHERE conversation_key = $1 AND provider = $2 AND event_type = 'payment_adjustment_callback'
+     AND status IN ('pending', 'retry', 'processing', 'dead_letter') LIMIT 1`, [payment.providerReference, payment.provider]));
+}
+
 /** Locks a payment and then its order until the transaction ends, so neither status can change before it is written. */
 export async function lockPaymentWithOrder(
   db: AppDatabase,
@@ -1566,6 +1594,10 @@ async function paymentProviderRequest(db: AppDatabase, order: OrderRecord, metho
     customerEmail: buyer.email ?? fallbackPaymentEmail({ orderNumber: order.orderNumber }),
     customerPhone: buyer.phoneNumber,
   };
+}
+
+function paystackRefundStatus(status: string | undefined): "pending" | "succeeded" | "failed" {
+  return status === "processed" ? "succeeded" : status === "failed" || status === "needs-attention" ? "failed" : "pending";
 }
 
 function paystackWebhookPayload(payload: unknown): { rawBody: string; signature: string | undefined } {

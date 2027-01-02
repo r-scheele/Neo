@@ -26,6 +26,7 @@ import { mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 import { type WhatsAppOutboundMessage } from "../src/shared/whatsapp-contracts";
 import { mockPaymentProvider } from '../src/shared/payments';
 import { mockLogisticsProvider } from '../src/shared/shipments';
+import { UploadStorageTimeoutError } from '../src/shared/uploads';
 
 const run = promisify(execFile);
 const phone = '+2348000000911';
@@ -295,6 +296,27 @@ test('Homes native preview, complete requested gallery, preference, video chapte
     assert.doesNotMatch(tags, /PRIVATE_CONTACT_MARKER|\+09\.1000\+007\.1000/);
     assert.equal(videoChapterId((await turn('resend chapter 1')).message.mediaUrl!), videoChapterId(chapterOne.message.mediaUrl!));
     assert.equal((await db.query('SELECT * FROM homes_media_chapters WHERE media_id=$1', [addedVideo.media.id])).length, 2);
+    // Storage that does not answer says nothing about the files: none is retired, and staff are not asked for a new one.
+    const prepared = async () => await db.queryOne(`SELECT (SELECT COUNT(*) FROM homes_media_images) AS images,(SELECT COUNT(*) FROM homes_media_chapters) AS chapters,
+      (SELECT COUNT(*) FROM homes_media_cleanup) AS cleanup,(SELECT COUNT(*) FROM homes_operations_tasks) AS staff_tasks`);
+    const source = async (id: string) => (await db.queryOne<Parameters<typeof preparedPhoto>[2]>('SELECT id,tenant_id,storage_key,content_type,byte_size,content_sha256 FROM homes_listing_media WHERE id=$1', [id]))!;
+    const beforeSilence = await prepared(), filesBeforeSilence = [...blobs.keys()], workingGet = storage.get;
+    const [webpRow, videoRow] = [await source(addedWebp.media.id), await source(addedVideo.media.id)];
+    try {
+      storage.get = async key => { if (key === webpRow.storage_key || key === videoRow.storage_key) return await workingGet(key); throw new UploadStorageTimeoutError(); };
+      await assert.rejects(preparedPhoto(db, storage, webpRow), UploadStorageTimeoutError);
+      await assert.rejects(preparedChapters(db, storage, videoRow), UploadStorageTimeoutError);
+      await assert.rejects(preparedChapters(db, storage, videoRow, 0), UploadStorageTimeoutError);
+      storage.get = async () => { throw new UploadStorageTimeoutError(); };
+      for (const [body, outcome] of [[`homes:detail:${match.id}`, 'homes_property_photo_later'], ['resend photo 1', 'homes_gallery_later'], ['resend chapter 1', 'homes_tour_later']] as const) {
+        const answer = await turn(body);
+        assert.equal(answer.outcome, outcome);
+        assert.match(answer.message.body ?? '', /can't be loaded right now\. Please try again in a few minutes\./);
+      }
+    } finally { storage.get = workingGet; }
+    assert.deepEqual(await prepared(), beforeSilence);
+    assert.deepEqual([...blobs.keys()], filesBeforeSilence);
+    assert.equal(videoChapterId((await turn('resend chapter 1')).message.mediaUrl!), videoChapterId(chapterOne.message.mediaUrl!), 'the same file works again');
     const missing = await db.queryOne<{ storage_key: string }>('SELECT storage_key FROM homes_media_chapters WHERE media_id=$1 AND chapter_index=1', [addedVideo.media.id]);
     await db.execute('DELETE FROM homes_media_chapters WHERE media_id=$1 AND chapter_index=1', [addedVideo.media.id]);
     blobs.delete(missing!.storage_key);
