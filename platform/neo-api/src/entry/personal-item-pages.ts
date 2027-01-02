@@ -1,10 +1,10 @@
-import { adminPage } from "./admin-shell";
+import { adminPage, refillForm } from "./admin-shell";
 import { changeReviewGrant, listReviewers, REVIEW_GRANT_HOURS, ReviewGrantError } from "../commerce/personal-review-grants";
 import { randomUUID } from "node:crypto";
 
 import { cardControls, cardSource } from "./item-card";
 import { approvedItemLink, publicItemLink, type PublicItemSite } from "../commerce/public-item";
-import { adminSessionContext } from "../commerce/admin-auth";
+import { adminSessionContext, sessionCsrfToken } from "../commerce/admin-auth";
 import {
   addDescriptionChunk, addImage, APPROVED_PAGE, canReviewPhoto, changeDetails, lapsedChatDraft, changeFaults, clearDescription, createSubmission, decideReview,
   discardPrice, isApprovedPublication, listSubmissions, namedReviewerSignIn, proposedFacts, proposePrice, PublicationError, readSubmission, removeImage,
@@ -565,7 +565,7 @@ const DECIDED = { approved: "Item approved.", rejected: "Item rejected.", revoke
 
 function staffDenied(view: (status: number, title: string, content: string) => PageResponse, signedIn: boolean, reason: string): PageResponse {
   const heading = signedIn ? "You don't have access to this page" : "Sign in required";
-  return view(403, heading, `<h1>${heading}</h1><p class="error" role="alert">${reason}</p><p><a class="secondary button" href="/admin">${signedIn ? "Back to overview" : "Sign in"}</a></p>`);
+  return view(403, heading, `<h1>${heading}</h1><p class="error" role="alert">${reason}</p><p><a class="secondary button" href="${signedIn ? "/admin" : "/admin/claim?next=/admin/personal-items"}">${signedIn ? "Back to overview" : "Sign in"}</a></p>`);
 }
 
 /** A super admin gives or removes review access. The tenant is the configured route's, never the form's. */
@@ -575,7 +575,7 @@ async function reviewAccessResponse(db: AppDatabase, input: {
   const { shell, request, secret, tenantId } = input;
   const operator = { cookie: request.cookie, secret };
   const staff = await adminSessionContext(db, request.cookie, secret);
-  const viewer = staff && { ...staff, personalItems: true };
+  const viewer = staff && { ...staff, personalItems: true, csrfToken: sessionCsrfToken(staff.session.id, secret) };
   const view = (status: number, title: string, content: string): PageResponse => ({
     status, contentType: "text/html; charset=utf-8", headers: HEADERS, body: adminPage({ title, viewer, active: "personal-access", body: content }),
   });
@@ -594,7 +594,8 @@ async function reviewAccessResponse(db: AppDatabase, input: {
           <p>${reviewer.grantedUntil ? `Access until ${escape(reviewer.grantedUntil.toISOString().slice(0, 16).replace("T", " "))} UTC` : "No access"}</p>
           <form method="post" action="${REVIEW_ACCESS_PATH}">${hidden("csrf", maskNeoWebCsrf(proof(reviewer.userId, action)))}
           ${hidden("userId", reviewer.userId)}${hidden("action", action)}
-          <button class="primary submit" type="submit">${action === "grant" ? `Give access for ${REVIEW_GRANT_HOURS} hours` : "Remove access"}</button></form></section>`;
+          <details><summary>${action === "grant" ? "Give access" : "Remove access"}</summary>
+          <button class="${action === "grant" ? "primary" : "danger"} submit" type="submit">${action === "grant" ? `Give access for ${REVIEW_GRANT_HOURS} hours` : "Remove access"}</button></details></form></section>`;
       }).join("")}
       <p><a href="/admin/personal-items">Back to reviews</a></p>`);
   };
@@ -635,7 +636,7 @@ export async function staffReviewResponse(db: AppDatabase, input: {
   const sessionKey = named ? issued && `${named.token}:${issued}` : staff?.session.id;
   const view = (status: number, title: string, content: string): PageResponse => named ? page(shell, status, title, content) : {
     status, contentType: "text/html; charset=utf-8", headers: HEADERS,
-    body: adminPage({ title, viewer: staff && { ...staff, personalItems: true }, active: "personal-items", body: content }),
+    body: adminPage({ title, viewer: staff && { ...staff, personalItems: true, csrfToken: sessionCsrfToken(staff.session.id, secret) }, active: "personal-items", body: content }),
   };
   const entries = sessionKey ? await reviewQueue(db, operator, approvedPage) : undefined;
   if (!sessionKey || !entries) return named
@@ -660,7 +661,7 @@ export async function staffReviewResponse(db: AppDatabase, input: {
         ${(entry.facts.imageIds ?? []).map((id, index) => `<img src="${base}/media/${id}" alt="Proposed photo ${index + 1}">`).join("")}
         <form method="post" action="${base}">${hidden("csrf", maskNeoWebCsrf(proof(entry.id)))}${hidden("reviewId", entry.id)}
         <label>Reason (optional, shown to the owner) <textarea name="reason" rows="2" maxlength="200"></textarea></label>
-        <div class="actions">${entry.decision === "pending" ? `<button class="primary submit" type="submit" name="decision" value="approved">Approve</button>` : ""}
+        <div class="actions">${entry.decision === "pending" ? `<details><summary>Approve</summary><p class="muted">The item is recorded as approved with the facts shown above.</p><button class="primary submit" type="submit" name="decision" value="approved">Approve item</button></details>` : ""}
         <details><summary>${entry.decision === "pending" ? "Reject" : "Withdraw approval"}</summary>
           <p class="muted">${entry.decision === "pending" ? "The owner is told the item was not approved." : "This removes the approval, including any other waiting or current approval for the same item."}</p>
           <button class="danger submit" type="submit" name="decision" value="${entry.decision === "pending" ? "rejected" : "revoked"}">${entry.decision === "pending" ? "Reject item" : "Withdraw approval"}</button></details></div>
@@ -679,6 +680,7 @@ export async function staffReviewResponse(db: AppDatabase, input: {
   } catch (error) {
     const code = errorCode(error);
     if (!code) throw error;
-    return queue(code === "denied" ? 403 : 409, MESSAGES[code]);
+    const failed = await queue(code === "denied" ? 403 : 409, MESSAGES[code]);
+    return { ...failed, body: refillForm(String(failed.body), new URLSearchParams(request.body)) };
   }
 }

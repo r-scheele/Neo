@@ -440,7 +440,7 @@ export async function neoCostAdminResponse(
   const workspaceId = selection.workspaceId || workspaces[0]?.id;
   if (!workspaceId) {
     return { status: 200, headers, contentType: "text/html; charset=utf-8", body: htmlShell("Operating costs",
-      `<h1>Operating costs</h1><p class="empty">Costs are reported per workspace, and your account does not belong to one yet.</p>`, input.viewer) };
+      `<h1>Operating costs</h1><p class="empty">Costs are shown for workspaces where you manage billing. There are none for your account.</p>`, input.viewer) };
   }
   const resolved = { ...selection, workspaceId };
   const filtered = Boolean(resolved.capability || resolved.correlationId);
@@ -492,7 +492,7 @@ function completenessNotes(report: CostReport, revenue: CustomerRevenue | null):
 }
 
 function htmlShell(title: string, body: string, viewer?: AdminViewer): string {
-  return adminPage({ title, viewer, active: "costs", body: `<div class="costs">${body}</div>` });
+  return adminPage({ title, viewer, active: "costs", script: false, body: `<div class="costs">${body}</div>` });
 }
 
 function failure(status: number, message: string, viewer?: AdminViewer): WebResponse {

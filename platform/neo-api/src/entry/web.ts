@@ -62,12 +62,13 @@ import {
   adminSignOutCookie,
   adminVerifyPath,
   revokeAdminSession,
+  sessionCsrfToken,
   ADMIN_STEP_UP_CTA,
   createAdminAuthChallenge,
   verifyAdminAuthChallenge,
   type AdminSessionContext,
 } from "../commerce/admin-auth";
-import { adminData, adminDoneMessage, adminPage, adminReviewPage, maskPhone, refillForm, type AdminReview, type AdminViewer } from "./admin-shell";
+import { adminData, adminDoneMessage, adminPage, prefersHtml, adminReviewPage, maskPhone, refillForm, type AdminReview, type AdminViewer } from "./admin-shell";
 import {
   buyerOrderSessionContext,
   buyerOrderSessionCookie,
@@ -630,12 +631,12 @@ export async function webResponseForRequest(
       validCsrf: (token, id) => validCsrfToken(token, id, env.AUTH_SESSION_SECRET),
     });
     // A browser gets a page; API clients keep the JSON contract.
-    if (method !== "GET" || parts.length !== 2 || !request?.accept?.includes("text/html")) return registry;
+    if (method !== "GET" || parts.length !== 2 || !prefersHtml(request?.accept)) return registry;
     const viewer = await adminViewer(db, env, request);
     const { csrfToken: _token, ...listed } = JSON.parse(String(registry.body)) as { csrfToken?: string };
     return htmlResponseWithStatus(registry.status, adminPage({ title: "Provider registry", viewer, active: "providers", body: registry.status === 200
       ? `<h1>Provider registry</h1><p class="lede">Reviewed provider settings. Changes are made through the registry API.</p><section class="seller-panel">${adminData(listed)}</section>`
-      : `<h1>You don't have access to this page</h1><p class="error" role="alert">A current super admin session is required.</p><p><a class="secondary button" href="/admin">${viewer ? "Back to overview" : "Sign in"}</a></p>` }));
+      : `<h1>You don't have access to this page</h1><p class="error" role="alert">A current super admin session is required.</p><p><a class="secondary button" href="${viewer ? "/admin" : "/admin/claim?next=/admin/provider-registry"}">${viewer ? "Back to overview" : "Sign in"}</a></p>` }));
   }
 
   if (parts[0] === "admin") {
@@ -1113,7 +1114,8 @@ async function adminWebResponse(
   request: WebRequestContext | undefined,
 ): Promise<WebResponse> {
   const response = await adminRoute(db, env, method, parts, url, rawBody, request);
-  if (!response.contentType.startsWith("text/html") || typeof response.body !== "string" || response.status === 303) return response;
+  const headers = { "Cache-Control": "private, no-store", "X-Robots-Tag": "noindex", ...response.headers };
+  if (!response.contentType.startsWith("text/html") || typeof response.body !== "string" || response.status === 303) return { ...response, headers };
   let body = response.body;
   if (response.status === 403 || response.status === 404) {
     const viewer = await adminViewer(db, env, request);
@@ -1129,20 +1131,38 @@ async function adminWebResponse(
   }
   if (method === "POST" && response.status === 400) body = refillForm(body, new URLSearchParams(rawBody));
   // A signed-out visitor returns to the page they asked for.
-  if (url.pathname !== "/admin/claim") {
-    body = body.replace('<input type="hidden" name="next" value="">', () => `<input type="hidden" name="next" value="${escapeAttr(url.pathname)}">`);
-  }
-  return { ...response, body, headers: { "Cache-Control": "private, no-store", "X-Robots-Tag": "noindex", ...response.headers } };
+  const wanted = url.pathname === "/admin/claim" ? url.searchParams.get("next") ?? "" : `${url.pathname}${url.search}`;
+  body = body.replace('<input type="hidden" name="next" value="">', () => `<input type="hidden" name="next" value="${escapeAttr(wanted)}">`);
+  return { ...response, body, headers };
 }
 
-/** The review step: returns the confirmation page for a consequential action that has not been confirmed. */
+const REVIEW_TTL_MS = 10 * 60_000;
+
+/** Signs what was reviewed: this session, these exact fields, and the record as it stood. */
+function reviewSignature(secret: string | undefined, sessionId: string, fields: URLSearchParams, state: string, expires: number): string {
+  const reviewed = [...fields].filter(([name]) => name !== CSRF_FIELD_NAME && name !== "confirmation").sort();
+  return createHmac("sha256", required(secret, "AUTH_SESSION_SECRET")).update(JSON.stringify(["admin-review", sessionId, expires, state, reviewed])).digest("base64url");
+}
+
+/**
+ * The review step: returns the confirmation page for a consequential action. The action runs only with a
+ * confirmation that still matches, so a replayed or outdated one shows the review again.
+ */
 function adminReviewStep(db: AppDatabase, env: RuntimeEnv, viewer: AdminViewer | undefined, parts: string[], rawBody: string): () => Promise<WebResponse | undefined> {
   return async () => {
     const fields = new URLSearchParams(rawBody);
     const active = parts[1] ?? "";
-    if (!viewer || fields.get("confirmed") === "yes") return undefined;
+    if (!viewer) return undefined;
     const spec = await adminReviewSpec(db, env, active, fields);
-    return spec ? htmlResponse(adminReviewPage({ viewer, active, action: `/admin/${active}`, fields, ...spec })) : undefined;
+    if (!spec) return undefined;
+    const { state, ...page } = spec;
+    const sign = (expires: number) => reviewSignature(env.AUTH_SESSION_SECRET, viewer.session.id, fields, state, expires);
+    const sent = fields.get("confirmation");
+    const [expiry, signature] = (sent ?? "").split(".");
+    if (signature && Number(expiry) > Date.now() && safeEqual(signature, sign(Number(expiry)))) return undefined;
+    const expires = Date.now() + REVIEW_TTL_MS;
+    return htmlResponse(adminReviewPage({ viewer, active, action: `/admin/${active}`, fields, ...page,
+      confirmation: `${expires}.${sign(expires)}`, outdated: sent !== null }));
   };
 }
 
@@ -1485,7 +1505,8 @@ async function adminRoute(
         headers: { "Set-Cookie": adminReturnCookie(new URLSearchParams(rawBody).get("next"), { secure: isRemoteDeployedEnv(env) }) } };
     } catch (error) {
       if (isUnlinkedClaimError(error)) {
-        return { status: 202, contentType: "text/html; charset=utf-8", body: renderAdminStepUpSentPage(env, "", "") };
+        return { status: 202, contentType: "text/html; charset=utf-8", body: renderAdminStepUpSentPage(env, "", ""),
+          headers: { "Set-Cookie": adminReturnCookie(new URLSearchParams(rawBody).get("next"), { secure: isRemoteDeployedEnv(env) }) } };
       }
       const message = error instanceof Error ? error.message : "Admin sign-in failed.";
       return { status: 400, contentType: "text/html; charset=utf-8", body: renderAdminClaimPage(message, new URLSearchParams(rawBody).get("phoneNumber") ?? "") };
@@ -4801,7 +4822,7 @@ export function renderAdminConversationQualityPage(page: ConversationQualityDash
       <p>Last triggered ${escapeHtml(formatDateTime(alert.lastTriggeredAt))}${alert.resolvedAt ? ` · resolved ${escapeHtml(formatDateTime(alert.resolvedAt))}` : ""}.</p>
     </article>`).join("");
   const layerCards = page.failureLayers.map((cluster) => `
-    <article class="seller-order-card"><div class="section-head"><div><h3>${escapeHtml(titleCase(cluster.firstFailureLayer.replaceAll("_", " ")))}</h3><p>${cluster.approvedCount} approved · ${cluster.regressionIntakeCount} in added to regression tests</p></div><span class="order-status">${cluster.count}</span></div></article>`).join("");
+    <article class="seller-order-card"><div class="section-head"><div><h3>${escapeHtml(titleCase(cluster.firstFailureLayer.replaceAll("_", " ")))}</h3><p>${cluster.approvedCount} approved · ${cluster.regressionIntakeCount} added to regression tests</p></div><span class="order-status">${cluster.count}</span></div></article>`).join("");
   return adminPage({ title: "Conversation quality", viewer: session, active: "conversation-quality", body: `
         <div class="seller-topline">
           <div><h1>Conversation quality</h1><p class="lede">Problems detected in the last ${page.windowHours} hours.</p></div>
@@ -4835,14 +4856,15 @@ export function renderAdminConversationTracePage(
   ].map(([title, value]) => `
     <section class="seller-panel">
       <div class="section-head"><div><h2>${escapeHtml(String(title))}</h2></div></div>
-      <pre>${escapeHtml(JSON.stringify(value, null, 2))}</pre>
+      ${Array.isArray(value) && !value.length ? `<p class="muted">None recorded.</p>` : `${title === "Redacted transcript" ? `<ol class="message-list">${trace.messages.map((message) => `<li><strong>${message.direction === "inbound" ? "Customer" : "Neo"}</strong><p>${escapeHtml(message.body ?? "No text")}</p></li>`).join("")}</ol>` : ""}
+      <details><summary>Record details</summary><pre>${escapeHtml(JSON.stringify(value, null, 2))}</pre></details>`}
     </section>
   `).join("") : page.chatSessionId
     ? `<p class="empty">No conversation exists for that exact session ID.</p>`
     : `<p class="empty">Enter a conversation's exact session ID to see its redacted history.</p>`;
   return adminPage({ title: "Conversation history", viewer: session, active: "conversation-traces", body: `
         <div class="seller-topline">
-          <div><h1>Conversation history</h1><p class="lede">One conversation's goals, constraints and outcomes. Message content and account identifiers are redacted.</p></div>
+          <div><h1>Conversation history</h1><p class="lede">One conversation's goals, constraints and outcomes. Phone numbers, email addresses, account numbers and codes are removed; the rest of each message is shown as written.</p></div>
         </div>
         <form class="seller-panel catalogue-form" method="get" action="/admin/conversation-traces">
           <label>Exact session ID <input name="sessionId" value="${escapeAttr(page.chatSessionId)}" autocomplete="off"></label>
@@ -4850,6 +4872,11 @@ export function renderAdminConversationTracePage(
         </form>
         ${traceSections}
   ` });
+}
+
+/** Settlement text is stored with minor units; staff read it as money. */
+function formatLedgerText(text: string, currency: string): string {
+  return text.replace(/\b(opening|movements|closing|provider equation(?: difference)?) (-?\d+)\b/g, (_, label: string, amount: string) => `${label} ${formatPrice(Number(amount), currency)}`);
 }
 
 function renderAdminFinancialReconciliationPage(
@@ -4876,14 +4903,14 @@ function renderAdminFinancialReconciliationPage(
         : item.status === "acknowledged"
         ? `<form class="checkout-form" method="post" action="/admin/financial-reconciliation">${csrfInput(csrfToken)}<input type="hidden" name="action" value="resolve"><input type="hidden" name="caseId" value="${escapeAttr(item.id)}"><label>Balanced recovery period <select name="recoveryPeriodId" required><option value="">Choose reviewed evidence</option>${recovery.map((period) => `<option value="${escapeAttr(period.id)}">${escapeHtml(period.providerReference)} · ${escapeHtml(formatDateTime(period.periodEnd))}</option>`).join("")}</select></label><label>Resolution and recovery evidence <textarea name="note" rows="3" required placeholder="Root cause, correction, balanced period, and safe re-enable decision"></textarea></label><button class="primary" type="submit">Resolve with evidence</button></form>`
         : `<p class="muted">Resolved with period ${escapeHtml(item.recoveryPeriodId ?? "not recorded")} at ${escapeHtml(formatDateTime(item.resolvedAt ?? item.updatedAt))}.</p>`;
-    return `<article class="seller-panel"><div class="section-head"><div><h2>${escapeHtml(titleCase(item.severity))} · ${escapeHtml(titleCase(item.provider))} ${escapeHtml(item.currency)}</h2><p>Case ${escapeHtml(item.id)} · ${item.occurrenceCount} ${item.occurrenceCount === 1 ? "occurrence" : "occurrences"}</p></div><span class="order-status">${escapeHtml(titleCase(item.status))}</span></div><p>${escapeHtml(item.summary)}</p><p class="muted">Owner ${escapeHtml(item.ownerAdminId)} · latest period ${escapeHtml(item.latestPeriodId)}</p>${history.length ? `<details><summary>Append-only case history</summary>${history.map((event) => `<p><strong>${escapeHtml(titleCase(event.eventType))}</strong> — ${escapeHtml(event.note)} <span class="muted">${escapeHtml(formatDateTime(event.createdAt))}</span></p>`).join("")}</details>` : ""}${action}</article>`;
+    return `<article class="seller-panel"><div class="section-head"><div><h2>${escapeHtml(titleCase(item.severity))} · ${escapeHtml(titleCase(item.provider))} ${escapeHtml(item.currency)}</h2><p>Case ${escapeHtml(item.id)} · ${item.occurrenceCount} ${item.occurrenceCount === 1 ? "occurrence" : "occurrences"}</p></div><span class="order-status">${escapeHtml(titleCase(item.status))}</span></div><p>${escapeHtml(formatLedgerText(item.summary, item.currency))}</p><p class="muted">Owner ${escapeHtml(item.ownerAdminId)} · latest period ${escapeHtml(item.latestPeriodId)}</p>${history.length ? `<details><summary>Case history</summary>${history.map((event) => `<p><strong>${escapeHtml(titleCase(event.eventType))}</strong> — ${escapeHtml(event.note)} <span class="muted">${escapeHtml(formatDateTime(event.createdAt))}</span></p>`).join("")}</details>` : ""}${action}</article>`;
   }).join("") : `<p class="empty">No financial reconciliation cases have been recorded.</p>`;
   const periods = page.periods.length ? page.periods.map((period) => `<tr><td>${escapeHtml(titleCase(period.provider))}</td><td>${escapeHtml(period.currency)}</td><td>${escapeHtml(formatDateTime(period.periodEnd))}</td><td>${escapeHtml(titleCase(period.status))}</td><td>opening ${formatPrice(period.openingDifference, period.currency)} · movement ${formatPrice(period.movementDifference, period.currency)} · closing ${formatPrice(period.closingDifference, period.currency)}</td><td>${escapeHtml(period.providerReference)}</td></tr>`).join("") : `<tr><td colspan="6">No reconciliation periods have been recorded.</td></tr>`;
   return adminPage({ title: "Settlement checks", viewer: session, active: "financial-reconciliation", body: `
     <div class="seller-topline"><div><h1>Settlement checks</h1><p class="lede">Payment provider records compared with Neo's ledger. An unresolved critical case blocks payouts.</p></div></div>
     ${error ? `<p class="form-error" role="alert">${escapeHtml(error)}</p>` : ""}
     <section class="seller-metrics" aria-label="Financial reconciliation totals"><article><span>Open alerts</span><strong>${page.alerts.length}</strong></article><article><span>Divergent periods</span><strong>${page.periods.filter((period) => period.status === "divergent").length}</strong></article><article><span>Unresolved cases</span><strong>${page.cases.filter((item) => item.status !== "resolved").length}</strong></article></section>
-    <section><h2>Cases</h2>${cases}</section>
+    <section class="seller-order-list"><h2>Cases</h2>${cases}</section>
     <section class="seller-panel"><h2>Settlement periods</h2><div class="table-wrap" tabindex="0" role="region" aria-label="Settlement periods"><table><thead><tr><th>Provider</th><th>Currency</th><th>Period end</th><th>Status</th><th>Differences</th><th>Evidence</th></tr></thead><tbody>${periods}</tbody></table></div></section>
   ` });
 }
@@ -4904,7 +4931,7 @@ function renderAdminPayoutExecutionPage(
     ${page.stopped.length ? `<section class="seller-panel"><h2>Stopped payouts</h2><p>Allowing a new attempt does not send money. The payout returns to the normal checks, and its owner must confirm it again.</p>${page.stopped.map(({ payout, canReopen }) => `<article><h3>${escapeHtml(titleCase(payout.recipientType))} · payout ${escapeHtml(payout.id)} · ${escapeHtml(titleCase(payout.status))}</h3><p>${escapeHtml(payout.reason ?? "No reason recorded.")}</p>${canReopen ? `<form class="checkout-form" method="post" action="/admin/payout-execution">${csrfInput(csrfToken)}<input type="hidden" name="payoutId" value="${escapeAttr(payout.id)}"><label>Reason for a new attempt <textarea name="note" rows="2" required></textarea></label><button class="secondary" name="action" value="reopen" type="submit">Allow a new attempt</button></form>` : `<p class="muted">The provider may have received this transfer, so it cannot be sent again. Resolve it with provider evidence below.</p>`}</article>`).join("")}</section>` : ""}
     ${page.attempts.length ? page.attempts.map((attempt) => `<article class="seller-panel"><div class="section-head"><div><h2>${escapeHtml(titleCase(attempt.ownerType))} · ${formatPrice(attempt.amount, attempt.currency)}</h2><p>Attempt ${escapeHtml(attempt.id)} · payout ${escapeHtml(attempt.payoutId)}</p></div><span class="order-status">${escapeHtml(titleCase(attempt.status))}</span></div><p class="muted">Provider ${escapeHtml(attempt.provider)} · reference ${escapeHtml(attempt.providerReference ?? "not recorded")} · notification ${escapeHtml(titleCase(attempt.notificationStatus))}</p>${attempt.failureReason ? `<p>${escapeHtml(attempt.failureReason)}</p>` : ""}
       ${evidenceFor(attempt.id).length ? `<h3>Evidence history</h3>${evidenceFor(attempt.id).map((item) => `<p><strong>${escapeHtml(titleCase(item.evidenceType))} · ${escapeHtml(titleCase(item.providerStatus))}</strong> — ${escapeHtml(item.note)} <span class="muted">${escapeHtml(formatDateTime(item.occurredAt))} · ${escapeHtml(titleCase(item.outcome))}</span></p>`).join("")}` : `<p class="muted">No reconciliation evidence recorded.</p>`}
-      ${["queued", "processing", "reconciling", "failed"].includes(attempt.status) ? `<form class="checkout-form" method="post" action="/admin/payout-execution">${csrfInput(csrfToken)}<input type="hidden" name="attemptId" value="${escapeAttr(attempt.id)}"><label>Evidence and decision notes <textarea name="note" rows="3" required placeholder="Provider status, reference, timestamps, and reason"></textarea></label><label>Provider reference <input name="providerReference" value="${escapeAttr(attempt.providerReference ?? "")}" placeholder="Required unless super-admin exception"></label>${session.role === "super_admin" && attempt.status !== "queued" ? `<label><input type="checkbox" name="manualException" value="true"> Explicit super-admin paid exception</label>` : ""}<div class="actions"><button class="secondary" name="action" value="poll" type="submit">Check transfer status</button>${attempt.status === "queued" ? "" : `<button class="primary" name="action" value="resolve_paid" type="submit">Record as paid</button>`}<button class="secondary" name="action" value="resolve_failed" type="submit">Record as failed</button></div></form>` : ""}</article>`).join("") : `<p class="empty">No payout transfer attempts have been created.</p>`}
+      ${["queued", "processing", "reconciling", "failed"].includes(attempt.status) ? `<form class="checkout-form" method="post" action="/admin/payout-execution">${csrfInput(csrfToken)}<input type="hidden" name="attemptId" value="${escapeAttr(attempt.id)}"><label>Evidence and decision notes <textarea name="note" rows="3" required placeholder="Provider status, reference, timestamps, and reason"></textarea></label><label>Provider reference <input name="providerReference" value="${escapeAttr(attempt.providerReference ?? "")}" placeholder="Required unless super-admin exception"></label>${session.role === "super_admin" && attempt.status !== "queued" ? `<label class="consent"><input type="checkbox" name="manualException" value="true"> Record as paid without a provider reference (super admin, audited)</label>` : ""}<div class="actions"><button class="secondary" name="action" value="poll" type="submit">Check transfer status</button>${attempt.status === "queued" ? "" : `<button class="primary" name="action" value="resolve_paid" type="submit">Record as paid</button>`}<button class="secondary" name="action" value="resolve_failed" type="submit">Record as failed</button></div></form>` : ""}</article>`).join("") : `<p class="empty">No payout transfer attempts have been created.</p>`}
     ${page.evidence.some((item) => !item.attemptId) ? `<section class="seller-panel"><h2>Unmatched provider events</h2>${page.evidence.filter((item) => !item.attemptId).map((item) => `<p>${escapeHtml(item.provider)} · ${escapeHtml(item.providerEventId ?? "unknown event")} · ${escapeHtml(item.note)}</p>`).join("")}</section>` : ""}
   ` });
 }
@@ -4925,9 +4952,9 @@ function renderAdminPaymentAdjustmentsPage(
         <label>Merchant NGN <input name="merchantAmount" inputmode="decimal"></label><label>Creator NGN <input name="creatorAmount" inputmode="decimal"></label>
         <label>Courier NGN <input name="courierAmount" inputmode="decimal"></label><label>Neo NGN <input name="neoAmount" inputmode="decimal"></label></details>
       <button class="primary" type="submit">Review refund</button></form></section>
-    ${page.alerts.length ? `<section class="seller-panel"><h2>Open operations alerts</h2>${page.alerts.map((alert) => `<p><strong>${escapeHtml(titleCase(String(alert.severity)))} · ${escapeHtml(String(alert.alert_type))}</strong> — ${escapeHtml(String(alert.message))}</p>`).join("")}</section>` : ""}
+    ${page.alerts.length ? `<section class="seller-panel"><h2>Open operations alerts</h2>${page.alerts.map((alert) => `<p><strong>${escapeHtml(titleCase(String(alert.severity)))} · ${escapeHtml(String(alert.alert_type))}</strong> — ${escapeHtml(formatLedgerText(String(alert.message), /\b[A-Z]{3}\b/.exec(String(alert.message))?.[0] ?? "NGN"))}</p>`).join("")}</section>` : ""}
     ${page.negativeBalances.length ? `<section class="seller-panel"><h2>Outstanding recovery balances</h2>${page.negativeBalances.map((balance) => `<p><strong>${escapeHtml(titleCase(String(balance.owner_type)))}</strong> ${escapeHtml(String(balance.owner_id))} · ${formatPrice(Number(balance.amount), String(balance.currency))}</p>`).join("")}</section>` : ""}
-    <section class="seller-panel"><h2>Adjustment attempts</h2>${page.attempts.length ? page.attempts.map((attempt) => `<article><div class="section-head"><div><h3>${formatPrice(attempt.amount, attempt.currency)} ${escapeHtml(titleCase(attempt.adjustmentType))}</h3><p>Payment ${escapeHtml(attempt.paymentId)} · order ${escapeHtml(attempt.orderId)}</p></div><span class="order-status">${escapeHtml(titleCase(attempt.status))}</span></div><p>${escapeHtml(attempt.reason)} · provider reference ${escapeHtml(attempt.providerReference ?? "awaiting provider")}</p>${attempt.failureReason ? `<p class="form-error">${escapeHtml(attempt.failureReason)}</p>` : ""}${attempt.status === "reconciling" && attempt.providerReference ? `<form class="checkout-form" method="post" action="/admin/payment-adjustments">${csrfInput(csrfToken)}<input type="hidden" name="action" value="poll"><input type="hidden" name="attemptId" value="${escapeAttr(attempt.id)}"><label>Provider polling note <textarea name="note" rows="2" required></textarea></label><button class="secondary" type="submit">Poll provider without replay</button></form>` : ""}</article>`).join("") : `<p class="empty">No refund commands have been queued.</p>`}</section>
+    <section class="seller-panel"><h2>Adjustment attempts</h2>${page.attempts.length ? page.attempts.map((attempt) => `<article><div class="section-head"><div><h3>${formatPrice(attempt.amount, attempt.currency)} ${escapeHtml(titleCase(attempt.adjustmentType))}</h3><p>Payment ${escapeHtml(attempt.paymentId)} · order ${escapeHtml(attempt.orderId)}</p></div><span class="order-status">${escapeHtml(titleCase(attempt.status))}</span></div><p>${escapeHtml(attempt.reason)} · provider reference ${escapeHtml(attempt.providerReference ?? "awaiting provider")}</p>${attempt.failureReason ? `<p class="form-error">${escapeHtml(attempt.failureReason)}</p>` : ""}${attempt.status === "reconciling" && attempt.providerReference ? `<form class="checkout-form" method="post" action="/admin/payment-adjustments">${csrfInput(csrfToken)}<input type="hidden" name="action" value="poll"><input type="hidden" name="attemptId" value="${escapeAttr(attempt.id)}"><label>Provider polling note <textarea name="note" rows="2" required></textarea></label><p class="muted">Only checks the status; nothing is sent again.</p><button class="secondary" type="submit">Check refund status</button></form>` : ""}</article>`).join("") : `<p class="empty">No refund commands have been queued.</p>`}</section>
     <section class="seller-panel"><h2>Provider evidence</h2>${page.evidence.length ? page.evidence.map((evidence) => `<p><strong>${escapeHtml(titleCase(String(evidence.adjustment_type)))} · ${escapeHtml(titleCase(String(evidence.provider_status)))}</strong> — ${escapeHtml(String(evidence.note))} <span class="muted">${escapeHtml(titleCase(String(evidence.outcome)))} · ${escapeHtml(String(evidence.provider_case_reference ?? "no case reference"))}</span></p>`).join("") : `<p class="empty">No signed adjustment evidence has been processed.</p>`}</section>
     <section class="seller-panel"><h2>Funds set aside</h2>${page.reserves.length ? page.reserves.map((reserve) => `<p>${escapeHtml(String(reserve.provider_case_reference))} · ${escapeHtml(titleCase(String(reserve.owner_type)))} · ${formatPrice(Number(reserve.amount), String(reserve.currency))} · ${escapeHtml(titleCase(String(reserve.status)))}</p>`).join("") : `<p class="empty">No provider dispute or refund reserves are open.</p>`}</section>
   ` });
@@ -4960,10 +4987,10 @@ function adminSupportCaseCard(item: SupportQueueItem, session: AdminSessionConte
         ? `<p class="muted">Assigned to another staff member.</p>`
         : `<p class="muted">${escapeHtml(supportCase.resolutionNotes ?? "Closed after human review.")}</p>`;
   return `<article class="seller-panel seller-order-card">
-    <div class="section-head"><div><h2>${escapeHtml(supportCase.reference)}</h2><p>${escapeHtml(maskPhone(item.requesterPhone))} · ${escapeHtml(titleCase(supportCase.severity))} severity · response due ${escapeHtml(formatDateTime(supportCase.slaDueAt))}</p></div><span class="order-status">${escapeHtml(titleCase(supportCase.status))}</span></div>
+    <div class="section-head"><div><h2>${escapeHtml(supportCase.reference)}</h2><p>${escapeHtml(maskPhone(item.requesterPhone))} · ${escapeHtml(titleCase(supportCase.severity))} severity · response due ${escapeHtml(formatDateTime(supportCase.slaDueAt))}</p></div>${supportCase.status !== "closed" && Date.parse(supportCase.slaDueAt) <= Date.now() ? `<span class="order-status">Overdue</span>` : ""}<span class="order-status">${escapeHtml(titleCase(supportCase.status))}</span></div>
     <details><summary>Show full number</summary><p>${escapeHtml(item.requesterPhone)}</p></details>
     <p>${escapeHtml(supportCase.reason)}</p>
-    <p class="muted">${supportCase.automationScope === "none" ? "Neo keeps replying while you review." : supportCase.automationScope === "subject" ? "Neo is paused on the affected request only." : "Neo is paused for this whole conversation until you release it."}</p>
+    ${supportCase.status === "closed" ? "" : `<p class="muted">${supportCase.automationScope === "none" ? "Neo keeps replying while you review." : supportCase.automationScope === "subject" ? "Neo is paused on the affected request only." : "Neo is paused for this whole conversation until you release it."}</p>`}
     <p class="muted">Where Neo paused: ${escapeHtml(titleCase(supportCase.resumeState.currentIntent ?? "unknown"))} · ${escapeHtml(titleCase(supportCase.resumeState.state))}</p>
     <details><summary>Messages when the case opened (${supportCase.transcriptCheckpoint.messageCount})</summary>${transcript}</details>
     ${action}
@@ -5029,8 +5056,8 @@ function adminVerificationMerchantCard(item: AdminVerificationMerchantRow, csrfT
         <label>Note to the shop (optional) <textarea name="note" rows="2" placeholder="Why this decision is safe or what the seller must fix"></textarea></label>
         <div class="actions">
           <button class="primary" type="submit" name="decision" value="approve">Approve</button>
-          <button class="secondary" type="submit" name="decision" value="reject">Reject</button>
-          <button class="secondary" type="submit" name="decision" value="suspend">Suspend shop</button>
+          ${item.verificationStatus === "rejected" ? "" : `<button class="secondary" type="submit" name="decision" value="reject">Reject</button>`}
+          ${item.verificationStatus === "suspended" ? "" : `<button class="secondary" type="submit" name="decision" value="suspend">Suspend shop</button>`}
         </div>
       </form>
     </article>
@@ -6252,13 +6279,21 @@ function forbiddenResponse(message: string): WebResponse {
   return { status: 403, contentType: "text/html; charset=utf-8", body: pageShell("Sign in required", `<main><p class="error" role="alert">${escapeHtml(message)}</p></main>`) };
 }
 
-async function adminReviewSpec(db: AppDatabase, env: RuntimeEnv, page: string, fields: URLSearchParams): Promise<Pick<AdminReview, "heading" | "effect" | "confirm" | "danger"> | undefined> {
+/** The stored rows a review is about, read by id, so any change to them outdates its confirmation. */
+async function reviewedRows(db: AppDatabase, id: string, ...queries: string[]): Promise<string> {
+  const rows: unknown[] = [];
+  for (const query of queries) rows.push(await db.query(query, [id]));
+  return JSON.stringify(rows);
+}
+
+async function adminReviewSpec(db: AppDatabase, env: RuntimeEnv, page: string, fields: URLSearchParams): Promise<(Pick<AdminReview, "heading" | "effect" | "confirm" | "danger"> & { state: string }) | undefined> {
   const value = (name: string) => fields.get(name) ?? "";
   if (page === "verification") {
-    const shop = (await adminVerificationQueuePage(db)).merchants.find((item) => item.id === value("merchantId"))?.businessName ?? "this shop";
+    const row = (await adminVerificationQueuePage(db)).merchants.find((item) => item.id === value("merchantId"));
+    const shop = row?.businessName ?? (await db.queryOne<{ business_name: string }>("SELECT business_name FROM merchants WHERE id = $1", [value("merchantId")]))?.business_name ?? "this shop";
     const verb = { approve: "Approve", reject: "Reject", suspend: "Suspend" }[value("decision")];
-    return verb ? { heading: `${verb} ${shop}?`, confirm: `${verb} shop`, danger: verb !== "Approve",
-      effect: `${verb === "Suspend" ? "The shop is suspended" : verb === "Reject" ? "Its verification is rejected" : "The shop becomes verified"}, and a WhatsApp update, including any note, is sent to it.` } : undefined;
+    return verb ? { state: await reviewedRows(db, value("merchantId"), "SELECT * FROM merchants WHERE id = $1"), heading: `${verb} ${shop}?`, confirm: `${verb} shop`, danger: verb !== "Approve",
+      effect: `${verb === "Suspend" ? "Its verification is marked suspended" : verb === "Reject" ? "Its verification is rejected" : "The shop becomes verified"}, and a WhatsApp update is sent to it${value("note").trim() ? ", including your note" : ". You have not written a note, so it will get no explanation"}.` } : undefined;
   }
   if (page === "reconciliation") {
     const rows = (await adminPaymentReconciliationPage(db)).payments;
@@ -6266,51 +6301,70 @@ async function adminReviewSpec(db: AppDatabase, env: RuntimeEnv, page: string, f
     const subject = row ? `${formatPrice(row.amount, row.currency)} for order ${row.orderNumber} (${row.neoReference})` : "this payment";
     const decision = value("decision");
     const confirms = decision === "confirm" || decision === "confirm_receipt";
-    return { heading: confirms ? "Confirm this payment?" : decision === "reject_receipt" ? "Reject this receipt?" : "Mark this payment failed?",
+    const paymentId = value("paymentId") || (await db.queryOne<{ payment_id: string }>("SELECT payment_id FROM payment_receipts WHERE id = $1", [value("receiptId")]))?.payment_id || "";
+    return { state: await reviewedRows(db, paymentId, "SELECT * FROM payments WHERE id = $1", "SELECT * FROM payment_receipts WHERE payment_id = $1 ORDER BY id"), heading: confirms ? "Confirm this payment?" : decision === "reject_receipt" ? "Reject this receipt?" : "Mark this payment failed?",
       confirm: confirms ? "Confirm payment" : decision === "reject_receipt" ? "Reject receipt" : "Mark failed", danger: !confirms,
       effect: confirms ? `${subject} is recorded as paid and the order moves to Paid.` : decision === "reject_receipt" ? `The receipt for ${subject} is rejected.` : `${subject} is recorded as failed.` };
   }
   if (page === "disputes") {
     const item = (await adminDisputeCentrePage(db)).disputes.find((row) => row.id === value("returnCaseId"));
     const label = { merchant_response_requested: "Ask seller", approved: "Approve", rejected: "Reject", escalated: "Escalate" }[value("status")];
-    return label ? { heading: `${label}: ${item ? `${returnCaseReference(item)} on order ${item.orderNumber}` : "this case"}?`, confirm: label, danger: label === "Reject",
+    return label ? { state: await reviewedRows(db, value("returnCaseId"), "SELECT * FROM return_cases WHERE id = $1"), heading: `${label}: ${item ? `${returnCaseReference(item)} on order ${item.orderNumber}` : "this case"}?`, confirm: label, danger: label === "Reject",
       effect: "The case changes and the resolution note is sent to both the buyer and the shop on WhatsApp." } : undefined;
   }
   if (page === "privacy") {
-    const code = (await privacyRequestsForReview(db)).find((item) => item.id === value("requestId"))?.confirmationCode ?? "this request";
-    if (value("status") === "rejected") return { heading: `Reject deletion request ${code}?`, confirm: "Reject request", danger: true, effect: "The request is closed without deleting anything." };
+    const request = (await privacyRequestsForReview(db)).find((item) => item.id === value("requestId"));
+    const code = request?.confirmationCode ?? "this request";
+    const state = await reviewedRows(db, value("requestId"), "SELECT * FROM privacy_requests WHERE id = $1",
+      "SELECT * FROM privacy_fulfilment_assessments WHERE privacy_request_id = $1 ORDER BY id");
+    if (value("status") === "rejected") return { state, heading: `Reject deletion request ${code}?`, confirm: "Reject request", danger: true, effect: "The request is closed without deleting anything." };
     if (value("status") !== "completed") return undefined;
     return env.PRIVACY_FULFILMENT_EXECUTION_ENABLED === true
-      ? { heading: `Delete data for ${code}?`, confirm: "Delete and complete", danger: true, effect: "Data is deleted or anonymised now. This cannot be undone. The request completes only if every check passes." }
-      : { heading: `Run deletion checks for ${code}?`, confirm: "Run checks", effect: "The checks run and their results are recorded. Deletion is switched off here, so no data is removed." };
+      ? { state, heading: `Delete data for ${code}?`, confirm: "Delete and complete", danger: true, effect: "Data is deleted or anonymised now. This cannot be undone. The request completes only if every check passes." }
+      : { state, heading: `Run deletion checks for ${code}?`, confirm: "Run checks", effect: "The checks run and their results are recorded. Deletion is switched off here, so no data is removed." };
   }
   if (page === "support") {
     if (value("intent") !== "resume") return undefined;
     const item = (await supportQueueItems(db)).find((row) => row.supportCase.id === value("supportCaseId"));
-    return { heading: `Close ${item?.supportCase.reference ?? "this case"}?`, confirm: "Close case",
-      effect: "Your resolution note is recorded. If Neo was paused for this case, it can reply again." };
+    return { state: await reviewedRows(db, value("supportCaseId"), "SELECT * FROM support_cases WHERE id = $1"), heading: `Close ${item?.supportCase.reference ?? "this case"}?`, confirm: "Close case",
+      effect: "Your resolution note is recorded. If Neo was paused for this case and no other open case holds the conversation, it can reply again." };
   }
   if (page === "payout-verification") {
     const label = { approve: "Approve this payout account", reject: "Reject this payout account", revoke: "Revoke payout eligibility", release_cooling: "End the waiting period" }[value("decision")];
-    return label ? { heading: `${label}?`, confirm: label, danger: value("decision") === "reject" || value("decision") === "revoke",
+    return label ? { state: await reviewedRows(db, value("ownerId"), "SELECT * FROM payout_eligibilities WHERE owner_id = $1 ORDER BY id",
+      "SELECT * FROM payout_verification_reviews WHERE owner_id = $1 ORDER BY id"), heading: `${label}?`, confirm: label, danger: value("decision") === "reject" || value("decision") === "revoke",
       effect: "This changes whether the owner can receive payouts. No money is sent." } : undefined;
   }
   if (page === "payout-execution") {
     const action = value("action");
-    if (action === "reopen") return { heading: "Allow a new payout attempt?", confirm: "Allow a new attempt", effect: "The payout returns to the normal checks and its owner must confirm it again. No money is sent now." };
+    if (action === "reopen") {
+      const stopped = (await payoutReconciliationOperationsPage(db)).stopped.find((row) => row.payout.id === value("payoutId"));
+      return { state: await reviewedRows(db, value("payoutId"), "SELECT * FROM payouts WHERE id = $1", "SELECT * FROM payout_transfer_attempts WHERE payout_id = $1 ORDER BY id") + stopped?.canReopen, heading: "Allow a new payout attempt?", confirm: "Allow a new attempt", effect: "The payout returns to the normal checks and its owner must confirm it again. No money is sent now." };
+    }
     if (action !== "resolve_paid" && action !== "resolve_failed") return undefined;
     const attempt = (await payoutReconciliationOperationsPage(db)).attempts.find((item) => item.id === value("attemptId"));
     const subject = attempt ? `${formatPrice(attempt.amount, attempt.currency)} to a ${attempt.ownerType}` : "this transfer";
     const paid = action === "resolve_paid";
-    return { heading: paid ? "Record this transfer as paid?" : "Record this transfer as failed?", confirm: paid ? "Record as paid" : "Record as failed", danger: true,
-      effect: `${subject} is recorded as ${paid ? "paid" : "failed"} in the ledger${value("manualException") === "true" ? " without a provider reference, as an audited exception" : ""}. Check the provider's records first.` };
+    return { state: await reviewedRows(db, value("attemptId"), "SELECT * FROM payout_transfer_attempts WHERE id = $1",
+      "SELECT id FROM payout_reconciliation_evidence WHERE payout_transfer_attempt_id = $1 ORDER BY id"), heading: paid ? "Record this transfer as paid?" : "Record this transfer as failed?", confirm: paid ? "Record as paid" : "Record as failed", danger: !paid,
+      effect: `${subject} is recorded as ${paid ? "paid" : "failed"} in the ledger${value("manualException") === "true" && !value("providerReference").trim() ? " without a provider reference, as an audited exception" : ""}. Check the provider's records first.` };
   }
   if (page === "financial-reconciliation" && value("action") === "resolve") {
-    return { heading: "Resolve this settlement case?", confirm: "Resolve case", effect: "The case closes with the chosen balanced period as evidence. A payout block from this case is lifted." };
+    const item = (await financialReconciliationOperationsPage(db)).cases.find((row) => row.id === value("caseId"));
+    return { state: await reviewedRows(db, value("caseId"), "SELECT * FROM financial_reconciliation_cases WHERE id = $1"), heading: "Resolve this settlement case?", confirm: "Resolve case",
+      effect: `The case closes with the chosen balanced period as evidence.${item?.severity === "critical" ? " The payout block from this case is lifted." : ""}` };
   }
   if (page === "payment-adjustments") {
-    return { heading: "Queue this refund?", confirm: "Queue refund", danger: true,
-      effect: `${value("amount").trim() ? `A refund of NGN ${value("amount").trim()}` : "A refund of the whole remaining value"} is sent to the payment provider for payment ${value("paymentId").trim()}.` };
+    // An unknown payment goes straight to the service, which says so; there is nothing to review.
+    const payment = await db.queryOne<{ amount: number; currency: string }>("SELECT amount, currency FROM payments WHERE id = $1", [value("paymentId").trim()]);
+    if (!payment) return undefined;
+    const amount = value("amount").trim();
+    if (amount) {
+      try { parseNairaInput(amount, "Refund amount"); } catch { return undefined; }
+    }
+    return { state: await reviewedRows(db, value("paymentId").trim(), "SELECT * FROM payments WHERE id = $1",
+      "SELECT * FROM payment_adjustment_attempts WHERE payment_id = $1 ORDER BY id", "SELECT id FROM payment_adjustment_evidence WHERE payment_id = $1 ORDER BY id"), heading: "Queue this refund?", confirm: "Queue refund", danger: true,
+      effect: `${value("amount").trim() ? `A refund of NGN ${value("amount").trim()}` : "A refund of the whole remaining value"} is queued for the payment provider on a payment of ${formatPrice(payment.amount, payment.currency)}.` };
   }
   return undefined;
 }
@@ -6329,7 +6383,7 @@ function csrfFailureResponse(rawBody: WebRequestBody, session: { session: { id: 
 }
 
 function csrfTokenForSession(sessionId: string, secret: string | undefined): string {
-  return `${sessionId}.${csrfSignature(sessionId, secret)}`;
+  return sessionCsrfToken(sessionId, secret);
 }
 
 function validCsrfToken(token: string | null, sessionId: string, secret: string | undefined): boolean {

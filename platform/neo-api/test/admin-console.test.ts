@@ -109,14 +109,28 @@ test("a consequential action is reviewed first, and a failure keeps what was typ
     assert.match(review.body, /Documents do not match &lt;the shop&gt;\./);
     assert.equal((await getMerchant(db, merchantId)).verificationStatus, "unverified");
 
-    const done = await post("/admin/verification", { ...fields, confirmed: "yes" });
+    const confirmation = /name="confirmation" value="([^"]+)"/.exec(review.body)![1]!;
+    // A made-up confirmation, or one for other details, only brings the review back.
+    for (const attempt of [{ ...fields, confirmation: "yes" }, { ...fields, note: "Something else.", confirmation }]) {
+      const again = await post("/admin/verification", attempt);
+      assert.equal(again.status, 200);
+      assert.match(again.body, /The record changed since that review/);
+    }
+    assert.equal((await getMerchant(db, merchantId)).verificationStatus, "unverified");
+
+    const done = await post("/admin/verification", { ...fields, confirmation });
     assert.equal(done.status, 303);
     assert.equal(done.headers.get("location"), "/admin/verification?done=shop-suspend");
     assert.equal((await getMerchant(db, merchantId)).verificationStatus, "suspended");
     assert.match((await get("/admin/verification?done=shop-suspend", "super_admin")).body, /role="status">Shop suspended\./);
     assert.doesNotMatch((await get("/admin/verification?done=<script>", "super_admin")).body, /role="status"/);
 
-    const failed = await post("/admin/verification", { ...fields, decision: "nonsense", confirmed: "yes" });
+    // The record has moved on, so the same confirmation cannot run a second time.
+    const replayed = await post("/admin/verification", { ...fields, confirmation });
+    assert.equal(replayed.status, 200);
+    assert.match(replayed.body, /The record changed since that review/);
+
+    const failed = await post("/admin/verification", { ...fields, decision: "nonsense" });
     assert.equal(failed.status, 400);
     assert.match(failed.body, /class="form-error" role="alert"/);
     assert.match(failed.body, />Documents do not match &lt;the shop&gt;\.<\/textarea>/);
@@ -166,7 +180,18 @@ test("admin pages fit phones to wide screens and every control is named and reac
         if (width < 900) {
           await page.goto(`${base}/admin`);
           assert.equal(await page.locator("#admin-nav").isVisible(), false);
-          await page.getByRole("button", { name: /^Menu/ }).click();
+          const menu = page.getByRole("button", { name: /^Menu/ });
+          // The menu reports opening and closing on a later turn.
+          const settled = (open: boolean) => page.waitForFunction(`document.querySelector("main").inert === ${open}`);
+          await menu.click();
+          await settled(true);
+          const focused = () => page.evaluate<string>("document.activeElement.textContent.trim()");
+          assert.equal(await focused(), "Close menu", "focus moves into the open menu");
+          await page.keyboard.press("Escape");
+          await settled(false);
+          assert.match(await focused(), /Overview$/, "focus returns to the menu button");
+          await menu.click();
+          await settled(true);
           await page.getByRole("link", { name: "Support", exact: true }).click();
           assert.equal(new URL(page.url()).pathname, "/admin/support");
         }

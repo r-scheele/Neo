@@ -118,8 +118,8 @@ import { channelRoutesById, type ChannelRouteDirectory } from "../shared/platfor
 import { declaredCommerceFlows } from "../shared/published-commerce-flows";
 import { isExecutionTraceId, REQUEST_ID_HEADER, requestCorrelationId } from "../shared/request-correlation";
 import { createQueueTelemetryWriter, queueOperationsHealth, readQueueTrace } from "../shared/queue-observability";
-import { adminSessionContext } from "../commerce/admin-auth";
-import { adminData, adminPage, type AdminViewer } from "./admin-shell";
+import { adminSessionContext, sessionCsrfToken } from "../commerce/admin-auth";
+import { adminData, adminPage, prefersHtml, type AdminViewer } from "./admin-shell";
 import { NeoTenantIsolationError } from "../neo-core/tenant-isolation";
 import type { CommerceSupplyOrchestrator } from "../commerce/commerce-supply";
 
@@ -151,11 +151,18 @@ function isOpaqueHoldId(id: string): boolean {
 }
 
 /** Stable, data-free code for a failed worker pass: a short error code when the error has one. */
+/** One line per observed part, before the detail. */
+function healthSummary(result: unknown): string {
+  const parts = Object.entries((result ?? {}) as Record<string, unknown>)
+    .flatMap(([name, part]) => part && typeof part === "object" && "status" in part ? [[name, (part as { status: unknown }).status === "ok"] as const] : []);
+  return parts.length ? `<div class="seller-metrics">${parts.map(([name, ok]) => `<article><span>${name.charAt(0).toUpperCase()}${name.slice(1)} observation</span><strong>${ok ? "Received" : "Unavailable"}</strong></article>`).join("")}</div>` : "";
+}
+
 /** The browser view of /admin/operations/queues. `undefined` is a refusal, `null` a trace that was not found. */
 function adminQueuePage(viewer: AdminViewer | undefined, result: unknown): string {
   return adminPage({ title: "System health", viewer, active: "queues", body: result === undefined
-    ? `<h1>${viewer ? "You don't have access to this page" : "Sign in required"}</h1><p><a class="secondary button" href="/admin">${viewer ? "Back to overview" : "Sign in"}</a></p>`
-    : `<h1>System health</h1><p class="lede">Queue and worker observations. A missing observation means the state is unknown, not healthy.</p><section class="seller-panel">${result === null ? "<p>Trace not found.</p>" : adminData(result)}</section>` });
+    ? `<h1>${viewer ? "You don't have access to this page" : "Sign in required"}</h1><p><a class="secondary button" href="${viewer ? "/admin" : "/admin/claim?next=/admin/operations/queues"}">${viewer ? "Back to overview" : "Sign in"}</a></p>`
+    : `<h1>System health</h1><p class="lede">Queue and worker observations. A missing observation means the state is unknown, not healthy.</p>${healthSummary(result)}<section class="seller-panel">${result === null ? "<p>Trace not found.</p>" : adminData(result)}</section>` });
 }
 
 export function durableWorkerFailureCode(error: unknown): string {
@@ -1012,7 +1019,7 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
       if (request.method === "GET" && url.pathname === "/admin/operations/queues") {
         const session = await adminSessionContext(db, cookie, env.AUTH_SESSION_SECRET);
         const headers = { "Cache-Control": "private, no-store" };
-        const page = headerValue(request.headers.accept)?.includes("text/html");
+        const page = prefersHtml(headerValue(request.headers.accept));
         if (session?.role !== "ops_admin" && session?.role !== "super_admin") {
           if (page) { send(403, "text/html; charset=utf-8", adminQueuePage(session, undefined), headers); return; }
           send(403, "application/json", JSON.stringify({ ok: false, error: "Access denied." }), headers);
@@ -1023,7 +1030,7 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
         const result = traceId === null
           ? await queueOperationsHealth(db, env.APP_ENV, undefined, [...platformTraceTenants])
           : await readQueueTrace(db, tenantId, traceId, { requireWorkspace: !platformTraceTenants.has(tenantId) });
-        if (page) { send(result ? 200 : 404, "text/html; charset=utf-8", adminQueuePage({ ...session, personalItems: servesPersonalItems }, result ?? null), headers); return; }
+        if (page) { send(result ? 200 : 404, "text/html; charset=utf-8", adminQueuePage({ ...session, personalItems: servesPersonalItems, csrfToken: sessionCsrfToken(session.session.id, env.AUTH_SESSION_SECRET) }, result ?? null), headers); return; }
         send(result ? 200 : 404, "application/json", JSON.stringify(result ?? { error: "Trace not found." }), headers);
         return;
       }

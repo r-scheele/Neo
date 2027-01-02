@@ -248,7 +248,9 @@ To switch it off, stop supplying the composition. Keep the tables, the approval 
   route needs its gate and its navigation entry to name the same roles.
 - **Consequential actions are reviewed first.** Shop, payment, receipt, dispute, privacy, payout, refund and
   case-closing decisions show what will happen and change nothing until the review form is confirmed. The
-  confirmed request carries `confirmed=yes`; service checks still run on it.
+  confirmation is signed with `AUTH_SESSION_SECRET` for that admin session, the exact fields shown and the
+  record's state, and lasts 10 minutes. A changed, expired or already used one shows the review again.
+  Service checks still run on the confirmed request.
 - **Errors keep what was typed**, and a finished action redirects with a `done` code from a fixed list.
 - **Sign-in** returns to the page that was asked for when the WhatsApp link opens in the same browser.
   The link itself is unchanged, because delivery accepts only the exact link it issued. **Sign out** ends the

@@ -544,7 +544,7 @@ test("staff and sellers use the existing pages, roles and CSRF checks", async ()
   assert.equal(reviewStep?.status, 200);
   assert.match(String(reviewStep?.body), /Allow a new payout attempt\?/);
   assert.equal((await getPayout(db, payout.id)).status, "failed");
-  assert.equal((await request("POST", "/admin/payout-execution", { ...action, csrfToken: token(page?.body), confirmed: "yes" }, cookie))?.status, 303);
+  assert.equal((await request("POST", "/admin/payout-execution", { ...action, csrfToken: token(page?.body), confirmation: token(reviewStep?.body, "confirmation") }, cookie))?.status, 303);
 
   const seller = sellerSessionCookie(await verifySellerAuthChallenge(db, (await createSellerAuthChallenge(db, (await getUser(db, payout.userId)).phoneNumber)).token), SECRET);
   const sellerPage = await request("GET", "/seller/payouts", undefined, seller);

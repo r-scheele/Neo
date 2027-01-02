@@ -77,7 +77,7 @@ export function maskPhone(value: string): string {
 function navHtml(viewer: AdminViewer, active: string): { links: string; current: string } {
   let current = "Menu";
   const links = NAV.map(({ group, items }) => {
-    const allowed = items.filter((item) => item.roles.includes(viewer.role) && (!item.personalItems || viewer.personalItems));
+    const allowed = items.filter((item) => item.roles.includes(viewer.role) && (item.roles !== SUPER || viewer.session.role === "super_admin") && (!item.personalItems || viewer.personalItems));
     if (!allowed.length) return "";
     return `${group ? `<p class="nav-group">${group}</p>` : ""}${allowed.map((item) => {
       if (item.key === active) current = item.label;
@@ -87,6 +87,15 @@ function navHtml(viewer: AdminViewer, active: string): { links: string; current:
   return { links, current };
 }
 
+const TONES: Array<[string, RegExp]> = [
+  ["bad", /fail|reject|suspend|block|held|critical|conflict|dead|revoked|unavailable|overdue/i],
+  ["warn", /pending|open|reconcil|monitor|request|escalat|review|queued|assigned|processing|acknowledged|waiting|unverified|stale|out of date|cooling|retry/i],
+  ["good", /verified|paid|confirmed|resolved|approved|completed|balanced|eligible|succeeded|available|delivered/i],
+];
+const tone = (label: string) => TONES.find(([, pattern]) => pattern.test(label))?.[0] ?? "plain";
+/** A status reads by its words; the colour only repeats them. */
+const toned = (body: string) => body.replace(/<span class="order-status">([^<]*)<\/span>/g, (_, label: string) => `<span class="order-status ${tone(label)}">${label}</span>`);
+
 export type AdminPageOptions = {
   /** Browser tab title. */
   title: string;
@@ -94,6 +103,8 @@ export type AdminPageOptions = {
   body: string;
   viewer?: AdminViewer;
   active?: string;
+  /** False for a page whose content policy refuses scripts. */
+  script?: boolean;
 };
 
 export function adminPage(options: AdminPageOptions): string {
@@ -120,14 +131,24 @@ export function adminPage(options: AdminPageOptions): string {
   ${nav ? `<button class="menu" type="button" popovertarget="admin-nav" aria-label="Menu, current page ${escapeAdmin(nav.current)}">☰ <span>${escapeAdmin(nav.current)}</span></button>
   <div class="who"><span>${escapeAdmin(viewer!.user.name ?? maskPhone(viewer!.user.phoneNumber))} · ${ROLE_LABEL[viewer!.role] ?? "Staff"}</span>${signOut}</div>` : ""}
 </header>
-${nav ? `<nav id="admin-nav" popover aria-label="Admin">${nav.links}</nav>` : ""}
+${nav ? `<nav id="admin-nav" popover aria-label="Admin"><button class="close" type="button" popovertarget="admin-nav" popovertargetaction="hide">Close menu</button>${nav.links}</nav>` : ""}
 <main id="content">
-${options.body}
+${toned(options.body)}
 </main>
-${options.body.includes('method="post"') ? `<script>document.addEventListener("submit",function(event){var form=event.target;if(form.method!=="post")return;if(form.dataset.sent){event.preventDefault();return}form.dataset.sent="1"});window.addEventListener("pageshow",function(){document.querySelectorAll("form[data-sent]").forEach(function(form){delete form.dataset.sent})})</script>` : ""}
+${nav && options.script !== false ? `<script>${ADMIN_SCRIPT}</script>` : ""}
 </body>
 </html>`;
 }
+
+// Without it every page still works: this stops a second submit and keeps keyboard focus inside the open phone menu.
+const ADMIN_SCRIPT = `document.addEventListener("submit",function(e){var f=e.target;if(f.method!=="post")return;if(f.dataset.sent){e.preventDefault();return}f.dataset.sent="1"});
+window.addEventListener("pageshow",function(){document.querySelectorAll("form[data-sent]").forEach(function(f){delete f.dataset.sent})});
+var nav=document.getElementById("admin-nav");nav.addEventListener("toggle",function(e){var open=e.newState==="open";
+document.querySelectorAll(".topbar,main,.skip").forEach(function(x){x.inert=open});
+(open?nav.querySelector(".close"):document.querySelector(".menu")).focus()});`;
+
+/** A browser asks for HTML; a zero weight refuses it. */
+export const prefersHtml = (accept: string | undefined) => /text\/html(?![^,]*;\s*q=0(\.0*)?\s*(,|;|$))/.test(accept ?? "");
 
 /** What staff read after an action. Only these keys can be shown, so a link cannot inject a message. */
 const DONE: Record<string, string> = {
@@ -162,19 +183,29 @@ const words = (key: string) => {
 };
 
 /** A readable view of a diagnostic record, for tools whose source of truth is JSON. Nothing is invented. */
-export function adminData(value: unknown): string {
+const lagos = new Intl.DateTimeFormat("en-NG", { dateStyle: "medium", timeStyle: "short", timeZone: "Africa/Lagos" });
+/** Codes as words, instants in Lagos time and millisecond ages as durations. */
+function plain(value: unknown, name: string): string {
+  if (typeof value === "boolean") return value ? "Yes" : "No";
+  if (typeof value === "number" && /ms$/i.test(name)) return value < 60_000 ? `${Math.round(value / 1000)} seconds` : value < 3_600_000 ? `${Math.round(value / 60_000)} minutes` : `${Math.round(value / 3_600_000)} hours`;
+  const text = String(value);
+  if (/^\d{4}-\d\d-\d\dT[\d:.]+Z$/.test(text)) return `${lagos.format(new Date(text))} (Lagos)`;
+  return /^[a-z]+(_[a-z]+)+$/.test(text) ? words(text) : text;
+}
+
+export function adminData(value: unknown, name = ""): string {
   if (value === null || value === undefined) return `<span class="muted">Not available</span>`;
   if (Array.isArray(value)) {
     if (!value.length) return `<span class="muted">None</span>`;
-    if (!value.every((row) => row && typeof row === "object" && !Array.isArray(row))) return `<ul>${value.map((row) => `<li>${adminData(row)}</li>`).join("")}</ul>`;
+    if (!value.every((row) => row && typeof row === "object" && !Array.isArray(row))) return `<ul>${value.map((row) => `<li>${adminData(row, name)}</li>`).join("")}</ul>`;
     const columns = [...new Set(value.flatMap((row) => Object.keys(row as object)))];
-    return `<div class="table-wrap" tabindex="0" role="region" aria-label="Table"><table><thead><tr>${columns.map((column) => `<th scope="col">${escapeAdmin(words(column))}</th>`).join("")}</tr></thead>
-      <tbody>${value.map((row) => `<tr>${columns.map((column) => `<td>${adminData((row as Record<string, unknown>)[column])}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
+    return `<div class="table-wrap" tabindex="0" role="region" aria-label="Table"><table><thead><tr>${columns.map((column) => `<th scope="col">${escapeAdmin(words(column.replace(/Ms$/, "")))}</th>`).join("")}</tr></thead>
+      <tbody>${value.map((row) => `<tr>${columns.map((column) => `<td>${adminData((row as Record<string, unknown>)[column], column)}</td>`).join("")}</tr>`).join("")}</tbody></table></div>`;
   }
   if (typeof value === "object") {
-    return `<dl class="facts">${Object.entries(value).map(([key, entry]) => `<div><dt>${escapeAdmin(words(key))}</dt><dd>${adminData(entry)}</dd></div>`).join("")}</dl>`;
+    return `<dl class="facts">${Object.entries(value).map(([key, entry]) => `<div><dt>${escapeAdmin(words(key.replace(/Ms$/, "")))}</dt><dd>${adminData(entry, key)}</dd></div>`).join("")}</dl>`;
   }
-  return escapeAdmin(typeof value === "boolean" ? (value ? "Yes" : "No") : String(value));
+  return escapeAdmin(plain(value, name));
 }
 
 export type AdminReview = {
@@ -188,6 +219,10 @@ export type AdminReview = {
   fields: URLSearchParams;
   confirm: string;
   danger?: boolean;
+  /** Signed by the server; the action runs only with it. */
+  confirmation: string;
+  /** An earlier confirmation no longer matched. */
+  outdated?: boolean;
 };
 
 /** Fields staff recognise, in the order they are listed on the review page. */
@@ -200,7 +235,7 @@ const REVIEW_LABELS: Record<string, string> = {
 /** The second step for a consequential action. Nothing changes until this form is posted. */
 export function adminReviewPage(review: AdminReview): string {
   const hidden = [...review.fields]
-    .filter(([name]) => name !== "csrfToken" && name !== "confirmed")
+    .filter(([name]) => name !== "csrfToken" && name !== "confirmation")
     .map(([name, value]) => `<input type="hidden" name="${escapeAdmin(name)}" value="${escapeAdmin(value)}">`).join("");
   const shown = Object.entries(REVIEW_LABELS)
     .filter(([name]) => review.fields.get(name)?.trim())
@@ -209,10 +244,11 @@ export function adminReviewPage(review: AdminReview): string {
     title: review.heading, viewer: review.viewer, active: review.active,
     body: `<header class="page-head"><h1>${escapeAdmin(review.heading)}</h1></header>
 <section class="seller-panel review">
+  ${review.outdated ? `<p class="error" role="alert">The record changed since that review, or the review expired. Check it again before confirming.</p>` : ""}
   <p>${escapeAdmin(review.effect)}</p>
   ${shown ? `<dl>${shown}</dl>` : ""}
   <form method="post" action="${escapeAdmin(review.action)}">
-    <input type="hidden" name="csrfToken" value="${escapeAdmin(review.viewer.csrfToken ?? "")}">${hidden}<input type="hidden" name="confirmed" value="yes">
+    <input type="hidden" name="csrfToken" value="${escapeAdmin(review.viewer.csrfToken ?? "")}">${hidden}<input type="hidden" name="confirmation" value="${escapeAdmin(review.confirmation)}">
     <div class="actions"><button class="${review.danger ? "danger" : "primary"}" type="submit">${escapeAdmin(review.confirm)}</button><a class="secondary button" href="${escapeAdmin(review.action)}">Cancel</a></div>
   </form>
 </section>`,
@@ -233,6 +269,8 @@ export function refillForm(html: string, submitted: URLSearchParams): string {
         submitted.has(name) ? `<textarea${attributes}>${escapeAdmin(submitted.get(name)!)}</textarea>` : field)
       .replace(/<input\b(?![^>]*type="(?:hidden|checkbox|radio|submit)")([^>]*\bname="([^"]+)"[^>]*)>/g, (field, attributes: string, name: string) =>
         submitted.has(name) ? `<input${attributes.replace(/\svalue="[^"]*"/, "")} value="${escapeAdmin(submitted.get(name)!)}">` : field)
+      .replace(/<input type="checkbox" name="([^"]+)" value="([^"]*)"/g, (field, name: string, value: string) =>
+        escapeAdmin(submitted.get(name) ?? "") === value ? `${field} checked` : field)
       .replace(/<select\b[^>]*\bname="([^"]+)"[\s\S]*?<\/select>/g, (field, name: string) =>
         submitted.has(name) ? field.replace(/\sselected/g, "").replace(`value="${escapeAdmin(submitted.get(name)!)}"`, (match) => `${match} selected`) : field);
   });
@@ -241,9 +279,9 @@ export function refillForm(html: string, submitted: URLSearchParams): string {
 const ADMIN_CSS = `
 :root{color-scheme:light;--ink:#1d1d1f;--muted:#5f6561;--line:#e3e6e4;--paper:#f7f8f7;--panel:#fff;--accent:#176b45;--accent-soft:#eaf4ee;--danger:#a3261b;--danger-soft:#fdf0ee;--warn:#8a5200;--radius:10px}
 *{box-sizing:border-box}
-html{-webkit-text-size-adjust:100%}
+html{-webkit-text-size-adjust:100%;scroll-padding-top:76px}
 body{margin:0;background:var(--paper);color:var(--ink);font:400 .9375rem/1.5 var(--neo-font-sans);display:grid;grid-template-columns:minmax(0,1fr);grid-template-rows:auto 1fr}
-h1,h2,h3,p,dl,dd,pre,figure{margin:0}
+h1,h2,h3,p,dl,dd,pre,figure,form{margin:0}
 h1{font-size:clamp(1.5rem,1.3rem + .8vw,1.875rem);line-height:1.2;letter-spacing:var(--neo-tracking-heading);font-weight:600}
 h2{font-size:1.1875rem;line-height:1.3;letter-spacing:var(--neo-tracking-heading);font-weight:600}
 h3{font-size:1.0625rem;line-height:1.35;font-weight:600}
@@ -261,6 +299,7 @@ a{color:var(--accent);text-underline-offset:2px}
 .menu span{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 nav[popover]{position:fixed;inset:0 auto 0 0;width:min(300px,86vw);height:100%;margin:0;padding:12px 10px 32px;border:0;border-right:1px solid var(--line);background:var(--panel);overflow-y:auto;box-shadow:0 0 40px rgb(0 0 0 / .18)}
 nav[popover]::backdrop{background:rgb(0 0 0 / .35)}
+.close{width:100%;margin-bottom:8px}
 nav a{display:flex;align-items:center;min-height:44px;padding:8px 10px;border-radius:8px;color:var(--ink);text-decoration:none}
 nav a:hover{background:var(--paper)}
 nav a[aria-current="page"]{background:var(--accent-soft);color:var(--accent);font-weight:600}
@@ -280,12 +319,13 @@ main>*+*,.seller-main>*+*{margin-top:16px}
 .seller-panel .seller-panel{border-radius:8px}
 .section-head{display:flex;flex-wrap:wrap;justify-content:space-between;align-items:flex-start;gap:8px 16px}
 .section-head>div{min-width:0;flex:1 1 14rem}
-.seller-metrics{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(100%,9rem),1fr))}
+.seller-metrics{display:grid;gap:12px;grid-template-columns:repeat(auto-fit,minmax(min(100%,8rem),1fr))}
 .seller-metrics article{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:12px 14px;min-width:0}
 .seller-metrics span{display:block;color:var(--muted);font-size:.8125rem}
 .seller-metrics strong{display:block;margin-top:4px;font-size:1.375rem;font-variant-numeric:tabular-nums}
 .seller-order-list{display:grid;grid-template-columns:minmax(0,1fr);gap:12px}
-.order-status{display:inline-block;border:1px solid var(--line);border-radius:999px;background:var(--accent-soft);color:var(--accent);padding:3px 10px;font-size:.8125rem;font-weight:600}
+.order-status{display:inline-block;border:1px solid var(--line);border-radius:999px;background:var(--paper);color:var(--muted);padding:3px 10px;font-size:.8125rem;font-weight:600}
+.order-status.good{background:var(--accent-soft);border-color:#bfdccb;color:#11583a}.order-status.warn{background:#fff4e0;border-color:#e9c58a;color:var(--warn)}.order-status.bad{background:var(--danger-soft);border-color:#e7b4ae;color:var(--danger)}
 .order-status-strip{display:flex;flex-wrap:wrap;gap:4px 20px;border-top:1px solid var(--line);padding-top:10px;color:var(--muted);font-size:.875rem}
 .seller-order-items p{display:flex;flex-wrap:wrap;justify-content:space-between;gap:4px 12px;border-top:1px solid var(--line);padding:8px 0;color:var(--muted)}
 .seller-order-items strong{color:var(--ink)}
@@ -293,11 +333,10 @@ main>*+*,.seller-main>*+*{margin-top:16px}
 .error,.form-error,.success{border:1px solid;border-radius:8px;padding:12px 14px}
 .error,.form-error{border-color:#e7b4ae;background:var(--danger-soft);color:var(--danger)}
 .success{border-color:#a9d3b9;background:var(--accent-soft);color:#11583a}
-form{margin:0}
 .checkout-form,.catalogue-form{display:grid;grid-template-columns:minmax(0,1fr);gap:12px;max-width:44rem}
 label{display:grid;gap:6px;font-weight:600;font-size:.875rem;min-width:0}
 label.consent,.consent{display:flex;gap:10px;align-items:flex-start;font-weight:400}
-input,select,textarea{width:100%;max-width:100%;min-height:44px;border:1px solid #c9cfcb;border-radius:8px;padding:10px 12px;background:#fff;color:var(--ink);font:400 1rem/1.4 var(--neo-font-sans)}
+input,select,textarea{width:100%;max-width:100%;min-height:44px;border:1px solid #858d88;border-radius:8px;padding:10px 12px;background:#fff;color:var(--ink);font:400 1rem/1.4 var(--neo-font-sans)}
 textarea{min-height:88px;resize:vertical}
 input[type=checkbox],input[type=radio]{width:20px;height:20px;min-height:0;flex:none;margin:2px 0 0;accent-color:var(--accent)}
 fieldset{border:0;margin:0;padding:0;display:grid;gap:8px}
@@ -322,7 +361,8 @@ ol,ul{margin:0;padding-left:20px}
 .seller-panel td a,.seller-order-items a,.seller-order-card p a{display:inline-flex;align-items:center;min-height:44px}
 .signed-out main{max-width:30rem;padding-top:32px}
 .seller-auth{display:grid;grid-template-columns:minmax(0,1fr);gap:16px}
-.summary>*+*{margin-top:12px}.summary img{max-width:100%;max-height:280px;border-radius:8px;border:1px solid var(--line)}
+.summary>*+*{margin-top:12px}.summary form{display:grid;grid-template-columns:minmax(0,1fr);gap:12px}.summary dl{display:grid;grid-template-columns:minmax(6rem,auto) minmax(0,1fr);gap:6px 16px}.summary dt{color:var(--muted)}
+.message-list{display:grid;gap:10px;list-style:none;padding:0}.message-list li{border-top:1px solid var(--line);padding-top:10px}.summary img{max-width:100%;max-height:280px;border-radius:8px;border:1px solid var(--line)}
 .actions>details{flex:1 1 14rem;min-width:0}
 .costs>*+*{margin-top:16px}
 .costs>form,.costs>section{background:var(--panel);border:1px solid var(--line);border-radius:var(--radius);padding:16px;min-width:0}
@@ -336,6 +376,7 @@ code{font-family:var(--neo-font-mono);font-size:.875rem}
 .warning{background:#fff6e8;border:1px solid #e9bc73;color:var(--warn);border-radius:8px;padding:12px 14px}
 tr.high-cost td{background:var(--danger-soft)}tr.negative td{color:var(--danger);font-weight:600}
 @media (max-width:899px){
+  .topbar{position:sticky;top:0;z-index:10}
   nav[popover]:not(:popover-open){display:none}
   .who{flex:none}
   .who span{display:none}
@@ -346,7 +387,7 @@ tr.high-cost td{background:var(--danger-soft)}tr.negative td{color:var(--danger)
 @media (min-width:900px){
   body:not(.signed-out){grid-template-columns:248px minmax(0,1fr)}
   .topbar{grid-column:1/-1;position:sticky;top:0;z-index:10;padding:8px 20px}
-  .menu{display:none}
+  .menu,.close{display:none}
   nav[popover]{display:block;position:sticky;top:61px;inset:auto;width:auto;height:calc(100dvh - 61px);box-shadow:none;padding:12px 10px 32px;align-self:start}
   nav a{min-height:36px;padding:6px 10px}
   main{padding:28px 32px 64px}

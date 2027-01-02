@@ -281,7 +281,7 @@ export function adminSignOutCookie(options: { secure?: boolean } = {}): string {
 // The sign-in link itself cannot carry a destination: delivery only accepts the exact link it was issued.
 const RETURN_COOKIE = "neo_admin_next";
 const returnPath = (value: string | null | undefined) =>
-  value && /^\/admin(\/[A-Za-z0-9_-]+){1,3}$/.test(value) && !/^\/admin\/(claim|verify|sign-out)$/.test(value) ? value : "/admin";
+  value && value.length <= 300 && /^\/admin(\/[A-Za-z0-9_-]+){0,3}(\?[A-Za-z0-9_=&.%+-]*)?$/.test(value) && !/^\/admin\/(claim|verify|sign-out)\b/.test(value) ? value : "/admin";
 
 /** Remembers, in the browser that asked for the link, which admin page to open after sign-in. */
 export function adminReturnCookie(path: string | null | undefined, options: { secure?: boolean } = {}): string {
@@ -290,4 +290,9 @@ export function adminReturnCookie(path: string | null | undefined, options: { se
 
 export function adminReturnPath(cookieHeader: string | undefined): string {
   return returnPath(cookieHeader?.split(";").map((part) => part.trim()).find((part) => part.startsWith(`${RETURN_COOKIE}=`))?.slice(RETURN_COOKIE.length + 1));
+}
+
+/** The form token bound to one signed-in session. */
+export function sessionCsrfToken(sessionId: string, secret: string | undefined): string {
+  return `${sessionId}.${createHmac("sha256", requireSecret(secret)).update(`csrf:${sessionId}`).digest("base64url")}`;
 }

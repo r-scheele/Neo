@@ -3236,7 +3236,7 @@ test("ops admins acknowledge and resolve financial reconciliation divergence thr
       assert.match(pageBody, /Financial reconciliation/);
       assert.match(pageBody, /Critical/);
       assert.match(pageBody, /Paystack/);
-      assert.match(pageBody, /movement 1/);
+      assert.match(pageBody, /movement NGN 0\.01/);
       const csrfToken = extractCsrfToken(pageBody);
       const blocked = await fetch(`${baseUrl}/admin/financial-reconciliation`, {
         method: "POST",
@@ -3254,10 +3254,10 @@ test("ops admins acknowledge and resolve financial reconciliation divergence thr
       assert.equal(acknowledged.status, 303);
       const resolvePage = await fetch(`${baseUrl}/admin/financial-reconciliation`, { headers: { cookie } });
       const resolveToken = extractCsrfToken(await resolvePage.text());
-      const resolved = await fetch(`${baseUrl}/admin/financial-reconciliation`, {
+      const resolved = await reviewedFetch(`${baseUrl}/admin/financial-reconciliation`, {
         method: "POST",
         headers: { "content-type": "application/x-www-form-urlencoded", cookie },
-        body: new URLSearchParams({ csrfToken: resolveToken, confirmed: "yes", action: "resolve", caseId, recoveryPeriodId: recovery.id, note: "Balanced recovery evidence reviewed." }),
+        body: new URLSearchParams({ csrfToken: resolveToken, action: "resolve", caseId, recoveryPeriodId: recovery.id, note: "Balanced recovery evidence reviewed." }),
         redirect: "manual",
       });
       assert.equal(resolved.status, 303);
@@ -3332,7 +3332,7 @@ test("seller starts hosted payout verification and ops reviews only masked recip
       assert.match(queueBody, /Payout accounts/);
       assert.match(queueBody, /ending 4242/);
       assert.doesNotMatch(queueBody, /RCP_mock/);
-      const decision = await fetch(`${baseUrl}/admin/payout-verification`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", cookie: adminCookie }, body: new URLSearchParams({ csrfToken: adminCsrf, confirmed: "yes", attemptId: attempt.id, ownerType: "merchant", ownerId: fixture.merchantId, decision: "approve", notes: "Hosted result, ownership, and risk state reviewed." }), redirect: "manual" });
+      const decision = await reviewedFetch(`${baseUrl}/admin/payout-verification`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", cookie: adminCookie }, body: new URLSearchParams({ csrfToken: adminCsrf, attemptId: attempt.id, ownerType: "merchant", ownerId: fixture.merchantId, decision: "approve", notes: "Hosted result, ownership, and risk state reviewed." }), redirect: "manual" });
       assert.equal(decision.status, 303);
       assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM payout_eligibilities WHERE owner_type = 'merchant' AND owner_id = $1", [fixture.merchantId]))?.status, "eligible");
       assert.equal(admin.roles.includes("ops_admin"), true);
@@ -3617,7 +3617,7 @@ test("admin dashboard claim flow sends a step-up link and searches core records"
       const body = await response.text();
 
       assert.equal(response.status, 200);
-      assert.match(body, /Operations admin/);
+      assert.match(body, /<h1>Overview<\/h1>/);
       assert.match(body, /Ada Beauty Store/);
       assert.match(body, new RegExp(checkout.order.orderNumber));
       assert.match(body, new RegExp(checkout.payment.neoReference));
@@ -3681,10 +3681,10 @@ test("admin verification queue approves merchants with notes and WhatsApp notifi
       const reviewBody = await review.text();
       assert.equal(review.status, 200);
       assert.match(reviewBody, /Approve Tola Fabrics\?/);
-      assert.match(reviewBody, /name="confirmed" value="yes"/);
+      assert.match(reviewBody, /name="confirmation" value="[^"]+"/);
       assert.equal((await getMerchant(db, merchant.id)).verificationStatus, "pending");
 
-      const decisionResponse = await fetch(`${baseUrl}/admin/verification`, {
+      const decisionResponse = await reviewedFetch(`${baseUrl}/admin/verification`, {
         method: "POST",
         headers: {
           "content-type": "application/x-www-form-urlencoded",
@@ -3692,7 +3692,6 @@ test("admin verification queue approves merchants with notes and WhatsApp notifi
         },
         body: new URLSearchParams({
           csrfToken,
-          confirmed: "yes",
           decision: "approve",
           merchantId: merchant.id,
           note: "Bank name matches seller profile.",
@@ -3739,7 +3738,7 @@ test("ops admins queue approved refunds through the protected adjustment outbox"
       const csrfToken = extractCsrfToken(body);
       const blocked = await fetch(`${baseUrl}/admin/payment-adjustments`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", cookie }, body: new URLSearchParams({ paymentId: checkout.payment.id, reason: "Approved by operations" }), redirect: "manual" });
       assert.equal(blocked.status, 403);
-      const queued = await fetch(`${baseUrl}/admin/payment-adjustments`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", cookie }, body: new URLSearchParams({ csrfToken, confirmed: "yes", paymentId: checkout.payment.id, reason: "Approved by operations" }), redirect: "manual" });
+      const queued = await reviewedFetch(`${baseUrl}/admin/payment-adjustments`, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", cookie }, body: new URLSearchParams({ csrfToken, paymentId: checkout.payment.id, reason: "Approved by operations" }), redirect: "manual" });
       assert.equal(queued.status, 303);
       assert.equal(queued.headers.get("location"), "/admin/payment-adjustments?done=refund-queued");
       assert.equal((await db.queryOne<{ status: string }>("SELECT status FROM payment_adjustment_attempts WHERE payment_id = $1", [checkout.payment.id]))?.status, "queued");
@@ -3801,7 +3800,7 @@ test("admin payment reconciliation confirms failed payments with a required reas
       assert.match(queueBody, /Mark confirmed/);
       const csrfToken = extractCsrfToken(queueBody);
 
-      const decisionResponse = await fetch(`${baseUrl}/admin/reconciliation`, {
+      const decisionResponse = await reviewedFetch(`${baseUrl}/admin/reconciliation`, {
         method: "POST",
         headers: {
           "content-type": "application/x-www-form-urlencoded",
@@ -3809,7 +3808,6 @@ test("admin payment reconciliation confirms failed payments with a required reas
         },
         body: new URLSearchParams({
           csrfToken,
-          confirmed: "yes",
           decision: "confirm",
           paymentId: checkout.payment.id,
           reason: "Provider dashboard shows late successful settlement.",
@@ -3878,7 +3876,7 @@ test("admin payment reconciliation reviews buyer receipt proof", async () => {
       assert.match(queueBody, /Open uploaded proof/);
       const csrfToken = extractCsrfToken(queueBody);
 
-      const decisionResponse = await fetch(`${baseUrl}/admin/reconciliation`, {
+      const decisionResponse = await reviewedFetch(`${baseUrl}/admin/reconciliation`, {
         method: "POST",
         headers: {
           "content-type": "application/x-www-form-urlencoded",
@@ -3886,7 +3884,6 @@ test("admin payment reconciliation reviews buyer receipt proof", async () => {
         },
         body: new URLSearchParams({
           csrfToken,
-          confirmed: "yes",
           decision: "confirm_receipt",
           receiptId: receipt.id,
           reason: "Bank statement matches the Neo reference.",
@@ -3951,7 +3948,7 @@ test("admin dispute centre resolves cases and notifies buyer and seller", async 
       assert.match(queueBody, /Ask seller/);
       const csrfToken = extractCsrfToken(queueBody);
 
-      const decisionResponse = await fetch(`${baseUrl}/admin/disputes`, {
+      const decisionResponse = await reviewedFetch(`${baseUrl}/admin/disputes`, {
         method: "POST",
         headers: {
           "content-type": "application/x-www-form-urlencoded",
@@ -3959,7 +3956,6 @@ test("admin dispute centre resolves cases and notifies buyer and seller", async 
         },
         body: new URLSearchParams({
           csrfToken,
-          confirmed: "yes",
           merchantResponse: "Seller confirmed the wrong shade was packed.",
           resolution: "Approve replacement and ask seller to dispatch the correct item.",
           returnCaseId: returnCase.id,
@@ -4072,10 +4068,10 @@ test("ops admins review privacy requests with CSRF and an audit trail", async ()
       assert.match(queueBody, new RegExp(opened.confirmationCode));
       assert.match(queueBody, new RegExp(buyer.phoneNumber.replace("+", "\\+")));
 
-      const completed = await fetch(`${baseUrl}/admin/privacy`, {
+      const completed = await reviewedFetch(`${baseUrl}/admin/privacy`, {
         method: "POST",
         headers: { "content-type": "application/x-www-form-urlencoded", cookie },
-        body: new URLSearchParams({ csrfToken, confirmed: "yes", requestId: opened.id, status: "completed", notes: "Identity verified; eligible profile data deleted; payment audit retained." }),
+        body: new URLSearchParams({ csrfToken, requestId: opened.id, status: "completed", notes: "Identity verified; eligible profile data deleted; payment audit retained." }),
         redirect: "manual",
       });
       const stored = await privacyDeletionRequestForPhone(db, buyer.phoneNumber);
@@ -4204,7 +4200,7 @@ test("operations admins inspect exact redacted conversation shadow traces", asyn
     const response = await webResponseForRequest(db, testEnv, "GET", "/admin/conversation-traces?sessionId=trace-session-1", undefined, { cookie: opsCookie });
     const body = String(response?.body ?? "");
     assert.equal(response?.status, 200);
-    assert.match(body, /Conversation traces/);
+    assert.match(body, /<h1>Conversation history<\/h1>/);
     assert.match(body, /neo-conversation-shadow-v1/);
     assert.match(body, /Response compositions/);
     assert.match(body, /neo-grounded-response-v4/);
@@ -4221,7 +4217,7 @@ test("operations admins inspect exact redacted conversation shadow traces", asyn
     const quality = await webResponseForRequest(db, testEnv, "GET", "/admin/conversation-quality", undefined, { cookie: opsCookie });
     assert.equal(quality?.status, 200);
     assert.match(String(quality?.body), /Conversation quality/);
-    assert.match(String(quality?.body), /Read-only dashboard/);
+    assert.match(String(quality?.body), /Problems detected in the last/);
     assert.match(String(quality?.body), /Handoff Sla Overdue/);
   });
 });
@@ -4262,7 +4258,7 @@ test("support admins can identify and release mandatory conversation holds throu
     assert.match(queueBody, /<h1>Support<\/h1>/);
     assert.match(queueBody, new RegExp(opened.supportCase.reference));
     assert.match(queueBody, /I need a human/);
-    assert.match(queueBody, /Whole conversation/);
+    assert.match(queueBody, /paused for this whole conversation/);
     assert.match(queueBody, /Claim case/);
 
     const missingCsrf = await webResponseForRequest(
@@ -4289,14 +4285,10 @@ test("support admins can identify and release mandatory conversation holds throu
     const assignedQueue = await webResponseForRequest(db, testEnv, "GET", "/admin/support", undefined, { cookie });
     assert.match(String(assignedQueue?.body ?? ""), /Close case and resume automation/);
 
-    const resumed = await webResponseForRequest(
-      db,
-      testEnv,
-      "POST",
-      "/admin/support",
-      new URLSearchParams({ csrfToken, confirmed: "yes", intent: "resume", supportCaseId: opened.supportCase.id, notes: "Reviewed the order question and confirmed automation can continue." }).toString(),
-      { cookie },
-    );
+    const resume = new URLSearchParams({ csrfToken, intent: "resume", supportCaseId: opened.supportCase.id, notes: "Reviewed the order question and confirmed automation can continue." });
+    const reviewPage = await webResponseForRequest(db, testEnv, "POST", "/admin/support", resume.toString(), { cookie });
+    resume.set("confirmation", /name="confirmation" value="([^"]+)"/.exec(String(reviewPage?.body))![1]!);
+    const resumed = await webResponseForRequest(db, testEnv, "POST", "/admin/support", resume.toString(), { cookie });
     assert.equal(resumed?.status, 303);
     assert.equal((await getSupportCase(db, opened.supportCase.id)).status, "closed");
     assert.equal((await db.queryOne<{ automation_status: string }>("SELECT automation_status FROM chat_sessions WHERE id = 'web-support-session'"))?.automation_status, "active");
@@ -4980,3 +4972,12 @@ test("buyer order, admin, seller and creator verify paths set Secure for staging
     }
   });
 });
+
+/** Posts a consequential admin action, then confirms the review page it answers with. */
+async function reviewedFetch(url: string, init: RequestInit & { body: URLSearchParams }): Promise<Response> {
+  const first = await fetch(url, init);
+  if (first.status !== 200) return first;
+  const confirmation = /name="confirmation" value="([^"]+)"/.exec(await first.text())?.[1];
+  assert.ok(confirmation, "the action is reviewed first");
+  return await fetch(url, { ...init, body: new URLSearchParams([...init.body, ["confirmation", confirmation]]) });
+}
