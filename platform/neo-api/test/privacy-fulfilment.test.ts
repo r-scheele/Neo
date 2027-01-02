@@ -851,7 +851,7 @@ test("a message that came while the deletion waited for the person's lock is the
 test("the number is kept only for a chat that is still under a hold, and never on a rejected request", async () => {
   await withPrivacyDb(async (db) => {
     const admin = { actorType: "admin", actorId: (await createAdmin(db, "13")).id } as const;
-    for (const [n, when, held] of [[1, "before", false], [2, "before", true], [3, "after", true], [4, "both held", true]] as const) {
+    for (const [n, when, held] of [[1, "before", false], [2, "before", true], [3, "after", true], [4, "both held", true], [5, "after", false]] as const) {
       const phone = `+234801110002${n}`, buyer = await createUser(db, { phoneNumber: phone, roles: ["buyer"], name: "Asks Twice" });
       await seedConversation(db, buyer.id, phone, `twice-${n}`);
       const ask = async () => (await createPrivacyDeletionRequest(db, { userId: buyer.id, phoneNumber: phone })).request.id;
@@ -876,7 +876,7 @@ test("the number is kept only for a chat that is still under a hold, and never o
       }
       if (when === "after") {
         assert.equal((await review(one, "rejected")).status, "rejected");
-        assert.deepEqual(await kept(), [two]);
+        assert.deepEqual(await kept(), held ? [two] : []);
       }
     }
   });
