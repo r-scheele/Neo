@@ -125,8 +125,8 @@ measured: the tests use scripted plans.
 ```bash
 cd platform/neo-api
 npm run test:postgres:sharded -- test/turn-capabilities.test.ts
-# A correction at the end of a long message
-npm run test:postgres:sharded -- test/long-message.test.ts
 # The "No" to an unmade payment, and the payment offer before and after certification
 npm run test:postgres:sharded -- test/neutral-entry-boundary.test.ts test/reply-preferences-live.test.ts
+# A correction at the end of a long message
+npm run test:postgres:sharded -- test/long-message.test.ts
 ```
