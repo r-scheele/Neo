@@ -31,7 +31,8 @@ receipt binding is invalid". `test/conversation-replay.test.ts` checks it.
 
 Replay accepts a tapped "Confirm request" only when it is exactly that person's own button. The live turn first checks the button
 against the person, the conversation, its expiry and its content. It then stores the button's ID (`confirmationId`) in the signed action
-record. Replay refuses any other button, and any tap recorded before this field existed. Typed text is judged as before. Replay works on
+record. The tapped message keeps the whole ID when the two are the same, because hiding digits could make two buttons look alike. Replay
+compares them exactly and refuses any other button, and any tap recorded before this field existed. Typed text is judged as before. Replay works on
 the copy alone: it reads and writes no database, so it never submits or deletes anything. The deletion test in `test/whatsapp.test.ts`
 checks all of this.
 

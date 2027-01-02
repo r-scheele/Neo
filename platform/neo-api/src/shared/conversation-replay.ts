@@ -2,6 +2,7 @@ import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto
 
 import type { AppDatabase } from "./db";
 import { redactConversationText } from "./conversation-shadow";
+import { parsePendingPrivacyDeletionConfirmation } from "./pending-actions";
 import { defineDomainReplayRegistration, replayDomainArtifact } from "./platform/domain-replay";
 
 export const CONVERSATION_REPLAY_SCHEMA_VERSION = "neo-conversation-replay-v1" as const;
@@ -204,6 +205,11 @@ export function createConversationReplayEnvelope(
     ...input,
     schemaVersion: CONVERSATION_REPLAY_SCHEMA_VERSION,
   }) as Omit<ConversationReplayEnvelope, "integritySha256">;
+  // Hiding digits could make two buttons look the same, so a tapped confirmation is kept whole when it is the signed one.
+  const { body, messageType } = input.context.message;
+  if (messageType === "interactive" && body === input.tools.actionBinding?.confirmationId && parsePendingPrivacyDeletionConfirmation(body)) {
+    redacted.context.message.body = body;
+  }
   const integritySha256 = sha256(stableJson(redacted));
   return { ...redacted, integritySha256 };
 }

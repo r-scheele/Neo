@@ -5,7 +5,6 @@ import {
   conversationBuyerActionReplayEvidence,
   diffConversationReplayTraces,
   replayConversationTrace,
-  redactConversationReplayEvidence,
   verifyConversationActionReplayBinding,
   CONVERSATION_RUNTIME_VERSION,
   type ConversationReplayDiff,
@@ -910,9 +909,8 @@ function reexecutePrivacyDeletionIntakeTurn(
     || actionBinding.resultReference !== fact.confirmationReference) {
     throw new Error(`Candidate replay privacy intake requires an independently attested action binding for decision ${production.decisionId}.`);
   }
-  // The signed binding names the button the live turn accepted from this person. The recorded message may have digits hidden.
-  const ownButton = actionBinding.confirmationId && record(redactConversationReplayEvidence({ body: actionBinding.confirmationId }), "recorded confirmation").body;
-  if (tapped && (!ownButton || production.context.message.body !== ownButton)) {
+  // The signed binding names the button the live turn accepted from this person.
+  if (tapped && (!actionBinding.confirmationId || production.context.message.body !== actionBinding.confirmationId)) {
     throw new Error(`Candidate replay privacy intake requires the tapped button to be this person's own confirmation for decision ${production.decisionId}.`);
   }
   if (!groundedActionResultMatches(production, "record_privacy_request", "authorized_privacy_deletion_intake", fact)) {

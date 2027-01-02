@@ -1909,6 +1909,12 @@ test("WhatsApp data deletion is explicitly confirmed, durable, status-trackable,
     assert.throws(() => replayAs("interactive", "Delete my Neo data", ownButton), notOwnButton);
     assert.throws(() => replayAs("interactive", ownButton, undefined), notOwnButton);
     assert.throws(() => replayAs("interactive", otherButton, otherButton, false), /independently attested action binding/i);
+    // Both IDs end in digits that read as a phone number, so hiding them would make the two buttons look the same.
+    const [phoneLike, phoneLikeOther] = ["080123456789", "080987654321"].map((digits) => `confirm_privacy_request:b3c1d2e4-0a1b-4c2d-8e3f-a1b2c3d4e5f6:${"a".repeat(52)}${digits}`) as [string, string];
+    assert.equal(replayAs("interactive", phoneLike, phoneLike).trace.turns[0]!.context.message.body, phoneLike);
+    assert.throws(() => replayAs("interactive", phoneLikeOther, phoneLike), notOwnButton);
+    assert.throws(() => replayAs("interactive", "Call 08012345678", "Call 08012345678"), notOwnButton);
+    assert.match(replayAs("text", phoneLike, phoneLike).trace.turns[0]!.context.message.body!, /\[redacted-phone\]/);
     assert.throws(() => replayAs("image", ownButton, ownButton), /typed or tapped deletion request/);
 
     const tampered = structuredClone(bounded);
