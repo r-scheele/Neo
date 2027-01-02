@@ -106,6 +106,36 @@ export type ConversationHistory = {
   recent: ReadonlyArray<{ from: "person" | "neo"; text: string }>;
 };
 
+/** Numbers that say what they are: an amount, a date, a size, a short range, a Nigerian phone number or a Neo order number. */
+const KNOWN_NUMBER = new RegExp([
+  String.raw`(?:[₦$£€]|(?<![\p{L}\p{Nd}])(?:NGN|USD|N))[ ]?\p{Nd}[\p{Nd},.]*`, String.raw`(?<![\p{Nd},])\p{Nd}{1,3}(?:,\p{Nd}{3})+(?![\p{Nd},])`, String.raw`(?<!\p{Nd})\p{Nd}+ ?naira(?!\p{L})`,
+  String.raw`(?<![\p{L}\p{Nd}])\p{Nd}{1,2}[-.]\p{Nd}{1,2}[-.](?:19|20)\p{Nd}{2}(?!\p{Nd})`, String.raw`(?<![\p{L}\p{Nd}])(?:19|20)\p{Nd}{2}(?:-\p{Nd}{2}-\p{Nd}{2})?(?!\p{Nd})`,
+  String.raw`(?<!\p{Nd})(?:\+?234[ -]?|0)[789][01]\p{Nd}(?:[ -]?\p{Nd}){7}(?!\p{Nd})`, String.raw`\bNEO-\p{Nd}{8}-[A-F\p{Nd}]{6,8}\b`,
+  String.raw`(?<!\p{Nd})\p{Nd}{1,4} ?(?:[gtm]b|mah|k|kg|km|ml|cm|mm|[ap]m|st|nd|rd|th)(?![\p{L}\p{Nd}])`, String.raw`(?<!\p{Nd}[ -]?)\p{Nd}{1,2}-\p{Nd}{1,2}(?![ -]?\p{Nd})`, String.raw`\bdress code\b`,
+].join("|"), "giu");
+const DIGIT_WORD = "(?:zero|oh|one|two|three|four|five|six|seven|eight|nine)";
+const CODE_OR_KEY = new RegExp([
+  // Four digits in a row, however they are spaced; letters mixed with digits; digits spelled out; the shape of a key.
+  String.raw`\p{Nd}(?:[\s.*_-]{0,3}\p{Nd}){3}`, String.raw`(?<!\w)(?=\w*[a-z])(?=\w*\d)\w{6,}`, String.raw`(?<!\p{L})(?:${DIGIT_WORD}[\s,-]+){2,}${DIGIT_WORD}(?!\p{L})`, String.raw`(?<!\w)(?=\w*[a-z])(?=\w*_)\w{12,}`,
+  // A code can be letters only, so its name counts too.
+  String.raw`(?<!\p{L})(?:codes?|o\W?t\W?p|tokens?|2fa|verification|one[ -]time|authenticat\p{L}+|(?:api|access|private|public|secret|licen[cs]e|pass) ?keys?|key(?= *(?:is|na|[:=])))(?!\p{L})`,
+].join("|"), "iu");
+
+/**
+ * Whether a message may hold a one-time code or a payment key. The secret filter removes passwords and PINs, not these.
+ * It goes by what a code looks like, because its label can be worded in any way. A wrong "yes" costs little: a long
+ * message is then read as far as it was before, and no model sees more of it.
+ */
+export function mayHoldCodeOrKey(text: string): boolean {
+  return CODE_OR_KEY.test(text.replace(KNOWN_NUMBER, " "));
+}
+
+/** The chat writer and the reply check read the whole message, or its first 400 characters when it may hold a code or key. */
+function messageForChat(body: string): string {
+  const message = body.trim();
+  return mayHoldCodeOrKey(message) ? Array.from(message).slice(0, 400).join("") : message;
+}
+
 /** Links and long numbers (phones, accounts, codes) never travel back to the model with old messages. */
 function promptHistory(history: ConversationHistory) {
   const clean = (text: string) => Array.from(redactSecrets(text)
@@ -790,7 +820,7 @@ export function openAiConversationalReplyPayload(model: string, input: Conversat
       {
         role: "user",
         content: JSON.stringify({
-          message: Array.from(input.body.trim()).slice(0, 400).join(""),
+          message: messageForChat(input.body),
           ...(input.kind === "closing" ? {} : {
             aboutNeo,
             capabilities: input.capabilities.map((capability) => capability.summary),
@@ -859,7 +889,7 @@ export function openAiConversationalReplyCheckPayload(model: string, input: Para
           kind: input.kind,
           aboutNeo,
           capabilities: input.capabilities.map((capability) => capability.summary),
-          customerMessage: Array.from(input.body.trim()).slice(0, 400).join(""),
+          customerMessage: messageForChat(input.body),
           reply: input.reply,
           ...(input.history ? promptHistory(input.history) : {}),
         }),
