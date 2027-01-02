@@ -1233,7 +1233,7 @@ export async function ingestWhatsAppWebhook(
     } else {
       // A first message may be a search. Bind the read to its owner before storing any query.
       const lookupOwner = webLookupLive
-        ? await findOrCreateWhatsAppUser(db, event.fromPhoneNumber, "assistant", event.channelRoute)
+        ? await findOrCreateWhatsAppUser(db, event.fromPhoneNumber, "assistant", now, event.channelRoute)
         : undefined;
       preparedWebLookupReply = await composeWebLookupReply({
         provider: input.webLookupProvider,
@@ -1704,7 +1704,7 @@ export async function ingestWhatsAppWebhook(
       && !hasSensitiveIdentityEvent(event) && !verificationFlowWithoutConsent && !sellerWorkspaceStatusRead
       && !sellerProductReadMode && !sellerWorkflowReference && !directReply && (sellerStep || ownerAction);
     const shopUser = checkWorkspace
-      ? await findOrCreateWhatsAppUser(transaction, event.fromPhoneNumber, "seller", event.channelRoute) : undefined;
+      ? await findOrCreateWhatsAppUser(transaction, event.fromPhoneNumber, "seller", now, event.channelRoute) : undefined;
     const existingShop = shopUser && await merchantForOwner(transaction, shopUser.id);
     const missingWorkspace = checkWorkspace && (!existingShop || (sellerStep && !await storeForMerchant(transaction, existingShop.id)));
     const retirePrompt = missingWorkspace && pendingShop;
@@ -1997,7 +1997,7 @@ export async function ingestWhatsAppWebhook(
                     ? "privacy_request"
                     : commerceEnabled ? route.intent : "unknown";
     const user = shopUser ?? await findOrCreateWhatsAppUser(db, event.fromPhoneNumber, commerceEnabled && !isWebLookupTurn && !directReply && !missingWorkspace && !isBuyerDiscovery && !buyerOrderHistoryRequested && !buyerReorderRequested && !savedIntentChoice && !notificationControl
-      && (isSellerPayouts || isSellerOrders || isSellerCustomers || sellerAttentionRequested) ? "seller" : "assistant", event.channelRoute);
+      && (isSellerPayouts || isSellerOrders || isSellerCustomers || sellerAttentionRequested) ? "seller" : "assistant", now, event.channelRoute);
     const listing = itemSearch && (savedRequest || isConversationalTurn)
       ? await personalSearchReply(transaction, event, user.id, itemSearch, input) : undefined;
     let roleContext =
@@ -9324,7 +9324,7 @@ async function getOrCreateWhatsAppSession(db: AppDatabase, phoneNumber: string, 
   return await latestWhatsAppSession(db, normalizedPhoneNumber, identity) ?? await getChatSession(db, sessionId);
 }
 
-async function findOrCreateWhatsAppUser(db: AppDatabase, phoneNumber: string, purpose: "seller" | "assistant", route?: WhatsAppInboundWebhookEvent["channelRoute"]): Promise<UserRecord> {
+async function findOrCreateWhatsAppUser(db: AppDatabase, phoneNumber: string, purpose: "seller" | "assistant", now: string, route?: WhatsAppInboundWebhookEvent["channelRoute"]): Promise<UserRecord> {
   const normalizedPhoneNumber = required(phoneNumber, "Phone number");
   // A route-bound first contact resolves the canonical user under the identity lock, so a
   // number already known from Homes keeps one user ID. An excluded claim (alias conflict,
@@ -9332,7 +9332,7 @@ async function findOrCreateWhatsAppUser(db: AppDatabase, phoneNumber: string, pu
   // Only first-party tenants share the canonical identity; a workspace route keeps the legacy lookup.
   const canonical = route?.domain === "commerce" && await isCanonicalParticipantTenant(db, route.tenantId)
     ? canonicalEntryFromVerifiedRoute(route, normalizedPhoneNumber) : undefined;
-  const resolved = canonical ? await resolveCanonicalParticipant(db, canonical) : undefined;
+  const resolved = canonical ? await resolveCanonicalParticipant(db, canonical, { now }) : undefined;
   const existing = resolved ? await getUser(db, resolved.userId) : await findUserByPhoneNumber(db, normalizedPhoneNumber);
   if (canonical && !resolved && (purpose === "seller" || !existing || (await db.queryOne<{ identity_state: string }>("SELECT identity_state FROM users WHERE id = $1", [existing.id]))?.identity_state !== "active")) {
     throw new Error("This WhatsApp number needs an identity review before Neo can continue.");
@@ -9341,7 +9341,7 @@ async function findOrCreateWhatsAppUser(db: AppDatabase, phoneNumber: string, pu
   if (existing) return existing;
 
   // Messaging Neo gives nobody a role. becomesBuyer adds one when there is something to show for it.
-  const participant = await insertCanonicalUser(db, normalizedPhoneNumber);
+  const participant = await insertCanonicalUser(db, normalizedPhoneNumber, now);
   if (!participant) throw new Error("This WhatsApp number needs an identity review before Neo can continue.");
   return getUser(db, participant.id);
 }
@@ -9821,7 +9821,7 @@ function leavesWorkflowsAlone(session: ChatSessionRecord | undefined, body: stri
 
 /** Runs one assistant turn with the tools this chat is allowed, bound to the person who sent the message. */
 async function answerWithAssistant(db: AppDatabase, assist: AssistantTurnRunner, turn: {
-  event: { eventId: string; body?: string; fromPhoneNumber: string; channelRoute?: Parameters<typeof findOrCreateWhatsAppUser>[3] };
+  event: { eventId: string; body?: string; fromPhoneNumber: string; channelRoute?: Parameters<typeof findOrCreateWhatsAppUser>[4] };
   commerceEnabled: boolean;
   now: string;
   chatSessionId?: string;
@@ -9832,7 +9832,7 @@ async function answerWithAssistant(db: AppDatabase, assist: AssistantTurnRunner,
   const message = turn.event.body?.trim() ?? "";
   if ((!message && !turn.image) || message.length > 1_000) return undefined;
   // A first message may need a search. Bind every read to its owner.
-  const owner = await findOrCreateWhatsAppUser(db, turn.event.fromPhoneNumber, "assistant", turn.event.channelRoute);
+  const owner = await findOrCreateWhatsAppUser(db, turn.event.fromPhoneNumber, "assistant", turn.now, turn.event.channelRoute);
   const identity = await db.queryOne<{ identity_state: string }>("SELECT identity_state FROM users WHERE id = $1", [owner.id]);
   if (identity?.identity_state !== "active") return undefined;
   const history = turn.chatSessionId
@@ -9902,8 +9902,9 @@ async function readConversationHistory(db: AppDatabase, chatSessionId: string, p
     [chatSessionId, phoneNumber],
   );
   if (!owner) return undefined;
-  // A first contact's message is stamped just before its account row is written.
-  const since = new Date(Math.max(Date.parse(owner.created_at) - 60_000, Date.parse(now) - CONVERSATION_HISTORY_MAX_AGE_MS)).toISOString();
+  // Messages kept from before this account, such as under a legal hold, belong to nobody now. An account is stamped with the time
+  // of its first message, so nothing older is its own. Accounts stamped before this rule came a moment later, and that one message of theirs is not read.
+  const since = new Date(Math.max(Date.parse(owner.created_at), Date.parse(now) - CONVERSATION_HISTORY_MAX_AGE_MS)).toISOString();
   // History goes to a model, so a withheld message is left out together with Neo's reply to it. A reply carries its message's
   // timestamp and a later id, so it belongs to the last message before it even when two turns share a millisecond.
   const withheld = [WITHHELD_MESSAGE, WITHHELD_IDENTITY_MESSAGE];
