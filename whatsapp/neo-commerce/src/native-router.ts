@@ -39,7 +39,7 @@ const LAST = "the one just discussed", UNCLEAR = "not clear which";
 const KEPT_TURNS = 6;
 const TOOLS = {
   use_saved_record: { offered: "activities", description: "See, check for news on, return to, change, pause, resume, cancel or finish something Neo already keeps for them." },
-  show_saved: { offered: "activities", description: "List everything Neo keeps for them, when they ask what is saved, running or waiting." },
+  show_saved: { offered: "activities", description: "List what Neo keeps for them, when they ask to see it: everything, or only their reminders. If they do not say what to see, use ask_which." },
   set_home_alert: { offered: "homes", description: "Be told when a home to rent turns up." },
   set_reminder: { offered: "reminders", description: "Set a new reminder for the person themself." },
   find_products: { offered: "shopping", description: "Find a product to buy. Never for a home to rent." },
@@ -63,7 +63,7 @@ const CHOOSE = "You choose what Neo does with one WhatsApp message. Neo is a per
   + "Use a saved record only when they mean one of the records listed. Questions, facts, advice, feelings and writing help are talk, even about the same subject.\n"
   + "Examples, when Neo keeps a request for a blue kettle, a house search in Ajah and a reminder:\n"
   + "- any luck with the kettle -> use_saved_record, show\n- I don buy am already -> use_saved_record, complete\n- hold the house one small -> use_saved_record, pause\n"
-  + "- make it a bigger one -> use_saved_record, revise\n- I don take the medicine -> use_saved_record, a reminder, complete, words: medicine\n- how kettle dey work -> talk\n- what are you keeping for me -> show_saved\n"
+  + "- make it a bigger one -> use_saved_record, revise\n- I don take the medicine -> use_saved_record, a reminder, complete, words: medicine\n- how kettle dey work -> talk\n- what are you keeping for me -> show_saved, everything\n- list my reminders -> show_saved, reminders\n"
   + "- how you dey -> talk\n- which country get the most people -> talk\n- I need a phone charger -> find_products\n- stop my search, when two searches fit -> ask_which";
 
 // Neo does not give a model the text of a reminder, so all reminders are one choice and the person's word tells them apart.
@@ -87,6 +87,7 @@ function tools(input: ConversationPlannerInput, offered: readonly TurnCapability
     });
     if (name === "find_products") return object({ query: string, max_price_naira: { type: "integer",
       minimum: Number.MIN_SAFE_INTEGER, maximum: Number.MAX_SAFE_INTEGER, description: "0 when they gave none" } });
+    if (name === "show_saved") return object({ what: choice(["everything", "reminders"]) });
     if (name === "shop_settings") return object({ about: choice(Object.keys(SHOP_SETTINGS)) });
     return object(name === "ask_which" ? { question: string } : {});
   };
@@ -157,7 +158,7 @@ export function nativeDecision(output: Fields, input: ConversationPlannerInput, 
   const last = listed ? String(output.record) : name === "use_saved_record" || name === "talk" ? input.lastRecord : undefined;
   const said = redactedConversationHistory({ recent: [{ from: "person", text: (input.body ?? "").slice(0, 200) }] }).recent[0]?.text ?? "";
   const line = "- " + said + " (" + name + (name === "use_saved_record" ? ": " + String(output.operation) + " " + String(output.record) : "") + ")";
-  return { name, raw, record, overview: name === "show_saved", turn: { line, ...(last && { last }) } };
+  return { name, raw, record, overview: name === "show_saved" ? output.what === "reminders" ? "reminders" as const : "everything" as const : undefined, turn: { line, ...(last && { last }) } };
 }
 
 export function nativePayload(model: string, input: ConversationPlannerInput, offered: readonly TurnCapabilityId[], fields: PlannerFields) {

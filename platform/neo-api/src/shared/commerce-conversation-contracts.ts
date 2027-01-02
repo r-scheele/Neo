@@ -355,8 +355,8 @@ export type ConversationPlan = {
   /** The `OpenItem.id` the message is about. A hint like the rest of the plan: an id that is not open counts as none. */
   openItem?: string;
   savedRecord?: SavedRecordChoice;
-  /** Native only: the person asked to see everything Neo keeps for them. A read; nothing changes. */
-  showSaved?: true;
+  /** Native only: the person asked to see what Neo keeps for them. A read; nothing changes. */
+  showSaved?: "everything" | "reminders";
   /** Native only: what to remember of this decision. Kept with the chat session, never in the replay record. */
   plannerTurn?: { line: string; last?: string };
   /** The message is about the photo they sent a little earlier. Only offered while there is one. */

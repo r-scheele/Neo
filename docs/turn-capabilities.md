@@ -260,7 +260,8 @@ reads them from the live records, at most ten of a kind.
 - Records are offered only on a typed turn that could open one. A pending payment or a step waiting
   for typed words keeps the message.
 - A record that was not listed on that turn is refused, never swapped for another record.
-- Asking what Neo keeps shows the same overview as “show my activity”.
+- Asking what Neo keeps shows the same overview as “show my activity”. Asking for reminders alone
+  lists the reminders.
 - When Neo can’t tell which reminder is meant, it lists them to choose from.
 - Opening a record shows its existing card, and any change keeps that card’s button and confirmation:
   the reminder card, the saved request card (pause, resume, cancel and found ask to confirm) or the

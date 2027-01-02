@@ -93,7 +93,7 @@ test("signed Native turns open the sender's own records without changing them", 
     const text = request.input[1].content as string;
     seen.push(text);
     const listed: string[] = request.tools[0].name === "use_saved_record" ? request.tools[0].parameters.properties.record.enum : [];
-    if (want?.kind === "OVERVIEW") return ["show_saved"];
+    if (want?.kind === "OVERVIEW") return ["show_saved", { what: want.operation === "show" ? "everything" : "reminders" }];
     const record = want && listed.find(value => value.startsWith(want!.kind));
     return record ? pick(record, want!.operation, want!.words) : ["talk"];
   }, () => ({ understood: true, decision: { name: "conversation", args: { confidence: 0.99, clarificationQuestion: "", language: "en-NG",
@@ -150,6 +150,8 @@ test("signed Native turns open the sender's own records without changing them", 
 
   want = { kind: "OVERVIEW", operation: "show" };
   assert.match(await send("what are you keeping for me"), /Saved requests \(1\).*kettle/is);
+  want = { kind: "OVERVIEW", operation: "continue" };
+  assert.match(await send("list my reminders"), /Your reminders.*medicine/is);
   // A word that matches no reminder lists them to choose from.
   want = { kind: "a reminder", operation: "revise", words: "dentist" };
   assert.match(await send("move the dentist one"), /medicine/);

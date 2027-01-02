@@ -81,7 +81,7 @@ import { isWatchRequest, outsideShopIntent, outsideShopTurn } from "./outside-sh
 import { asksForPriceWatch, handlePriceWatchTap, isPriceWatchControl, offerPriceWatch } from "./price-watch";
 import { listingIntent as ownListingIntent, listingView } from "./listing-view";
 import { privateSale, saleAction, saleFollowUp, saleFields, saleDescription, type SalePhoto } from "./private-sale";
-import { reminderReviewCancel } from "./task-conversation";
+import { reminderReviewCancel, taskConversation } from "./task-conversation";
 import { presentPrivateReply } from "./private-presentation";
 import { asksAboutPhoto, recentPhoto } from "./shopping-photo-reference";
 import { expired as expiredPrivateReply, openItemsFor, preparePrivateTurn, privateRouteAllowed, verifiedPrivateHomesRoute, type PrivateTurnOptions } from "./private-turn";
@@ -446,7 +446,7 @@ function decidedPlan(decision: ReturnType<typeof nativeDecision>, input: Convers
     && !checked.requiredTools?.length && !checked.requiresConfirmation && !checked.confirmationProvided && !checked.proposedStateChanges?.length;
   // Neo marks any plan without an intent as a question to ask. Opening a record is not one.
   return { ...(opens ? { ...allowed, needsClarification: false, clarificationQuestion: "",
-      ...(decision.record ? { savedRecord: decision.record } : { showSaved: true as const }) } : checked),
+      ...(decision.record ? { savedRecord: decision.record } : { showSaved: decision.overview }) } : checked),
     plannerTurn: decision.turn };
 }
 
@@ -1305,11 +1305,16 @@ export async function ingestWhatsAppWebhook(
       && !savedRequestOwned && !privateReply && !jobTurn && !sellerContact && !priceSearch && !savedRequestPrompt
       && !requestedOrderRemedy && !nativeReturnContinuation && !nativePaymentReceipt && !explicitOrderTracking
       && !plannerRecovery) {
-    const choice = plan.savedRecord, loaded = savedRecords, scope = savedRecordScope!, route = event.channelRoute!;
+    const wanted = plan.showSaved, choice = plan.savedRecord, loaded = savedRecords, scope = savedRecordScope!, route = event.channelRoute!;
     const ownerEntry = channel ? await input.ownerEntry?.(channel) : undefined;
     privateTurn = async (tx, userId, focus) => {
       const phone = canonicalParticipantPhoneKeyOf(event.fromPhoneNumber);
       if (!phone || userId !== existingSession!.userId) return expiredPrivateReply("shopping");
+      if (!choice && wanted === "reminders") {
+        const list = await taskConversation(tx, { tenantId: route.tenantId, routeId: route.routeId, userId, now,
+          context: canonicalEntryFromVerifiedRoute(route, phone, input.inboxEvent?.id)!, eventId: event.eventId, text: "show my reminders" });
+        if (list) return presentPrivateReply("reminder", list);
+      }
       // The overview is the same read as “show my activity”.
       if (!choice) {
         return presentPrivateReply("activity", await activityView(tx, { ...event, body: "show my activity" }, userId, now, true, homesHere || undefined));
