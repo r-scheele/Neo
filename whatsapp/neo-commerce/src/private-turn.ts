@@ -75,7 +75,7 @@ export async function openItemsFor(db: AppDatabase, event: WhatsAppInboundWebhoo
 // Only an intent read may run before the inbox duplicate check. A tap is never inferred from typed text.
 export async function preparePrivateTurn(db: AppDatabase, event: WhatsAppInboundWebhookEvent, now: string,
   options: PrivateTurnOptions & { focus?: TurnFocus; provider?: { name: string }; assistantToolsEnabled?: boolean; stagingCommerceEnv?: RuntimeEnv; homesBrowseTenantId?: string; inboxEvent?: { id: string }; setsHomeAside?: () => Promise<{ purpose: "leave_home" | "stop_home"; item?: string } | undefined> },
-  review?: "resume_home" | "leave_home" | "change_home" | "stop_home" | "request_home_alert", homeChange?: HomeChange,
+  review?: "start_home" | "resume_home" | "leave_home" | "change_home" | "stop_home" | "request_home_alert", homeChange?: HomeChange,
 ): Promise<((tx: AppDatabase, userId: string, focus?: TurnFocus) => Promise<ReturnType<typeof presentPrivateReply>>) | undefined> {
   const route = event.channelRoute;
   const phone = canonicalParticipantPhoneKeyOf(event.fromPhoneNumber);
@@ -141,10 +141,10 @@ export async function preparePrivateTurn(db: AppDatabase, event: WhatsAppInbound
             registerWatch = simulatedWatchRegistration({ route, homesTenantId: homesBrowseTenantId, userId });
         } catch { /* Keep alerts hidden when delivery cannot be verified. */ }
       }
-      if (review && review !== "change_home" && review !== "stop_home") return presentPrivateReply("property", await reviewHomeFocus(tx,
+      if (review && review !== "start_home" && review !== "change_home" && review !== "stop_home") return presentPrivateReply("property", await reviewHomeFocus(tx,
         { ...probe, userId, focus }, review, !!registerWatch));
       const deliveryAvailableAt = async (dueAt: string) => await options.reminderDeliveryAvailable?.(route, phone, dueAt, tx) === true;
-      const reply = await handler.reply(tx, { ...probe, focus, userId, context, eventId: event.eventId, deliveryAvailable: !!registerWatch, registerWatch, deliveryAvailableAt, homeChange: review === "change_home" ? homeChange ?? {} : undefined, homeStop: review === "stop_home" ? { item: homeChange?.item } : undefined });
+      const reply = await handler.reply(tx, { ...probe, focus, userId, context, eventId: event.eventId, deliveryAvailable: !!registerWatch, registerWatch, deliveryAvailableAt, homeChange: review === "start_home" ? { ...homeChange, starts: true } : review === "change_home" ? homeChange ?? {} : undefined, homeStop: review === "stop_home" ? { item: homeChange?.item } : undefined });
       if (!reply && review) return presentPrivateReply("property", { body: "Which home search do you mean? Nothing changed." });
       return reply ? presentPrivateReply(workflow, reply) : expired(workflow);
     };

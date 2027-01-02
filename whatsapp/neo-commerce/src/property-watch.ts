@@ -24,7 +24,8 @@ export type TurnFocus = { sessionId: string; current?: ConversationFocus; next?:
   /** The private workflow that answered this turn. */
   answeredBy?: "property" | "reminder" };
 /** `item`: the open item it is about, as named in `openItemsFor`. `rent`: the most for a year, in kobo. `others`: anything else they want in the home. */
-export type HomeChange = { item?: string; area?: string; kind?: string; rent?: number; others?: string };
+/** `starts`: a home that is not open yet. */
+export type HomeChange = { starts?: true; item?: string; area?: string; kind?: string; rent?: number; others?: string };
 type Turn = {
   focus?: TurnFocus;
   inboundEventId?: string;
@@ -338,7 +339,7 @@ function checkedChange({ area, kind, rent, others }: HomeChange): { wanted: Home
   if (home) wanted.apartmentType = home;
   else if (clean(kind)) notes.push("I don’t know that kind of home, so I left it out. ");
   if (rent) wanted.maxRentMinorUnits = rent;
-  if (clean(others)) notes.push("I can only change the area, size and yearly rent here, so I left the rest out. ");
+  if (clean(others)) notes.push("I can only use the area, size and yearly rent here, so I left the rest out. ");
   return { wanted, note: notes.join("") };
 }
 /** The part of `wanted` that is new for a home with these details. “Apartment” alone leaves the number of bedrooms open. */
@@ -941,7 +942,7 @@ async function changeHome(db: AppDatabase, input: Turn & { phone: string }, chos
   const { row, search: owned, live, prompt, other, replaces, dropOther, askAgain } = await homesOpen(db, input, item, answer && which?.confirmation.payload.about);
   if (row?.ambiguous) return severalSearches;
   const search = row?.complete ? owned : undefined, scope = search && savedScope(input, search);
-  const aboutSaved = savedItems.includes(item), aboutOther = otherItems.includes(item);
+  const starts = input.homeChange?.starts, aboutSaved = !starts && savedItems.includes(item), aboutOther = starts || otherItems.includes(item);
 
   const { wanted: saidNow, note } = checkedChange(input.homeChange ?? {});
   const { about, ...waits } = which && (answer || await justAsked(db, input, questionMark(which.confirmation.id))) ? which.confirmation.payload : {};
@@ -967,6 +968,11 @@ async function changeHome(db: AppDatabase, input: Turn & { phone: string }, chos
     if (replaces) return askHome(db, input, row, before, { note });
     const again = askAgain();
     return { ...again, body: (note && question.displayedSummary.includes(note) ? "" : note || "I couldn’t tell what to add from that. ") + again.body };
+  }
+  // A new home. What the planner understood is shown, and nothing is saved before a yes. A saved search stays as it is.
+  if (starts) {
+    const home = newDetails({}, wanted), complete = !missingDetails(home).length;
+    return askHome(db, input, row, complete ? {} : { ...home, ...(Object.keys(home).length ? { unconfirmed: true as const } : {}) }, { note, ...(complete ? { other: home } : {}) });
   }
   if (!search || !scope) return;
   if (await otherHomeSearch(db, userId, now)) return { body: "Which home search do you mean? Nothing changed." };

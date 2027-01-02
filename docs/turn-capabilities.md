@@ -46,6 +46,10 @@ also fails when this table and the code differ.
   read the message as a goodbye. Neo says the search is still saved, says so when its alerts are still on, shows no buttons and
   changes nothing. It names the search only when there is exactly one it can mean, and not while Neo is asking about another home.
   This covers home searches only.
+- Wanting a home to rent has the purpose `start_home`, whatever the wording and with or without details: “I want to move out of my
+  parents’ house by March, maybe a one bedroom in Yaba”. It applies when the fixed rules did not already answer the message. The planner
+  gives the area, size and yearly rent as it does for `change_home`. Neo asks for what is missing, then shows the whole home: “Should I
+  look for this: …?”. It is saved after a yes. A saved search stays as it is until the person chooses “Replace search”.
 - Changing an open home search, or answering Neo's question about a home, has the purpose `change_home`, whatever the wording: “Lekki is
   too far from my office, try Yaba”. It applies when the fixed rules did not already answer the message and a home is open. The planner
   gives what the person now wants (`extractedEntities`: `location`, `size`, the yearly `maximumPriceNaira`, and `otherWishes` for anything
