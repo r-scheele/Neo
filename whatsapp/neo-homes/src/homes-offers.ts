@@ -39,7 +39,7 @@ export type HomesAsked = "action" | "contact" | "alerts";
 
 /** A whole message that says no to that question. Words about one question never answer another. */
 export function isHomesRefusal(body: string, asked: HomesAsked): boolean {
-  const text = normalizeReplyText(body).replace(/[.!]+$/, "");
+  const text = normalizeReplyText(body).replace(/(?<![.!])[.!]+$/, "");
   if (/^(?:no|nope|nah|no,? thanks|no,? thank you|not now|cancel|never ?mind|(?:don['’]?t|do not) confirm(?: it)?)$/.test(text)) return true;
   if (asked === "contact") return /^(?:don['’]?t|do not) share(?: (?:it|this|my (?:contact|number|details)))?$/.test(text);
   return asked === "alerts" && /^(?:no alerts|(?:don['’]?t|do not) notify(?: me)?)$/.test(text);

@@ -301,7 +301,7 @@ const consented = async (db: AppDatabase) => (await db.queryOne<{ notification_c
 test("a typed refusal declines the review on screen", async (context) => {
   await world(context, async (db, turn) => {
     const x = await setup(db);
-    for (const refusal of ["no", "No thanks", "cancel"]) {
+    for (const refusal of ["no", "No thanks", "cancel", "No, thanks!..!"]) {
       const confirm = button(await turn(RENTER, "pause search"), "Confirm pause");
       assert.equal((await turn(RENTER, refusal)).outcome, "homes_search_review_kept", refusal);
       assert.equal(await open(db, "pause_search"), 0, refusal);
@@ -315,7 +315,7 @@ test("a typed refusal declines the review on screen", async (context) => {
     await turn(RENTER, button(await turn(RENTER, `homes:interest:${x.match.id}`), "Confirm interest"));
     const row = await db.queryOne<{ id: string }>("SELECT id FROM homes_interests");
     const share = button(await turn(LISTER, `homes:lister-consent:${x.match.id}:${row!.id}`), "Confirm sharing");
-    assert.equal((await turn(LISTER, "Don't share")).outcome, "homes_connection_review_kept");
+    assert.equal((await turn(LISTER, "Don't share!")).outcome, "homes_connection_review_kept");
     assert.equal((await turn(LISTER, share)).outcome, "homes_introduction_confirmation_rejected");
     assert.deepEqual(await db.query("SELECT id FROM homes_introductions"), []);
   });
@@ -523,7 +523,7 @@ test("a late 'Not now' after a confirmed pause or delete says what really happen
   });
 });
 
-for (const refusal of ["no", "not now"]) {
+for (const refusal of ["no", "not now", "No alerts..."]) {
   test(`typed '${refusal}' to the match alerts question is remembered as a decline`, async (context) => {
     await world(context, async (db, turn) => {
       const accept = button(await alertsQuestion(turn), "Enable match alerts");
@@ -652,7 +652,7 @@ test("a refusal stops answering a question once a later turn has moved on", asyn
 test("alerts wording declines only the alerts question, and 'don't share' only a contact review", async (context) => {
   await world(context, async (db, turn) => {
     const x = await setup(db);
-    for (const reply of ["No alerts", "don't notify me", "don't share"]) {
+    for (const reply of ["No alerts", "don't notify me", "don't share", "No alerts!", "Don’t share.", "No... wait"]) {
       await turn(RENTER, "pause search");
       await turn(RENTER, reply);
       assert.equal(await open(db, "pause_search"), 1, reply);
