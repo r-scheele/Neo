@@ -1129,7 +1129,8 @@ export async function ingestWhatsAppWebhook(
       && !requestedOrderRemedy && !nativeReturnContinuation && !nativePaymentReceipt && !explicitOrderTracking
       && !plannerRecovery) {
     if (purpose === "resume_home" || purpose === "leave_home" || purpose === "change_home" || purpose === "request_home_alert") {
-      privateTurn = await preparePrivateTurn(db, event, now, input, purpose);
+      const { location: area, size: kind, maximumPriceNaira } = plan.extractedEntities ?? {};
+      privateTurn = await preparePrivateTurn(db, event, now, input, purpose, { item: plan.openItem, area, kind, rent: maximumPriceNaira && maximumPriceNaira * 100 });
     }
     privateTurn ??= async () => ({ messageType: "text", body: purpose === "request_reminder"
       ? "What should I remind you about, and when? Nothing was saved."
@@ -3662,8 +3663,8 @@ export async function ingestWhatsAppWebhook(
         plannerInput: { ...plannerInput, openItems: undefined },
       },
       planner: {
-        proposedOutput: planned,
-        effectiveOutput: plan,
+        proposedOutput: { ...planned, openItem: undefined },
+        effectiveOutput: { ...plan, openItem: undefined },
         providerResponseId: plan.providerResponseId,
       },
       decision: {
@@ -11635,6 +11636,7 @@ export function normalizeConversationPlan(value: Record<string, unknown>): Conve
     responsePlan: stringValue(value.responsePlan) ?? "",
     semanticDelta,
     ...(purpose ? { purpose } : {}),
+    ...(stringValue(value.openItem)?.trim() ? { openItem: stringValue(value.openItem)!.trim() } : {}),
     conversationalAct,
     catalogueOverview: overviewRequested,
   };
@@ -12946,6 +12948,7 @@ function openAiConversationPlannerPayload(model: string, input: ConversationPlan
             confirmationProvided: { type: "boolean" },
             responsePlan: { type: "string" },
             purpose: { type: "string", enum: vocabulary.purposes },
+            openItem: { type: "string" },
             conversationalAct: { type: "string", enum: CONVERSATIONAL_ACTS },
             catalogueOverview: { type: "boolean" },
             semanticDelta: {
@@ -12996,7 +12999,7 @@ function openAiConversationPlannerPayload(model: string, input: ConversationPlan
             "intent", "roleContext", "confidence", "replyMode", "action", "selectionIndex",
             "needsClarification", "clarificationQuestion", "language", "reason", "intents",
             "extractedEntities", "proposedStateChanges", "requiredTools", "missingInformation",
-            "requiresConfirmation", "confirmationProvided", "responsePlan", "semanticDelta", "conversationalAct", "purpose",
+            "requiresConfirmation", "confirmationProvided", "responsePlan", "semanticDelta", "conversationalAct", "purpose", "openItem",
             "catalogueOverview",
           ],
         },
@@ -13029,7 +13032,7 @@ function conversationPlannerMessages(input: ConversationPlannerInput): Array<{ r
           language: "pcm when the latest message is written in Nigerian Pidgin, otherwise en-NG; it describes the message, not the reply",
           reason: "string",
           intents: "one or more {type, confidence} decisions",
-          extractedEntities: "product, variant, quantity, location, delivery timing, naira minimum/maximum price bounds, order reference, and every requested size/colour combination supplied by the user; empty strings, zeroes, or empty arrays when absent",
+          extractedEntities: "product, variant, quantity, location, delivery timing, naira minimum/maximum price bounds, order reference, and every requested size/colour combination supplied by the user; empty strings, zeroes, or empty arrays when absent. With purpose change_home, only what they now want for that home: location is the area, or both areas when they name two; size is the kind of home, such as two bedroom flat; maximumPriceNaira is the most they will pay for a year, in full, also when they add to the limit openItems shows. Leave out a place or amount they reject, only mention, or say about someone else or another home",
           proposedStateChanges: "validated set/add/remove/clear operations on allowed state paths",
           requiredTools: "only the backend tools this turn needs",
           missingInformation: "only details that block the next safe action",
@@ -13037,6 +13040,7 @@ function conversationPlannerMessages(input: ConversationPlannerInput): Array<{ r
           confirmationProvided: "boolean; true only when the latest user message explicitly confirms the consequential action",
           responsePlan: "short factual reply plan after tool results",
           purpose: "Use resume_home only to explicitly return to a rental search now, leave_home when they want to leave a rental search for another time and ask for nothing else, such as a reminder (stopping or pausing alerts is not leave_home), change_home when openItems shows a home and they say what area, size or rent they want for it now, however they put it, including as an answer to what Neo is waiting for (ending the search is not change_home), request_home_alert to ask for future rental matches, request_reminder for a timed reminder, unclear_action for an unresolved request to change a saved activity or arrange future contact, unproven_payment when they ask Neo to confirm, approve, mark or record a payment or order that they say did not happen or cannot show, or ask whether Neo would. Someone who says they paid and wants it checked is not unproven_payment. Use answer for advice, status, quoted text and all other turns. Never infer confirmation from a purpose.",
+          openItem: "id of the openItems entry the message is about, or an empty string when it is about none of them or you cannot tell",
           conversationalAct: "about_neo for questions about Neo itself, chat for any other conversation that is not a task (including questions about the user themself), closing when the user is wrapping up, otherwise none; with buyer_discovery, about_neo or chat when the buying message also asks a question the search will not answer",
           catalogueOverview: "true when a buyer wants to see what is on Neo in general without naming a product or category",
         },

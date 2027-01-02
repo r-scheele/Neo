@@ -541,36 +541,9 @@ export function readHomesDetails(body: string, now: string | undefined): HomesDe
     ...(rent ? { maxRentMinorUnits: rent } : {}), ...(preferences ? { preferences } : {}) };
 }
 
-const digits = "one|two|three|four|five|six|seven|eight|nine";
-const spokenAmount = new RegExp(String.raw`(?<!(?:ty|teen|hundred|and|point)[- ])\b(${digits})(?: point (${digits}))?( hundred)?(?= (?:thousand|million)\b)`, "gi");
-
-/**
- * The area, type and yearly rent anywhere in a message that is known to be about the home someone wants, whatever else it says.
- * What `known` holds is not a change, so “Lekki is too far, try Yaba” gives Yaba when Lekki is saved. Of two new values neither is taken.
- */
-export function homesDetailsSaid(message: string, known: Pick<HomesDetails, "areaLabel" | "apartmentType" | "maxRentMinorUnits">, now: string | undefined): Pick<HomesDetails, "areaLabel" | "areaToConfirm" | "apartmentType" | "maxRentMinorUnits"> & { several?: "areas" | "rents" | "types" } {
-  const digit = (word: string) => String(1 + digits.split("|").indexOf(word.toLowerCase()));
-  // “One point five million”, “eight hundred thousand” and “two rooms”.
-  const body = message.replace(spokenAmount, (_all, whole: string, part?: string, hundred?: string) => digit(whole) + (part ? "." + digit(part) : "") + (hundred ? "00" : ""))
-    .replace(/\b(two|three|four|[2-4])[- ]rooms?\b/gi, "$1 bedroom");
-  const only = <T>(values: T[]) => new Set(values).size === 1 ? values[0] : undefined, lower = (value = "") => value.toLowerCase();
-  const words = [...body.matchAll(/[\p{L}\d][\p{L}\d'’-]*/gu)], places: string[] = [];
-  for (let at = 0, end = -1; at < words.length; at++) for (const count of [4, 3, 2, 1]) {
-    const last = words[at + count - 1], name = last && body.slice(words[at].index, last.index + last[0].length);
-    if (!name || !/^[\p{L}\d\s'’-]+$/u.test(name) || !isKnownNigerianPlace(name)) continue;
-    // “Bodija, Ibadan” is one area.
-    if (places.length && /^,\s*$/.test(body.slice(end, words[at].index))) places.push(places.pop() + ", " + name);
-    else places.push(name);
-    end = last.index + last[0].length; at += count - 1;
-    break;
-  }
-  const areas = places.filter(place => lower(place) !== lower(known.areaLabel)), named = !places.length ? extractHomesFollowUpDemandCriteria(body, now).criteria.areaLabel : undefined;
-  const rents = [...body.matchAll(yearlyAmount)].map(match => extractHomesFollowUpDemandCriteria(`budget ${match[1]} per year`, now).criteria.maxRentMinorUnits).filter(rent => rent && rent !== known.maxRentMinorUnits);
-  const types = [...body.matchAll(new RegExp(String.raw`\b(?:${bedrooms}s?(?:\s+${kindOfHome})?|${kindOfHome})\b`, "gi"))].map(([type]) => type.replace(/(bed(?:room)?)s\b/i, "$1"))
-    .filter(type => !known.apartmentType || !/^(?:flat|apartment|house|home)$/i.test(type)).map(type => changedHomeType(known.apartmentType, type)).filter(type => lower(type) !== lower(known.apartmentType));
-  const areaLabel = only(areas), maxRentMinorUnits = only(rents), apartmentType = only(types);
-  const several = areas.length && !areaLabel ? "areas" : rents.length && !maxRentMinorUnits ? "rents" : types.length && !apartmentType ? "types" : undefined;
-  return { ...(areaLabel ? { areaLabel } : named ? { areaToConfirm: areaNamed(named).place } : {}), ...(apartmentType ? { apartmentType } : {}), ...(maxRentMinorUnits ? { maxRentMinorUnits } : {}), ...(several ? { several } : {}) };
+/** A kind of home on its own, such as “two bedroom flat” or “duplex”. Anything else is not one. */
+export function homeKind(said: string | undefined): string | undefined {
+  return new RegExp(String.raw`^\s*(?:an?\s+)?(${bedrooms}s?(?:\s+${kindOfHome})?|${kindOfHome})\s*$`, "i").exec(said ?? "")?.[1].replace(/(bed(?:room)?)s\b/i, "$1");
 }
 
 /**

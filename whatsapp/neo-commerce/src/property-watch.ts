@@ -6,9 +6,9 @@ import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
 import { getNotificationPermission, getNotificationPreferences, notificationParticipant, syncNotificationInbox } from "../../../platform/neo-api/src/shared/notifications/preferences";
 import {
   cancelDomainConfirmation, claimDomainConfirmation, completeDomainConfirmation,
-  createDomainConfirmation, defineDomainConfirmationRegistration, findOpenDomainConfirmation,
+  createDomainConfirmation, defineDomainConfirmationRegistration, findOpenDomainConfirmation, type PlatformConfirmation,
 } from "../../../platform/neo-api/src/shared/platform/domain-confirmation";
-import { areaNamed, changedHomeType, extractHomesFollowUpDemandCriteria, homesDetailsSaid, isHomesDemandIntent, isHomesSupplyIntent, readHomesDetails, readHomesSearchEdit } from "../../../platform/neo-api/src/homes/homes-language";
+import { areaNamed, changedHomeType, extractHomesFollowUpDemandCriteria, homeKind, isHomesDemandIntent, isHomesSupplyIntent, readHomesDetails, readHomesSearchEdit } from "../../../platform/neo-api/src/homes/homes-language";
 import { publicHomesAreaLabel, publicHomesApartmentReference } from "../../../platform/neo-api/src/homes/homes-listings";
 import { formatNaira } from "../../../platform/neo-api/src/homes/homes-costs";
 import { findHomesRequestedListings } from "../../../platform/neo-api/src/homes/homes-matching";
@@ -23,6 +23,8 @@ import { reminderReviewCancel } from "./task-conversation";
 export type TurnFocus = { sessionId: string; current?: ConversationFocus; next?: ConversationFocus; shows?: string[];
   /** The private workflow that answered this turn. */
   answeredBy?: "property" | "reminder" };
+/** `item`: the open item it is about, as named in `openItemsFor`. `rent`: the most for a year, in kobo. */
+export type HomeChange = { item?: string; area?: string; kind?: string; rent?: number };
 type Turn = {
   focus?: TurnFocus;
   inboundEventId?: string;
@@ -30,8 +32,8 @@ type Turn = {
   registerWatch?: (tx: AppDatabase, watch: HomesSearchSubscription) => Promise<void>;
   tenantId: string; routeId: string; homesBrowseTenantId?: string; userId: string; eventId: string; now: string;
   text?: string; choiceId?: string; deliveryAvailable?: boolean;
-  /** The planner read this message as new details for a home Neo has open. It never makes a change by itself. */
-  changesHome?: boolean;
+  /** What the planner understood this message to want for a home Neo has open. It is shown and asked about, never saved or changed by itself. */
+  homeChange?: HomeChange;
 };
 type Intent = Omit<Turn, "userId" | "eventId" | "now"> & { phone: string; userId?: string; now?: string };
 type Reply = { body: string; choices?: { id: string; title: string }[] };
@@ -285,6 +287,20 @@ const sameArea = (a: string | undefined, b: string | undefined) => a?.toLowerCas
 function merged(given: HomeDetails, { areaLabel, apartmentType, maxRentMinorUnits, preferences }: HomeDetails): HomeDetails {
   return { ...given, ...(areaLabel ? { areaLabel } : {}), ...(maxRentMinorUnits ? { maxRentMinorUnits } : {}), ...(preferences ? { preferences } : {}),
     ...(apartmentType ? { apartmentType: given.apartmentType ? changedHomeType(given.apartmentType, apartmentType) : apartmentType } : {}) };
+}
+/** What the planner understood, checked and without what is already known. */
+function wantedNow({ area, kind, rent }: HomeChange, known: HomeDetails, text: string, now: string): { said: HomeDetails; note: string } {
+  const said: HomeDetails = {}, notes: string[] = [];
+  if (/\s(?:or|and)\s|[/&;]/i.test(area ?? "")) notes.push("I can only check one area at a time. ");
+  else {
+    const place = (area?.length ?? 0) <= 60 ? publicHomesAreaLabel(area?.trim()) : undefined;
+    if (place && !sameArea(place, known.areaLabel)) said.areaLabel = place;
+  }
+  const home = homeKind(kind), apartmentType = home && changedHomeType(known.apartmentType, home);
+  if (apartmentType && !sameArea(apartmentType, known.apartmentType)) said.apartmentType = apartmentType;
+  if (rent && rent !== known.maxRentMinorUnits) said.maxRentMinorUnits = rent;
+  if (extractHomesFollowUpDemandCriteria(text, now).criteria.hardRequirements) notes.push("I can’t save must-haves on this number yet. ");
+  return { said, note: notes.join("") };
 }
 /** What a yes to Neo's question adds. */
 const confirmedBy = ({ area, other }: PromptPayload): Added => other ? { criteria: other, fresh: true, areaToConfirm: other.areaLabel ? undefined : area } : { criteria: area ? { areaLabel: area } : {} };
@@ -789,7 +805,7 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
   if (!tenantId) return begins(text) || catalogue.test(text) || newRentalIntent(text) ? { body: "I can’t check rentals on this number yet. Nothing was saved." } : undefined;
   const person = await notificationParticipant(db, input.userId);
   if (!person || (!input.choiceId && supply(text) && isHousing(text))) return;
-  if (!input.choiceId && refusesSave.test(text)) {
+  if (!input.choiceId && !input.homeChange && refusesSave.test(text)) {
     const waiting = await openPrompt(db, input, input.userId);
     if (waiting) await cancelDomainConfirmation(db, prompts, { ...kindScope(input, input.userId), token: waiting.token, now: input.now });
     return { body: "Nothing was saved. Your searches and alerts are unchanged." };
@@ -900,19 +916,20 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
       expiresAt: new Date(Date.parse(input.now) + 24 * 60 * 60_000).toISOString(), now: input.now, idempotencyKey: kind.sessionId + ":" + input.eventId });
     return { body: body + (row?.complete ? " Your " + row.area + " search is unchanged." : ""), choices: confirms ? [yesButton(pending.token)] : undefined };
   };
-  // The planner read this as details for an open home. Neo takes them from the person's own words, shows them and asks. It never saves or changes here.
-  const onlyOne = { areas: "I can only check one area at a time. ", rents: "I can only check one yearly rent limit. ", types: "I can only check one home size at a time. " };
-  if (input.changesHome && prompt) {
-    if (row?.complete && !await justAsked(db, owner, questionMark(prompt.confirmation.id))) return { body: "Which home do you mean: the new one, or your saved search in " + row.area + "? Nothing changed." };
+  // The planner understood this as new details for an open home. Neo checks them, shows the result and asks. Nothing is saved or changed here.
+  const change = input.homeChange, aboutSaved = ["saved_home", "search_change", "rent_change", "home_alerts"].includes(change?.item ?? "");
+  const which = (place = "") => ({ body: "Which home do you mean: the new one" + place + ", or your saved search in " + row!.area + "? Nothing changed." });
+  if (change && prompt && !(row?.complete && (aboutSaved || change.item === "replacement_home"))) {
+    if (row?.complete && change.item !== "new_home" && !await justAsked(db, owner, questionMark(prompt.confirmation.id))) return which();
     const { version, given: before = {}, area, other: offered } = prompt.confirmation.payload;
     // A complete home is only offered, so a correction changes the offer and a no keeps the details given before.
     const other = offered ?? (missingDetails(before).length ? undefined : before);
-    const { several, areaToConfirm: unsure, ...said } = homesDetailsSaid(text, other ?? before, input.now), heard = Object.keys(said).length > 0;
-    const areaToConfirm = publicHomesAreaLabel(unsure);
-    const home = merged(other ?? before, other ? { ...said, areaLabel: said.areaLabel ?? areaToConfirm } : said);
-    if (version === 1 && (heard || areaToConfirm)) return other || (!areaToConfirm && !several && !missingDetails(home).length) ? askDetails(before, { area, other: home, note: several && onlyOne[several] })
-      : askDetails(home, { area: areaToConfirm ?? (said.areaLabel ? undefined : area), note: several && onlyOne[several] });
-    return { body: (several ? onlyOne[several] : "I couldn’t tell what to add from that. ") + prompt.confirmation.displayedSummary,
+    const { said, note } = wantedNow(change, other ?? before, text, input.now), home = merged(other ?? before, said);
+    if (Object.keys(said).length) {
+      if (other || !missingDetails(home).length) return askDetails(before, { area, other: home, note });
+      return askDetails(home, { area: said.areaLabel ? undefined : area, note });
+    }
+    return { body: (note || "I couldn’t tell what to add from that. ") + prompt.confirmation.displayedSummary,
       choices: version === 0 ? buttons({ id: prompt.confirmation.id, version: 0 }, "kind") : area || other ? [yesButton(prompt.token)] : undefined };
   }
   let newSearch = !input.choiceId && !editing && begins(text);
@@ -961,8 +978,8 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
     criteria = { ...have, maxRentPeriod: "annual" };
   }
   if (!row && input.choiceId && !newSearch) return stale;
-  if (input.changesHome && !row?.complete) return;
-  if (!replacing && !newSearch && !input.changesHome && !input.choiceId && !stopping && !following && !interest && !editing && !editsNow
+  if (change && !row?.complete) return;
+  if (!replacing && !newSearch && !change && !input.choiceId && !stopping && !following && !interest && !editing && !editsNow
       && (!row || !follows(row.step, text))) return;
   const conversationIdentity = propertyWatchIdentity(input, input.userId);
   const event = { tenantId, conversationIdentity, actorId: input.userId, sourceEventId: input.eventId, traceId: input.eventId, now: input.now };
@@ -1017,17 +1034,25 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
       idempotencyKey: "property-edit:" + search.id + ":" + input.eventId });
     return { body, choices: editButtons(pending.token) };
   };
-  if (input.changesHome) {
+  if (change) {
     if (await otherHomeSearch(db, input.userId, input.now)) return { body: "Which home search do you mean? Nothing changed." };
+    const live = <T extends { version: number }>(open: { confirmation: PlatformConfirmation<"homes", string, T> } | undefined) =>
+      open && open.confirmation.expiresAt > input.now && open.confirmation.payload.version === search.version ? [open.confirmation] : [];
+    // Another home that may replace the saved one is offered again with the change.
+    const [replacing] = aboutSaved ? [] : live(await findOpenDomainConfirmation(db, prompts, { ...rentScope, actionType: "replace_search" }));
+    if (replacing) {
+      const home = replacing.payload.given!, { said, note } = wantedNow(change, home, text, input.now);
+      return change.item === "replacement_home" ? askDetails({}, { other: merged(home, said), note }) : which(" in " + home.areaLabel);
+    }
     remember();
     // “Three bedrooms”, then “and raise it to 1.5m”: the second adds to the change that still waits for an answer.
-    const asked = [await findOpenDomainConfirmation(db, searchChange, { ...rentScope, actionType: "change_search" }), await findOpenDomainConfirmation(db, rentChange, { ...rentScope, actionType: "change_rent" })]
-      .flatMap(open => open && open.confirmation.expiresAt > input.now && open.confirmation.payload.version === search.version ? [open.confirmation] : []).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
-    const waiting: SearchEdit = Object.assign({ areaLabel: search.areaLabel! }, ...asked.map(({ payload }) => "edit" in payload ? payload.edit : { maxRentMinorUnits: payload.amount }));
-    const { several, areaToConfirm, ...said } = homesDetailsSaid(text, { ...search, ...waiting }, input.now), areaLabel = publicHomesAreaLabel(said.areaLabel ?? areaToConfirm);
-    const change: SearchEdit = { ...waiting, ...said, areaLabel: areaLabel ?? waiting.areaLabel };
-    if (several || (!areaLabel && !said.apartmentType && !said.maxRentMinorUnits)) return { body: (several ? onlyOne[several] : "") + "What should I change: the area, number of bedrooms or yearly rent limit? Nothing has changed yet. Your search is for a " + summary(search) };
-    return offerChange(change);
+    const changes = live(await findOpenDomainConfirmation(db, searchChange, { ...rentScope, actionType: "change_search" }));
+    const rents = live(await findOpenDomainConfirmation(db, rentChange, { ...rentScope, actionType: "change_rent" }));
+    const waiting: HomeDetails = Object.assign({}, ...[...changes, ...rents].sort((a, b) => a.createdAt.localeCompare(b.createdAt))
+      .map(({ payload }) => "edit" in payload ? payload.edit : { maxRentMinorUnits: payload.amount }));
+    const { said, note } = wantedNow(change, { ...search, ...waiting }, text, input.now), edit = merged(waiting, said);
+    if (!Object.keys(edit).length) return { body: note + "What should I change: the area, number of bedrooms or yearly rent limit? Nothing has changed yet. Your search is for a " + summary(search) };
+    return offerChange({ areaLabel: search.areaLabel!, ...edit }, note && " " + note.trim());
   }
   if (input.choiceId?.startsWith("pw:rent:") || (!input.choiceId && rentAnswer.test(text))) {
     const pending = await findOpenDomainConfirmation(db, rentChange, { ...rentScope, actionType: "change_rent" });

@@ -47,12 +47,15 @@ also fails when this table and the code differ.
   changes nothing. It names the search only when there is exactly one it can mean, and not while Neo is asking about another home.
   This covers home searches only.
 - Changing an open home search, or answering Neo's question about a home, has the purpose `change_home`, whatever the wording: “Lekki is
-  too far from my office, try Yaba”. It applies when the fixed rules did not already answer the message. The planner gives no area, size
-  or amount. Neo reads them from the person's own words (`homesDetailsSaid`), shows the result and asks. A saved search gets “Confirm
-  change” and “Keep old search”; a home Neo is still asking about gets its next question. Nothing is saved or changed before a yes.
+  too far from my office, try Yaba”. It applies when the fixed rules did not already answer the message. The planner gives what the
+  person now wants (`extractedEntities`: `location`, `size` and the yearly `maximumPriceNaira`) and which open home they mean (`openItem`).
+  Code never acts on these alone. It leaves out a street address, an unknown kind of home and what is known already, shows the result and
+  asks. A saved search gets “Confirm change” and “Keep old search”. A home Neo is still asking about, or one that may replace the saved
+  search, is shown with the change and a yes is asked for. Nothing is saved or changed before that.
   A second change, such as “and we can go up to 1.5m”, adds to the one that still waits for an answer.
-  With two new areas, sizes or amounts, or none that Neo can read, it says so and asks. When the message could be about a saved search or
-  another home, it asks which one. An amount to add (“another 200k”) is read as the whole limit, and the review shows that.
+  Neo checks one area at a time, and cannot save must-haves here. It says so when a message has two areas or a must-have. With nothing
+  it can use, it asks what to change. When both a saved search and another home are open and the planner did not say which, it asks.
+  A wrong reading by the planner is possible. The review shows it before anything changes.
 - Most home messages are answered by fixed rules without the planner. When someone has a home search or an open home question and
   writes ordinary words about a home, without home details alone, an amount or a command, the planner is asked first. Only `leave_home`
   changes the answer. With any other plan, or if the planner fails, the fixed rules answer as before.
