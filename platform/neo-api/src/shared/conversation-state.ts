@@ -437,10 +437,27 @@ export function buyerSearchQuery(body: string | undefined, state: CommerceSessio
   return body?.trim() || undefined;
 }
 
+const nowShowing = String.raw`(?:but|and)\s+you(?:'re|\s+are)\s+showing\b`;
+const productEnd = String.raw`(?:[,.;]|(?<!\s)\s+${nowShowing})`;
+/** The product ends here, but only blanks were written for it. */
+const noProduct = String.raw`(?:(?<=\s[^\S\n\r\u2028\u2029])[,.;]|(?<=\s[^\S\n\r\u2028\u2029]\s+)${nowShowing})`;
+const askedForProduct = new RegExp(
+  String.raw`asked\s+for\s+(?!\s)(?:an?\s+(?!\s)(?:(.+?)${productEnd}|${noProduct})|(.+?)${productEnd}|${noProduct})`, "iy");
+
 function correctedBuyerProduct(body: string | undefined): string | undefined {
   if (!body) return undefined;
-  const askedFor = body.match(/\b(?:i\s+)?asked\s+for\s+(?:an?\s+)?(.+?)(?:[,.;]|\s+(?:but|and)\s+you(?:'re|\s+are)\s+showing\b)/i)?.[1];
-  return askedFor?.trim() || undefined;
+  let searchedTo = 0;
+  for (const { 0: lead, index } of body.matchAll(/\basked\s+for\s+(?:an?\s+)?/gi)) {
+    const start = index + lead.length;
+    // When one "asked for" finds no ending on its line, a later one on that line finds none either.
+    if (start < searchedTo) continue;
+    askedForProduct.lastIndex = index;
+    const product = askedForProduct.exec(body);
+    if (product) return (product[1] ?? product[2])?.trim() || undefined;
+    const lineEnd = body.slice(start).search(/[\n\r\u2028\u2029]/);
+    searchedTo = lineEnd < 0 ? body.length : start + lineEnd;
+  }
+  return undefined;
 }
 
 export function validateRequiredTools(
@@ -740,9 +757,9 @@ function normalizeText(value: string): string {
 
 function redactReviewText(value: string): string {
   return value
-    .replace(/\b[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}\b/gi, "[EMAIL]")
+    .replace(/\b[A-Z0-9._%+-]+(@[A-Z0-9.-]+\.[A-Z]{2,}\b)?/gi, (run, domain?: string) => domain ? "[EMAIL]" : run)
     .replace(/(?:\+?234|0)[789][01]\d{8}\b/g, "[PHONE]")
-    .replace(/\b(?:nin|bvn)\s*[:#-]?\s*\d{11}\b/gi, "[IDENTITY REDACTED]")
+    .replace(/\b(?:nin|bvn)\s*(?:[:#-]\s*)?\d{11}\b/gi, "[IDENTITY REDACTED]")
     .slice(0, 2_000);
 }
 
