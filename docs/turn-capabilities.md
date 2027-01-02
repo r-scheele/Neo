@@ -225,3 +225,20 @@ npm run test:postgres:sharded -- test/understand-or-ask.test.ts
 # The "No" to an unmade payment, and the payment offer before and after certification
 npm run test:postgres:sharded -- test/neutral-entry-boundary.test.ts test/reply-preferences-live.test.ts
 ```
+
+## Native planner on WhatsApp staging
+
+Set `STAGING_NATIVE_PLANNER_ENABLED=true` on the isolated staging API and worker and restart both.
+Leave the existing model, credentials, route and consent settings unchanged. Unset it or set it to
+`false` and restart to restore the previous planner. Mock AI still skips hosted planning.
+
+For turns that need planning, `whatsapp/neo-commerce/src/native-router.ts` asks for one capability
+and only its arguments. When Native cannot tell what the person means, Neo asks one question,
+ignores any proposed task and supplies that question to the next reading within 30 minutes. The server checks the decision against the capabilities offered for that
+person. It keeps the original message and passes the decision to the existing handlers. Explicit
+buttons, confirmations, delivery and permissions still belong to those handlers. Native does not
+activate alerts or send reminders by itself.
+
+Check for `neo-native-router-v1` and `neo-native-decision-v1` in planner records. Run
+`node --import tsx --test test/native-*.test.ts` from the API with an isolated test database.
+These tests simulate the model and WhatsApp. They establish routing and state handling only.

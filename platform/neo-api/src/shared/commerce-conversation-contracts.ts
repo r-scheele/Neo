@@ -11,7 +11,7 @@ import { type CommerceSessionState, type ConversationEntities, type Conversation
 import type { MessageType, WhatsAppOutboundMessage, WhatsAppOutboundMessagePayload, MaybePromise } from "./whatsapp-contracts";
 import type { PresentationOffer } from "./presentation";
 import type { GreetingWriter } from "./conversation-greeting";
-import type { ConversationalAct, ConversationalReplyChecker, ConversationalReplyWriter } from "./conversation-about-neo";
+import type { ConversationalAct, ConversationalReplyChecker, ConversationalReplyWriter, ConversationHistory } from "./conversation-about-neo";
 
 export type ChatRoleContext = "buyer" | "seller" | "unknown";
 
@@ -409,6 +409,8 @@ export type ConversationPlannerInput = {
   offered?: readonly TurnCapabilityId[];
   /** Redacted, and sent to the planner only: it is left out of the record kept for replay. */
   openItems?: readonly OpenItem[];
+  /** Redacted recent turns for Native only, omitted from replay. */
+  recent?: ConversationHistory["recent"];
   /** The question Neo just asked because it did not understand, so the answer can be read with it. */
   neoAsked?: string;
 };
@@ -422,6 +424,7 @@ export type ConversationPlannerCapture = {
 
 export type ConversationPlanner = {
   name: string;
+  usesRecentHistory?: boolean;
   model?: string;
   promptVersion?: string;
   schemaVersion?: string;
