@@ -10,7 +10,8 @@ After a normal decision completes, `conversation_replay_envelopes` stores one in
 
 - the redacted inbound message, message type, media presence, and bounded context;
 - the planner input, without the list of what the person has open (`openItems`), and proposed/effective structured output, without which
-  of them the message is about (`openItem`) and the new details of an item for sale (`saleChange`);
+  of them the message is about (`openItem`) and the new details of an item for sale (`saleChange`). The stored response below can still show those details, because
+  it is the reply the person was sent;
 - previous and next conversation state;
 - the typed tool plan and frozen tool outcomes;
 - the grounded response and WhatsApp surface;

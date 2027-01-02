@@ -78,7 +78,7 @@ import { DEFAULT_PRESENTATION_ROUTE_CAPABILITIES, offerIdFromControlId, renderPr
 import { TURN_PURPOSES, withoutBoundChoiceState } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
 import { namesSelfContain, readHomesDetails } from "../../../platform/neo-api/src/homes/homes-language";
 import { isWatchRequest, outsideShopIntent, outsideShopTurn } from "./outside-shop-turn";
-import { listingIntent as ownListingIntent, listingView, type AskedChange } from "./listing-view";
+import { listingIntent as ownListingIntent, listingView, ITEM_NOT_FOUND, type AskedChange } from "./listing-view";
 import { claimsSaleChange, privateSale, saleAction, saleFollowUp, saleFields, saleDescription, SALE_UNCHANGED, UNSAVED_SALE, type SalePhoto } from "./private-sale";
 import { reminderReviewCancel } from "./task-conversation";
 import { presentPrivateReply } from "./private-presentation";
@@ -1208,13 +1208,15 @@ export async function ingestWhatsAppWebhook(
     if (purpose === "change_sale") {
       const entry = channel && await input.ownerEntry?.(channel), reference = saleReferences.get(plan.openItem ?? "");
       const opened = listingTurn.previous?.target && listingTurn.previous.expiresAt > Date.parse(now);
+      // An ID that is not one of the items for sale shown this turn names none of them, so no other item stands in for it.
+      const unknownItem = Boolean(plan.openItem) && !plannerInput.openItems?.some(item => item.kind === "item_for_sale" && item.id === plan.openItem);
       // The item it named. Otherwise the draft they opened last, then the item not saved yet.
-      const unsaved = !reference && (plan.openItem === UNSAVED_SALE || !opened) && plannerInput.openItems?.some(item => item.id === UNSAVED_SALE);
+      const unsaved = !unknownItem && !reference && (plan.openItem === UNSAVED_SALE || !opened) && plannerInput.openItems?.some(item => item.id === UNSAVED_SALE);
       saleChange = unsaved ? { unsaved: { change: plan.saleChange } } : {};
       if (unsaved) {
         draftEntry = entry;
         privateReply = { body: "I couldn’t open this draft. Please try again later. Nothing was changed." };
-      } else privateTurn = ownListingTurn(entry, { change: plan.saleChange, reference, open: currentSale?.draft?.reference });
+      } else privateTurn = unknownItem ? async () => presentPrivateReply("listing", ITEM_NOT_FOUND) : ownListingTurn(entry, { change: plan.saleChange, reference, open: currentSale?.draft?.reference });
     }
     if (!saleChange?.unsaved) privateTurn ??= async () => ({ messageType: "text", body: purpose === "request_reminder"
       ? "What should I remind you about, and when? Nothing was saved."
@@ -3005,7 +3007,9 @@ export async function ingestWhatsAppWebhook(
           expiresAt: Date.parse(now) + ACTIVE_CONVERSATION_TTL_MS, photo: input.salePhoto,
         });
         nextMetadata = { ...metadata, personalSalePrompt: result.control ? "private" : undefined, saleCancel: result.control };
-        content = result.buttons ? interactiveButtons(result.body, result.buttons) : textInputPrompt(result.body);
+        // A long list of faults does not fit beside buttons. Their titles work typed too.
+        content = !result.buttons ? textInputPrompt(result.body) : result.body.length <= WHATSAPP_PRESENTATION_LIMITS.body ? interactiveButtons(result.body, result.buttons)
+          : textInputPrompt(`${result.body}\nReply ${result.buttons.map(({ title }) => `“${title}”`).join(" or ")}.`);
       } else if (privateReply?.prompt === "private" || review) {
         const previous = review ? activeMetadata.saleCancel : undefined;
         const control = previous && previous.expiresAt > Date.parse(now) ? previous
@@ -13227,7 +13231,7 @@ function conversationPlannerMessages(input: ConversationPlannerInput): Array<{ r
           responsePlan: "short factual reply plan after tool results",
           purpose: "Use resume_home only to explicitly return to a rental search now, leave_home when they want to leave a rental search for another time and ask for nothing else, such as a reminder (stopping or pausing alerts is not leave_home), change_home when openItems shows a home and they say what area, size or rent they want for it now, however they put it, including as an answer to what Neo is waiting for (ending the search is not change_home), stop_home when openItems shows a home and they no longer want Neo to look for it or message them about it, whatever the reason, such as having found a place or staying where they are (leaving it for another time is leave_home, and taking back only a change they asked for is not stop_home), " + (plannerSeesSale(input) ? "change_sale when they say what a detail of an item_for_sale in openItems should be now, however they put it, including as an answer to what Neo is waiting for (another item to sell, a question about the item, or cancelling the listing is not change_sale), " : "") + "request_home_alert to ask for future rental matches, request_reminder for a timed reminder, unclear_action for an unresolved request to change a saved activity or arrange future contact, unproven_payment when they ask Neo to confirm, approve, mark or record a payment or order that they say did not happen or cannot show, or ask whether Neo would. Someone who says they paid and wants it checked is not unproven_payment. Use answer for advice, status, quoted text and all other turns. Never infer confirmation from a purpose.",
           openItem: "id of the openItems entry the message is about, or an empty string when it is about none of them or you cannot tell. When Neo waits to hear which home a change is for, the id of the home they choose",
-          ...(plannerSeesSale(input) ? { saleChange: "null unless purpose is change_sale. Then only the details that should be different, and null for every other one. priceNaira is the full new price in naira: work it out from the price openItems shows when they give a difference. condition is used for fairly used, UK used or second-hand. faults is the whole list after the change, so keep the ones openItems shows that still stand, and is empty when it now has none. Leave out a value they reject, only mention, ask about, or say about another item. Never guess a value they did not give" } : {}),
+          ...(plannerSeesSale(input) ? { saleChange: "null unless purpose is change_sale. Then only the details that should be different, and null for every other one. priceNaira is the full new price in naira: work it out from the price openItems shows when they give a difference. condition is used for fairly used, UK used or second-hand. faults is the whole list after the change, so keep the ones openItems shows that still stand, and is empty when it now has none. Leave out a value they reject, only mention, ask about, or say about another item. Never guess a value they did not give. If they name an item for sale that openItems does not show, set openItem to not_listed" } : {}),
           conversationalAct: "about_neo for questions about Neo itself, chat for any other conversation that is not a task (including questions about the user themself), closing when the user is wrapping up, otherwise none; with buyer_discovery, about_neo or chat when the buying message also asks a question the search will not answer",
           catalogueOverview: "true when a buyer wants to see what is on Neo in general without naming a product or category",
         },

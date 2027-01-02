@@ -19,6 +19,8 @@ const ALL = /^(?:(?:please|abeg)[, ]+)?(?:(?:can you |could you )?(?:show|see|vi
 const NUMBER = /^(?:(?:show|open)(?: me)? )?(?:listing|draft) #?([1-9]\d{0,2})$/i;
 const REFERENCE = /^listing:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
 const back = { id: "listing:all", title: "My listings" };
+/** A change for an item that was not among the ones for sale this turn. No other item is offered in its place. */
+export const ITEM_NOT_FOUND: PrivateReply = { body: "I couldn’t find the item you mean among the ones you can change here, so nothing was changed. Open it from My listings, then send the change again.", choices: [back] };
 const unavailable = "I can’t show your listings here. Nothing was changed.";
 
 type PriceState = NonNullable<ChatMetadata["listingPrice"]>;

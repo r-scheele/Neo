@@ -139,7 +139,7 @@ A search made only in the app is not listed.
   or the person's preferences. Labels are redacted, long numbers are hidden, and there are no database ids.
 - **Data only.** It is never a request or a confirmation.
 - **Not stored.** The replay record leaves it out, so a replayed turn is planned without it. The planner can still repeat part of it
-  in its own `reason` and `responsePlan`, which are stored.
+  in its own `reason` and `responsePlan`, which are stored, and so is the text of Neo's reply, which can show an item's old and new details.
 - **Read only when a plan is about to be asked for**, once in a turn. PostgreSQL stops any of its queries after 150 ms. If it cannot be read, the
   planner works without it and `whatsapp.open_items.unread` is logged, with no content.
 
@@ -238,7 +238,8 @@ buttons, confirmations, delivery and permissions still belong to those handlers.
 activate alerts or send reminders by itself.
 
 Native can choose `change_sale` only while `openItems` shows an item for sale. It can still start another sale then. As with the other planner, a message
-it did not understand drops `saleChange`, so nothing is changed or shown for confirmation.
+it did not understand drops `saleChange`, so nothing is changed or shown for confirmation. Both planners are told to answer `not_listed` for an
+item that `openItems` does not show. Code refuses that, and any other ID not shown this turn.
 
 Check for `neo-native-router-v2` and `neo-native-decision-v1` in planner records. Run
 `node --import tsx --test test/native-*.test.ts` from the API with an isolated test database.
