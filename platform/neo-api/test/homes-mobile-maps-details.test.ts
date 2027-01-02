@@ -801,10 +801,18 @@ test("Renter photos: copies for JPEG and PNG", { timeout: 240_000 }, async (t) =
           assert.equal(served.contentType, files.find((file) => file.name === name)!.type);
           assert.ok(served.body.equals(safePhoto(files.find((file) => file.name === name)!.data, served.contentType)), "the same bytes, not encoded again");
           assert.deepEqual(look(directory, served.body).corners, "RGBW"); tools.calls();
+          assert.ok((await f.open(await f.prepare(name))).body.equals(served.body));
+          assert.equal(tools.calls(), 0, "the same verified original was already probed and decoded");
+          const media = await f.media(name);
+          const changed = Buffer.from(f.blobs.get(media.storage_key)!);
+          changed[100] ^= 1;
+          await assert.rejects(f.prepare(name, { ...f.mediaStorage, async get() { return changed; } }), /Photo bytes changed/);
+          await preparedPhoto(db, f.mediaStorage, media);
+          assert.equal(tools.calls(), 2, "staff still validate the original independently");
         }
-        for (const processes of [4, 2, 2]) {
+        for (const processes of [4, 2, 0]) {
           const served = await f.open(await f.prepare("squeezed.jpg"));
-          assert.equal(tools.calls(), processes, "a photo whose copy is not smaller is converted once, then only checked");
+          assert.equal(tools.calls(), processes, "discarding a copy does not validate the original");
           assert.ok(served.body.equals(safePhoto(squeezed, "image/jpeg")));
         }
         assert.equal((await f.copies()).length, 2);

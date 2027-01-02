@@ -23,6 +23,8 @@ const LATE_WRITE_MS = 60 * 60_000;
 const MAX_REMEMBERED_ORIGINALS = 5_000;
 // Photos whose copy is not better, by content hash, so they are not converted again on every view.
 const bestAsStored = new Set<string>();
+// Only a successful probe and decode of the original count. A discarded conversion checked its copy instead.
+const validatedOriginals = new Set<string>();
 const COPY_RETRY_MS = 10 * 60_000;
 // When converting a photo last failed, by content hash, so one bad photo cannot slow every view of it.
 const conversionFailedAt = new Map<string, number>();
@@ -251,13 +253,14 @@ async function writeCopy(input: string, directory: string, format: string, timeo
 }
 
 /** An upright copy of a sanitized JPEG or PNG, or nothing when the photo, now fully decoded, is better sent as it is. */
-async function smallerCopy(sanitized: Buffer, type: StillType, orientation: number): Promise<Buffer | undefined> {
+async function smallerCopy(sanitized: Buffer, type: StillType, orientation: number, validationKey: string): Promise<Buffer | undefined> {
   return await withMediaFile(sanitized, stillExtension(type), async (input, directory) => {
     const photo = await probePhoto(input, type);
     // A JPEG copy cannot keep transparency, and palette or CMYK pixels may change colour.
     const convertible = /^(?:yuvj?4(?:20|22|44|40)p|gray|rgb24)$/.test(photo.pixels);
     if (!convertible || (Math.max(photo.width, photo.height) <= COPY_EDGE && orientation === 1)) {
       await decodePhoto(input);
+      rememberValidated(validationKey);
       return undefined;
     }
     const copy = await writeCopy(input, directory, type === 'image/jpeg' ? 'jpeg_pipe' : 'png_pipe', COPY_STEP_MS, UPRIGHT[orientation]);
@@ -281,6 +284,13 @@ async function putWithin(storage: UploadStorage, key: string, image: Buffer, lim
     void write.then(onLateSuccess).catch(() => undefined);
     throw error;
   } finally { clearTimeout(timer); }
+}
+
+function rememberValidated(key: string): void {
+  if (validatedOriginals.has(key)) return;
+  const [oldest] = validatedOriginals;
+  if (validatedOriginals.size >= 128 && oldest) validatedOriginals.delete(oldest);
+  validatedOriginals.add(key);
 }
 
 function rememberBestAsStored(contentHash: string): void {
@@ -308,7 +318,15 @@ export async function preparedPhoto(db: AppDatabase, storage: UploadStorage, med
   if (media.content_type !== 'image/webp') {
     const type = media.content_type as StillType, sanitized = safePhoto(original, type);
     const unchanged = { captureDate, storageKey: media.storage_key, contentType: type };
-    if (renterCopy && !bestAsStored.has(media.content_sha256)) {
+    const validationKey = `${type}:${media.content_sha256}`;
+    if (renterCopy && bestAsStored.has(media.content_sha256)) {
+      if (!validatedOriginals.has(validationKey)) {
+        await validatePhoto(sanitized, type);
+        rememberValidated(validationKey);
+      }
+      return unchanged;
+    }
+    if (renterCopy) {
       let started = false;
       try {
         const copy = await storedCopy(db, storage, media, async () => {
@@ -316,7 +334,7 @@ export async function preparedPhoto(db: AppDatabase, storage: UploadStorage, med
           started = true;
           copiesInProgress++;
           try {
-            const copy = await smallerCopy(sanitized, type, photoOrientation(original, type));
+            const copy = await smallerCopy(sanitized, type, photoOrientation(original, type), validationKey);
             conversionFailedAt.delete(media.content_sha256);
             return copy;
           } catch (error) { rememberFailedConversion(media.content_sha256); throw error; }
