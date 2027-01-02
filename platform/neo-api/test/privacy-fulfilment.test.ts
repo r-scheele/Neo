@@ -212,8 +212,9 @@ test("local privacy handlers converge idempotently and prove every postcondition
     await propertyWatch(db, { ...home, eventId: "privacy-property-rent", text: "Change the apartment budget to ₦4m" });
     await propertyWatch(db, { ...home, eventId: "privacy-property", text: "I'm looking for an apartment." });
     await propertyWatch(db, { ...home, eventId: "privacy-property-which", text: "Surulere, 2.5m", homeChange: { area: "Surulere", rent: 250_000_000 } });
+    await propertyWatch(db, { ...home, eventId: "privacy-property-stop", text: "I’ve found a place", homeStop: {} });
     const prompts = () => db.query<{ action_type: string }>("SELECT action_type FROM platform_pending_confirmations WHERE actor_id=$1 AND domain='homes' ORDER BY action_type", [buyer.id]);
-    assert.deepEqual((await prompts()).map(row => row.action_type), ["change_rent", "change_search", "property_kind", "replace_search", "which_home"]);
+    assert.deepEqual((await prompts()).map(row => row.action_type), ["change_rent", "change_search", "property_kind", "replace_search", "stop_home", "which_home"]);
     // The WhatsApp chat does not link the participant. Someone else's search stays.
     const homes = () => db.query<{ phone: string; status: string; area: string | null }>(`SELECT p.canonical_phone AS phone, s.status, s.area_label AS area
       FROM homes_participants p JOIN homes_search_subscriptions s ON s.participant_id=p.id ORDER BY s.created_at, s.id`);

@@ -2452,7 +2452,7 @@ test("Commerce property watch keeps the rental criteria, verifies consent and ne
       assert.equal(await propertyWatchIntent(db, { ...scope, text }), true);
       assert.match((await turn(text))!.body, /no property alerts are active/i);
     }
-    assert.match((await turn("Stop looking for an apartment in Wuse."))!.body, /nothing changed.*cancel property watch/i);
+    assert.match((await turn("Stop looking for an apartment in Wuse."))!.body, /^Should I stop looking for this home: .* in Karsana.*Nothing has changed yet\.$/);
     assert.deepEqual(await savedRows(), saved);
     const nearbyButton = disabled!.choices![1];
     const nearbyPrompt = await turn("", nearbyButton.id, false);
@@ -2581,7 +2581,7 @@ test("Commerce property watch keeps the rental criteria, verifies consent and ne
     assert.match((await turn(newFlat))!.body, /Wuse.*nothing was saved/is);
     assert.deepEqual(await searches(), activeSearches);
     const activeBefore = await savedRows();
-    assert.match((await turn("Stop looking for an apartment in Wuse."))!.body, /nothing changed.*cancel property watch/i);
+    assert.match((await turn("Stop looking for an apartment in Wuse."))!.body, /^Should I stop looking for this home: .* in Karsana.*Nothing has changed yet\.$/);
     assert.deepEqual(await savedRows(), activeBefore);
     const second = "two-bedroom in Lugbe, 4m, notify me";
     assert.match((await turn(second))!.body, /Lugbe.*4,000,000/s);
