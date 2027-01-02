@@ -177,7 +177,7 @@ const replaceAnswer = /^(replace search|keep search)[.!]?$/i;
 const replaceButtons = (token: string) => ["Replace search", "Keep search"].map(title => ({
   title, id: "pw:replace:" + hash(token, title).slice(0, 32),
 }));
-const refusesSave = /\b(?:(?:do\s+not|don['’]?t|never|no need to|not to|must not|should not)\b(?:\s+\w+){0,5}\s+(?:sav(?:e|ed|ing)|stor(?:e|ed|ing)|keep|kept|remember(?:ed)?|record(?:ed)?)\b|without\s+(?:saving|storing|keeping|recording)|no sav(?:e|ing)\b)/i;
+const refusesSave = /\b(?:(?:do\s+not|don['’]?t|never|no need to|not to|must not|should not)\b(?:\s+\w+){0,5}\s+(?:sav(?:e|ed|ing)|stor(?:e|ed|ing)|keep(?! (?:looking|searching|checking|watching)\b)|kept|remember(?:ed)?|record(?:ed)?)\b|without\s+(?:saving|storing|keeping|recording)|no sav(?:e|ing)\b)/i;
 function unsupportedRent(text: string) {
   // A move-in delay is not the period covered by the quoted rent.
   const rent = text.replace(/\b(?:wait|move in|move-in|moving in)\s+(?:for|in)\s+(?:six|\d+)[ -](?:months?|weeks?)\b/gi, "");
@@ -207,6 +207,7 @@ const supply = (text: string) => isHomesSupplyIntent(text)
   || (!isHomesDemandIntent(text) && /\b(?:to let|offering|available (?:now|for rent))\b/i.test(text))
   || /\bavailable\s*,\s*budget\b/i.test(text);
 const begins = (text: string) => !cancel.test(text) && isHousing(text) && (isHomesDemandIntent(text) || watch.test(text) || rentalBrief.test(text));
+const notStopped = { body: "That option is no longer current. Nothing changed. If I’m still looking for a home you don’t want, tell me." };
 const stale = { body: "That option is no longer current. Send your home search again." };
 
 const homeMark = (search: { id: string; version: number }) => `home:${search.id}:${search.version}`;
@@ -306,7 +307,7 @@ async function stopAnswered(db: AppDatabase, input: Intent | Turn, userId: strin
   if (!question || question.confirmation.expiresAt <= (input.now ?? new Date().toISOString())) return;
   const { search, other } = question.confirmation.payload, one = !(search && other);
   const button = stopButtons(question.token, question.confirmation.payload).find(c => input.choiceId ? c.id === input.choiceId : c.title.toLowerCase() === text);
-  const answer = button?.title ?? (input.choiceId ? undefined : no.test(text) || (!one && text === "keep both") ? "Keep looking" : one && yes.test(text) ? "Stop looking" : undefined);
+  const answer = button?.title ?? (input.choiceId ? undefined : no.test(text) || (!one && text === "keep both") ? "Keep looking" : one && yes.test(text) && !/^ok(?:ay)?\b.*\bthank/.test(text) ? "Stop looking" : undefined);
   return answer && (input.choiceId || await justAsked(db, input, questionMark(question.confirmation.id))) ? { question, answer } : undefined;
 }
 
@@ -846,7 +847,7 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
      WHERE tenant_id=$1 AND domain='homes' AND actor_id=$2 AND session_id=$3 AND status='awaiting_confirmation'`,
     [input.homesBrowseTenantId, input.userId, propertyWatchIdentity(input, input.userId)])).filter(q => reply.body.includes(q.displayed_summary));
   // A preview of another home or area shows its question, not the saved search. An out-of-date reply shows neither.
-  const person = shown.saved && reply !== stale && !questions.some(q => ["replace_search", "change_search"].includes(q.action_type)) && await notificationParticipant(db, input.userId);
+  const person = shown.saved && reply !== stale && reply !== notStopped && !questions.some(q => ["replace_search", "change_search"].includes(q.action_type)) && await notificationParticipant(db, input.userId);
   const row = person ? await current(db, { ...input, phone: person.phone }) : undefined;
   input.focus.shows = [...(row && !row.ambiguous ? [homeMark(row)] : []), ...questions.map(q => questionMark(q.id))];
   return reply;
@@ -902,8 +903,11 @@ async function applySearchAction(db: AppDatabase, input: Turn, search: { id: str
 const stoppedLooking = "I stopped looking for that apartment. You won’t get more alerts for this watch.";
 const alertsPaused = (search: HomesSearchSubscription) => "Property alerts are paused. Your search is still saved. " + summary(search);
 
-/** The homes Neo has open: the saved search, and the other home, which is one Neo is still asking about or one that may replace the saved search. */
-async function homesOpen(db: AppDatabase, input: Turn & { phone: string }, item = "") {
+/**
+ * The homes Neo has open: the saved search, and the other home, which is one Neo is still asking about or one that may replace the saved search.
+ * When both of those wait, the other home is the one Neo is asking about, unless `item` or the question that was answered (`seen`) is about the replacement.
+ */
+async function homesOpen(db: AppDatabase, input: Turn & { phone: string }, item = "", seen?: ShownHomes) {
   const { userId, now } = input, tenantId = input.homesBrowseTenantId!;
   const row = await current(db, input);
   const search = row && !row.ambiguous ? await getHomesSearchOwned(db, { tenantId, actorId: userId, participantId: row.participant_id, subscriptionId: row.id, conversationIdentity: propertyWatchIdentity(input, userId) }) : undefined;
@@ -913,7 +917,7 @@ async function homesOpen(db: AppDatabase, input: Turn & { phone: string }, item 
   const replaceScope = search && { ...savedScope(input, search), actionType: "replace_search" as const };
   const offer = replaceScope && live(await findOpenDomainConfirmation(db, prompts, replaceScope));
   const replacement = offer && !await refusedSince(db, input, offer.confirmation.createdAt) ? offer : undefined;
-  const replaces = !!replacement && (!prompt || item === "replacement_home"), other = replaces ? replacement : prompt;
+  const replaces = !!replacement && (!prompt || item === "replacement_home" || replacement.confirmation.id === seen?.other), other = replaces ? replacement : prompt;
   const dropOther = async () => { if (other) await cancelDomainConfirmation(db, prompts, { ...(replaces ? replaceScope! : { ...kindScope(input, userId), now }), token: other.token }); };
   /** The open question about the other home, shown again. */
   const askAgain = ({ confirmation: { id, payload, displayedSummary }, token } = other!): Reply => ({ body: displayedSummary, choices: replaces ? replaceButtons(token)
@@ -934,7 +938,7 @@ async function changeHome(db: AppDatabase, input: Turn & { phone: string }, chos
   const answer = chosen && which ? whichButtons(which.token).find(c => input.choiceId ? c.id === input.choiceId : text.toLowerCase().startsWith(c.title.toLowerCase())) : undefined;
   if (chosen && !answer) return stale;
   const item = answer ? (answer.title === "The new one" ? "new_home" : "saved_home") : input.homeChange?.item ?? "";
-  const { row, search: owned, live, prompt, other, replaces, dropOther, askAgain } = await homesOpen(db, input, item);
+  const { row, search: owned, live, prompt, other, replaces, dropOther, askAgain } = await homesOpen(db, input, item, answer && which?.confirmation.payload.about);
   if (row?.ambiguous) return severalSearches;
   const search = row?.complete ? owned : undefined, scope = search && savedScope(input, search);
   const aboutSaved = savedItems.includes(item), aboutOther = otherItems.includes(item);
@@ -985,7 +989,7 @@ async function changeHome(db: AppDatabase, input: Turn & { phone: string }, chos
  */
 async function stopLookingFor(db: AppDatabase, input: Turn & { phone: string }, answered: Awaited<ReturnType<typeof stopAnswered>>, shown: { saved: boolean }): Promise<Reply> {
   const item = input.homeStop?.item ?? "", { userId, now } = input, scope = stopScope(input, userId);
-  const { row, search: saved, other, replaces, dropOther, askAgain } = await homesOpen(db, input, item);
+  const { row, search: saved, other, replaces, dropOther, askAgain } = await homesOpen(db, input, item, answered?.question.confirmation.payload);
   if (row?.ambiguous) return severalSearches;
   const named = saved && row?.complete ? homeNamed(saved) : undefined;
   if (answered) {
@@ -1001,7 +1005,7 @@ async function stopLookingFor(db: AppDatabase, input: Turn & { phone: string }, 
       return { ...again, body: kept + " " + again.body };
     }
     // The answer is for the homes as they were shown.
-    if (((stopsSaved || answer === "Pause alerts") && (!saved || saved.id !== seen?.id || saved.version !== seen.version)) || (stopsOther && other?.confirmation.id !== seenOther)) return stale;
+    if (((stopsSaved || answer === "Pause alerts") && (!saved || saved.id !== seen?.id || saved.version !== seen.version)) || (stopsOther && other?.confirmation.id !== seenOther)) return notStopped;
     const claimed = await claimDomainConfirmation(db, stopHome, { ...bound, confirmationEventId: input.eventId });
     const after = stopsSaved || answer === "Pause alerts" ? await applySearchAction(db, input, saved!, stopsSaved ? "delete_search" : "pause_search") : undefined;
     // A home that was to replace the search Neo just stopped is now a home of its own.
@@ -1039,7 +1043,7 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
   if (!person) return;
   const chosen = input.choiceId ? input.choiceId.startsWith("pw:which:") : !input.homeChange && whichAnswer.test(text);
   const stopped = input.homeChange || input.homeStop ? undefined : await stopAnswered(db, input, input.userId);
-  if (input.choiceId?.startsWith("pw:stop:") && !stopped) return stale;
+  if (input.choiceId?.startsWith("pw:stop:") && !stopped) return notStopped;
   if (stopped || input.homeStop || (stopLooking.test(text) && !cancel.test(text))) return stopLookingFor(db, { ...input, phone: person.phone }, stopped, shown);
   if (input.homeChange || chosen) return changeHome(db, { ...input, phone: person.phone }, chosen, shown);
   if (!input.choiceId && supply(text) && isHousing(text)) return;
@@ -1334,12 +1338,12 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
       return { body: "I kept your original search. Alerts are unchanged." };
     }
     // Only a button or a reply to the exact preview can resume after another topic. Other typed answers stay immediate,
-    // apart from answers Neo refused because they quoted an older message.
+    // apart from answers Neo refused because they quoted an older message, and answers right after Neo showed the preview again.
     const history = await previousTurns(db, owner, 16);
     const prior = history.find(turn => turn.body && (turn.message_type === "text" || /^pw:[0-9a-f]{32}$/.test(turn.body))
       && pending?.confirmation.idempotencyKey === replaceKey(turn.event_id, turn.body));
     if (!prior?.body) return stale;
-    if (!input.choiceId && !quoted && history.slice(0, history.indexOf(prior)).some(turn => !replaceAnswer.test(turn.body?.trim() ?? ""))) return stale;
+    if (!input.choiceId && !quoted && !(pending && await justAsked(db, input, questionMark(pending.confirmation.id))) && history.slice(0, history.indexOf(prior)).some(turn => !replaceAnswer.test(turn.body?.trim() ?? ""))) return stale;
     // A tap or a quote identifies the exact preview, regardless of the intervening topic.
     // Never resume across a refusal or a turn whose ownership cannot be verified.
     if (history.slice(0, history.indexOf(prior)).some(turn => !turn.body || refusesSave.test(turn.body))) return stale;

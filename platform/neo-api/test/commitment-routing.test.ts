@@ -730,6 +730,13 @@ test("signed planner hints can open a review but never grant consent", async t =
   await tell(costly, "How do I boil rice?", "answer");
   assert.match(await send(costly, used, "interactive"), ended);
   assert.match(await send(costly, used, "interactive"), /no longer current/);
+  // “Ok thanks” may only be polite, and a yes deletes the search.
+  const polite = await searching();
+  await ends(polite, found);
+  await tell(polite, "Ok thanks", "answer");
+  assert.deepEqual(await statuses(polite), ["draft"]);
+  // “No need to keep looking” is not a request to keep nothing.
+  assert.equal(await ends(polite, "No need to keep looking for the apartment"), askStop);
   // While alerts are on they can be paused instead. STOP stays immediate and leaves no alerts to pause.
   const alerting = async () => { const phone = await searching(); for (const words of ["Notify me", "Flexible", "Allow alerts"]) await tell(phone, words); return phone; };
   for (const pick of ["Pause alerts", "pause alerts", "Stop looking"]) {
@@ -773,8 +780,36 @@ test("signed planner hints can open a review but never grant consent", async t =
   assert.ok(again.startsWith(`Okay, nothing changed. Your search is still saved: ${homeLekki}. `) && /Replace your Lekki search with this one\?/.test(again));
   assert.deepEqual(titles(), ["Replace search", "Keep search"]);
   await ends(all, found);
+  // The offer that came back takes the words it asks for. After another topic only its buttons count.
+  for (const words of ["Replace search", "Keep search"]) {
+    const phone = await pair();
+    await ends(phone, found); await tell(phone, "no"); await tell(phone, "How do I boil rice?", "answer");
+    assert.match(await tell(phone, words), /no longer current/, words);
+    await ends(phone, found); await tell(phone, "no");
+    assert.doesNotMatch(await tell(phone, words), /no longer current/, words);
+    assert.deepEqual((await stored(phone)).map(({ area }) => area), [words === "Replace search" ? "Ikeja" : "Lekki"], words);
+  }
+  // Neo can also be asking about a third home. The answer is for the home in the question.
+  for (const pick of ["Stop looking", "Yes", "Keep looking"]) {
+    const phone = await pair();
+    await tell(phone, "I need an apartment");
+    assert.match(await ends(phone, "forget the Ikeja one", "replacement_home"), /three bedroom flat in Ikeja/);
+    const reply = pick === "Yes" ? await tell(phone, pick) : await press(phone, pick);
+    if (pick === "Keep looking") assert.deepEqual(titles(), ["Replace search", "Keep search"]);
+    else assert.match(reply, /^Okay, I won’t look for that home\./);
+    assert.deepEqual([await statuses(phone), (await opened(phone)).map(({ id }) => id).sort()], [["draft"], ["new_home", ...(pick === "Keep looking" ? ["replacement_home"] : []), "saved_home"]], pick);
+  }
+  await ends(all, found);
   assert.equal(await press(all, "Stop both"), "I stopped looking for both homes. You won’t get more alerts for your saved search.");
   assert.deepEqual([await statuses(all), await opened(all)], [["deleted"], []]);
+  // When the offer it names has ended, a late button does nothing and says so. It never stops one home of the two.
+  const overdue = await pair();
+  t.mock.timers.tick(10 * 60_000);
+  await ends(overdue, found);
+  t.mock.timers.tick(6 * 60_000);
+  assert.match(await press(overdue, "Stop both"), /^That option is no longer current\. Nothing changed\. If I’m still looking/);
+  assert.deepEqual(await statuses(overdue), ["draft"]);
+  assert.equal(await ends(overdue, found), askStop);
   for (const [item, pick] of [["", "Only the new one"], ["replacement_home", "Stop looking"]] as const) {
     const phone = await pair();
     await ends(phone, "forget the Ikeja one", item);
