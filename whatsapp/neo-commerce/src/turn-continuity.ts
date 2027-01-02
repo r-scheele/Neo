@@ -150,6 +150,15 @@ export async function loadTurnContext(db: AppDatabase, scope: TurnContinuityScop
   });
 }
 
+/** The same live records with their pointers, for a turn that lets the planner pick one. */
+export async function readTurnRecords(db: AppDatabase, scope: TurnContinuityScope) {
+  return db.transaction(async tx => {
+    await tx.execute("SET LOCAL statement_timeout = '500ms'");
+    // Read as for showing a record, so a list is not cut at the short prompt limit.
+    return readCandidates(tx, scope, { operation: "show", reference: { type: "none" } });
+  });
+}
+
 /** Call from the inbound transaction and dispatch through the existing domain ownership and confirmation checks. */
 export async function resolveTurnTarget(db: AppDatabase, scope: TurnContinuityScope, goal: TurnGoal): Promise<TurnResolution> {
   if (["none", "start", "list"].includes(goal.operation)) return { status: "none" };

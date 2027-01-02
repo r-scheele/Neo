@@ -326,7 +326,9 @@ export function createOpenAiJsonPlannerTransport(config: OpenAiConversationPlann
       if (response.ok) {
         let proposedOutput: Record<string, unknown>;
         try {
-          proposedOutput = parseJsonObject(openAiOutputText(payload), "OpenAI conversation planner output");
+          const call = openAiToolCall(payload);
+          proposedOutput = call ? { ...parseJsonObject(call.arguments, "OpenAI conversation planner tool call"), tool: call.name }
+            : parseJsonObject(openAiOutputText(payload), "OpenAI conversation planner output");
         } catch (error) {
           throw new OpenAiJsonPlannerError("invalid_output", (error as Error).message);
         }
@@ -352,7 +354,15 @@ export function createOpenAiJsonPlannerTransport(config: OpenAiConversationPlann
   return { model, maximumAttempts, generate };
 }
 
-export function createOpenAiConversationPlannerProvider(config: OpenAiConversationPlannerConfig, bindings: { payload: (model: string, input: ConversationPlannerInput) => unknown; interpret: (output: Record<string, unknown>, input: ConversationPlannerInput) => ConversationPlan; promptVersion: string; schemaVersion: string }): ConversationPlanner {
+/** A small first request that either settles the plan or narrows what the second one is asked for. */
+export type PlannerFirstStep = {
+  /** Undefined when this turn goes straight to the full request. */
+  payload: (model: string, input: ConversationPlannerInput) => unknown | undefined;
+  next: (output: Record<string, unknown>, input: ConversationPlannerInput) =>
+    { plan: ConversationPlan } | { input: ConversationPlannerInput };
+};
+
+export function createOpenAiConversationPlannerProvider(config: OpenAiConversationPlannerConfig, bindings: { first?: PlannerFirstStep; payload: (model: string, input: ConversationPlannerInput) => unknown; interpret: (output: Record<string, unknown>, input: ConversationPlannerInput) => ConversationPlan; promptVersion: string; schemaVersion: string }): ConversationPlanner {
   const { model, maximumAttempts, generate } = createOpenAiJsonPlannerTransport(config);
   const capturePlan = async (input: ConversationPlannerInput): Promise<ConversationPlannerCapture> => {
     // Replay capture comes straight here with the stored body, so the webhook's own guard does not cover it.
@@ -361,10 +371,20 @@ export function createOpenAiConversationPlannerProvider(config: OpenAiConversati
         needsClarification: false, clarificationQuestion: "", language: "en-NG", reason: "The message was withheld before planning" };
       return { proposedOutput, effectiveOutput: bindings.interpret(proposedOutput, input) };
     }
-    const { proposedOutput, providerResponseId, providerUsage } = await generate((model) => bindings.payload(model, input));
+    const first = bindings.first;
+    const skips = !first || first.payload(model, input) === undefined;
+    const opening = skips ? undefined : await generate((model) => first.payload(model, input));
+    const step = opening && first!.next(opening.proposedOutput, input);
+    if (step && "plan" in step) {
+      return { proposedOutput: opening.proposedOutput, providerResponseId: opening.providerResponseId, providerUsage: opening.providerUsage,
+        effectiveOutput: { ...step.plan, providerResponseId: opening.providerResponseId, providerUsage: opening.providerUsage } };
+    }
+    const asked = step ? step.input : input;
+    const { proposedOutput, providerResponseId, providerUsage: answered } = await generate((model) => bindings.payload(model, asked));
+    const providerUsage = opening ? addedUsage(opening.providerUsage, answered) : answered;
     return {
       proposedOutput,
-      effectiveOutput: { ...bindings.interpret(proposedOutput, input), providerResponseId, providerUsage },
+      effectiveOutput: { ...bindings.interpret(proposedOutput, asked), providerResponseId, providerUsage },
       providerResponseId,
       providerUsage,
     };
@@ -374,7 +394,7 @@ export function createOpenAiConversationPlannerProvider(config: OpenAiConversati
     model,
     promptVersion: bindings.promptVersion,
     schemaVersion: bindings.schemaVersion,
-    providerRequestsPerPlan: maximumAttempts,
+    providerRequestsPerPlan: maximumAttempts * (bindings.first ? 2 : 1),
     capturePlan,
     async plan(input) {
       return (await capturePlan(input)).effectiveOutput;
@@ -551,6 +571,23 @@ function openAiOutputText(payload: unknown): string {
   }
 
   throw new Error("OpenAI conversation planner response did not include output text.");
+}
+
+function addedUsage(first: ConversationPlan["providerUsage"], second: ConversationPlan["providerUsage"]): ConversationPlan["providerUsage"] {
+  if (!first || !second) return second ?? first;
+  const add = (a?: number, b?: number) => a === undefined && b === undefined ? undefined : (a ?? 0) + (b ?? 0);
+  return { inputTokens: add(first.inputTokens, second.inputTokens), cachedInputTokens: add(first.cachedInputTokens, second.cachedInputTokens),
+    outputTokens: add(first.outputTokens, second.outputTokens), totalTokens: add(first.totalTokens, second.totalTokens) };
+}
+
+function openAiToolCall(payload: unknown): { name: string; arguments: string } | undefined {
+  const output = recordValue(payload)?.output;
+  for (const item of Array.isArray(output) ? output : []) {
+    const call = recordValue(item);
+    if (call?.type === "function_call" && typeof call.name === "string" && typeof call.arguments === "string") {
+      return { name: call.name, arguments: call.arguments };
+    }
+  }
 }
 
 function openAiPlannerUsage(payload: unknown): ConversationPlan["providerUsage"] {

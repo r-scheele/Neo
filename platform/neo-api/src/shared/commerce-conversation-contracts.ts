@@ -1,3 +1,4 @@
+import type { TurnContinuityState } from "./conversation-continuity";
 import type { TurnCapabilityId } from "./turn-capabilities";
 import type { AssistantTurnRunner } from "./assistant-turn";
 import { type DisputeType } from "./domain";
@@ -231,6 +232,10 @@ export function withoutBoundChoiceState<T extends ChatMetadata | undefined>(meta
 }
 
 export type ChatMetadata = {
+  /** Pointers to the records last shown, so “that one” can be followed. No labels or message text. */
+  turnContinuity?: TurnContinuityState;
+  /** Native only: short redacted lines of what was asked and which tool was chosen. */
+  plannerTurns?: PlannerTurns;
   listingPrice?: {
     userId: string; routeId: string; tenantId: string; expiresAt: number;
     target?: { reference: string; version: number };
@@ -349,6 +354,11 @@ export type ConversationPlan = {
   purpose?: typeof TURN_PURPOSES[number];
   /** The `OpenItem.id` the message is about. A hint like the rest of the plan: an id that is not open counts as none. */
   openItem?: string;
+  savedRecord?: SavedRecordChoice;
+  /** Native only: the person asked to see everything Neo keeps for them. A read; nothing changes. */
+  showSaved?: true;
+  /** Native only: what to remember of this decision. Kept with the chat session, never in the replay record. */
+  plannerTurn?: { line: string; last?: string };
   /** The message is about the photo they sent a little earlier. Only offered while there is one. */
   aboutPhoto?: boolean;
   /** Set locally when the unknown-intent rule alone supplied the question. */
@@ -396,6 +406,25 @@ export type OpenItem = {
   waitingFor?: string;
 };
 
+/** One of the sender's own saved records, as the planner sees it. `id` is a local name for this turn, never a database id. */
+export type SavedRecord = { id: string; kind: "home_search" | "reminder" | "item_request" | "listing"; label: string; state?: string };
+
+export const SAVED_RECORD_OPERATIONS = ["show", "continue", "revise", "pause", "resume", "cancel", "complete"] as const;
+/** Which saved record the message is about and what the person wants with it. A hint: nothing changes without its own confirmation. */
+export type SavedRecordChoice = {
+  operation: typeof SAVED_RECORD_OPERATIONS[number];
+  /** A `SavedRecord.id` from this turn. */
+  id?: string;
+  kind?: SavedRecord["kind"];
+  /** The person's own word for a reminder, whose text the planner is never given, or a label two records share. */
+  words?: string;
+  /** The one just discussed. */
+  focus?: true;
+};
+
+/** What Native's first decision remembers of a chat: its last few choices, and the record “it” can mean. */
+export type PlannerTurns = { lines: readonly string[]; last?: string };
+
 export type ConversationPlannerInput = {
   body?: string;
   messageType: MessageType;
@@ -409,6 +438,13 @@ export type ConversationPlannerInput = {
   offered?: readonly TurnCapabilityId[];
   /** Redacted, and sent to the planner only: it is left out of the record kept for replay. */
   openItems?: readonly OpenItem[];
+  /** Native only. Redacted, and left out of the record kept for replay. */
+  savedRecords?: readonly SavedRecord[];
+  /** Native only: its earlier choices in this chat and the record last opened. Left out of the replay record. */
+  earlierTurns?: readonly string[];
+  lastRecord?: string;
+  /** Native only: the first decision, when a second request is still needed for the home details. */
+  decided?: ConversationPlan;
   /** Redacted recent turns for Native only, omitted from replay. */
   recent?: ConversationHistory["recent"];
   /** The question Neo just asked because it did not understand, so the answer can be read with it. */
@@ -425,6 +461,7 @@ export type ConversationPlannerCapture = {
 export type ConversationPlanner = {
   name: string;
   usesRecentHistory?: boolean;
+  usesSavedRecords?: boolean;
   model?: string;
   promptVersion?: string;
   schemaVersion?: string;

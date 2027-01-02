@@ -224,13 +224,54 @@ Set `STAGING_NATIVE_PLANNER_ENABLED=true` on the isolated staging API and worker
 Leave the existing model, credentials, route and consent settings unchanged. Unset it or set it to
 `false` and restart to restore the previous planner. Mock AI still skips hosted planning.
 
-For turns that need planning, `whatsapp/neo-commerce/src/native-router.ts` asks for one capability
-and only its arguments. When Native cannot tell what the person means, Neo asks one question,
-ignores any proposed task and supplies that question to the next reading within 30 minutes. The server checks the decision against the capabilities offered for that
-person. It keeps the original message and passes the decision to the existing handlers. Explicit
-buttons, confirmations, delivery and permissions still belong to those handlers. Native does not
-activate alerts or send reminders by itself.
+A typed message is first decided by one tool call (`whatsapp/neo-commerce/src/native-router.ts`). The
+tools are: use a saved record, show everything saved, set a home alert, set a reminder, find or browse
+products, track an order, sell an item, see shop orders or customers, change or verify their shop,
+delete data, ask which, and talk. Only tools for
+capabilities offered to that person are listed. The request holds the instructions, up to six short
+lines of this chat’s earlier choices (redacted message and tool), the saved records, the one last
+opened and the latest message. It does not include Neo’s replies. Its wording and layout are the
+measured ones: change them only with a new measurement and a new prompt version. The choice lines are
+kept with the chat session and are left out of replay records.
 
-Check for `neo-native-router-v1` and `neo-native-decision-v1` in planner records. Run
+A second request is made only to read home details: for a home alert, or for a change to the one saved
+home. It fills in area, size, rent and the open item, and never changes what the first call decided. A
+change with no new detail opens the home card instead.
+
+A turn where Neo is already waiting for an answer, a photo follow-up and a non-text message use one
+routing request over every offered capability, with its arguments. The tool list has no choice for
+those. When Native cannot tell what the person means, Neo asks one question and reads the answer with
+it within 30 minutes. The server checks every decision against the capabilities offered. It keeps the
+original message and passes the decision to the existing handlers. Explicit buttons, confirmations,
+delivery and permissions still belong to those handlers. Native does not activate alerts or send
+reminders by itself.
+
+### Saved records
+
+With private turns on, a typed message can point at something the person saved: a home search, a
+reminder, an item request (when saved requests are on) or their own listing. `saved-record-turn.ts`
+reads them from the live records, at most ten of a kind.
+
+- The model sees each record’s kind, redacted label and state. It never sees a database id. The record
+  list carries no reminder text: every reminder reads “a reminder”, and the person’s own word for one
+  is matched on the server. The home-details and routing requests read the last six chat messages,
+  which can contain what Neo said about a reminder.
+- Item and listing names are sent to the model provider.
+- Records are offered only on a typed turn that could open one. A pending payment or a step waiting
+  for typed words keeps the message.
+- A record that was not listed on that turn is refused, never swapped for another record.
+- Asking what Neo keeps shows the same overview as “show my activity”.
+- When Neo can’t tell which reminder is meant, it lists them to choose from.
+- Opening a record shows its existing card, and any change keeps that card’s button and confirmation:
+  the reminder card, the saved request card (pause, resume, cancel and found ask to confirm) or the
+  listing detail. A home search is shown, and its card’s buttons change or stop it.
+- “That one” follows the record the decision last picked, and opens the record last opened this way for
+  up to three days. Records shown by other replies are not remembered yet.
+- Saved records and the choice are left out of replay records.
+
+Check for `neo-native-router-v3` and `neo-native-decision-v2` in planner records. Run
 `node --import tsx --test test/native-*.test.ts` from the API with an isolated test database.
-These tests simulate the model and WhatsApp. They establish routing and state handling only.
+These tests simulate the model and WhatsApp. They establish routing and state handling only. Keep
+the flag off until Native reaches the agreed accuracy on cases it was not built against. On the 120
+development cases, the decision request measured the same as the prototype on a local on-device model
+(83 capabilities and 33 of 34 records), before the overview and shop settings tools were added.

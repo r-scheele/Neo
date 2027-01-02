@@ -47,7 +47,7 @@ import { inOrder, inOrderOnOneLine } from "../../../platform/neo-api/src/shared/
 import { activePayoutAccountForMerchant } from "../../../platform/neo-api/src/shared/identity";
 import { payoutTransferAttemptsForOwner } from "../../../platform/neo-api/src/shared/payout-execution";
 import { payoutEligibilityForOwner } from "../../../platform/neo-api/src/shared/payout-verification";
-import { canonicalEntryFromVerifiedRoute, insertCanonicalUser, isCanonicalParticipantTenant, resolveCanonicalParticipant } from "../../../platform/neo-api/src/shared/identity";
+import { canonicalEntryFromVerifiedRoute, canonicalParticipantPhoneKeyOf, insertCanonicalUser, isCanonicalParticipantTenant, resolveCanonicalParticipant } from "../../../platform/neo-api/src/shared/identity";
 import { createPrivacyDeletionRequest, getPrivacyRequest, privacyDeletionRequestForPhone, type PrivacyRequestRecord } from "../../../platform/neo-api/src/shared/privacy";
 import { privacyDeletionChannelAdapter, privacyDeletionReviewBody, type PrivacyChannelOutcome, type PrivacyDeletionChannelAdapter } from "../../../platform/neo-api/src/shared/privacy-channel-adapter";
 import { orderRemedyCancellationSummary, orderRemedyChannelAdapter, orderRemedyRefundStatus, orderRemedyRefundSummary, type OrderRemedyChannelAdapter, type OrderRemedyChannelOutcome } from "../../../platform/neo-api/src/shared/order-remedy-channel-adapter";
@@ -71,8 +71,8 @@ import { claimsFollowUp, UNSAVED_FOLLOW_UP, unprovenPaymentReply, asksAboutWebAc
 import { composeWebLookupReply, detectWebLookupRequest, formatWebLookupUnavailableReply, type WebLookupProvider, type WebLookupReplyResult } from "../../../platform/neo-api/src/shared/conversation-web-lookup";
 import { commerceChatCapabilities } from "./commerce-capabilities";
 import { nativeRecent } from "./native-context";
-import { nativePayload, nativePlan } from "./native-router";
-import { capabilitiesForTurn, offeredVocabulary, plannerInstructions, withinCapabilities } from "../../../platform/neo-api/src/shared/turn-capabilities";
+import { nativeDecides, nativeDecision, nativeDecisionPayload, nativePayload, nativePlan } from "./native-router";
+import { capabilitiesForTurn, offeredVocabulary, plannerInstructions, withinCapabilities, type TurnCapabilityId } from "../../../platform/neo-api/src/shared/turn-capabilities";
 import type { WhatsAppInboundWebhookEvent, WhatsAppProvider, WhatsAppOutboundMessage, WhatsAppOutboundDelivery, WhatsAppOutboundMessagePayload } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
 import { DEFAULT_PRESENTATION_ROUTE_CAPABILITIES, offerIdFromControlId, renderPresentation, resolveOfferReply, type Interaction, type InteractionChoice, type InteractionScope, type PresentationOffer } from "../../../platform/neo-api/src/shared/presentation";
 import { TURN_PURPOSES, withoutBoundChoiceState } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
@@ -87,6 +87,8 @@ import { asksAboutPhoto, recentPhoto } from "./shopping-photo-reference";
 import { expired as expiredPrivateReply, openItemsFor, preparePrivateTurn, privateRouteAllowed, verifiedPrivateHomesRoute, type PrivateTurnOptions } from "./private-turn";
 import { preparePreferenceTurn, replyPreferencesFor } from "./preference-turn";
 import { activityIntent, activityView } from "./activity-turn";
+import { loadSavedRecords, savedRecordReply, type SavedRecords } from "./saved-record-turn";
+import { recordTurnOutcome, type TurnContinuityScope } from "./turn-continuity";
 import { itemDeliveryIntent, itemDeliveryTurn } from "./item-delivery-turn";
 import { itemInterestIntent, itemInterestReply, type InterestDestination } from "./item-interest-turn";
 import { publicHousingSearch } from "../../../platform/neo-api/src/homes/public-housing-search";
@@ -431,18 +433,62 @@ export function createNativeConversationPlanner(config: OpenAiConversationPlanne
   return buildPlanner(config, true);
 }
 
+// The second Native request fills in home details only.
+const askedFor = (input: ConversationPlannerInput): readonly TurnCapabilityId[] => input.decided ? ["homes"] : plannerCapabilities(input);
+
+/** Both safety checks, then the saved record or overview the person meant if they leave the turn neutral. */
+function decidedPlan(decision: ReturnType<typeof nativeDecision>, input: ConversationPlannerInput): ConversationPlan {
+  const allowed = withinCapabilities(normalizeConversationPlan(decision.raw), plannerCapabilities(input));
+  const checked = constrainConversationPlan(allowed, input);
+  // The safety rules read the message too. When they make something else of it, theirs stands and no record is opened.
+  const opens = (decision.record || decision.overview) && !isWithheldMessage(input.body) && plannerCapabilities(input).includes("activities")
+    && !allowed.unclear && !allowed.needsClarification && checked.intent === "unknown" && checked.action === "none"
+    && !checked.requiredTools?.length && !checked.requiresConfirmation && !checked.confirmationProvided && !checked.proposedStateChanges?.length;
+  // Neo marks any plan without an intent as a question to ask. Opening a record is not one.
+  return { ...(opens ? { ...allowed, needsClarification: false, clarificationQuestion: "",
+      ...(decision.record ? { savedRecord: decision.record } : { showSaved: true as const }) } : checked),
+    plannerTurn: decision.turn };
+}
+
 function buildPlanner(config: OpenAiConversationPlannerConfig, native: boolean): ConversationPlanner {
   const fields = (input: ConversationPlannerInput) => plannerFormat(input).schema.properties;
-  return { usesRecentHistory: native, ...createOpenAiConversationPlannerProvider(config, native ? {
-    payload: (model, input) => nativePayload(model, input, plannerCapabilities(input), fields(input)),
+  return { usesRecentHistory: native, usesSavedRecords: native, ...createOpenAiConversationPlannerProvider(config, native ? {
+    first: {
+      payload: (model, input) => nativeDecides(input, plannerCapabilities(input))
+        ? nativeDecisionPayload(model, input, plannerCapabilities(input)) : undefined,
+      next: (output, input) => {
+        const decision = nativeDecision(output, input, plannerCapabilities(input));
+        const plan = decidedPlan(decision, input);
+        // A home alert, or a new detail for the one saved home, needs the words read once more.
+        const homes = input.savedRecords?.filter(record => record.kind === "home_search") ?? [];
+        const needsDetails = plan.purpose === "request_home_alert"
+          || (plan.savedRecord?.kind === "home_search" && plan.savedRecord.operation === "revise" && homes.length === 1);
+        return needsDetails && plannerCapabilities(input).includes("homes") ? { input: { ...input, decided: plan } } : { plan };
+      },
+    },
+    payload: (model, input) => nativePayload(model, input, askedFor(input), fields(input)),
     interpret: (output, input) => {
+      // The safety rules below still see everything this person was offered.
       const offered = plannerCapabilities(input);
-      const plan = isWithheldMessage(input.body) ? output : nativePlan(output, offered, fields(input));
+      const plan = isWithheldMessage(input.body) ? output : nativePlan(output, askedFor(input), fields(input));
+      const decided = input.decided;
+      if (decided) {
+        // The decision stands. Only the home details come from this answer.
+        const details = normalizeConversationPlan(plan);
+        const entities = details.extractedEntities;
+        const changed = Boolean(entities?.location || entities?.size || entities?.maximumPriceNaira || entities?.otherWishes);
+        if (decided.savedRecord) {
+          if (!changed) return decided;
+          const { savedRecord: _opened, ...rest } = decided;
+          return { ...rest, purpose: "change_home" as const, extractedEntities: entities, ...(details.openItem && { openItem: details.openItem }) };
+        }
+        return { ...decided, ...(entities && { extractedEntities: entities }), ...(details.openItem && { openItem: details.openItem }) };
+      }
       const checked = withinCapabilities(normalizeConversationPlan(plan), offered);
       return checked.unclear ? checked : constrainConversationPlan(checked, input);
     },
-    promptVersion: "neo-native-router-v1",
-    schemaVersion: "neo-native-decision-v1",
+    promptVersion: "neo-native-router-v3",
+    schemaVersion: "neo-native-decision-v2",
   } : {
     payload: openAiConversationPlannerPayload,
     interpret: (output, input) => constrainConversationPlan(withinCapabilities(normalizeConversationPlan(output), plannerCapabilities(input)), input),
@@ -844,11 +890,35 @@ export async function ingestWhatsAppWebhook(
   const readHistory = () => history ??= existingSession
     ? readConversationHistory(db, existingSession.id, event.fromPhoneNumber, now).catch(() => undefined)
     : Promise.resolve(undefined);
+  // Read once, and only for a planner that can point at a record. Each holds for this turn alone.
+  let savedRecords: SavedRecords | undefined;
+  let savedRecordScope: TurnContinuityScope | undefined;
+  let savedRecordsRead = false;
+  const readSavedRecords = async () => {
+    if (savedRecordsRead) return savedRecords;
+    savedRecordsRead = true;
+    const route = event.channelRoute, phone = canonicalParticipantPhoneKeyOf(event.fromPhoneNumber);
+    if (!conversationPlanner.usesSavedRecords || !privateEnabled || !route || !phone || !existingSession || !personalRoute
+        || event.messageType !== "text" || event.forwarded || !canStartPrivateTurn || input.lateEvent || conversationSupportHold
+        // A step waiting for typed words keeps them, so the planner is not offered anything else to do with them.
+        || existingSession.state === "buyer_order_payment_pending"
+        || awaitsTypedStepAnswer(existingSession, readChatMetadata(existingSession), now)) return;
+    const context = canonicalEntryFromVerifiedRoute(route, phone, input.inboxEvent?.id);
+    if (!context) return;
+    savedRecordScope = { context, chatSessionId: existingSession.id, actorUserId: existingSession.userId ?? undefined,
+      homesTenantId: homesHere || undefined, now, state: readChatMetadata(existingSession).turnContinuity };
+    const kinds = ["home_search", "reminder", "listing", ...(input.savedRequestsEnabled ? ["item_request" as const] : [])] as const;
+    return savedRecords = await loadSavedRecords(db, savedRecordScope!, kinds);
+  };
+  let openedRecord: { scope: TurnContinuityScope; target: NonNullable<Parameters<typeof recordTurnOutcome>[2]["target"]> } | undefined;
   const inputForPlan = async () => {
     if (existingSession) plannerInput.neoAsked = await askedBecauseUnclear(db, existingSession.id, now);
     if (privateEnabled && homesHere) plannerInput.openItems = await (openItems ??= openItemsFor(db, event, now, homesHere, { sessionId: existingSession?.id, inboundEventId: input.inboxEvent?.id }));
-    // Keep history off the shared input recorded for replay.
-    return conversationPlanner.usesRecentHistory ? { ...plannerInput, recent: nativeRecent(await readHistory()) } : plannerInput;
+    const saved = await readSavedRecords();
+    const memory = conversationPlanner.usesSavedRecords && existingSession ? readChatMetadata(existingSession).plannerTurns : undefined;
+    // Keep history and records off the shared input recorded for replay.
+    return conversationPlanner.usesRecentHistory ? { ...plannerInput, recent: nativeRecent(await readHistory()),
+      ...(saved && { savedRecords: saved.records }), ...(memory && { earlierTurns: memory.lines, lastRecord: memory.last }) } : plannerInput;
   };
   const activityTurn = personalRoute && (input.savedRequestsEnabled || privateEnabled) && activityIntent(event, privateEnabled);
   const sale = canNavigate && existingSession
@@ -1228,6 +1298,33 @@ export async function ingestWhatsAppWebhook(
       : "Which activity do you mean, and what should I change? Nothing was saved." });
     navigation = true;
     plan = { ...groundGreetingPlan(undefined), reason: "Review a requested activity without taking action" };
+  }
+  // A saved record the planner pointed at is shown with its own card. Same guards as a purpose: only an unclaimed turn.
+  if (((plan.savedRecord && savedRecords && savedRecordScope) || plan.showSaved) && openTurn && canStartPrivateTurn && !navigation && !itemSearch
+      && choosesOnlyPurpose(plan) && !event.forwarded
+      && !savedRequestOwned && !privateReply && !jobTurn && !sellerContact && !priceSearch && !savedRequestPrompt
+      && !requestedOrderRemedy && !nativeReturnContinuation && !nativePaymentReceipt && !explicitOrderTracking
+      && !plannerRecovery) {
+    const choice = plan.savedRecord, loaded = savedRecords, scope = savedRecordScope!, route = event.channelRoute!;
+    const ownerEntry = channel ? await input.ownerEntry?.(channel) : undefined;
+    privateTurn = async (tx, userId, focus) => {
+      const phone = canonicalParticipantPhoneKeyOf(event.fromPhoneNumber);
+      if (!phone || userId !== existingSession!.userId) return expiredPrivateReply("shopping");
+      // The overview is the same read as “show my activity”.
+      if (!choice) {
+        return presentPrivateReply("activity", await activityView(tx, { ...event, body: "show my activity" }, userId, now, true, homesHere || undefined));
+      }
+      const shown = await savedRecordReply(tx, { event, scope: { ...scope, actorUserId: userId }, context: scope.context, userId, phone, loaded: loaded!, choice,
+        focus, routeBinding: routeConversationIdentity ?? existingSession!.id, ownerEntry, listingTurn, alertsAvailable: Boolean(input.itemAlertsAvailable),
+        deliveryAvailableAt: async dueAt => await input.reminderDeliveryAvailable?.(route, phone, dueAt, tx) === true });
+      if (shown.target) openedRecord = { scope: { ...scope, actorUserId: userId }, target: shown.target };
+      return shown.message;
+    };
+    navigation = true;
+    plan = { ...groundGreetingPlan(undefined), reason: "Show a saved record without changing it" };
+  } else if (plan.savedRecord || plan.showSaved) {
+    // Another part of Neo claimed the turn or a guard refused it: nothing is opened and the message is still answered.
+    plan = { ...plan, savedRecord: undefined, showSaved: undefined, conversationalAct: "chat" };
   }
   let decisionTrace = createConversationDecisionTrace(plan, event.body);
   let route = routeFromConversationPlan(
@@ -2939,6 +3036,8 @@ export async function ingestWhatsAppWebhook(
       commerceState = previousCommerceState;
       outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider,
         await privateTurn(transaction, user.id, turnFocus), now);
+      if (openedRecord) nextMetadata = { ...metadata, turnContinuity: recordTurnOutcome(openedRecord.scope, metadata.turnContinuity,
+        { capability: openedRecord.target.kind, outcome: "shown", target: openedRecord.target }) };
       // Delivery, retries and a text fallback keep this column, so a later quote can be matched to what the message showed.
       if (turnFocus.shows?.length) await transaction.execute(
         "UPDATE message_events SET parsed_intent=concat_ws(' ', parsed_intent, $2::text) WHERE id=$1", [outboundMessage.id, turnFocus.shows.join(" ")]);
@@ -3666,7 +3765,12 @@ export async function ingestWhatsAppWebhook(
       now,
     });
     commerceState.focus = turnFocus.next;
-    nextMetadata = commerceEnabled ? { ...nextMetadata, commerceState } : storedMetadata;
+    nextMetadata = commerceEnabled ? { ...nextMetadata, commerceState }
+      : openedRecord ? { ...storedMetadata, turnContinuity: nextMetadata.turnContinuity } : storedMetadata;
+    const plannerTurn = planned.plannerTurn;
+    // What the planner decided this turn, so the next decision can read “that one” the same way.
+    if (plannerTurn) nextMetadata = { ...nextMetadata, plannerTurns: { last: plannerTurn.last,
+      lines: [...(nextMetadata.plannerTurns?.lines ?? storedMetadata.plannerTurns?.lines ?? []), plannerTurn.line].slice(-6) } };
     if (!commerceEnabled) {
       roleContext = "unknown";
       // A paused checkout must still accept its receipt after Commerce is switched back on.
@@ -3775,11 +3879,12 @@ export async function ingestWhatsAppWebhook(
           catalogueCart: Boolean(event.catalogOrder),
           flowType: event.flowResponse?.flow_type,
         },
-        plannerInput: { ...plannerInput, openItems: undefined },
+        plannerInput: { ...plannerInput, openItems: undefined, session: plannerInput.session && { ...plannerInput.session,
+          metadata: { ...(plannerInput.session.metadata as ChatMetadata | undefined), plannerTurns: undefined } } },
       },
       planner: {
-        proposedOutput: { ...planned, openItem: undefined },
-        effectiveOutput: { ...plan, openItem: undefined },
+        proposedOutput: { ...planned, openItem: undefined, savedRecord: undefined, plannerTurn: undefined, showSaved: undefined },
+        effectiveOutput: { ...plan, openItem: undefined, savedRecord: undefined, plannerTurn: undefined, showSaved: undefined },
         providerResponseId: plan.providerResponseId,
       },
       decision: {
@@ -10101,6 +10206,9 @@ function resetEphemeralConversationMetadata(metadata: ChatMetadata): ChatMetadat
     buyerDiscovery: metadata.buyerDiscovery && ["ordered", "paid"].includes(metadata.buyerDiscovery.step) ? metadata.buyerDiscovery : undefined,
     presentation: metadata.presentation,
     commerceState: metadata.commerceState,
+    // Pointers with their own expiry: a pause in the chat does not end “that one”.
+    turnContinuity: metadata.turnContinuity,
+    plannerTurns: metadata.plannerTurns,
   };
 }
 

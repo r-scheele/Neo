@@ -1,8 +1,9 @@
 // Native's one decision per message, using the same capability records as the executor.
 // Never replay model-generated commands as if the sender had typed them.
-import type { ConversationPlannerInput } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
+import { SAVED_RECORD_OPERATIONS, type ConversationPlan, type ConversationPlannerInput, type SavedRecord, type SavedRecordChoice } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
 import { TURN_CAPABILITIES, type TurnCapabilityId } from "../../../platform/neo-api/src/shared/turn-capabilities";
 import type { PlannerFields } from "./commerce-conversation";
+import { redactedConversationHistory } from "../../../platform/neo-api/src/shared/conversation-about-neo";
 import { nativeContext } from "./native-context";
 
 type Fields = Record<string, unknown>;
@@ -32,6 +33,133 @@ function argumentsFor(name: TurnCapabilityId, fields: PlannerFields) {
   return args;
 }
 
+// The first decision is one tool call. Its instructions, tools and message layout are the ones measured for
+// issue #953; change them only with a new measurement and a new prompt version.
+const LAST = "the one just discussed", UNCLEAR = "not clear which";
+const KEPT_TURNS = 6;
+const TOOLS = {
+  use_saved_record: { offered: "activities", description: "See, check for news on, return to, change, pause, resume, cancel or finish something Neo already keeps for them." },
+  show_saved: { offered: "activities", description: "List everything Neo keeps for them, when they ask what is saved, running or waiting." },
+  set_home_alert: { offered: "homes", description: "Be told when a home to rent turns up." },
+  set_reminder: { offered: "reminders", description: "Set a new reminder for the person themself." },
+  find_products: { offered: "shopping", description: "Find a product to buy. Never for a home to rent." },
+  browse_products: { offered: "shopping", description: "See what is for sale in general." },
+  track_order: { offered: "orders", description: "Check an order they placed." },
+  sell_item: { offered: "sell_item", description: "Sell something of their own." },
+  shop_orders: { offered: "shop", description: "See orders in the shop they own." },
+  shop_customers: { offered: "shop", description: "See customers of the shop they own." },
+  shop_settings: { offered: "shop", description: "Change or verify their own shop: its details, payout account or verification." },
+  delete_my_data: { offered: "privacy", description: "Ask for their Neo data to be deleted." },
+  ask_which: { offered: "conversation", description: "Ask one short question, only when two things fit equally well." },
+  talk: { offered: "conversation", description: "Anything else: conversation, questions, advice, greetings, thanks." },
+} as const;
+type Tool = keyof typeof TOOLS;
+const SHOP_SETTINGS = { "shop details or verification": "seller_registration", "payout account": "seller_payouts" } as const;
+const KIND: Record<SavedRecord["kind"], string> = { home_search: "home search", item_request: "request to find an item",
+  listing: "item they are selling", reminder: "reminder" };
+
+const CHOOSE = "You choose what Neo does with one WhatsApp message. Neo is a personal assistant; people write in English, Pidgin and with typing mistakes. "
+  + "Choose exactly one tool for the latest message. A person has several things open at once and moves between them. "
+  + "Use a saved record only when they mean one of the records listed. Questions, facts, advice, feelings and writing help are talk, even about the same subject.\n"
+  + "Examples, when Neo keeps a request for a blue kettle, a house search in Ajah and a reminder:\n"
+  + "- any luck with the kettle -> use_saved_record, show\n- I don buy am already -> use_saved_record, complete\n- hold the house one small -> use_saved_record, pause\n"
+  + "- make it a bigger one -> use_saved_record, revise\n- I don take the medicine -> use_saved_record, a reminder, complete, words: medicine\n- how kettle dey work -> talk\n- what are you keeping for me -> show_saved\n"
+  + "- how you dey -> talk\n- which country get the most people -> talk\n- I need a phone charger -> find_products\n- stop my search, when two searches fit -> ask_which";
+
+// Neo does not give a model the text of a reminder, so all reminders are one choice and the person's word tells them apart.
+const option = (record: SavedRecord) => record.kind === "reminder" ? "a reminder" : KIND[record.kind] + ": " + record.label;
+
+/** A step that is already waiting for an answer keeps the full routing request: the first decision has no tool for it. */
+export function nativeDecides(input: ConversationPlannerInput, offered: readonly TurnCapabilityId[]) {
+  return input.messageType === "text" && !input.neoAsked && !offered.includes("shown_photo")
+    && !input.openItems?.some(item => item.waitingFor);
+}
+
+function tools(input: ConversationPlannerInput, offered: readonly TurnCapabilityId[]) {
+  const can = new Set<string>(["conversation", "privacy", ...offered]);
+  const records = input.savedRecords ?? [];
+  const string = { type: "string" };
+  const parameters = (name: Tool): Fields => {
+    if (name === "use_saved_record") return object({
+      record: { type: "string", enum: [...new Set(records.map(option)), ...(input.lastRecord ? [LAST] : []), UNCLEAR] },
+      words: { type: "string", description: "The person's own word for it, such as shoes or dentist" },
+      operation: choice(SAVED_RECORD_OPERATIONS),
+    });
+    if (name === "find_products") return object({ query: string, max_price_naira: { type: "integer",
+      minimum: Number.MIN_SAFE_INTEGER, maximum: Number.MAX_SAFE_INTEGER, description: "0 when they gave none" } });
+    if (name === "shop_settings") return object({ about: choice(Object.keys(SHOP_SETTINGS)) });
+    return object(name === "ask_which" ? { question: string } : {});
+  };
+  return (Object.keys(TOOLS) as Tool[]).filter(name => can.has(TOOLS[name].offered) && (records.length || name !== "use_saved_record"))
+    .map(name => ({ type: "function", name, description: TOOLS[name].description, parameters: parameters(name), strict: true }));
+}
+
+/** The person's own records become the only values the model may pick, so it cannot describe one that is not there. */
+export function nativeDecisionPayload(model: string, input: ConversationPlannerInput, offered: readonly TurnCapabilityId[]) {
+  const saved = (input.savedRecords ?? []).map(record => "- " + option(record) + (record.state ? " (" + record.state + ")" : "")).join("\n") || "- nothing";
+  const earlier = input.earlierTurns?.slice(-KEPT_TURNS) ?? [];
+  const content = (earlier.length ? "Earlier messages:\n" + earlier.join("\n") + "\n\n" : "")
+    + "Neo already keeps:\n" + saved + (input.lastRecord ? "\nJust discussed: " + input.lastRecord : "") + "\n\nLatest message: " + (input.body ?? "");
+  return { model, input: [{ role: "system", content: CHOOSE }, { role: "user", content }],
+    tools: tools(input, offered), tool_choice: "required", parallel_tool_calls: false };
+}
+
+const STOP_WORDS = /^(?:a|an|the|my|that|this|one|other|reminders?|cancel|stop|show|pause|resume|it)$/;
+const naira = (value: unknown) => Number.isSafeInteger(value) && Number(value) > 0 ? Number(value) : undefined;
+
+/** Which record the person meant. A record that was not listed this turn is refused, never swapped for another. */
+function recordChoice(args: Fields, input: ConversationPlannerInput): SavedRecordChoice {
+  const operation = SAVED_RECORD_OPERATIONS.find(value => value === args.operation);
+  const picked = args.record;
+  const matches = input.savedRecords?.filter(record => option(record) === picked) ?? [];
+  if (!operation || !(matches.length || picked === UNCLEAR || (picked === LAST && input.lastRecord))) throw new Error("Invalid Native choice");
+  if (picked === LAST) return { operation, focus: true };
+  const record = matches[0];
+  if (!record) return { operation };
+  if (record.kind !== "reminder") {
+    return matches.length === 1 ? { operation, kind: record.kind, id: record.id } : { operation, kind: record.kind, words: record.label };
+  }
+  const words = String(args.words ?? "").toLowerCase().replace(/[^\p{L}\p{N} ]/gu, " ").split(/\s+/)
+    .filter(word => word && !STOP_WORDS.test(word)).join(" ").slice(0, 80);
+  return { operation, kind: "reminder", ...(words && { words }) };
+}
+
+/** One tool call as a plan Neo already understands, and the line that reminds the next decision of it. */
+export function nativeDecision(output: Fields, input: ConversationPlannerInput, offered: readonly TurnCapabilityId[]) {
+  const name = tools(input, offered).find(tool => tool.name === output.tool)?.name;
+  if (!name) throw new Error("Invalid Native choice");
+  const plan: ConversationPlan = { intent: "unknown", roleContext: "unknown", confidence: 0.95, replyMode: "text", action: "none", selectionIndex: 0,
+    needsClarification: false, clarificationQuestion: "", language: "en-NG", reason: "Native: " + name, purpose: "answer" };
+  const record = name === "use_saved_record" ? recordChoice(output, input) : undefined;
+  const raw: ConversationPlan = (() => {
+    switch (name) {
+      case "use_saved_record": case "show_saved": return plan;
+      case "shop_settings": return { ...plan, roleContext: "seller",
+        intent: SHOP_SETTINGS[output.about as keyof typeof SHOP_SETTINGS] ?? "seller_registration" };
+      case "set_home_alert": return { ...plan, purpose: "request_home_alert" };
+      case "set_reminder": return { ...plan, purpose: "request_reminder" };
+      case "find_products": return { ...plan, intent: "buyer_discovery", roleContext: "buyer", extractedEntities: {
+        productQuery: String(output.query ?? ""), ...(naira(output.max_price_naira) && { maximumPriceNaira: naira(output.max_price_naira) }) } };
+      case "browse_products": return { ...plan, intent: "buyer_discovery", roleContext: "buyer", catalogueOverview: true };
+      case "track_order": return { ...plan, intent: "order_tracking", roleContext: "buyer" };
+      case "sell_item": return { ...plan, intent: "product_creation", roleContext: "seller" };
+      case "shop_orders": return { ...plan, intent: "seller_orders", roleContext: "seller" };
+      case "shop_customers": return { ...plan, intent: "seller_customers", roleContext: "seller" };
+      case "delete_my_data": return { ...plan, intent: "privacy_request" };
+      // Not understood, so Neo asks, remembers that it asked and reads the answer with its question.
+      case "ask_which": return { ...plan, needsClarification: true, understood: false,
+        clarificationQuestion: String(output.question ?? "").slice(0, 200) || "Which one do you mean?" } as ConversationPlan;
+      case "talk": return { ...plan, conversationalAct: "chat" };
+    }
+  })();
+  // What "it" can mean next: the record just opened, or nothing once another task starts.
+  const listed = name === "use_saved_record" && input.savedRecords?.some(r => option(r) === output.record);
+  const last = listed ? String(output.record) : name === "use_saved_record" || name === "talk" ? input.lastRecord : undefined;
+  const said = redactedConversationHistory({ recent: [{ from: "person", text: (input.body ?? "").slice(0, 200) }] }).recent[0]?.text ?? "";
+  const line = "- " + said + " (" + name + (name === "use_saved_record" ? ": " + String(output.operation) + " " + String(output.record) : "") + ")";
+  return { name, raw, record, overview: name === "show_saved", turn: { line, ...(last && { last }) } };
+}
+
 export function nativePayload(model: string, input: ConversationPlannerInput, offered: readonly TurnCapabilityId[], fields: PlannerFields) {
   const routes = offered.map(name => object({ name: choice([name]), args: object(argumentsFor(name, fields)) }));
   const instructions = [
@@ -43,7 +171,7 @@ export function nativePayload(model: string, input: ConversationPlannerInput, of
     "Use pcm for Pidgin and en-NG otherwise. Leave clarificationQuestion empty when clear. Select the requested operation and only its necessary tools. Use null semanticDelta if no goal applies.",
     ...offered.map(name => {
       const c = TURN_CAPABILITIES[name];
-      return name + ": " + c.does + " " + c.confirmation + (name === "human_support" ? " " + c.guidance : "");
+      return name + ": " + c.does + " " + c.confirmation + (name === "human_support" || name === "homes" ? " " + c.guidance : "");
     }),
   ].join("\n");
   return { model, input: [{ role: "system", content: instructions }, { role: "user", content: JSON.stringify(nativeContext(input)) }],
