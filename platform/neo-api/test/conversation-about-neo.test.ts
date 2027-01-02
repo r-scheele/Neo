@@ -604,47 +604,42 @@ test("chat prompts carry earlier messages without their links or long numbers", 
   assert.doesNotMatch(closing, /Call me on/);
 });
 
-test("earlier messages keep sums of money and lose phone, account, card and ID numbers", () => {
+test("earlier messages keep amounts marked as money and lose every other long number", () => {
   const earlier = (text: string) => redactedConversationHistory({ recent: [{ from: "person", text }] }).recent[0]!.text;
-  const kept = ["My budget for a phone is ₦150,000.", "Actually, increase it to ₦250,000.", "N150,000 or NGN 1,500,000.00", "155500 naira", "my budget is 150000", "budget 155500",
-    "make it 250000", "a phone for 150000", "no more than 150000", "between 150000 and 250000", "₦150,000-250,000", "150,000, 200,000 or 250,000", "iPhone 13, 350,000", "iPhone 13 350,000",
-    "₦350,000, 2 bedrooms, 3 baths", "Budget ₦250,000, 128GB please", "₦150,000 + 5000 delivery", "₦120,000,000, 5 bedrooms", "₦1,500,000,000", "Order total ₦185,500", "#150,000", "$150,000",
-    "Budget ₦1,250,000 128GB please", "My budget is ₦150000-250000", "budget 150000 to 250000", "I want to order a phone at 150,000", "₦250,000 no wahala", "Budget: *₦250,000*", "budget #150000"];
+  const kept = ["My budget for a phone is ₦150,000.", "Actually, increase it to ₦250,000.", "NGN 1,500,000.00", "155500 naira", "Budget 150,000 naira 128GB", "₦150,000-₦250,000", "₦350,000, 2 bedrooms, 3 baths",
+    "Budget ₦250,000, 128GB please", "Budget ₦1,250,000 128GB please", "Order total ₦185,500", "$150,000", "£25,000 or €30,000", "USD 1,500.00", "₦250,000 no wahala", "Budget: *₦250,000*", "iPhone 13 ₦350,000", "My budget is ₦150000"];
   for (const text of kept) assert.equal(earlier(text), text);
-  const hidden = {
-    phones: ["08031234567", "0803 123 4567", "+2348031234000", "8031234000", "803 123 4000", "+234(803)150,000", "01 7741000", "+234 1 7741000", "call me on 7741000", "80 31234000", "0803 150,000",
-      "₦08031234567", "₦8031234567", "₦803 123 4567", "₦803,123,4567", "budget 08031234567", "08031234567 naira", "make it 08031234567", "٠٨٠٣١٢٣٤٥٦٧", "Call ٠١ 7741000"],
-    accounts: ["my account is 2001234000", "2,001,500,000", "2,001,500,000 naira", "N2001234567", "Bank account: 20 12345000", "account 20-12345000", "account: 123456000", "4000 0000 0000 0000", "card 5399 8312 3400 0000",
-      "Account number: ₦2,001,234,567", "wallet ID 1234567"],
-    ids: ["BVN 22212345678", "NIN 12345678000", "BVN 22 123,456,789", "ID: N12345678", "N12345678", "ID 7741000", "Order no 482000", "NEO-20261226-482913", "My order number is below: 482913", "Order number: *N482913*", "N482913 is my staff ID"],
-    codes: ["code 482913", "code 482000", "482000", "482000 is your verification code", "OTP 482,913", "482,913 is your OTP", "your OTP for Neo is 482,913", "Your verification code is below:\n482913", "Your code is below:\n482,913", "The code was wrong, make it 482913"],
-  };
-  for (const text of Object.values(hidden).flat()) {
-    assert.ok(earlier(text).replace(/\P{Nd}/gu, "").length < 6, `${text} became ${earlier(text)}`);
-  }
-  assert.equal(earlier("₦150,000 08031234567"), "₦150,000 [number]");
-  assert.equal(earlier("My budget is ₦150,000\n0803 123 4567"), "My budget is ₦150,000\n[number]");
-  assert.equal(earlier("Transfer ₦150,000 to 1234567 (wallet ID)"), "Transfer ₦150,000 to [number] (wallet ID)");
-  assert.equal(earlier("₦150,000, call 08031234567, account 0123456789 or 250,000."), "₦150,000, call [number], account [number] or 250,000.");
+  const hidden = ["08031234567", "0803 123 4567", "+2348031234000", "803 123 4000", "01 7741000", "+234(803)150,000", "٠٨٠٣١٢٣٤٥٦٧", "2001234000", "2,001,500,000", "20 12345000", "4000 0000 0000 0000", "N2001234567",
+    "BVN 22212345678", "NIN 12345678000", "N12345678", "#482913", "482,913", "482913", "NEO-20261226-482913", "your OTP for Neo is 482,913", "call me on 482,913",
+    // Not marked, so hidden as before
+    "150,000", "N150,000", "my budget is 150000", "a phone for 150000",
+    // A marker does not make a phone, account or labelled number an amount
+    "₦08031234567", "₦8031234567", "₦803 123 4567", "₦803,123,4567", "₦803,123 4567", "₦803123 4567", "₦8031234 567", "₦803,123,456 7", "08031234567 naira", "20 12345000 naira", "2,001,500,000 naira",
+    "Account number: ₦2,001,234,567", "Ref: NGN482913", "Order number: *₦482913*", "482913 naira is my staff ID", "5,000 NGN 482913"];
+  for (const text of hidden) assert.ok(earlier(text).replace(/\P{Nd}/gu, "").length < 6, `${text} became ${earlier(text)}`);
 });
 
-test("a private label hides a number in any style, and a stated budget survives what follows it", () => {
-  const privateNumbers = ["482913", "N482913", "N12345678", "482000", "482 913", "482,913", "2012345000", "20 12345000", "08031234567", "0803 123 4567", "+2348031234567"];
-  for (const label of ["Order No", "Order number", "Order ID", "Account number", "Acct no", "BVN", "NIN", "Staff ID", "Passport", "Verification code", "OTP", "Meter number", "Tracking number", "Phone number"]) {
-    for (const link of [": ", " ", " is ", " na ", " is below:\n", ":\n", " #", ": *", ". "]) {
-      for (const number of privateNumbers) {
-        const text = label + link + number;
-        assert.ok(maskLongNumbers(text).replace(/[^0-9]/g, "").length < 6, `${text} became ${maskLongNumbers(text)}`);
-      }
+test("a marker counts only beside its own number, and a marked budget survives the numbers around it", () => {
+  const cases: Array<[string, string]> = [
+    ["Order details\n#482913\nNGN 150,000.00", "Order details\n#[number]\nNGN 150,000.00"],
+    ["Ref 482913\nNaira 5,000", "Ref [number]\nNaira 5,000"],
+    ["Total ₦\n482913", "Total ₦\n[number]"],
+    ["482913 naira 5,000", "[number] naira 5,000"],
+    ["My phone budget is ₦150000 08031234567", "My phone budget is ₦150000 [number]"],
+    ["My budget is ₦150,000\n0803 123 4567", "My budget is ₦150,000\n[number]"],
+    ["Budget ₦150000 +5000 delivery", "Budget ₦150000 +[number] delivery"],
+    ["₦150,000, call 08031234567, account 0123456789 or 250,000.", "₦150,000, call [number], account [number] or [number]."],
+    ["Transfer ₦150,000 to 1234567 (wallet ID)", "Transfer ₦150,000 to [number] (wallet ID)"],
+    ["between ₦150,000 and 250,000", "between ₦150,000 and [number]"],
+    ["₦150,000 - 250,000", "₦150,000 - [number]"],
+  ];
+  for (const [text, expected] of cases) assert.equal(maskLongNumbers(text), expected);
+  const next = ["", ".", "\nPhone number: 08031234567", " 0803 123 4567", ", 128GB please", " 128GB please", " and my account number is 0123456789", "\nOrder No: 482913"];
+  for (const start of ["My phone budget is ", "My budget for a phone is ", "I have ", "An ID card costs "]) {
+    for (const sum of ["₦150,000", "₦150000", "₦ 150,000", "NGN 150000.00", "150,000 naira", "₦150,000-₦250,000"]) {
+      for (const rest of next) assert.ok(maskLongNumbers(start + sum + rest).startsWith(start + sum), `${start + sum + rest} became ${maskLongNumbers(start + sum + rest)}`);
     }
   }
-  const sums = ["₦150,000", "₦150000", "N150,000", "NGN 150000.00", "150,000", "150,000 naira", "₦1,250,000", "₦150,000-₦250,000", "₦150000-250000"];
-  const next = ["", "\nPhone number: 08031234567", "\n0803 123 4567", ", 128GB please", " 128GB please", " and my account number is 0123456789", "\nOrder No: 482913"];
-  for (const start of ["My phone budget is ", "I have ", "Actually, increase it to ", "My number one choice costs ", "An ID card costs "]) {
-    for (const sum of sums) for (const rest of next) assert.ok(maskLongNumbers(start + sum + rest).startsWith(start + sum), `${start + sum + rest} became ${maskLongNumbers(start + sum + rest)}`);
-  }
-  for (const text of ["My budget for a phone is 150000", "My salary is 450000 monthly"]) assert.equal(maskLongNumbers(text), text);
-  for (const text of ["Please track order #N482913", "482,913 is your one-time verification code"]) assert.doesNotMatch(maskLongNumbers(text), /482/);
 });
 
 test("questions about goods and services with web words are not questions about web access", () => {

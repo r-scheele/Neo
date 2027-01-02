@@ -90,22 +90,22 @@ Offering a capability is not permission to act. Each handler checks ownership, v
 ### What the model reads from earlier messages
 
 Before an earlier message goes back to a model, links become `[link]` and long numbers (six digits or more, however they are spaced)
-become `[number]`. That hides phone, account, card, BVN, NIN and order numbers and codes. Sums of money stay readable, so Neo can use a
-budget somebody stated or corrected earlier. The rule is `maskLongNumbers` in `platform/neo-api/src/shared/number-mask.ts`.
+become `[number]`. That hides phone, account, card, BVN, NIN and order numbers and codes. An amount marked as money stays readable, so Neo
+can use a budget somebody stated or corrected earlier. The rule is `maskLongNumbers` in `platform/neo-api/src/shared/number-mask.ts`.
 
-Hiding is the default. A number stays only when it is written as money:
+An amount counts as marked only with ₦, $, £, €, NGN or USD directly in front of it, or "naira" directly after it, on the same line. Every
+other long number is hidden, including a budget written without a marker, such as "my budget is 150000", `150,000` or `N150,000`.
 
-- with a sign: ₦, $, £, €, NGN or USD in front, or "naira" after it;
-- grouped with commas, as in `150,000`;
-- after "N", or after loose words such as "for", "up to" or "make it", when it is a round figure, as in "a phone for 150000";
-- after a word such as "budget", "price" or "rent", as in "my budget for a phone is 155500".
+A marked number is still hidden when it could be something else:
 
-A short amount with a currency sign stays whatever is near it. The others are hidden when they have ten or more digits with those beside them, start
-with 0, follow a "+", or have a word such as "code", "account", "ID" or "order number" near them.
+- it has ten or more digits, starts with 0, or follows a label such as "account number", "ID" or "code";
+- it is not clear which number the marker belongs to, as in "5,000 NGN 482913";
+- more digits follow or precede it with only a space or a dash between, as in `₦803,123 4567`. A whole phone number, "128GB" or a small
+  count beside a short amount does not hide it.
 
-The rule reads the writing, not the meaning, so it makes mistakes both ways. Some amounts are hidden, such as the bare `350000` in
-"iPhone 13 350000", and so are dates such as `2026-12-25`. A private number that is written as money can be shown when its label is unusual or
-missing, as in "call me on 482,913", `40,008 51,000` or `₦803,123 4567`.
+An unmarked number of four digits or more right beside a kept amount is hidden too, so `₦150,000-250,000` becomes `₦150,000-[number]`.
+
+The rule reads the writing, not the meaning. A private number that somebody writes as money, such as "order ₦482913", is shown.
 
 ## What assumed commerce before
 
