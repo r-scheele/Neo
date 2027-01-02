@@ -1,6 +1,6 @@
 import { fixtureIntent, fixtureReply } from "./fixture-turn";
 import { simulatedWatchRegistration } from "./property-watch-worker";
-import { type TurnFocus, reviewHomeFocus, propertyWatch, propertyWatchIntent, stopMonitoring } from "./property-watch";
+import { type TurnFocus, mayLeaveHome, reviewHomeFocus, propertyWatch, propertyWatchIntent, stopMonitoring } from "./property-watch";
 import { taskConversation, taskConversationIntent } from "./task-conversation";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
 import type { RuntimeEnv } from "../../../platform/neo-api/src/shared/env";
@@ -43,8 +43,8 @@ export function privateRouteAllowed(route: ChannelRoute, phone: string, staging?
 
 // Only an intent read may run before the inbox duplicate check. A tap is never inferred from typed text.
 export async function preparePrivateTurn(db: AppDatabase, event: WhatsAppInboundWebhookEvent, now: string,
-  options: PrivateTurnOptions & { focus?: TurnFocus; provider?: { name: string }; assistantToolsEnabled?: boolean; stagingCommerceEnv?: RuntimeEnv; homesBrowseTenantId?: string; inboxEvent?: { id: string } },
-  review?: "resume_home" | "request_home_alert",
+  options: PrivateTurnOptions & { focus?: TurnFocus; provider?: { name: string }; assistantToolsEnabled?: boolean; stagingCommerceEnv?: RuntimeEnv; homesBrowseTenantId?: string; inboxEvent?: { id: string }; leavesHome?: () => Promise<boolean> },
+  review?: "resume_home" | "leave_home" | "request_home_alert",
 ): Promise<((tx: AppDatabase, userId: string, focus?: TurnFocus) => Promise<ReturnType<typeof presentPrivateReply>>) | undefined> {
   const route = event.channelRoute;
   const phone = canonicalParticipantPhoneKeyOf(event.fromPhoneNumber);
@@ -82,6 +82,7 @@ export async function preparePrivateTurn(db: AppDatabase, event: WhatsAppInbound
         : "I can’t check rentals on this number yet. Nothing was saved.";
       return async () => presentPrivateReply("property", { body });
     }
+    if (workflow === "property" && !review && options.leavesHome && await mayLeaveHome(db, probe) && await options.leavesHome()) review = "leave_home";
     return async (tx: AppDatabase, userId: string, focus?: TurnFocus) => {
       if (focus) focus.answeredBy = workflow;
       const context = canonicalEntryFromVerifiedRoute(route, phone, options.inboxEvent?.id);

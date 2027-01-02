@@ -560,14 +560,37 @@ export async function propertyAlertsPaused(db: AppDatabase, userId: string, now:
     || [prefs.pausedUntil, permission?.pausedUntil].some(until => Boolean(until && Date.parse(until) > Date.parse(now)));
 }
 
+/** Neo is waiting for an answer about another home: its details, or whether it replaces the saved search. */
+function asksAboutHome(db: AppDatabase, input: Intent, userId: string, now: string) {
+  return db.queryOne(`SELECT 1 FROM platform_pending_confirmations WHERE tenant_id=$1 AND domain='homes' AND actor_id=$2 AND session_id=$3
+    AND status='awaiting_confirmation' AND action_type IN ('property_kind','replace_search') AND expires_at>$4 LIMIT 1`,
+    [input.homesBrowseTenantId, userId, propertyWatchIdentity(input, userId), now]);
+}
+
+/**
+ * Ordinary words about a home while there is one to leave: “let’s come back to this apartment later”. The rules here cannot tell that
+ * from a request, so the planner is asked. Commands, home details and a request with an amount are clear without it.
+ */
+export async function mayLeaveHome(db: AppDatabase, input: Intent): Promise<boolean> {
+  const text = input.text?.trim() ?? "", now = input.now ?? new Date().toISOString();
+  if (!input.userId || input.choiceId || !(isHousing(text) || /\b(?:flat|studio)\b/i.test(text)) || changesSaved(text, now) || interestIntent(text)
+      || [updates, catalogue, stopLooking, declineReplacement, refusesSave].some(r => r.test(text)) || newRentalIntent(text) || readHomesDetails(text, now)) return false;
+  const { criteria } = extractHomesFollowUpDemandCriteria(text, now);
+  if (criteria.maxRentMinorUnits || criteria.unresolvedBudgetMinorUnits) return false;
+  return !!(await current(db, input) || await asksAboutHome(db, input, input.userId, now));
+}
+
 // A planner hint can display the existing versioned control, never press it or advance a step.
 export async function reviewHomeFocus(db: AppDatabase, input: Intent & { userId: string; now: string },
-  purpose: "resume_home" | "request_home_alert", available: boolean, target?: HomeTarget & { check?: boolean }): Promise<Reply> {
+  purpose: "resume_home" | "leave_home" | "request_home_alert", available: boolean, target?: HomeTarget & { check?: boolean }): Promise<Reply> {
   const { focus, homesBrowseTenantId: tenantId, userId, now } = input;
-  const clarify = { body: "Which home search do you mean? Nothing changed." };
+  const leaving = purpose === "leave_home";
+  const clarify = { body: leaving ? "Okay, we can come back to it later. Nothing changed." : "Which home search do you mean? Nothing changed." };
   if (!focus || !tenantId || (target && (purpose !== "resume_home" || !target.id || !Number.isSafeInteger(target.version)))) return clarify;
   const row = await current(db, input, target);
   if (!row || row.ambiguous || (!target && await otherHomeSearch(db, userId, now))) return clarify;
+  // A home Neo is still asking about may be the one they mean, so the saved one is not named.
+  if (leaving && await asksAboutHome(db, input, userId, now)) return clarify;
   const scope = { actorUserId: userId, chatSessionId: focus.sessionId, tenantId, routeId: input.routeId };
   const reference = { kind: "home", id: row.id, version: row.version };
   if (purpose === "request_home_alert" && resolveFocus({ scope, now, focus: focus.current,
@@ -577,7 +600,8 @@ export async function reviewHomeFocus(db: AppDatabase, input: Intent & { userId:
   if (search.version !== row.version || search.status !== row.status || !search.areaLabel
       || !search.apartmentType || !search.maxRentMinorUnits) return clarify;
   const body = "Your home search is for a " + summary(search);
-  focus.shows = [homeMark(row)];
+  // After “Edit search” a reply that shows the search counts as Neo’s question, and leaving closes that question.
+  if (!(leaving && row.step === "details")) focus.shows = [homeMark(row)];
   if (purpose === "resume_home") {
     const expiry = Date.parse(now) + 24 * 60 * 60000;
     focus.next = recordFocus(scope, reference, new Date(search.expiresAt ? Math.min(expiry, Date.parse(search.expiresAt)) : expiry).toISOString());
@@ -585,6 +609,9 @@ export async function reviewHomeFocus(db: AppDatabase, input: Intent & { userId:
     return target ? { body } : { body, choices: propertyActivityChoices(row) };
   }
   focus.next = focus.current;
+  if (leaving) return { body: `Okay, we can come back to it later. Your search is still saved: ${homeNamed(search)}.`
+    + (row.status === "active" && !await propertyAlertsPaused(db, userId, now) ? " Alerts are still on. Send “Pause apartment alerts” to stop them." : "")
+    + (row.step === "results" || row.step === "watching" ? " Ask “Any updates on the apartment?” to check again." : "") };
   if (row.status !== "draft" || row.step !== "results") return { body: body + " Nothing changed." };
   if (!available || await propertyAlertsPaused(db, userId, now))
     return { body: body + " WhatsApp alerts are unavailable right now. Nothing changed." };
@@ -592,9 +619,13 @@ export async function reviewHomeFocus(db: AppDatabase, input: Intent & { userId:
     choices: buttons(search, "results").filter(b => b.title === "Notify me") };
 }
 
-function summary(search: Partial<HomesSearchSubscription>) {
+function homeNamed(search: Partial<HomesSearchSubscription>) {
   return `${search.apartmentType} in ${search.areaLabel}, up to ${formatNaira(search.maxRentMinorUnits!)} a year`
-    + (search.preferences ? `, preferably ${search.preferences}` : "") + ". Extra fees aren’t included.";
+    + (search.preferences ? `, preferably ${search.preferences}` : "");
+}
+
+function summary(search: Partial<HomesSearchSubscription>) {
+  return homeNamed(search) + ". Extra fees aren’t included.";
 }
 
 async function hasPublishedRentals(db: AppDatabase, tenantId: string, now: string) {
