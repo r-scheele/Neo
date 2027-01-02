@@ -103,6 +103,8 @@ type PrivacyExecutionContext = {
   subject: PrivacyFulfilmentSubject;
   task: PrivacyFulfilmentTask;
   now: string;
+  /** The time at this moment. `now` is when the run began, before it waited for the person's lock. */
+  clock?: () => string;
   uploadStorage?: UploadStorage;
   /** This step already erased what it covers. Someone else's new message that only mentions the number then stays. */
   again?: boolean;
@@ -199,7 +201,7 @@ const identityHandler = defineHandler({
       ? [{ operation: "anonymise", subjectReference: subject.userId }]
       : [];
   },
-  async execute(db, { subject, now }) {
+  async execute(db, { subject, now, clock }) {
     // The verified Homes link was already erased before any category ran (see
     // runPrivacyFulfilment). A matching phone alone never reaches another holder's Homes records.
     await db.execute(
@@ -264,6 +266,25 @@ const identityHandler = defineHandler({
        WHERE id = $2`,
       [deletedSubjectReference(subject), subject.requestId],
     );
+    if (subject.phoneNumber.startsWith("deleted:")) return;
+    // The account loses its number here. When this request's chat step has not erased yet, because of a legal hold, each open request's chat step
+    // keeps the number and the time until it has. That is the time now: a message may have come while this run waited for the person's lock.
+    const waiting = await db.execute(
+      `UPDATE privacy_fulfilment_tasks SET evidence_json = evidence_json::jsonb || $2::jsonb
+       WHERE category = 'conversation_records' AND subject_reference = 'user:' || $1 AND reason_code IS DISTINCT FROM 'handler_complete'
+         AND privacy_request_id IN (SELECT id FROM privacy_requests WHERE user_id = $1 AND status <> 'rejected')
+         AND EXISTS (SELECT 1 FROM privacy_fulfilment_tasks own WHERE own.privacy_request_id = $3 AND own.category = 'conversation_records'
+           AND own.subject_reference = 'user:' || $1 AND own.reason_code IS DISTINCT FROM 'handler_complete')`,
+      [subject.userId, JSON.stringify({ erasedNumber: subject.phoneNumber, erasedAt: clock?.() ?? now }), subject.requestId],
+    );
+    // The kept chat lets go of the number too. Otherwise the next owner of the number would continue in it.
+    if (waiting.changes) {
+      await db.execute(
+        `UPDATE chat_sessions SET user_id = COALESCE(user_id, $1), phone_number = $3, conversation_identity = 'deleted:' || id
+         WHERE user_id = $1 OR phone_number = $2`,
+        [subject.userId, subject.phoneNumber, deletedSubjectReference(subject)],
+      );
+    }
   },
   async postcondition(db, { subject }) {
     const row = await db.queryOne<{ count: number }>(
@@ -319,6 +340,9 @@ const identityHandler = defineHandler({
 
 /** Who a queued message is for. Without a recipient, its key names the conversation. */
 const QUEUED_FOR = `COALESCE(substring(canonical_payload_json from '"toPhoneNumber":"([^"]*)"'), aggregate_id)`;
+/** The number a chat step erases by. Once the account is erased it may be someone else's, so then only what came before counts. */
+const chatNumber = (subject: PrivacyFulfilmentSubject, { evidence }: PrivacyFulfilmentTask): [phone: string, until: string | null] =>
+  typeof evidence.erasedNumber === "string" && typeof evidence.erasedAt === "string" ? [evidence.erasedNumber, evidence.erasedAt] : [subject.phoneNumber, null];
 /** A message kept under someone else's number: conversation keys end with the number, and some queued messages use the chat's id. */
 const othersConversation = (key: string, phone: string) => `((regexp_replace(${key}, '^.*:', '') ~ '^[+][0-9]{7,15}$' AND regexp_replace(${key}, '^.*:', '') <> ${phone})
   OR ${key} IN (SELECT id FROM chat_sessions WHERE phone_number <> ${phone}))`;
@@ -352,6 +376,7 @@ const conversationHandler = defineHandler({
       await erasePersonalNeoTasks(db, subject.userId);
       return;
     }
+    const [phone, until] = chatNumber(subject, task);
     await db.execute(
       `DELETE FROM whatsapp_webhook_events
        WHERE message_event_id IN (
@@ -368,9 +393,10 @@ const conversationHandler = defineHandler({
            idempotency_key = 'deleted:' || $1 || ':' || id
        WHERE aggregate_id IN (
          SELECT id FROM chat_sessions WHERE user_id = $2 OR phone_number = $3
-       ) OR ((position($3 in canonical_payload_json) > 0
-         OR position($3 in COALESCE(response_json, '')) > 0) AND NOT ($4::boolean AND ${othersConversation(QUEUED_FOR, "$3")}))`,
-      [subject.requestId, subject.userId, subject.phoneNumber, again],
+       ) OR ((position($5 in canonical_payload_json) > 0
+         OR position($5 in COALESCE(response_json, '')) > 0) AND ($6::text IS NULL OR created_at <= $6)
+         AND NOT ($4::boolean AND ${othersConversation(QUEUED_FOR, "$5")}))`,
+      [subject.requestId, subject.userId, subject.phoneNumber, again, phone, until],
     );
     await db.execute(
       `UPDATE inbox_events
@@ -380,8 +406,9 @@ const conversationHandler = defineHandler({
            result_json = CASE WHEN result_json IS NULL THEN NULL ELSE '{}' END,
            error_message = NULL
        WHERE (conversation_key = $2 OR position($2 in payload_json) > 0
-         OR position($2 in COALESCE(result_json, '')) > 0) AND NOT ($3::boolean AND ${othersConversation("conversation_key", "$2")})`,
-      [subject.requestId, subject.phoneNumber, again],
+         OR position($2 in COALESCE(result_json, '')) > 0) AND ($4::text IS NULL OR created_at <= $4)
+         AND NOT ($3::boolean AND ${othersConversation("conversation_key", "$2")})`,
+      [subject.requestId, phone, again, until],
     );
     await db.execute("DELETE FROM chat_sessions WHERE user_id = $1 OR phone_number = $2", [subject.userId, subject.phoneNumber]);
   },
@@ -389,16 +416,19 @@ const conversationHandler = defineHandler({
     if (task.subjectReference === neoTaskPrivacyReference(subject.userId)) {
       return outcomeForCount(Number(await hasPersonalNeoTasks(db, subject.userId)));
     }
+    const [phone, until] = chatNumber(subject, task);
     const row = await db.queryOne<{ count: number }>(
       `SELECT
         (SELECT COUNT(*) FROM chat_sessions WHERE user_id = $1 OR phone_number = $2)
         + (SELECT COUNT(*) FROM inbox_events
-          WHERE (conversation_key = $2 OR position($2 in payload_json) > 0
-            OR position($2 in COALESCE(result_json, '')) > 0) AND NOT ($3::boolean AND ${othersConversation("conversation_key", "$2")}))
+          WHERE (conversation_key = $4 OR position($4 in payload_json) > 0
+            OR position($4 in COALESCE(result_json, '')) > 0) AND ($5::text IS NULL OR created_at <= $5)
+            AND NOT ($3::boolean AND ${othersConversation("conversation_key", "$4")}))
         + (SELECT COUNT(*) FROM outbox_commands
-          WHERE (position($2 in canonical_payload_json) > 0
-            OR position($2 in COALESCE(response_json, '')) > 0) AND NOT ($3::boolean AND ${othersConversation(QUEUED_FOR, "$2")})) AS count`,
-      [subject.userId, subject.phoneNumber, again],
+          WHERE (position($4 in canonical_payload_json) > 0
+            OR position($4 in COALESCE(response_json, '')) > 0) AND ($5::text IS NULL OR created_at <= $5)
+            AND NOT ($3::boolean AND ${othersConversation(QUEUED_FOR, "$4")})) AS count`,
+      [subject.userId, subject.phoneNumber, again, phone, until],
     );
     return outcomeForCount(row?.count);
   },
@@ -855,12 +885,13 @@ export const privacyFulfilmentRegistry: readonly PrivacyDomainHandler[] = [
 ];
 
 export async function runPrivacyFulfilment(db: AppDatabase, input: RunPrivacyFulfilmentInput): Promise<PrivacyFulfilmentTask[]> {
-  const { userId, requestId, phoneNumber } = input.subject;
+  const { userId, requestId, phoneNumber } = input.subject, began = performance.now();
+  const clock = () => new Date(Date.parse(input.now) + performance.now() - began).toISOString();
   const run = async (transaction: AppDatabase, canonicalPhone?: string) => {
     // Another request already erased this account, so the number may be someone else's by now. Only the account's own id is used then.
     const erased = !!await transaction.queryOne("SELECT 1 AS erased FROM users WHERE id = $1 AND identity_state = 'erased' AND phone_number <> $2", [userId, phoneNumber]);
     if (input.executionEnabled) await stopPersonalNeoTasks(transaction, userId, requestId, input.now, erased ? undefined : canonicalPhone);
-    return await fulfilPrivacyRequest(transaction, erased ? { ...input, subject: { ...input.subject, phoneNumber: deletedSubjectReference(input.subject) } } : input);
+    return await fulfilPrivacyRequest(transaction, erased ? { ...input, subject: { ...input.subject, phoneNumber: deletedSubjectReference(input.subject) } } : input, clock);
   };
   if (!input.executionEnabled) return await run(db);
   return canonicalParticipantPhoneKeyOf(phoneNumber)
@@ -868,7 +899,7 @@ export async function runPrivacyFulfilment(db: AppDatabase, input: RunPrivacyFul
     : await db.transaction(run);
 }
 
-async function fulfilPrivacyRequest(db: AppDatabase, input: RunPrivacyFulfilmentInput): Promise<PrivacyFulfilmentTask[]> {
+async function fulfilPrivacyRequest(db: AppDatabase, input: RunPrivacyFulfilmentInput, clock: () => string): Promise<PrivacyFulfilmentTask[]> {
   const lifecycle = createPlatformLifecycleRecorder(db, {
     traceId: `privacy:${input.subject.requestId}`,
     tenantId: "neo",
@@ -980,7 +1011,7 @@ async function fulfilPrivacyRequest(db: AppDatabase, input: RunPrivacyFulfilment
           },
         });
         const processingTask = (await privacyFulfilmentTasksForRequest(db, input.subject.requestId)).find((candidate) => candidate.id === task.id) ?? currentTask;
-        const context = { subject: input.subject, task: processingTask, now: input.now, uploadStorage: input.uploadStorage, again: await erasedBefore(db, task) };
+        const context = { subject: input.subject, task: processingTask, now: input.now, clock, uploadStorage: input.uploadStorage, again: await erasedBefore(db, task) };
         await handler.execute(db, context);
         const result = await handler.postcondition(db, {
           ...context,
@@ -1323,11 +1354,11 @@ async function updateTask(
 ): Promise<void> {
   await db.execute(
     `UPDATE privacy_fulfilment_tasks
-     SET status = $1, reason_code = $2, evidence_json = evidence_json::jsonb || $3::jsonb,
+     SET status = $1, reason_code = $2, evidence_json = (evidence_json::jsonb || $3::jsonb) - $7::text[],
          completed_at = CASE WHEN $1 = 'completed' THEN $4 ELSE NULL END,
          lease_owner = NULL, lease_expires_at = NULL, updated_at = $5
      WHERE id = $6`,
-    [status, reasonCode, JSON.stringify(evidence), now, now, task.id],
+    [status, reasonCode, JSON.stringify(evidence), now, now, task.id, reasonCode === "handler_complete" ? ["erasedNumber", "erasedAt"] : []],
   );
   await db.execute(
     `INSERT INTO privacy_fulfilment_task_events (
