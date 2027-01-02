@@ -85,6 +85,7 @@ import { reminderReviewCancel } from "./task-conversation";
 import { presentPrivateReply } from "./private-presentation";
 import { asksAboutPhoto, recentPhoto } from "./shopping-photo-reference";
 import { expired as expiredPrivateReply, openItemsFor, preparePrivateTurn, privateRouteAllowed, verifiedPrivateHomesRoute, type PrivateTurnOptions } from "./private-turn";
+import { offlineHomeReading } from "./offline-home-reading";
 import { preparePreferenceTurn, replyPreferencesFor } from "./preference-turn";
 import { activityIntent, activityView } from "./activity-turn";
 import { itemDeliveryIntent, itemDeliveryTurn } from "./item-delivery-turn";
@@ -124,10 +125,12 @@ export const mockConversationPlanner: ConversationPlanner = {
     // Offline only: with no model to name a product, a request in so many words names itself. Live planners never use this.
     const asksFor = intent === "buyer_discovery" && /^(?:please )?(?:find|search for|look for|show me|i (?:want|need)|i'm looking for|do you have)\b/i.test(input.body?.trim() ?? "")
       && !isContextualBuyerProductFollowUp(input.body);
+    const home = input.messageType === "text" && input.offered?.includes("homes") ? offlineHomeReading(input.body ?? "", input.openItems) : undefined;
 
     return {
       ...(asksFor ? { extractedEntities: { productQuery: input.body?.trim() } } : {}),
-      intent,
+      ...(home ? { ...home, conversationalAct: "none" as const } : {}),
+      intent: home ? "unknown" : intent,
       roleContext: input.session?.roleContext ?? "unknown",
       confidence: 0,
       replyMode: "text",
@@ -781,7 +784,6 @@ export async function ingestWhatsAppWebhook(
   const stop = !input.lateEvent && (command?.kind === "stop_all" || command?.kind === "stop_purpose" || command?.kind === "stop_marketing") ? command : undefined;
   const canNavigate = navigationAllowed && !event.forwarded;
   const clarifyCancel = canNavigate && event.messageType === "text" && /^i no want again[.!?]*$/i.test(event.body?.trim() ?? "");
-  const homesSearch = canNavigate && event.messageType === "text" && isHousingSearch(event.body);
   const channel = event.channelRoute;
   const eligibleRoute = navigationAllowed && channel?.enabled && channel.domain === "commerce" && channel.channel === "whatsapp"
     && ["local", "test", "staging"].includes(channel.environment);
@@ -798,6 +800,8 @@ export async function ingestWhatsAppWebhook(
   const privateTenant = privateEnabled && channel && await isCanonicalParticipantTenant(db, channel.tenantId);
   const homesHere = privateTenant && (channel.environment === "staging"
     ? verifiedPrivateHomesRoute(input.privateHomesRoute, channel)?.homesTenantId : input.homesBrowseTenantId);
+  // Where Neo keeps home searches the planner reads these messages. Elsewhere one fixed answer explains what Neo can do about homes.
+  const homesSearch = canNavigate && !homesHere && event.messageType === "text" && isHousingSearch(event.body);
   if (privateTenant) chatCapabilities.unshift({ id: "reminders", summary: "Save, change or cancel reminders. WhatsApp delivery is not guaranteed." });
   if (homesHere) chatCapabilities.unshift({ id: "apartment_search", summary: "Search for apartments by area and budget" });
   // What is known before planning about whether the assistant may answer this turn. The plan can still give it to someone else.
@@ -895,29 +899,17 @@ export async function ingestWhatsAppWebhook(
     });
   }
   const canStartPrivateTurn = canRoutePrivateTurn && privateEnabled;
-  /** The reading of this message, when the home rules asked for it. The turn then uses the same one. */
-  let turnPlan: Promise<ConversationPlan> | undefined;
-  let unreadHomeMessage: ConversationPlan | undefined;
+  const privateTurnOptions = { ...input, focus: existingSession && { sessionId: existingSession.id, current: sale?.commerceState?.focus } };
+  const plannerMayRead = Boolean(homesHere) && canStartPrivateTurn && event.messageType === "text" && !conversationSupportHold && !lexicalSupportRequested
+    && !input.lateEvent && !hasSensitiveIdentityEvent(event);
   const ordinaryPrivateTurn = async (turn: WhatsAppInboundWebhookEvent) => {
-    let unread = false;
-    const answer = await preparePrivateTurn(db, turn, now, {
-    ...input, focus: existingSession && { sessionId: existingSession.id, current: sale?.commerceState?.focus },
-    // What the planner understood of ordinary words about a home. Undefined when it fails, so the home rules answer alone.
-    readsHome: async () => {
-      if (conversationSupportHold || lexicalSupportRequested || input.lateEvent || event.forwarded || hasSensitiveIdentityEvent(event)) return;
-      try {
-        const read = async () => conversationPlanner.plan({ ...await inputForPlan(), body: turn.body });
-        const plan = withinCapabilities(await (turn.body === event.body ? turnPlan ??= read() : read()), offered), purpose = plan.purpose;
-        unread = Boolean(plan.unclear);
-        if (plan.unclear && turn.body === event.body) unreadHomeMessage = plan;
-        if (!purpose) return;
-        if (plan.intent === "privacy_request" || isValidatedHumanSupportEscalationPlan(plan)) return {};
-        if (wantsHome(plan)) return { purpose: wantsHome(plan), home: homeWanted(plan) };
-        return (purpose === "leave_home" || purpose === "stop_home") && choosesOnlyPurpose(plan) ? { purpose, home: homeWanted(plan) } : {};
-      } catch { return; }
-    },
-    });
-    return unread ? undefined : answer;
+    const exact = await preparePrivateTurn(db, turn, now, privateTurnOptions);
+    if (exact || turn.body === event.body || !plannerMayRead) return exact;
+    // What a message asks for besides a reply preference gets its own reading.
+    try {
+      const plan = withinCapabilities(await conversationPlanner.plan({ ...await inputForPlan(), body: turn.body }), offered), purpose = homePurpose(plan, plannerInput.openItems);
+      return purpose && await preparePrivateTurn(db, turn, now, privateTurnOptions, purpose, homeWanted(plan));
+    } catch { return; }
   };
   let privateTurn = canStartPrivateTurn && !cancelSale && !ownListing
     ? await preparePreferenceTurn(event, now, input.inboxEvent?.id, ordinaryPrivateTurn) ?? await ordinaryPrivateTurn(event) : undefined;
@@ -930,13 +922,26 @@ export async function ingestWhatsAppWebhook(
       return reply ? presentPrivateReply("listing", reply) : { messageType: "text", body: "I couldn’t open your listings. Please try again later." };
     };
   }
+  // The planner reads a message that may be about a home before any word rule can take it, and the turn uses that reading.
+  // The words below only decide who reads first. They never decide what the person means.
+  const mentionsHome = MENTIONS_HOME.test(event.body ?? "");
+  const readsFirst = plannerMayRead && !privateTurn && !cancelSale && !pureGreetingRequested && !shopCommand && !supportContinueRequested
+    && !returnLaterContinueRequested && !returnLaterCloseRequested && !savedIntentChoice && !notificationControl && !privacyDeletionStatusRequested
+    && (mentionsHome || (!savedRequestPrompt && !saleOpen && !saleAsked && Boolean((await inputForPlan()).openItems?.length)));
+  const firstReadingStartedAt = performance.now();
+  const firstReading = readsFirst ? (async () => conversationPlanner.plan(await inputForPlan()))() : undefined;
+  const aboutHome = firstReading ? await firstReading.then(proposed => {
+    const plan = withinCapabilities(proposed, offered);
+    return Boolean(plan.unclear || homePurpose(plan, plannerInput.openItems));
+  }, () => mentionsHome) : false;
+  const firstReadingMs = firstReading ? elapsedMilliseconds(firstReadingStartedAt) : 0;
   const savedRequestsOpen = Boolean(input.savedRequestsEnabled) && commerceEnabled && !input.lateEvent && !conversationSupportHold
     && !lexicalSupportRequested && !explicitSupportInteraction && !notificationControl && !hasSensitiveIdentityEvent(event)
     && (!existingUserIdentity || existingUserIdentity.identity_state === "active");
-  const offeredSearch = canStartPrivateTurn && !privateTurn && !unreadHomeMessage && savedRequestsOpen && !savedRequestPrompt
+  const offeredSearch = canStartPrivateTurn && !privateTurn && !aboutHome && savedRequestsOpen && !savedRequestPrompt
     && event.messageType === "text" && isWatchRequest(event.body ?? "") && existingSession && routeConversationIdentity
     ? await previousPriceSearch(db, existingSession, event, now) : undefined;
-  const linked = !offeredSearch && canStartPrivateTurn && !privateTurn && !unreadHomeMessage && savedRequestsOpen && !savedRequestPrompt
+  const linked = !offeredSearch && canStartPrivateTurn && !privateTurn && !aboutHome && savedRequestsOpen && !savedRequestPrompt
     && event.messageType === "text" && !event.forwarded && asksToWatchPrice(event.body) && existingSession
     ? await linkedSearch(db, existingSession, event, now) : undefined;
   const priceSearch: { id: string; query: string; words?: string; item?: boolean } | undefined = offeredSearch
@@ -952,7 +957,7 @@ export async function ingestWhatsAppWebhook(
   const priceWatchTap = boundChoice.kind === "matched" && boundChoice.tapped && event.messageType === "interactive"
     && isPriceWatchControl(event.body ?? "") ? event.body! : undefined;
   // After a web search answer the ask is about that search, not an item selected earlier.
-  const priceWatchAsked = Boolean(input.priceAlertsAvailable) && !privateTurn && !linked && event.messageType === "text" && asksForPriceWatch(event.body);
+  const priceWatchAsked = Boolean(input.priceAlertsAvailable) && !privateTurn && !aboutHome && !linked && event.messageType === "text" && asksForPriceWatch(event.body);
   if ((priceWatchAsked || priceWatchTap) && commerceEnabled && existingSession?.userId && !event.forwarded
       && !input.lateEvent && !conversationSupportHold && !savedRequestPrompt && await db.queryOne(
         "SELECT 1 FROM users WHERE id = $1 AND phone_number = $2 AND identity_state = 'active'",
@@ -970,7 +975,7 @@ export async function ingestWhatsAppWebhook(
     };
   }
   let shopKeepsPhoto = false;
-  if (!priceSearch && canStartPrivateTurn && !privateTurn && !unreadHomeMessage && existingSession?.userId && !savedRequestPrompt && outsideShopIntent(event)
+  if (!priceSearch && canStartPrivateTurn && !privateTurn && !aboutHome && existingSession?.userId && !savedRequestPrompt && outsideShopIntent(event)
       && leavesWorkflowsAlone(existingSession, undefined, now)
       && !parseBuyerProductReference(event.body) && !parseBuyerGoalTerminalRequest(event.body)
       && !parseBuyerWorkflowReference(event.body) && !parseSellerWorkflowReference(event.body)) {
@@ -984,7 +989,7 @@ export async function ingestWhatsAppWebhook(
   const forwardedPrice = event.forwarded && privateRouteEnabled;
   // In a draft, “Watch, Casio, price under …” lists item details. Let the draft validate them.
   const watchDetails = savedRequestPrompt && /^watch\s*[,;][^,;]+[,;]\s*price\b/i.test(event.body?.trim() ?? "");
-  if (!priceSearch && !privateTurn && !watchDetails && (canStartPrivateTurn || forwardedPrice)
+  if (!priceSearch && !privateTurn && !aboutHome && !watchDetails && (canStartPrivateTurn || forwardedPrice)
       && event.messageType === "text" && isWatchRequest(event.body ?? "")) {
     privateTurn = async () => presentPrivateReply("shopping", {
       body: savedRequestPrompt
@@ -997,13 +1002,13 @@ export async function ingestWhatsAppWebhook(
     privateTurn = async () => expiredPrivateReply("shopping");
   }
   let navigation = Boolean(privateTurn) || activityTurn || stop || clarifyCancel || clarifyItem || homesSearch || interestTurn || deliveryTurn;
-  const want = siteMatches && !navigation && event.messageType === "text" && input.savedRequestsEnabled
+  const want = siteMatches && !navigation && !aboutHome && event.messageType === "text" && input.savedRequestsEnabled
     && input.publicItemLink && event.body ? buyerWant(event.body) : undefined;
   // Leave ordinary catalogue searches with the shop when it has the requested product.
   const itemSearch = want && !want.unsupported.length && (want.notify || want.around || want.requirements.storageGb
     || (want.requirements.priceCeiling && !await buyerMessageMatchesCatalogue(db, want.requirements.product))) ? want : undefined;
   const listingIntent = personalListingIntent(event.body, Boolean(personalRoute && input.savedRequestsEnabled));
-  const followSale = privateEnabled && !listingIntent && !navigation && !isWithheldMessage(event.body) && saleFollowUp(event, currentSale, now, saleAsked);
+  const followSale = privateEnabled && !listingIntent && !navigation && !aboutHome && !isWithheldMessage(event.body) && saleFollowUp(event, currentSale, now, saleAsked);
   // A sale turn is never a detail of a saved request, and leaves that request waiting for its own answer.
   const saleTurn = Boolean(followSale || cancelSale);
   const savedRequestTurn = {
@@ -1018,7 +1023,7 @@ export async function ingestWhatsAppWebhook(
       && !listingIntent && !leavesSavedRequestPrompt(event.body) ? savedRequestPrompt : undefined,
   };
   // A saved request turn is private: it never reaches the planner or a model, even when it cannot be acted on now.
-  const savedRequestOwned = !navigation && !saleTurn && Boolean(input.savedRequestsEnabled) && commerceEnabled && !savedIntentChoice
+  const savedRequestOwned = !navigation && !aboutHome && !saleTurn && Boolean(input.savedRequestsEnabled) && commerceEnabled && !savedIntentChoice
     && Boolean(savedRequestIntent(savedRequestTurn));
   const savedRequest = savedRequestsOpen && savedRequestOwned;
   const photoChoice = privateEnabled && boundChoice.kind === "matched" && boundChoice.reply.startsWith("photo:")
@@ -1027,7 +1032,7 @@ export async function ingestWhatsAppWebhook(
     ? "I couldn’t save this draft because sign-in is unavailable. Please try again later."
     : "I couldn’t open this draft. Please try again later." }
     : cancelSale ? { body: "I’ve closed this prompt. Nothing was listed." }
-    : !navigation && commerceEnabled && !input.lateEvent && !conversationSupportHold && !savedRequest
+    : !navigation && !aboutHome && commerceEnabled && !input.lateEvent && !conversationSupportHold && !savedRequest
     && !lexicalSupportRequested && !explicitSupportInteraction && !notificationControl && !savedIntentChoice
     && (!existingUserIdentity || existingUserIdentity.identity_state === "active")
     ? await personalSaleGuidance(db, photoChoice ? { ...event, messageType: "text", body: photoChoice } : event,
@@ -1081,8 +1086,8 @@ export async function ingestWhatsAppWebhook(
       intents: [{ type: "seller_action", confidence: 1 }], conversationalAct: "none", reason: "A shop command used by name" };
   } else {
     try {
-      // One reading per message: one already made for a home rule is used again.
-      const proposed = await (turnPlan ?? conversationPlanner.plan(await inputForPlan()));
+      // One reading per message.
+      const proposed = await (firstReading ?? conversationPlanner.plan(await inputForPlan()));
       proposedIntent = proposed.intent;
       // Owning a shop is not asking about it. A shop read the planner did not spell out is ordinary conversation too.
       const within = withinCapabilities(proposed, offered);
@@ -1105,7 +1110,7 @@ export async function ingestWhatsAppWebhook(
       planned = plannerFailureRecoveryPlan(planningSession);
     }
   }
-  const plannerLatencyMs = elapsedMilliseconds(plannerStartedAt);
+  const plannerLatencyMs = firstReadingMs + elapsedMilliseconds(plannerStartedAt);
   const semanticSupportRequested = !existingSupportCase && isValidatedHumanSupportEscalationPlan(planned);
   const supportRequested = lexicalSupportRequested || semanticSupportRequested || explicitSupportInteraction;
   const pendingOrderConfirmation = commerceEnabled ? parsePendingActionConfirmation(event.body) : undefined;
@@ -1215,24 +1220,31 @@ export async function ingestWhatsAppWebhook(
     && /^(?:(?:please|can you|could you|abeg|help me) )*(?:contact|message|ask|call) (?:the |this |that )?(?:seller|vendor)\b/i.test(event.body?.trim().replace(/\s+/g, " ") ?? "");
   // Only an unclaimed text turn can use this hint. Never pass a predicted action to a writer.
   // With no home open there is none to change or stop, so a plan that says so gets an ordinary answer.
-  const purpose = TURN_PURPOSES.find(value => value === plan.purpose && (!["change_home", "stop_home"].includes(value) || plannerInput.openItems?.length));
+  const home = homePurpose(plan, plannerInput.openItems);
+  const purpose = home ?? TURN_PURPOSES.find(value => value === plan.purpose && !HOME_PURPOSES.some(other => other === value));
   // Asked to confirm a payment or order that did not happen: code says no, so no draft, list of abilities or step stands in for it.
   const unprovenPayment = purpose === "unproven_payment" && openTurn && !event.forwarded && !navigation && !itemSearch
     && plan.intent === "unknown" && plan.action === "none" && plan.selectionIndex === 0 && !plan.semanticDelta && !plannerRecovery
     && !savedRequestOwned && !privateReply && !jobTurn && !sellerContact && !explicitOrderTracking;
   if (purpose && purpose !== "answer" && purpose !== "unproven_payment" && openTurn && canStartPrivateTurn && !navigation && !itemSearch
-      && (wantsHome(plan) || choosesOnlyPurpose(plan))
-      && !savedRequestOwned && !privateReply && !jobTurn && !sellerContact && !priceSearch && !savedRequestPrompt
+      && (home || (choosesOnlyPurpose(plan) && !savedRequestPrompt))
+      && !savedRequestOwned && !privateReply && !jobTurn && !sellerContact && !priceSearch
       && !requestedOrderRemedy && !nativeReturnContinuation && !nativePaymentReceipt && !explicitOrderTracking
       && !plannerRecovery) {
-    if (purpose === "start_home" || purpose === "resume_home" || purpose === "leave_home" || purpose === "change_home" || purpose === "stop_home" || purpose === "request_home_alert") {
-      privateTurn = await preparePrivateTurn(db, event, now, input, purpose, homeWanted(plan));
-    }
+    if (home) privateTurn = await preparePrivateTurn(db, event, now, privateTurnOptions, home, homeWanted(plan));
     privateTurn ??= async () => ({ messageType: "text", body: purpose === "request_reminder"
       ? "What should I remind you about, and when? Nothing was saved."
       : "Which activity do you mean, and what should I change? Nothing was saved." });
     navigation = true;
     plan = { ...groundGreetingPlan(undefined), reason: "Review a requested activity without taking action" };
+  }
+  // No reading, no guess: Neo asks its open question about a home again, or asks for the message again.
+  if (plannerRecovery && openTurn && plannerMayRead && !navigation && !itemSearch && !savedRequestOwned && !privateReply && !priceSearch) {
+    privateTurn = await preparePrivateTurn(db, event, now, privateTurnOptions, "unread_home", { mentioned: mentionsHome });
+    if (privateTurn) {
+      navigation = true;
+      plan = { ...groundGreetingPlan(undefined), reason: "The planner could not read a message about a home" };
+    }
   }
   let decisionTrace = createConversationDecisionTrace(plan, event.body);
   let route = routeFromConversationPlan(
@@ -1273,7 +1285,7 @@ export async function ingestWhatsAppWebhook(
   const withheld = event.body === WITHHELD_MESSAGE;
   // Neo does not guess: a typed message the planner could not read gets one question, and nothing else happens.
   // Exact commands, taps, waiting steps, support and protected requests are already decided above and stay as they are.
-  const notUnderstood = openTurn && (Boolean(unreadHomeMessage) || (Boolean(planned.unclear) && !navigation && !itemSearch && !explicitOrderTracking));
+  const notUnderstood = openTurn && Boolean(planned.unclear) && !navigation && !itemSearch && !explicitOrderTracking;
   const directReply = withheld || notUnderstood || Boolean(navigation || itemSearch) || jobTurn || sellerContact || unprovenPayment || savedRequestOwned || Boolean(privateReply);
   // “Shoes like this on Jumia” means the photo this person sent on this number a little earlier. No planner decides it.
   const shownPhoto = ownPhoto && asksAboutPhoto(event) ? ownPhoto : undefined;
@@ -1393,7 +1405,7 @@ export async function ingestWhatsAppWebhook(
   }
   const preparedConversationalReply: PreparedConversationalReply | undefined = directReply
     ? { kind: "chat", knownHelpPhrase: false, source: "fallback",
-        body: notUnderstood ? await meaningQuestion(conversationPlanner, unreadHomeMessage ?? plan, event.body ?? "", chatCapabilities)
+        body: notUnderstood ? await meaningQuestion(conversationPlanner, plan, event.body ?? "", chatCapabilities)
           : privateTurn ? "That option is no longer available. Please ask again."
           : withheld ? "I removed that message because it may have had a password or PIN in it. Please don’t send those here. Send your request again without it."
           : stop ? notificationCommandReply(stop)
@@ -2921,7 +2933,7 @@ export async function ingestWhatsAppWebhook(
       webLookupReplySent = true;
       // A shopping search answered with links: keep the planner's product, or that it named none, for a later
       // “watch the price”. Home searches are kept by Homes.
-      if (preparedWebLookupReply.sourceUrls.length && readAs.intent === "buyer_discovery" && !event.forwarded && !homesSearch) {
+      if (preparedWebLookupReply.sourceUrls.length && readAs.intent === "buyer_discovery" && !event.forwarded && !isHousingSearch(event.body)) {
         const product = namedProduct(readAs.extractedEntities?.productQuery) ?? "";
         // The Homes parser knows the spellings of a home (“self con”, “duplex”), whatever the planner called it.
         const subject = product || (event.body ?? "");
@@ -10135,6 +10147,17 @@ function buyerReturnLaterRecapMessage(session: ChatSessionRecord, metadata: Chat
     { id: "Continue current task", title: "Continue" },
     { id: "Cancel this task", title: "Cancel this task" },
   ]);
+}
+
+const HOME_PURPOSES = ["start_home", "resume_home", "leave_home", "change_home", "stop_home", "request_home_alert"] as const;
+/** A message with one of these words may be about a home someone wants to rent, or about curtains. Only the planner tells them apart. */
+const MENTIONS_HOME = /\b(?:apartments?|flats?|houses?|homes?|rentals?|rent|duplex(?:es)?|bungalows?|studios?|bed(?:room)?s?|self[- ]?con(?:tain(?:ed)?)?|mini[- ]?flats?)\b/i;
+/** What the plan wants done about a home, when it is that and nothing else. With no home open there is none to change or stop. */
+function homePurpose(plan: ConversationPlan, openItems: ConversationPlannerInput["openItems"]) {
+  const purpose = HOME_PURPOSES.find(value => value === plan.purpose);
+  if (!purpose || plan.intent === "privacy_request" || isValidatedHumanSupportEscalationPlan(plan)) return;
+  if ((purpose === "change_home" || purpose === "stop_home") && !openItems?.length) return;
+  return wantsHome(plan) || choosesOnlyPurpose(plan) ? purpose : undefined;
 }
 
 /** Words about a home they want stay that, also when the plan asks for more: Neo shows the home and says that it left the rest out. */
