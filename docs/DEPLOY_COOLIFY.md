@@ -375,6 +375,12 @@ words, is still there many messages later (`readConversationHistory` in `whatsap
   says so without any message text. Every finished request is counted again before it is sent, and one over the limit is not sent
   (`overRequestCeiling`; 10,000 tokens are kept free when there is a photo). The planner then plans with the latest messages. When
   something is not in what the model was given, it is told to say it cannot find it, never that it was not said.
+- **Older messages.** When part of the chat was left out, the assistant gets a tool, `search_older_messages`, to look there before it
+  says it can't find something (`searchOlderHistory`). It is read only, follows the same rules about whose messages they are and what
+  stays hidden, and searches the masked text, so a hidden number can't be confirmed by looking for it. It matches parts of words, so
+  the model is asked to try several words, Pidgin and spellings. It returns at most 20 messages and about 5,000 tokens, with their
+  times and the start of the two messages after each, so a later correction can be told from the first answer. The planner and the
+  plain chat writer have no such search.
 - **A slow or failed answer.** The next try gets only the latest messages, at most 30 and 10,000 tokens, so a long chat does not
   cost the person their reply. Planning gets at most 10 seconds with its retries (`PLAN_MS`). Planning, answering, checking and that
   second try share 26 seconds (`TURN_MODEL_MS`), because another worker may take the message after 30. Once they are used up no model

@@ -4,10 +4,10 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, before, mock, test } from "node:test";
 import { createOpenAiConversationPlanner, ingestWhatsAppWebhook, mockConversationPlanner } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
-import { HISTORY_TOKEN_CEILING, latestHistory, messageTokens, readConversationHistory, withShorterTry } from "../../../whatsapp/neo-commerce/src/conversation-history";
+import { HISTORY_TOKEN_CEILING, latestHistory, messageTokens, readConversationHistory, searchOlderHistory, withShorterTry, type FoundMessage } from "../../../whatsapp/neo-commerce/src/conversation-history";
 import { createOpenAiAssistant, type AssistantTurnInput } from "../src/shared/assistant-turn";
 import type { ConversationPlan, ConversationPlanner, ConversationPlannerInput } from "../src/shared/commerce-conversation-contracts";
-import { checkClarificationQuestion, createOpenAiConversationalReplyChecker, createOpenAiConversationalReplyWriter, openAiConversationalReplyCheckPayload, openAiConversationalReplyPayload, PLANNER_HISTORY_INSTRUCTION, type ConversationHistory, type ConversationalReplyContext } from "../src/shared/conversation-about-neo";
+import { checkClarificationQuestion, cleanPastMessage, createOpenAiConversationalReplyChecker, createOpenAiConversationalReplyWriter, openAiConversationalReplyCheckPayload, openAiConversationalReplyPayload, PLANNER_HISTORY_INSTRUCTION, type ConversationHistory, type ConversationalReplyContext } from "../src/shared/conversation-about-neo";
 import { SEMANTIC_TURN_DELTA_VERSION } from "../src/shared/conversation-policy";
 import { openTestDatabase, runMigrations } from "../src/shared/db";
 import { modelTokens, overRequestCeiling } from "../src/shared/model-tokens";
@@ -21,7 +21,7 @@ let phones = 0;
 const person = () => "+23480111197" + String(phones++).padStart(2, "0");
 
 /** One turn of ordinary talk. `assistant` and `writer` stand in for the two models that can answer it. */
-async function say(phone: string, body: string, options: { assistant?: (turn: AssistantTurnInput) => void | "fails"; writer?: (input: ConversationalReplyContext, signal?: AbortSignal) => void | Promise<string>; planner?: (input: ConversationPlannerInput) => void | Partial<ConversationPlan>; check?: (input: Parameters<NonNullable<ConversationPlanner["checkReply"]>>[0]) => void; greeter?: () => void; planMs?: number; never?: boolean; unwritten?: boolean } = {}) {
+async function say(phone: string, body: string, options: { assistant?: (turn: AssistantTurnInput) => void | "fails" | Promise<void>; writer?: (input: ConversationalReplyContext, signal?: AbortSignal) => void | Promise<string>; planner?: (input: ConversationPlannerInput) => void | Partial<ConversationPlan>; check?: (input: Parameters<NonNullable<ConversationPlanner["checkReply"]>>[0]) => void; greeter?: () => void; planMs?: number; never?: boolean; unwritten?: boolean } = {}) {
   const eventId = randomUUID();
   const planner: ConversationPlanner = { ...mockConversationPlanner,
     plan: async input => {
@@ -32,7 +32,7 @@ async function say(phone: string, body: string, options: { assistant?: (turn: As
     greet: options.greeter && (async () => { options.greeter!(); return "Hello! Wetin you need today?"; }),
     assist: options.writer && !options.assistant ? undefined : async turn => {
       if (options.never) return new Promise(() => {});
-      if (options.assistant?.(turn) === "fails") return undefined;
+      if (await options.assistant?.(turn) === "fails") return undefined;
       return { reply: "Alright.", toolsUsed: [], sourceUrls: [], latencyMs: 1 };
     },
     converse: options.unwritten ? undefined : async (input, signal) => { if (options.never) return new Promise(() => {}); return await options.writer?.(input, signal) ?? "I hear you."; }, checkReply: async input => { options.check?.(input); return { grounded: true, violations: [] }; },
@@ -425,4 +425,67 @@ test("a slow whole-chat plan is joined by a shorter one, and both end in the tim
   await assert.rejects(withShorterTry({ recent: recent.slice(0, 3) }, async (_chat, signal) => { signals.push(signal); return wait(5_000, "late"); }, 20), /deadline/);
   assert.equal(await withShorterTry({ recent }, async (chat, signal) => { signals.push(signal); return wait(chat!.recent.length === 40 ? 5_000 : 1, "done"); }, 400, 20), "done");
   assert.deepEqual(signals.map(({ aborted }) => aborted), [true, true, true]);
+});
+
+test("a detail from before the part that fits, corrected later, can still be searched for, and only by its owner", async (t) => {
+  const phone = person(), other = person();
+  const { session } = await say(phone, "Hello");
+  const { session: otherSession } = await say(other, "my pikin dey wear size 45");
+  await backdate(phone, session);
+  const old = (minute: number) => daysAgo(9, minute * 60);
+  await store(session, [
+    { from: "inbound", body: "my pikin dey wear size 32 o", at: old(1) },
+    { from: "inbound", body: "How much be rice?", at: old(2) },
+    { from: "inbound", body: "sorry o, im leg don grow, na size 34 now", at: old(3) },
+    { from: "inbound", body: "my guy for Ibadan na Tunde", at: old(4) },
+    { from: "inbound", body: "I mean Sunday, no be Tunde", at: old(5) },
+    { from: "inbound", body: WITHHELD_MESSAGE, at: old(6) }, { from: "outbound", body: "I hid that message about size 99", at: old(6) },
+    { from: "inbound", body: "Remember my reply length: brief", at: old(7) }, { from: "outbound", body: "Saved: brief size", at: old(7) },
+    { from: "inbound", body: "my size 08031112233 for call", at: old(8) },
+  ]);
+  // About 250,000 tokens of later talk, so none of that fits in one model call.
+  await fill(session, 50, index => `Other talk ${index} ${"long story ".repeat(1_250)}`, index => daysAgo(0, -1000 + index));
+  t.mock.method(console, "warn", () => {});
+  const ask = async (who: string, query: string) => {
+    let found: FoundMessage[] | undefined, seen: AssistantTurnInput | undefined;
+    await say(who, "Which size my pikin dey wear sef?", { assistant: async turn => { seen = turn; found = ((await turn.tools.find(({ name }) => name === "search_older_messages")?.run(query))?.output as { messages: FoundMessage[] } | undefined)?.messages; } });
+    return { found, seen: seen! };
+  };
+  const { found, seen } = await ask(phone, "size leg shoe pikin 08031112233 brief");
+  assert.equal(seen.history!.olderLeftOut, true);
+  assert.doesNotMatch(JSON.stringify(seen.history!.recent), /size 3[24]/, "it is really beyond the part that was sent");
+  const at = (text: string) => found!.find(message => message.text.includes(text))!.at;
+  assert.ok(at("size 34") > at("size 32"), "the correction can be told from the first answer by its time");
+  assert.doesNotMatch(JSON.stringify(found), /size 99|size 45|brief|0803|REDACTED/, "hidden messages, their replies, masked numbers and other people's words stay out");
+  assert.ok(found!.some(({ text }) => text === "my size [number] for call"));
+  // A correction that repeats none of the words asked for comes along, because it was said right after.
+  const friend = (await ask(phone, "guy Ibadan friend")).found!;
+  assert.deepEqual(friend[0]!.next!.map(({ text }) => text)[0], "I mean Sunday, no be Tunde");
+  // Words that are in no message, and characters that mean something to a search, find nothing and break nothing.
+  assert.deepEqual((await ask(phone, "%_'\\ | & .*")).found, []);
+  // A chat that was sent whole needs no search, so the other person is not offered one.
+  const control = await ask(other, "size");
+  assert.equal(control.found, undefined);
+  assert.doesNotMatch(JSON.stringify(control.seen.history), /size 3[24]/);
+  // Asking for this chat with someone else's number, for their chat with this one, or after the account is closed, returns nothing.
+  const when = seen.history!.olderThan!, search = (chat: string, who: string) => searchOlderHistory(db, chat, who, when, "size", cleanPastMessage);
+  assert.ok((await search(session, phone)).length > 0);
+  assert.deepEqual(await search(session, other), []);
+  assert.deepEqual(await search(otherSession, phone), []);
+  await db.execute("UPDATE users SET identity_state = 'erased' WHERE phone_number = $1", [phone]);
+  assert.deepEqual(await search(session, phone), []);
+});
+
+test("what a search returns is small, rare words first, and where the search starts never reaches the model", async () => {
+  const phone = person();
+  const { session } = await say(phone, "Hello");
+  await backdate(phone, session);
+  await store(session, [{ from: "inbound", body: "The groundnut one dey worry my mama", at: daysAgo(9) }]);
+  await fill(session, 300, index => `price of rice ${index} ${"and more ".repeat(100)}`, index => daysAgo(5, index));
+  const found = await searchOlderHistory(db, session, phone, daysAgo(1), "price rice groundnut", cleanPastMessage);
+  assert.match(found[0]!.text, /groundnut/);
+  assert.ok(found.length > 1 && found.length <= 20);
+  assert.ok(modelTokens(JSON.stringify(found)) < 6_000, String(modelTokens(JSON.stringify(found))));
+  const payload = openAiConversationalReplyPayload("m", { kind: "chat", body: "And now?", capabilities: [], history: { recent: [{ from: "person", text: "Hi" }], olderLeftOut: true, olderThan: "2026-01-02T03:04:05.678Z" } });
+  assert.doesNotMatch(JSON.stringify(payload), /2026-01-02T03/);
 });
