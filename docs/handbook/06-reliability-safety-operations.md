@@ -295,6 +295,9 @@ or has an unknown outcome. This includes replies about a registration. The messa
 text copy takes their place, and they no longer hold back messages to the number's next owner. A send that WhatsApp already has can still
 arrive. Its result is recorded, without the WhatsApp reference. Messages to other people are still sent.
 
+A deletion that erases the chat closes these messages in the same way, before it empties them. It also takes the number out of their
+conversation key and removes the conversation's counter, unless the next owner already uses it.
+
 One limit while such a chat is kept: if the number's next owner also asks for deletion, their run deletes the held messages that are
 stored by number, because a hold counts only for its own request (#1124).
 
