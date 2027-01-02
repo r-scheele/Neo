@@ -467,7 +467,7 @@ const yearlyAmount = /(?<![\p{L}\d])((?:₦|NGN|N)\s?\d[\d,.]*(?:\s?(?:k|m|milli
 const statedPreference = /(?:^|[\s,;(]+)(?:and\s+)?(?:(?:i|we)(?:['’]d)?\s+(?:would\s+)?)?(?:prefer(?:ably)?|ideally)\b[^.;!?\n]*?(?=,\s*(?:my\s+)?(?:(?:budget|rent)\b|₦|N?\d)|[.;!?\n]|$)/gi;
 const forWhom = /\bfor\s+(?:my|our|his|her|their)\s+(?!(?:budget|rent|area)\b)\p{Ll}[\p{L}'’]*(?:\s+(?:and|of)\s+(?:my\s+)?\p{Ll}+)?/gu;
 // Words that only join the details of a home together. “I can pay” needs an amount next, so “I can pay Ojo 50k” is not about the home.
-const joining = String.raw`(?:and|with|for|at|in|around|about|like|under|below|max(?:imum)?|(?:not|no) more than|only|my|our|the|an?|annual|yearly|budget|rent|limit|price|area|location|is|it(?:['’]?s)?|of`
+const joining = String.raw`(?:and|with|for|at|in|around|about|like|under|below|max(?:imum)?|(?:not|no) more than|only|my|our|the|an?|annual|yearly|budget|rent|limit|price|type|area|location|is|it(?:['’]?s)?|of`
   + String.raw`|(?:i|we) (?:need|want)|(?:i|we) can (?:pay|spend|afford)(?=(?:\s+(?:up to|about|around|only|max(?:imum)?))?\s*$)|(?:i['’]?m|i am|we are) (?:looking|searching)|need|want|looking|searching|find me|please|pls|abeg`
   + String.raw`|yes|no|actually|maybe|try|(?:between|from|up to|to)(?=\s*$))`;
 // Courtesy may close a message or stand alone. “Thanks Ojo” speaks to a person.
@@ -478,7 +478,7 @@ const notAName = /^(?:clean|cheap|affordable|nice|small|big|decent|new|newly|mod
 // “My house rent is 500k” is about the home someone has. “My apartment budget is 500k” is not.
 const someonesHome = new RegExp(String.raw`\b(?:my|our|his|her|their)\s+(?:(?!budget|rent|area|limit)\p{L}+\s+)?${kindOfHome}\b(?!\s+(?:budget|limit|search)\b)`, "iu");
 // “The house rent is 500k” may be what a home costs now, so its amount is only offered.
-const statesRent = new RegExp(String.raw`\b(?:${kindOfHome}|my)\s+rent\b|\b${kindOfHome}\s+(?:is|costs?)\b`, "i");
+const statesRent = new RegExp(String.raw`\b(?:${kindOfHome}|my)\s+rent\b(?!\s+limit)|\b${kindOfHome}\s+(?:is|costs?)\b`, "i");
 
 export type HomesDetails = Pick<HomesInitialDemandCriteria, "areaLabel" | "apartmentType" | "maxRentMinorUnits" | "preferences"> & {
   /** A name that may be the area. Nothing shows that it is a place, so the person is asked. */
@@ -488,7 +488,9 @@ export type HomesDetails = Pick<HomesInitialDemandCriteria, "areaLabel" | "apart
   /** It may be a remark about a home that exists, so the person is asked first. */
   unsure?: true;
   namesHome: boolean;
-  /** Says enough about the home to count after another topic: “home 50k” and “home, Lekki” do not. */
+  /** “2 beds”, with nothing that shows it is a home. */
+  plainBeds: boolean;
+  /** Says enough about the home to count after another topic: “home 50k”, “home, Lekki” and “2 beds, 100k” do not. */
   specific: boolean;
 };
 
@@ -498,14 +500,16 @@ export type HomesDetails = Pick<HomesInitialDemandCriteria, "areaLabel" | "apart
  * A name is the area when it is a known place or the message says so (“in …”, “area is …”). Another name beside a home is only offered in `areaToConfirm`.
  */
 export function readHomesDetails(body: string, now: string | undefined): HomesDetails | undefined {
-  const blank = (text: string) => " ,".padEnd(text.length), said = body.replace(statedPreference, blank).replace(forWhom, blank);
+  // “Budget: 500k” and “Yaba - 2 bedroom flat - 1m” are written as lists.
+  const list = body.replace(/\b(location|area|type|budget|rent|limit|price)\s*:\s*/gi, "$1 is ").replace(/\s+[-–]\s+/g, ", ");
+  const blank = (text: string) => " ,".padEnd(text.length), said = list.replace(statedPreference, blank).replace(forWhom, blank);
   if (someonesHome.test(said)) return undefined;
   const amounts = [...said.matchAll(yearlyAmount)], rooms = [...said.matchAll(new RegExp(String.raw`\b(${bedrooms})s?\b`, "gi"))];
   const kinds = [...said.matchAll(new RegExp(String.raw`\b${kindOfHome}s?\b(?!\s+rent\b)`, "gi"))], namesHome = rooms.length + kinds.length > 0;
   if (rooms.length > 1) return undefined;
   const rest = said.replace(yearlyAmount, blank).replace(new RegExp(String.raw`\b${bedrooms}s?\b`, "gi"), blank).replace(new RegExp(String.raw`\b${kindOfHome}s?\b`, "gi"), blank);
   // Beside a home, the first word of a sentence (“Increase my apartment budget”) is not a name. “…, Lafiagi” and “for Lafiagi” are.
-  const standsApart = (name: string) => body.split(/[,;\n]|\b(?:for|in|at|around|area|location)\s/i).some(part => part.trim().replace(/[.!?]+$/, "") === name);
+  const standsApart = (name: string) => list.split(/[,;\n]|\b(?:for|in|at|around|area|location)\s/i).some(part => part.trim().replace(/[.!?]+$/, "") === name);
   const areas: { label: string; part: number; sure: boolean }[] = [];
   let joined = true;
   for (const [part, raw] of rest.split(/([,;\n]|[.!?](?=\s|$)|\s(?:or|and|&)\s|\/)/i).entries()) {
@@ -522,13 +526,17 @@ export function readHomesDetails(body: string, now: string | undefined): HomesDe
     joined = true;
   }
   if (areas.length > 1 && !areas.every(area => area.sure)) return undefined;
+  // “Thanks, Ojo” speaks to a person.
+  if (areas.length && !namesHome && /^\s*(?:thanks|thank you|hi|hello|hey|good (?:morning|afternoon|evening))\b(?!.*\b(?:in|at|around|area|location)\s)/is.test(body)) return undefined;
   if (!areas.length && !namesHome && (!amounts.length || (/\b(?:need|want|looking|searching|find)\b/i.test(rest) && !/\b(?:rent|budget|limit|price)\b/i.test(rest)))) return undefined;
   const area = areas.length === 1 ? areas[0] : undefined, several = areas.length > 1 ? "areas" : amounts.length > 1 ? "rents" : undefined;
   const kind = kinds[0]?.[0].replace(/^self[- ]?con(?:tain)?$/i, "self contain"), apartmentType = [rooms[0]?.[1], rooms.length ? kind?.toLowerCase() : kind].filter(Boolean).join(" ");
   const rent = amounts.length === 1 ? extractHomesFollowUpDemandCriteria(`budget ${amounts[0][1]} per year`, now).criteria.maxRentMinorUnits : undefined;
-  const { preferences } = said === body ? {} as HomesInitialDemandCriteria : extractHomesFollowUpDemandCriteria(body, now).criteria;
+  const { preferences } = said === list ? {} as HomesInitialDemandCriteria : extractHomesFollowUpDemandCriteria(body, now).criteria;
   const yearly = /\b(?:year|yr|annum|yearly|annually|annual)\b/i.test(said), building = !!kind && !/^(?:house|home)s?$/i.test(kind);
-  return { namesHome, specific: rooms.length > 0 || (namesHome && (yearly || (areas.length > 0 && (building || amounts.length > 0)))), ...(rent && statesRent.test(said) ? { unsure: true } : {}), ...(several ? { several } : {}),
+  // “2 beds, 100k” may be furniture. “2 bedroom” and “2 bed flat” are not.
+  const plainBeds = rooms.length > 0 && !kind && !/room/i.test(rooms[0][1]);
+  return { namesHome, plainBeds, specific: !plainBeds && (rooms.length > 0 || (namesHome && (yearly || (areas.length > 0 && (building || amounts.length > 0))))), ...(rent && statesRent.test(said) ? { unsure: true } : {}), ...(several ? { several } : {}),
     ...(area ? { [area.sure ? "areaLabel" : "areaToConfirm"]: area.label } : {}), ...(apartmentType ? { apartmentType } : {}),
     ...(rent ? { maxRentMinorUnits: rent } : {}), ...(preferences ? { preferences } : {}) };
 }
@@ -538,7 +546,7 @@ export function readHomesDetails(body: string, now: string | undefined): HomesDe
  * `remark`: the words after it say something about that place, as in “Lekki was 3m”. `sure`: it is written as a name or starts with a known place.
  */
 export function areaNamed(label: string): { place: string; sure: boolean; remark: boolean } {
-  const tail = /\s+(?:(with|near|close to|that|which|where|but)|was|were|is|are|costs?|has)\b.*$/is.exec(label), place = tail ? label.slice(0, tail.index) : label;
+  const tail = /\s+(?:(with|near|close to|for|that|which|where|but)|was|were|is|are|costs?|has)\b.*$/is.exec(label), place = (tail ? label.slice(0, tail.index) : label).replace(/[\s,-]+$/, "");
   return { place, sure: place.split(/[\s,-]+/).every(word => /^[\p{Lu}\d]/u.test(word)) || startsWithKnownPlace(place), remark: !!tail && !tail[1] };
 }
 

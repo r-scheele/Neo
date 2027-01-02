@@ -884,6 +884,30 @@ test("while Neo asks about a new home, a correction goes to that home and not to
   }
 });
 
+test("furniture is never a home, and every yes or no answers the question Neo asked", async t => {
+  const { send, state, question } = await quoting(t);
+  const beds = "+2348019700810", saved = "+2348019700811", kept = "+2348019700812";
+  await send(beds, "I need a two bedroom flat in Abuja"); await send(beds, "Find me black sneakers under ₦20,000.");
+  for (const message of ["I need 2 beds, 100k", "1 bed, 50k", "I want one bed"]) assert.doesNotMatch(await send(beds, message), /Abuja|So far|up to ₦/, message);
+  assert.equal(await state(beds), undefined);
+  await send(saved, question); await send(saved, "Edit search");
+  assert.doesNotMatch(await send(saved, "I need 1 bed, 50k"), /Karsana|up to ₦/);
+  // A no to another home keeps the one that was waiting, also when it was complete.
+  await send(kept, "I need a flat in Lekki that must have parking, 2m a year");
+  assert.match(await send(kept, "Ikeja, 3m"), /Should I look for this: flat, Ikeja, up to ₦3,000,000/);
+  assert.match(await send(kept, "No"), /^So far I have: flat, Lekki, up to ₦2,000,000 a year\. Should I search for this\?/);
+  assert.match(await send(kept, "Sure"), /flat in Lekki, up to ₦2,000,000/);
+  for (const [n, [answer, reply]] of ([["Yes, Lekki", /two bedroom flat in Lekki, up to ₦900,000/], ["Yes, thank you", /two bedroom flat in Lekki, up to ₦900,000/], ["Ok", /two bedroom flat in Lekki, up to ₦900,000/],
+    ["Yes, 3 bedroom", /3 bedroom flat in Lekki, up to ₦900,000/], ["1m", /^So far I have: two bedroom flat, Abuja\. Should I look for this: two bedroom flat, Lekki, up to ₦1,000,000/]] as const).entries()) {
+    const phone = "+234801970082" + n;
+    await send(phone, "I need a two bedroom flat in Abuja"); await send(phone, "Lekki, 900k");
+    assert.match(await send(phone, answer), reply, answer);
+  }
+  const name = "+2348019700830";
+  await send(name, "I need a two bedroom flat for Zanguwa"); await send(name, "the house rent is 500k");
+  assert.match(await send(name, "Yes"), /^So far I have: two bedroom flat, up to ₦500,000 a year\. Is “Zanguwa” the area\?/);
+});
+
 test("a complete request keeps its city, its rent and every word of its area", async t => {
   const { send, state } = await quoting(t);
   for (const [n, area] of ["Bodija, Ibadan", "Opebi, Ikeja", "lagos ikorodu", "wuse zone 4"].entries()) {
@@ -902,7 +926,7 @@ test("a complete request keeps its city, its rent and every word of its area", a
 
 test("another area, a payment or someone's own rent never changes the home Neo is asking about", async t => {
   const { send, state } = await quoting(t);
-  for (const [n, message] of ["Pay Ojo 50k", "I can pay Ojo 50k", "Thanks Ojo", "I'm in Lagos", "My house rent is 500k"].entries()) {
+  for (const [n, message] of ["Pay Ojo 50k", "I can pay Ojo 50k", "Thanks Ojo", "Thanks, Ojo", "I'm in Lagos", "My house rent is 500k"].entries()) {
     const phone = "+234801970079" + n;
     await send(phone, "I need a two bedroom flat in Abuja");
     assert.doesNotMatch(await send(phone, message), /up to ₦|So far/, message);
