@@ -90,17 +90,18 @@ Offering a capability is not permission to act. Each handler checks ownership, v
 ### What the model reads from earlier messages
 
 Before an earlier message goes back to a model, links become `[link]` and long numbers (six digits or more, however they are spaced)
-become `[number]`. That covers phone, account, card, BVN, NIN and order numbers and codes. Sums of money stay readable, so Neo can use a
+become `[number]`. That hides phone, account, card, BVN, NIN and order numbers and codes. Sums of money stay readable, so Neo can use a
 budget somebody stated or corrected earlier. The rule is `maskLongNumbers` in `platform/neo-api/src/shared/number-mask.ts`.
 
 Hiding is the default. A number stays only when it is written as money: after ₦, $, £, €, N or NGN, before "naira", grouped with commas as in
 `150,000`, or straight after words such as "budget", "price", "up to" or "make it". After "for", it must be a round figure, as in "a phone for 150000".
 
-Even then it is hidden when it starts with 0, follows a "+", sits beside other digits that make ten or more together, or is called a code,
-account, ID or order number. So `₦08031234567`, `20 12345000` and `OTP 482,913` are hidden.
+Unless it has a currency sign and commas, such a number is still hidden when it starts with 0, follows a "+", has ten or more digits with those
+beside it, or has a word such as "code", "account", "ID" or "number" shortly before or right after it.
 
-Some amounts are still hidden, such as the bare `350000` in "iPhone 13 350000". So are dates such as `2026-12-25`. In the other direction, a private
-number split so that its parts read as sums, such as `40,008 51,000`, would be shown. So would one written with a currency sign and commas.
+The rule reads the writing, not the meaning, so it makes mistakes both ways. Some amounts are hidden, such as the bare `350000` in
+"iPhone 13 350000", and so are dates such as `2026-12-25`. A private number that is written as money and not labelled is shown, such as
+`40,008 51,000` or `₦803,123 4567`.
 
 ## What assumed commerce before
 
