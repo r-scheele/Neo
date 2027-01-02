@@ -1,3 +1,4 @@
+import "./support/block-network";
 import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
 import { once } from "node:events";
@@ -263,7 +264,7 @@ test("reservations bind signed checkout, refund and reconciliation to their exac
     const fetchMock = t.mock.method(globalThis, "fetch", async (url: string, input: RequestInit) => {
       assert.equal(url, "https://api.paystack.co/transaction/initialize");
       checkoutCalls += 1;
-      assert.deepEqual(JSON.parse(String(input.body)), {
+      assert.deepEqual(JSON.parse(await new Response(input.body).text()), {
         amount: 5_000_000, currency: "NGN", email: `payments+${retry.providerReference}@neo.africa`,
         metadata: { orderId: retry.id, orderNumber: retry.providerReference }, reference: retry.providerReference,
       });
@@ -429,7 +430,7 @@ test("reservations bind signed checkout, refund and reconciliation to their exac
     const restoreFetch = t.mock.method(globalThis, "fetch", async (url: string, input: RequestInit) => {
       if (url === "https://api.paystack.co/transaction/initialize") {
         initializations += 1;
-        assert.equal(JSON.parse(String(input.body)).reference, unstarted.providerReference);
+        assert.equal(JSON.parse(await new Response(input.body).text()).reference, unstarted.providerReference);
         return Response.json({ status: true, data: { reference: unstarted.providerReference, authorization_url: "https://checkout.paystack.com/recovered" } });
       }
       assert.equal(url, `https://api.paystack.co/transaction/verify/${unstarted.providerReference}`);
@@ -468,7 +469,7 @@ test("reservations bind signed checkout, refund and reconciliation to their exac
 
     const issueForWithdrawal = t.mock.method(globalThis, "fetch", async (url: string, input: RequestInit) => {
       assert.equal(url, "https://api.paystack.co/transaction/initialize");
-      const request = JSON.parse(String(input.body)) as { reference: string };
+      const request = JSON.parse(await new Response(input.body).text()) as { reference: string };
       return Response.json({ status: true, data: { reference: request.reference, authorization_url: "https://checkout.paystack.com/withdrawn" } });
     });
     assert.equal((await startNeoProgrammeSandboxCheckout(db, { ...thirdSlot, operationKey: "replacement-after-full-refund", now: lateAt.toISOString() }, sandbox)).checkoutUrl,

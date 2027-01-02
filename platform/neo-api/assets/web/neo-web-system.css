@@ -1,17 +1,4 @@
-@font-face {
-  font-family: "Geist Sans";
-  src: url("/assets/fonts/geist/Geist-Variable.woff2") format("woff2");
-  font-style: normal;
-  font-weight: 100 900;
-  font-display: swap;
-}
-@font-face {
-  font-family: "Geist Mono";
-  src: url("/assets/fonts/geist/GeistMono-Variable.woff2") format("woff2");
-  font-style: normal;
-  font-weight: 100 900;
-  font-display: swap;
-}
+/* Fonts and the type scale come from src/shared/typography.ts, which each page inlines. */
 
 :root {
   color-scheme: light;
@@ -34,8 +21,6 @@
   --neo-shadow-sm: 0 1px 2px rgba(28, 28, 35, .04);
   --neo-shadow-md: 0 4px 8px rgba(28, 28, 35, .06);
   --neo-shadow-lg: 0 20px 40px rgba(28, 28, 35, .08);
-  --neo-font-sans: "Geist Sans", sans-serif;
-  --neo-font-mono: "Geist Mono", monospace;
   --neo-shell: 1180px;
   --neo-gutter: clamp(20px, 4vw, 48px);
 }
@@ -107,7 +92,7 @@ body.neo-web {
 .neo-web .route-arrow:nth-of-type(2) { animation-delay: 1.4s; }
 .neo-motion-rail { overflow:hidden; border-block:1px solid var(--neo-line-soft); padding:14px 0; background:var(--neo-surface); }
 .neo-motion-track { display:flex; width:max-content; align-items:center; gap:36px; animation:neo-marquee 32s linear infinite; }
-.neo-motion-track span { color:var(--neo-muted); font-size:.72rem; font-weight:420; letter-spacing:.08em; text-transform:uppercase; white-space:nowrap; }
+.neo-motion-track span { color:var(--neo-muted); font-size:var(--neo-text-caption); font-weight:400; letter-spacing:.08em; text-transform:uppercase; white-space:nowrap; }
 .neo-motion-track i { width:4px; height:4px; flex:0 0 4px; border-radius:50%; background:var(--neo-line); }
 
 .neo-grid-canvas {
@@ -133,7 +118,7 @@ body.neo-web {
   background: var(--neo-surface);
   color: var(--neo-ink);
   box-shadow: var(--neo-shadow-sm);
-  font-size: .82rem;
+  font-size: var(--neo-text-small);
   font-weight: 600;
   text-decoration: none;
 }
@@ -151,9 +136,9 @@ body.neo-web {
 
 .neo-label {
   color: var(--neo-muted);
-  font-size: .69rem;
-  font-weight: 650;
-  letter-spacing: .1em;
+  font-size: var(--neo-text-caption);
+  font-weight: 600;
+  letter-spacing: .06em;
   text-transform: uppercase;
 }
 
@@ -164,9 +149,9 @@ body.neo-web {
   align-items: center;
   gap: 10px;
   color: var(--neo-ink);
-  font-size: 1rem;
-  font-weight: 650;
-  letter-spacing: -.025em;
+  font-size: 1.0625rem;
+  font-weight: 600;
+  letter-spacing: -.01em;
   line-height: 1;
   text-decoration: none;
 }
@@ -198,9 +183,9 @@ body.neo-app-shell {
 .neo-app-shell .neo-mark { width: 38px; height: 38px; border-radius: 0; }
 .neo-app-shell .site-brand .neo-web-lockup small { color: var(--neo-commerce); }
 .neo-app-shell main { width: min(var(--neo-shell), 100%); padding: 64px var(--neo-gutter); }
-.neo-app-shell h1 { font-size: clamp(2.9rem,6vw,4.8rem); font-weight: 520; letter-spacing: -.055em; line-height: .98; }
+.neo-app-shell h1 { font-size: var(--neo-text-title); font-weight: 600; letter-spacing: var(--neo-tracking-display); line-height: var(--neo-leading-display); }
 .neo-app-shell h2 { font-weight: 600; }
-.neo-app-shell .eyebrow { font-weight: 650; letter-spacing: .1em; }
+.neo-app-shell .eyebrow { font-weight: 600; letter-spacing: .1em; }
 .neo-app-shell .primary,
 .neo-app-shell .secondary,
 .neo-app-shell .card-actions a,
@@ -244,7 +229,7 @@ body.neo-lab { --canvas:var(--neo-canvas); --paper:var(--neo-surface); --paper-l
 .neo-lab .brand-kicker,
 .neo-lab .eyebrow,
 .neo-lab .panel-label,
-.neo-lab .card-kicker { font-weight:650; letter-spacing:.1em; }
+.neo-lab .card-kicker { font-weight:600; letter-spacing:.1em; }
 .neo-lab .lab-brand h1 { font-weight:600; }
 .neo-lab .environment-pill { min-height:40px; border-color:var(--neo-line); border-radius:999px; background:var(--neo-surface); box-shadow:var(--neo-shadow-sm); font-weight:600; }
 .neo-lab .lab-layout { grid-template-columns:minmax(220px,248px) minmax(480px,1fr) minmax(320px,390px); min-height:calc(100vh - 72px); }
@@ -257,7 +242,7 @@ body.neo-lab { --canvas:var(--neo-canvas); --paper:var(--neo-surface); --paper-l
 .neo-lab button.secondary { border-color:var(--neo-line); background:var(--neo-surface); }
 .neo-lab .status-card { border-color:var(--neo-line); border-radius:14px; background:var(--neo-surface); box-shadow:var(--neo-shadow-sm); }
 .neo-lab .workspace { padding:clamp(42px,5vw,72px); background-color:var(--neo-surface); background-image:linear-gradient(to right,transparent calc(50% - .5px),var(--neo-line-soft) 50%,transparent calc(50% + .5px)); }
-.neo-lab .intro h2 { font-size:clamp(3rem,4.6vw,4.8rem); font-weight:520; letter-spacing:-.055em; line-height:.96; }
+.neo-lab .intro h2 { font-size:var(--neo-text-section); font-weight:600; letter-spacing:var(--neo-tracking-display); line-height:var(--neo-leading-display); }
 .neo-lab .card { border-color:var(--neo-line); border-radius:16px; background:var(--neo-surface); box-shadow:var(--neo-shadow-sm); }
 .neo-lab .conversation-card { border-top:1px solid var(--neo-line); }
 .neo-lab .card-head { min-height:68px; justify-content:flex-start; gap:11px; background:#f0f2f5; }
@@ -293,7 +278,7 @@ body.neo-lab { --canvas:var(--neo-canvas); --paper:var(--neo-surface); --paper-l
 .neo-lab .utility-panel { border-color:var(--neo-line); background:var(--neo-canvas); }
 .neo-lab .utility-grid { grid-template-columns:1fr; }
 .neo-lab .debug { min-height:calc(100vh - 72px); border-color:#343444; background:var(--neo-inverse); }
-.neo-lab .debug h2 { font-weight:560; }
+.neo-lab .debug h2 { font-weight:600; }
 .neo-lab .debug select { border-color:#434354; background:#292937; }
 .neo-lab .modal { align-items:center; background:rgba(17,27,33,.72); }
 .neo-lab .flow { width:min(430px,100%); max-height:min(860px,94vh); border:0; border-radius:18px; padding:0; background:#fff; box-shadow:0 24px 90px rgba(0,0,0,.34); }
@@ -307,10 +292,10 @@ body.neo-lab { --canvas:var(--neo-canvas); --paper:var(--neo-surface); --paper-l
 .neo-lab .flow-progress span { display:block; width:14%; height:100%; background:#00a884; transition:width .2s ease; }
 .neo-lab #flow-content { padding:24px 22px 22px; }
 .neo-lab .flow-screen-label { margin:0 0 18px; color:#667781; font-size:.69rem; font-weight:600; letter-spacing:.08em; text-transform:uppercase; }
-.neo-lab .flow h2 { font-weight:560; letter-spacing:-.04em; }
+.neo-lab .flow h2 { font-weight:600; letter-spacing:var(--neo-tracking-heading); }
 .neo-lab .flow h3 { color:#111b21; font-size:1.02rem; font-weight:600; }
 .neo-lab .flow p { color:#667781; font-size:.86rem; line-height:1.45; }
-.neo-lab .flow label { color:#3b4a54; font-weight:550; }
+.neo-lab .flow label { color:#3b4a54; font-weight:600; }
 .neo-lab .flow input,.neo-lab .flow select,.neo-lab .flow textarea { border-color:#d4d8db; border-radius:8px; background:#fff; }
 .neo-lab .flow .option { border:1px solid #e3e6e8; border-radius:9px; padding:11px; }
 .neo-lab .flow .flow-primary { position:sticky; bottom:0; width:100%; min-height:48px; margin:22px 0 0; border-radius:8px; background:#00a884; color:#fff; box-shadow:none; }
@@ -348,11 +333,11 @@ body.neo-lab { --canvas:var(--neo-canvas); --paper:var(--neo-surface); --paper-l
   padding-block:clamp(48px,7vw,86px);
 }
 .neo-motion-copy { position:relative; z-index:3; }
-.neo-motion-copy .neo-motion-kicker { margin:0 0 18px; color:var(--motion-accent); font-size:.7rem; font-weight:650; letter-spacing:.12em; text-transform:uppercase; }
-.neo-motion-copy h2 { max-width:480px; margin:0; font-size:clamp(3.3rem,5.8vw,6rem); font-weight:520; letter-spacing:-.065em; line-height:.9; }
+.neo-motion-copy .neo-motion-kicker { margin:0 0 18px; color:var(--motion-accent); font-size:.7rem; font-weight:600; letter-spacing:.12em; text-transform:uppercase; }
+.neo-motion-copy h2 { max-width:480px; margin:0; font-size:var(--neo-text-hero); font-weight:600; letter-spacing:var(--neo-tracking-display); line-height:var(--neo-leading-display); }
 .neo-motion-steps { display:grid; gap:0; max-width:340px; margin-top:34px; border-top:1px solid rgba(255,255,255,.16); }
 .neo-motion-step { display:grid; grid-template-columns:36px 1fr; gap:10px; align-items:center; min-height:52px; border-bottom:1px solid rgba(255,255,255,.16); color:rgba(255,255,255,.42); font-size:.82rem; font-weight:600; }
-.neo-motion-step::before { color:var(--motion-accent); font-family:var(--neo-mono); font-size:.63rem; letter-spacing:.08em; }
+.neo-motion-step::before { color:var(--motion-accent); font-family:var(--neo-font-mono); font-size:.63rem; letter-spacing:.08em; }
 .neo-motion-step:nth-child(1)::before { content:"01"; }
 .neo-motion-step:nth-child(2)::before { content:"02"; }
 .neo-motion-step:nth-child(3)::before { content:"03"; }
@@ -375,7 +360,7 @@ body.neo-lab { --canvas:var(--neo-canvas); --paper:var(--neo-surface); --paper-l
 .neo-motion-focus { position:absolute; z-index:2; left:calc(var(--motion-origin-x) * 1%); top:calc(var(--motion-origin-y) * 1%); width:clamp(74px,11vw,150px); aspect-ratio:1; border:1px solid color-mix(in srgb,var(--motion-accent) 76%,white); border-radius:50%; opacity:calc(.2 + (var(--motion-middle) * .78)); box-shadow:0 0 0 18px color-mix(in srgb,var(--motion-accent) 10%,transparent),0 0 54px color-mix(in srgb,var(--motion-accent) 26%,transparent); transform:translate(-50%,-50%) scale(calc(.78 + (var(--motion-middle) * .22))); pointer-events:none; }
 .neo-motion-bubble,
 .neo-motion-result { position:absolute; z-index:3; max-width:min(310px,48%); border-radius:14px; box-shadow:0 18px 50px rgba(0,0,0,.28); }
-.neo-motion-bubble { padding:13px 16px; color:#111b21; font-size:clamp(.78rem,1.2vw,.94rem); font-weight:560; line-height:1.35; }
+.neo-motion-bubble { padding:13px 16px; color:#111b21; font-size:clamp(.78rem,1.2vw,.94rem); font-weight:600; line-height:1.35; }
 .neo-motion-bubble--start { top:9%; right:6%; border-radius:14px 3px 14px 14px; background:#d9fdd3; opacity:var(--motion-start); transform:translate3d(0,calc((1 - var(--motion-start)) * -24px),0) scale(calc(.94 + (var(--motion-start) * .06))); }
 .neo-motion-bubble--middle { left:7%; bottom:9%; border-radius:3px 14px 14px; background:#fff; opacity:var(--motion-middle); transform:translate3d(calc((1 - var(--motion-middle)) * -26px),0,0); }
 .neo-motion-bubble--middle::before { display:inline-block; width:8px; height:8px; margin-right:8px; border-radius:50%; background:var(--motion-accent); box-shadow:12px 0 color-mix(in srgb,var(--motion-accent) 62%,white),24px 0 color-mix(in srgb,var(--motion-accent) 30%,white); content:""; }
@@ -415,7 +400,7 @@ body.neo-lab { --canvas:var(--neo-canvas); --paper:var(--neo-surface); --paper-l
   .neo-motion-pin { top:0; grid-template-columns:1fr; grid-template-rows:auto auto; gap:24px; align-content:center; min-height:100svh; padding-block:30px 42px; }
   .neo-motion-copy { display:grid; grid-template-columns:1fr auto; gap:10px 18px; align-items:end; }
   .neo-motion-copy .neo-motion-kicker { grid-column:1 / -1; margin:0; }
-  .neo-motion-copy h2 { max-width:340px; font-size:clamp(2.7rem,12vw,4rem); }
+  .neo-motion-copy h2 { max-width:340px; font-size:var(--neo-text-title); }
   .neo-motion-steps { grid-template-columns:repeat(3,1fr); grid-column:1 / -1; max-width:none; margin-top:8px; }
   .neo-motion-step { grid-template-columns:1fr; gap:4px; align-content:center; padding:10px 8px; font-size:.7rem; }
   .neo-motion-step + .neo-motion-step { border-left:1px solid rgba(255,255,255,.16); }

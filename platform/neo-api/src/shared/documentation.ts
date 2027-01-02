@@ -92,7 +92,7 @@ export const DOCUMENTATION_PAGES: DocumentationPage[] = [
       {
         id: "seller-journey",
         title: "A seller's journey",
-        body: `<ol><li>The seller chooses <strong>Sell on Neo</strong> in WhatsApp.</li><li>They start a new shop. When the Meta shop connection is switched on, an existing seller can choose to connect that shop instead.</li><li>They add products and decide when each product is ready to be published.</li><li>When a paid order arrives, the seller reviews it before accepting it.</li><li>The seller prepares the order and keeps its delivery status up to date.</li><li>They can return later to see products, orders, customers, earnings, and payout updates.</li></ol><p>Private setup, identity checks, and screens with many records open on a secure web page. Short everyday jobs stay in WhatsApp.</p>`,
+        body: `<ol><li>An existing seller can check their shop and orders in WhatsApp. WhatsApp does not open new shops.</li><li>When the Meta shop connection is available, the owner can connect an existing catalogue.</li><li>They add products and decide when each product is ready to be published.</li><li>When a paid order arrives, the seller reviews it before accepting it.</li><li>The seller prepares the order and keeps its delivery status up to date.</li><li>They can return later to see products, orders, customers, earnings, and payout updates.</li></ol><p>Private setup, identity checks, and screens with many records open on a secure web page. Short everyday jobs stay in WhatsApp.</p>`,
       },
       {
         id: "other-people",
@@ -921,7 +921,7 @@ export function renderDocumentationPage(env: RuntimeEnv, page?: DocumentationPag
   <footer class="site-footer"><div class="wrap"><p>Documentation release ${DOCUMENTATION_RELEASE}</p><nav aria-label="More"><a href="${escapeAttr(neoHomeHref(env))}">Neo home</a><a href="${escapeAttr(readinessHref(env))}">Service readiness</a></nav></div></footer>
   <dialog class="search-dialog" id="docs-search" aria-labelledby="docs-search-label"><form method="dialog"><div class="search-head"><label id="docs-search-label" for="docs-search-input">Search the docs</label><button class="text-button" value="close"><span>Close</span></button></div><input id="docs-search-input" type="search" autocomplete="off" placeholder="Payments, delivery, setup"><div id="docs-search-results" class="search-results" aria-live="polite"></div></form></dialog>
   <script>window.__NEO_DOCS_INDEX__=${searchIndex};${documentationScript()}</script>
-  ${hasDiagram ? `<script type="module">import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs"; mermaid.initialize({startOnLoad:true,securityLevel:"strict",flowchart:{useMaxWidth:false},sequence:{useMaxWidth:false},state:{useMaxWidth:false},theme:"base",themeVariables:{primaryColor:"#ffffff",primaryTextColor:"#13201d",primaryBorderColor:"#6f7e7b",lineColor:"#4b5a57",secondaryColor:"#ffffff",tertiaryColor:"#ffffff",fontFamily:"'Source Sans 3', ui-sans-serif, system-ui"}});</script>` : ""}
+  ${hasDiagram ? `<script type="module">import mermaid from "https://cdn.jsdelivr.net/npm/mermaid@11/dist/mermaid.esm.min.mjs"; mermaid.initialize({startOnLoad:true,securityLevel:"strict",flowchart:{useMaxWidth:false},sequence:{useMaxWidth:false},state:{useMaxWidth:false},theme:"base",themeVariables:{primaryColor:"#ffffff",primaryTextColor:"#13201d",primaryBorderColor:"#6f7e7b",lineColor:"#4b5a57",secondaryColor:"#ffffff",tertiaryColor:"#ffffff",fontFamily:"-apple-system, BlinkMacSystemFont, system-ui, 'Segoe UI', Roboto, sans-serif"}});</script>` : ""}
   ${swaggerScripts}
 </body>
 </html>`;
@@ -963,41 +963,38 @@ function documentationScript(): string {
 }
 
 const DOCUMENTATION_STYLES = `
-    @font-face { font-family: "Geist Mono"; src: url("/assets/fonts/geist/GeistMono-Variable.woff2") format("woff2"); font-weight: 100 900; font-display: swap; }
-    :root { --mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, monospace; }
-    code { font: 0.86em/1.5 var(--mono); overflow-wrap: anywhere; }
+    code { font: 0.86em/1.5 var(--neo-font-mono); overflow-wrap: anywhere; }
     button, input { font: inherit; color: inherit; }
     .header-actions { display: flex; align-items: center; gap: var(--s4); }
     .header-actions a { display: inline-flex; align-items: center; min-height: var(--target); }
     .text-button { min-height: var(--target); padding: 0 var(--s2); border: 0; border-radius: var(--r1); background: none; cursor: pointer; }
     .text-button span { text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 0.18em; }
-    .text-button kbd { margin-left: var(--s2); color: var(--text-muted); font: 0.8em var(--mono); }
+    .text-button kbd { margin-left: var(--s2); color: var(--text-muted); font: 0.8em var(--neo-font-mono); }
     .nav-button { display: none; }
 
     /* The front page is the list of pages itself. */
     .docs-home { padding-block: var(--s7) var(--s8); }
-    .docs-home h1 { font-size: clamp(2.5rem, 1.9rem + 2.6vw, 4rem); line-height: 1.08; }
-    .docs-home .lede { max-width: 48ch; margin-top: var(--s5); font-size: 1.25rem; line-height: 1.45; }
+    .docs-home .lede { max-width: 48ch; margin-top: var(--s5); font-size: var(--neo-text-lead); line-height: 1.4; }
     .docs-index { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 18rem), 1fr)); gap: var(--s7) var(--s6); margin-top: var(--s8); }
-    .docs-index h2 { margin-bottom: var(--s2); font-size: 1.25rem; }
+    .docs-index h2 { margin-bottom: var(--s2); font-size: var(--neo-text-body); }
     .docs-index a { display: block; padding-block: 0.6rem; line-height: 1.35; text-decoration: none; }
 
     .docs-shell { display: grid; grid-template-columns: 16rem minmax(0, 1fr) 13rem; column-gap: var(--s8); align-items: start; }
-    .docs-nav, .docs-toc { position: sticky; top: var(--header); max-height: calc(100vh - var(--header)); overflow: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; padding-block: var(--s6) var(--s7); font-size: 1rem; line-height: 1.35; }
+    .docs-nav, .docs-toc { position: sticky; top: var(--header); max-height: calc(100vh - var(--header)); overflow: auto; scrollbar-width: thin; scrollbar-color: var(--line) transparent; padding-block: var(--s6) var(--s7); font-size: var(--neo-text-small); line-height: 1.35; }
     .docs-nav .nav-group + .nav-group { margin-top: var(--s5); }
-    .docs-nav h2 { margin-bottom: var(--s2); font-size: 1rem; }
+    .docs-nav h2 { margin-bottom: var(--s2); font-size: var(--neo-text-small); }
     .docs-nav a, .docs-toc a { display: block; padding-block: 0.3rem; color: var(--text-muted); text-decoration: none; }
     .docs-nav a[aria-current="page"] { color: var(--text); font-weight: 600; text-decoration: underline; text-decoration-thickness: 2px; }
     .docs-toc strong { display: block; margin-bottom: var(--s2); font-weight: 600; }
 
     .docs-main { padding-block: var(--s6) 0; min-width: 0; }
     .docs-main:focus { outline: none; box-shadow: none; }
-    .docs-article h1 { font-size: clamp(2.25rem, 1.8rem + 1.6vw, 3rem); }
-    .article-header p { max-width: 48ch; margin-top: var(--s4); font-size: 1.25rem; line-height: 1.45; }
+    .docs-article h1 { font-size: var(--neo-text-title); }
+    .article-header p { max-width: 48ch; margin-top: var(--s4); font-size: var(--neo-text-lead); line-height: 1.4; }
     .docs-article > section { margin-top: var(--s7); scroll-margin-top: calc(var(--header) + var(--s4)); }
-    .docs-article h2 { font-size: 1.5rem; }
+    .docs-article h2 { font-size: var(--neo-text-subhead); }
     .docs-article h2 a { text-decoration: none; }
-    .docs-article h3 { font-size: 1.125rem; }
+    .docs-article h3 { font-size: var(--neo-text-body); }
     .docs-article section > * + * { margin-top: var(--s4); }
     .docs-article section > :is(p, ul, ol, dl) { max-width: var(--measure); margin-bottom: 0; }
     .docs-article :is(ul, ol) { padding-left: 1.4em; }
@@ -1006,7 +1003,7 @@ const DOCUMENTATION_STYLES = `
     .docs-article :not(pre) > code { padding: 0.1em 0.3em; border-radius: var(--r1); background: var(--surface); }
 
     .table-scroll, .swagger-shell { overflow-x: auto; }
-    .docs-article table { width: 100%; border-collapse: collapse; font-size: 1rem; line-height: 1.45; font-variant-numeric: tabular-nums; }
+    .docs-article table { width: 100%; border-collapse: collapse; font-size: 0.9375rem; line-height: 1.45; font-variant-numeric: tabular-nums; }
     .docs-article :is(th, td) { padding: var(--s3) var(--s5) var(--s3) 0; border-bottom: 1px solid var(--line); text-align: left; vertical-align: top; }
     .docs-article :is(th, td):last-child { padding-right: 0; }
     .docs-article th { font-weight: 600; }
@@ -1014,7 +1011,7 @@ const DOCUMENTATION_STYLES = `
     .code-block { overflow: auto; padding: var(--s4); border-radius: var(--r2); background: var(--surface); }
     .code-block code { overflow-wrap: normal; }
     .diagram-frame { overflow-x: auto; padding: var(--s4); border-radius: var(--r2); background: var(--surface); }
-    .mermaid { margin: 0; font: 0.9rem/1.5 var(--mono); }
+    .mermaid { margin: 0; font: 0.9rem/1.5 var(--neo-font-mono); }
     .mermaid svg { display: block; max-width: none; margin-inline: auto; }
     .diagram-fallback { margin-top: var(--s2); color: var(--text-muted); font-size: 1rem; }
     .mermaid[data-processed="true"] + .diagram-fallback { display: none; }
@@ -1038,7 +1035,7 @@ const DOCUMENTATION_STYLES = `
     .search-dialog { width: min(40rem, 100% - 2 * var(--gutter)); max-height: 80vh; margin-top: 12vh; padding: var(--s5); border: 0; border-radius: var(--r2); background: var(--bg); color: var(--text); box-shadow: 0 1.5rem 4rem rgb(19 32 29 / 0.25); }
     .search-dialog::backdrop { background: rgb(19 32 29 / 0.45); }
     .search-head { display: flex; align-items: center; justify-content: space-between; }
-    .search-head label { font-size: 1.25rem; font-weight: 700; }
+    .search-head label { font-size: var(--neo-text-subhead); font-weight: var(--neo-weight-strong); }
     .search-dialog input { width: 100%; min-height: 3.25rem; margin-top: var(--s3); padding: 0 var(--s4); border: 1px solid var(--field); border-radius: var(--r2); background: var(--bg); }
     .search-dialog input::placeholder { color: var(--text-muted); opacity: 1; }
     .search-results { max-height: 50vh; margin-top: var(--s4); overflow: auto; }
@@ -1046,7 +1043,7 @@ const DOCUMENTATION_STYLES = `
     .search-results strong { display: block; font-weight: 600; text-decoration: underline; text-decoration-thickness: 1px; text-underline-offset: 0.18em; }
     .search-results p { color: var(--text-muted); font-size: 1rem; }
 
-    .swagger-ui, .swagger-ui :is(.opblock-tag, .info .title, .opblock-summary-description, .btn, table thead tr th, .parameter__name, .response-col_status, label, h4, h5, .tab li, .model-title) { font-family: var(--body); color: var(--text); }
+    .swagger-ui, .swagger-ui :is(.opblock-tag, .info .title, .opblock-summary-description, .btn, table thead tr th, .parameter__name, .response-col_status, label, h4, h5, .tab li, .model-title) { font-family: var(--neo-font-sans); color: var(--text); }
     .swagger-ui :is(a, .link, .info a, .opblock-tag small, .model-toggle, .model-box-control, .models-control, .expand-operation, .opblock-summary-path, .opblock-summary-operation-id, .prop-type, .prop-format, .json-schema-2020-12-accordion, .json-schema-2020-12-expand-deep-button, .json-schema-2020-12__title, .json-schema-2020-12__attribute, .json-schema-2020-12-keyword__name, .json-schema-2020-12-keyword__value) { color: var(--text); }
     .swagger-ui .info .title small { background: var(--text) !important; }
     .swagger-ui .wrapper { padding: 0; }
@@ -1054,7 +1051,7 @@ const DOCUMENTATION_STYLES = `
     .swagger-ui :is(.scheme-container, .auth-wrapper, .authorization__btn, .try-out) { display: none !important; }
     .swagger-ui .opblock { border-color: var(--line) !important; background: none !important; box-shadow: none; }
     .swagger-ui .opblock .opblock-summary { border-color: var(--line) !important; }
-    .swagger-ui .opblock .opblock-summary-method { min-width: 4.5rem; background: var(--text) !important; text-shadow: none; font-family: var(--body); }
+    .swagger-ui .opblock .opblock-summary-method { min-width: 4.5rem; background: var(--text) !important; text-shadow: none; font-family: var(--neo-font-sans); }
 
     @media (hover: hover) {
       .text-button:hover span { text-decoration-thickness: 3px; }

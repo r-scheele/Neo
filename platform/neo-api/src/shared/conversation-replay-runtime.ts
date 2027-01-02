@@ -146,6 +146,11 @@ export function reexecuteConversationReplayTrace(
   for (const [index, productionTurn] of production.turns.entries()) {
     const previousTurn = production.turns[index - 1];
     const previousCandidateTurn = candidateTurns[index - 1];
+    // Direct replies record an outbound message but no grounded inputs to regenerate it.
+    if (productionTurn.response.message && productionTurn.response.composition === undefined
+      && !productionTurn.versions.responseComposer && !productionTurn.tools.actionBinding) {
+      throw new Error("Unsupported replay turn: recorded reply has no grounded response composition.");
+    }
     const purpose = replayPurpose(productionTurn);
     const sellerActionReceipt = purpose === "seller_protected_handoff_ready" ? trustedSellerActionReceipt(production, productionTurn, "open_seller_protected_handoff")
       : purpose?.startsWith("seller_customer_follow_up_") ? trustedSellerActionReceipt(production, productionTurn, "queue_seller_customer_follow_up")
@@ -839,14 +844,15 @@ function reexecutePrivacyDeletionIntakeTurn(
   actionBindingVerificationKey?: string,
 ): { turn: ConversationReplayEnvelope; frozenToolFactsReused: number } {
   const purpose = replayPurpose(production);
-  if (production.context.message.messageType !== "text"
+  const tapped = production.context.message.messageType === "interactive";
+  if ((production.context.message.messageType !== "text" && !tapped)
     || production.context.message.hasMedia
     || production.context.message.referredProduct
     || production.context.message.catalogueCart
     || production.context.message.flowType
     || production.decision.primaryIntent !== "privacy_request"
     || (purpose !== "privacy_deletion_intake_recorded" && purpose !== "privacy_deletion_intake_duplicate")) {
-    throw new Error(`Candidate replay privacy intake requires a grounded text-only deletion request for decision ${production.decisionId}.`);
+    throw new Error(`Candidate replay privacy intake requires a typed or tapped deletion request for decision ${production.decisionId}.`);
   }
   const proposedOutput = structuredClone(record(candidateOutput?.plan ?? production.planner.proposedOutput, candidateOutput ? "candidate planner output" : "planner proposed output"));
   const normalizedPlan = normalizeConversationPlan(proposedOutput);
@@ -902,6 +908,10 @@ function reexecutePrivacyDeletionIntakeTurn(
     || actionBinding.resultStatus !== fact.status
     || actionBinding.resultReference !== fact.confirmationReference) {
     throw new Error(`Candidate replay privacy intake requires an independently attested action binding for decision ${production.decisionId}.`);
+  }
+  // The signed binding names the button the live turn accepted from this person.
+  if (tapped && (!actionBinding.confirmationId || production.context.message.body !== actionBinding.confirmationId)) {
+    throw new Error(`Candidate replay privacy intake requires the tapped button to be this person's own confirmation for decision ${production.decisionId}.`);
   }
   if (!groundedActionResultMatches(production, "record_privacy_request", "authorized_privacy_deletion_intake", fact)) {
     throw new Error(`Candidate replay privacy intake requires response evidence bound to the exact frozen action result for decision ${production.decisionId}.`);

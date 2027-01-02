@@ -227,3 +227,15 @@ Rollback today is trivial: nothing has been switched, so keep the adapter disabl
 | Screenshot | not separately listed | 360 (submission evidence, assumed) | Test fixture only; adapter requests none | Not implemented; Playwright | Retention jobs | Images contain personal data; needs a retention rule | Structured receipt |
 | Form completion | 2 to 7 per minute | 360 attempts | Fixture only | Not implemented (#532 unowned); approved APIs first | High | Submits personal data to third parties; needs authority and audit | Human handoff |
 | Submission verification | 2 to 7 per minute | 300 confirmed | Fixture `verify`; uncertain submits are not retried | Not implemented for real portals; deterministic receipt check | Per-portal checks | Receipts are personal records | Mark uncertain and hand off |
+
+## Controlled 30-day replay (#950)
+
+From `platform/neo-api`, set `NEO_TEST_POSTGRES_URL` to a dedicated local PostgreSQL 17 test database and run
+`node --import tsx scripts/benchmark-job-journey.ts 30 /tmp/job-operations.jsonl` with Chromium installed.
+Use a new output path for each run. Each packet now takes its discovered opening directly. Previously it
+consumed a spare fixture opening first and exhausted the 200 defaults on attempt 201.
+
+The 30 December 2026 loopback run recorded 1,500 results, 600 detail reads, 300 verified submissions,
+60 failed or interrupted attempts and 30 duplicate refusals. The 30 confirmations after lost replies
+are included in the 300. The run uses synthetic confirmed facts. It does not measure live model tokens,
+customer approval effort, payment activation, WhatsApp charges or employer acceptance.

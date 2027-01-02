@@ -7,24 +7,21 @@
   <meta name="robots" content="noindex">
   <meta name="theme-color" content="#ffffff">
   <link rel="icon" type="image/png" href="/assets/brand/neo/neo-mark-128.png">
-  <link rel="preload" href="/assets/fonts/ojuju/Ojuju.woff2" as="font" type="font/woff2" crossorigin>
   <style>
     /* Same values as landing-parent.html. */
-    @font-face { font-family: Ojuju; src: url("/assets/fonts/ojuju/Ojuju.woff2") format("woff2"); font-weight: 200 800; font-display: swap; }
-    @font-face { font-family: "Source Sans 3"; src: url("/assets/fonts/source-sans-3/SourceSans3.woff2") format("woff2"); font-weight: 200 900; font-display: swap; }
-    @font-face { font-family: "Neo fallback"; src: local("Arial"), local("Roboto"); size-adjust: 91.5%; }
-    :root { --bg: #ffffff; --text: #13201d; --text-muted: #4b5a57; --action-hover: #32423e; --bubble: #cdefd9; --display: Ojuju, "Neo fallback", ui-sans-serif, system-ui, sans-serif; --body: "Source Sans 3", "Neo fallback", ui-sans-serif, system-ui, sans-serif; }
+    /* __NEO_TYPOGRAPHY__ */
+    :root { --bg: #ffffff; --text: #13201d; --text-muted: #4b5a57; --action-hover: #32423e; --bubble: #cdefd9; }
     *, *::before, *::after { box-sizing: border-box; }
-    body { min-height: 100svh; margin: 0; padding: 0 clamp(1.25rem, 3.8vw, 4rem) 3rem; background: var(--bg); color: var(--text); font: 400 1.125rem/1.5 var(--body); -webkit-font-smoothing: antialiased; }
+    body { min-height: 100svh; margin: 0; padding: 0 clamp(1.25rem, 3.8vw, 4rem) 3rem; background: var(--bg); color: var(--text); font: var(--neo-weight-regular) var(--neo-text-body)/var(--neo-leading-body) var(--neo-font-sans); -webkit-font-smoothing: antialiased; }
     ::selection { background: var(--bubble); color: var(--text); }
     a { color: inherit; }
     :focus-visible { outline: 2px solid var(--text); outline-offset: 3px; border-radius: 4px; }
-    .brand { display: inline-flex; align-items: center; gap: 0.5rem; min-height: 4rem; font: 700 1.5rem/1.2 var(--display); text-decoration: none; }
+    .brand { display: inline-flex; align-items: center; gap: 0.5rem; min-height: 4rem; font: var(--neo-weight-strong) 1.3125rem/1.2 var(--neo-font-sans); text-decoration: none; }
     main { padding-top: clamp(3rem, 12svh, 8rem); }
-    h1 { margin: 0; font: 700 clamp(2.5rem, 1.5rem + 5vw, 6rem)/1.12 var(--display); letter-spacing: -0.03em; text-wrap: balance; }
-    .said { display: inline-block; margin-top: 0.12em; padding: 0.02em 0.2em 0.14em; line-height: 1.08; border-radius: 0.28em 0.28em 0.06em 0.28em; background: var(--bubble); }
-    p { max-width: 65ch; margin: 1.5rem 0; color: var(--text-muted); font-size: 1.25rem; line-height: 1.4; }
-    .button { display: inline-flex; align-items: center; min-height: 3.25rem; padding: 0.5rem 1.5rem; border-radius: 12px; background: var(--text); color: var(--bg); font-weight: 700; text-decoration: none; }
+    h1 { margin: 0; font: var(--neo-weight-strong) var(--neo-text-hero)/var(--neo-leading-display) var(--neo-font-sans); letter-spacing: var(--neo-tracking-display); text-wrap: balance; }
+    .said { display: inline-block; margin-top: 0.12em; padding: 0.02em 0.2em 0.14em; line-height: var(--neo-leading-display); border-radius: 0.28em 0.28em 0.06em 0.28em; background: var(--bubble); }
+    p { max-width: 65ch; margin: 1.5rem 0; color: var(--text-muted); font-size: var(--neo-text-lead); line-height: 1.4; }
+    .button { display: inline-flex; align-items: center; min-height: 3.25rem; padding: 0.5rem 1.5rem; border-radius: 12px; background: var(--text); color: var(--bg); font-weight: var(--neo-weight-strong); text-decoration: none; }
     @media (hover: hover) { .brand:hover { color: var(--text-muted); } .button:hover { background: var(--action-hover); } }
     a { transition: background-color 180ms, color 180ms, opacity 180ms; }
     a:active { opacity: 0.6; }

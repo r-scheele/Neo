@@ -35,6 +35,10 @@ export async function deliverHomesMobileAuthCommand(db: AppDatabase, command: Ou
   if (command.providerReference && !command.providerReference.startsWith("superseded:")) {
     return { providerReference: command.providerReference, response: { accepted: true } };
   }
+  const started = { authSendStarted: true };
+  const reconcile = () => new AmbiguousProviderError("WhatsApp verification delivery requires reconciliation.", undefined, started);
+  // A started send may have reached the person, so an expired code or changed setting cannot make it a skip.
+  if ((command.response as { authSendStarted?: unknown } | undefined)?.authSendStarted) throw reconcile();
   if (!homesMobileAuthRouteAvailable(input.route, input.env, input.provider) || !input.env.HOMES_ENABLED
     || command.provider !== input.provider!.name || command.payload.routeId !== input.route.routeId
     || (isRemoteDeployedEnv(input.env) && input.env.WHATSAPP_DELIVERY_MODE !== "outbox")) return skip();
@@ -43,14 +47,23 @@ export async function deliverHomesMobileAuthCommand(db: AppDatabase, command: Ou
   const code = await pendingHomesMobileAuthCode(db, { tenantId: command.tenantId, routeId: input.route.routeId,
     phone: command.payload.message.toPhoneNumber, challengeId: command.payload.challengeId, secret: input.env.AUTH_SESSION_SECRET!, now: new Date().toISOString() });
   if (!code) return skip();
-  const started = { authSendStarted: true };
   // A reclaimed or manually replayed attempt needs reconciliation, never a blind second send.
-  const marked = await db.execute("UPDATE outbox_commands SET response_json=$1 WHERE id=$2 AND status='processing' AND lease_owner=$3 AND response_json IS NULL", [JSON.stringify(started), command.id, command.leaseOwner]);
-  if (Number(marked.changes) !== 1) throw new AmbiguousProviderError("WhatsApp verification delivery requires reconciliation.", undefined, started);
+  if (command.response) throw reconcile();
+  const message: WhatsAppOutboundMessage = { ...homesMobileAuthMessage(command.payload.message.toPhoneNumber, code),
+    channelAddress: { businessAccountId: input.route.accountId, phoneNumberId: input.route.addressId, routeId: input.route.routeId },
+    commandContext: { commandId: command.id, idempotencyKey: command.idempotencyKey, attempt: command.attempts, timeoutMs: 10_000, traceId: command.traceId } };
+  let dispatch: () => ReturnType<WhatsAppProvider["sendMessage"]>;
   try {
-    const delivery = await input.provider!.sendMessage({ ...homesMobileAuthMessage(command.payload.message.toPhoneNumber, code),
-      channelAddress: { businessAccountId: input.route.accountId, phoneNumberId: input.route.addressId, routeId: input.route.routeId },
-      commandContext: { commandId: command.id, idempotencyKey: command.idempotencyKey, attempt: command.attempts, timeoutMs: 10_000, traceId: command.traceId } });
+    // Certification and recipient checks happen here. A refusal means nothing was sent.
+    dispatch = input.provider!.prepareMessageSend ? await input.provider!.prepareMessageSend(message) : () => input.provider!.sendMessage(message);
+  } catch (error) {
+    if (error instanceof StagingWhatsAppDispatchError) throw error;
+    throw new Error("WhatsApp verification was not sent.");
+  }
+  const marked = await db.execute("UPDATE outbox_commands SET response_json=$1 WHERE id=$2 AND status='processing' AND lease_owner=$3 AND response_json IS NULL", [JSON.stringify(started), command.id, command.leaseOwner]);
+  if (Number(marked.changes) !== 1) throw reconcile();
+  try {
+    const delivery = await dispatch();
     if (!/^[A-Za-z0-9._:=+-]{1,512}$/.test(delivery.providerMessageId) || delivery.providerMessageId.includes(code)) throw new Error("Invalid delivery receipt.");
     return { providerReference: delivery.providerMessageId, response: { ...started, accepted: true } };
   } catch (error) {
