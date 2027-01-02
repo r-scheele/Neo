@@ -851,7 +851,7 @@ test("a message that came while the deletion waited for the person's lock is the
 test("the number is kept only for a chat that is still under a hold, and never on a rejected request", async () => {
   await withPrivacyDb(async (db) => {
     const admin = { actorType: "admin", actorId: (await createAdmin(db, "13")).id } as const;
-    for (const [n, when, held] of [[1, "before", false], [2, "before", true], [3, "after", true]] as const) {
+    for (const [n, when, held] of [[1, "before", false], [2, "before", true], [3, "after", true], [4, "both held", true]] as const) {
       const phone = `+234801110002${n}`, buyer = await createUser(db, { phoneNumber: phone, roles: ["buyer"], name: "Asks Twice" });
       await seedConversation(db, buyer.id, phone, `twice-${n}`);
       const ask = async () => (await createPrivacyDeletionRequest(db, { userId: buyer.id, phoneNumber: phone })).request.id;
@@ -867,8 +867,14 @@ test("the number is kept only for a chat that is still under a hold, and never o
       if (held) await applyPrivacyLegalHold(db, { actor: admin, requestId: two, category: "conversation_records", legalBasis: "court_order", scopeReference: `user:${buyer.id}`, notes: "Keep it." });
       assert.equal((await review(two, "completed")).status, "completed");
       assert.deepEqual((await kept()).sort(), (!held ? [] : when === "before" ? [two] : [one, two]).sort(), `${when} ${held}`);
+      if (when !== "before") await db.execute("UPDATE privacy_requests SET status = 'in_review' WHERE id = $1", [one]);
+      if (when === "both held") {
+        // Its own run, also under a hold, finds the account gone and leaves the kept number as it is.
+        await applyPrivacyLegalHold(db, { actor: admin, requestId: one, category: "conversation_records", legalBasis: "court_order", scopeReference: `user:${buyer.id}`, notes: "Keep it." });
+        assert.equal((await review(one, "completed")).status, "completed");
+        assert.deepEqual((await kept()).sort(), [one, two].sort());
+      }
       if (when === "after") {
-        await db.execute("UPDATE privacy_requests SET status = 'in_review' WHERE id = $1", [one]);
         assert.equal((await review(one, "rejected")).status, "rejected");
         assert.deepEqual(await kept(), [two]);
       }
