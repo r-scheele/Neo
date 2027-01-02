@@ -1,13 +1,13 @@
 import { randomUUID } from "node:crypto";
 import type { AppDatabase } from "../../shared/db";
 import { publicHomesAreaLabel } from "../homes-listings";
-import { getInspectionAgent, isAgentEligible, publishInspectionAgentSlots } from "./agents";
-import { inspectionBadRequest, inspectionConflict, inspectionForbidden, inspectionNotFound, requireRole } from "./authorization";
+import { getInspectionAgent, inspectionAgentsByParticipant, isAgentEligible, publishInspectionAgentSlots } from "./agents";
+import { inspectionBadRequest, inspectionConflict, inspectionForbidden, inspectionNotFound, hasRole, requireRole } from "./authorization";
 import { inspectionMutation } from "./mutation";
-import { coversInspectionArea, providerPreferences } from "./providers";
+import { alertedProviderPreferences, coversInspectionArea, providerPreferences, type ProviderPreferences } from "./providers";
 import { confirmInspectionBooking, getInspectionRequest } from "./requests";
 import { boundedInteger, boundedText, isoTimestamp } from "./support";
-import type { ResolvedInspectionActor } from "./types";
+import type { InspectionAgent, ResolvedInspectionActor } from "./types";
 import { INSPECTION_CHECKS } from "./types";
 
 export type InspectionOffer = {
@@ -16,52 +16,90 @@ export type InspectionOffer = {
   expense_minor_units: number | string; expense_description: string; cancellation_window_hours: number;
   cancellation_fee_minor_units: number | string; refund_terms: string; expires_at: string; created_at: string;
 };
-type OpportunityRow = { id: string; listing_id: string; requester_participant_id: string; owner_participant_id: string;
+type OpportunityRow = { id: string; listing_id: string; requester_participant_id: string; owner_participant_id: string | null;
   area_label: string | null; apartment_type: string | null; preferred_start: string | null; preferred_end: string | null;
-  budget_minor_units: string | number | null; scope: string; version: number; listing_version: number; current_listing_version: number; status: string };
+  budget_minor_units: string | number | null; scope: string; version: number; listing_version: number; current_listing_version: number | null; status: string;
+  created_at: string; listing_open: boolean | null; arrangement_available: boolean | null; arrangement_listing_version: number | null; represented_by: string | null };
+type OpportunityProvider = { participantId: string; agent: InspectionAgent | undefined; preferences: ProviderPreferences };
 
-async function opportunityRow(db: AppDatabase, actor: ResolvedInspectionActor, requestId: string) {
-  return db.queryOne<OpportunityRow>(`SELECT r.*,l.area_label,l.apartment_type,l.owner_participant_id,l.version AS current_listing_version
-    FROM homes_inspection_requests r JOIN homes_listings l ON l.id=r.listing_id AND l.tenant_id=r.tenant_id
-    WHERE r.tenant_id=$1 AND r.id=$2 AND l.status='published' AND (l.expires_at IS NULL OR l.expires_at>$3)`,
-    [actor.tenantId, requestId, new Date().toISOString()]);
+/**
+ * The facts the rule needs, one row per request. Private notes, addresses and coordinates are never selected.
+ * LIMIT 1 on unique keys keeps the joins as key lookups; without it Postgres scans every listing for a handful of requests.
+ */
+async function opportunityRows(db: AppDatabase, tenantId: string, now: string, requestIds: string[]) {
+  return db.query<OpportunityRow>(`SELECT r.id,r.listing_id,r.requester_participant_id,r.preferred_start,r.preferred_end,r.budget_minor_units,r.scope,r.version,r.listing_version,r.status,r.created_at,
+      l.area_label,l.apartment_type,l.owner_participant_id,l.version AS current_listing_version,(l.status='published' AND (l.expires_at IS NULL OR l.expires_at>$2)) AS listing_open,
+      a.available AS arrangement_available,a.listing_version AS arrangement_listing_version,d.participant_id AS represented_by
+    FROM (SELECT * FROM homes_inspection_requests WHERE tenant_id=$1 AND id=ANY($3::text[])) r
+    LEFT JOIN LATERAL (SELECT * FROM homes_listings WHERE id=r.listing_id AND tenant_id=r.tenant_id LIMIT 1) l ON TRUE
+    LEFT JOIN LATERAL (SELECT * FROM homes_inspection_arrangements WHERE tenant_id=r.tenant_id AND listing_id=r.listing_id LIMIT 1) a ON TRUE
+    LEFT JOIN LATERAL (SELECT * FROM homes_mover_declarations WHERE tenant_id=r.tenant_id AND listing_id=r.listing_id AND status IN ('declared','verified') LIMIT 1) d ON TRUE
+    ORDER BY r.created_at DESC,r.id`, [tenantId, now, requestIds]);
+}
+
+/** Half of the rule about the inspector. With requestAcceptsProvider this is the only copy: one request, the list and the alerts all use it. */
+function providerCanOffer({ agent, preferences }: OpportunityProvider, now: string, alerts = false): boolean {
+  return !!agent && isAgentEligible(agent, now) && agent.services.includes("listing_inspection") && preferences.available && (!alerts || preferences.alerts);
+}
+
+/** Half of the rule about the request, its listing and this inspector's independence from both. */
+function requestAcceptsProvider(row: OpportunityRow, { participantId, preferences }: OpportunityProvider, now: string): boolean {
+  return !!row.listing_open && row.status === "pending_assignment" && row.listing_version === row.current_listing_version
+    && !(row.preferred_end && row.preferred_end <= now)
+    && (row.arrangement_available === null || (row.arrangement_available && row.arrangement_listing_version === row.current_listing_version))
+    && coversInspectionArea(preferences.areas, row.area_label)
+    && row.owner_participant_id !== participantId && row.requester_participant_id !== participantId && row.represented_by !== participantId;
+}
+
+async function opportunityProvider(db: AppDatabase, tenantId: string, participantId: string): Promise<OpportunityProvider> {
+  const agents = await inspectionAgentsByParticipant(db, tenantId, [participantId]);
+  return { participantId, agent: agents.get(participantId), preferences: await providerPreferences(db, tenantId, participantId) };
 }
 
 export async function requireInspectionOpportunity(db: AppDatabase, actor: ResolvedInspectionActor, requestId: string, alerts = false) {
   requireRole(actor, "homes_user");
-  const row = await opportunityRow(db, actor, requestId);
-  const own = await db.queryOne<{ id: string }>("SELECT id FROM homes_inspection_agents WHERE tenant_id=$1 AND participant_id=$2 FOR UPDATE", [actor.tenantId, actor.participantId]);
-  const agent = own ? await getInspectionAgent(db, actor, own.id) : undefined;
-  const preferences = await providerPreferences(db, actor.tenantId, actor.participantId!);
-  const arrangement = row ? await db.queryOne<{ available: boolean; listing_version: number }>("SELECT available,listing_version FROM homes_inspection_arrangements WHERE tenant_id=$1 AND listing_id=$2", [actor.tenantId, row.listing_id]) : undefined;
-  const represented = row ? await db.queryOne(`SELECT participant_id FROM homes_mover_declarations WHERE tenant_id=$1 AND listing_id=$2 AND participant_id=$3 AND status IN ('declared','verified')`, [actor.tenantId, row.listing_id, actor.participantId]) : undefined;
-  if (!row || (row.preferred_end && row.preferred_end <= new Date().toISOString()) || (arrangement && (!arrangement.available || arrangement.listing_version !== row.current_listing_version)) || row.status !== "pending_assignment" || row.listing_version !== row.current_listing_version || !agent
-    || !isAgentEligible(agent, new Date().toISOString()) || !agent.services.includes("listing_inspection") || !preferences.available
-    || (alerts && !preferences.alerts) || !coversInspectionArea(preferences.areas, row.area_label)
-    || row.owner_participant_id === actor.participantId || row.requester_participant_id === actor.participantId || represented) {
+  await db.queryOne("SELECT id FROM homes_inspection_agents WHERE tenant_id=$1 AND participant_id=$2 FOR UPDATE", [actor.tenantId, actor.participantId]);
+  const provider = await opportunityProvider(db, actor.tenantId, actor.participantId!);
+  const now = new Date().toISOString();
+  const [row] = await opportunityRows(db, actor.tenantId, now, [requestId]);
+  if (!row || !provider.agent || !providerCanOffer(provider, now, alerts) || !requestAcceptsProvider(row, provider, now)) {
     throw inspectionForbidden("This request is not open for you to offer an independent inspection.");
   }
-  return { row, agent };
+  return { row, agent: provider.agent };
 }
 
 export async function nearbyInspectionRequests(db: AppDatabase, actor: ResolvedInspectionActor) {
-  const requests = [];
+  const requests: ReturnType<typeof opportunityProjection>[] = [];
+  if (!hasRole(actor, "homes_user")) return requests;
+  let provider: OpportunityProvider | undefined;
   let cursor: { created_at: string; id: string } | undefined;
   while (requests.length < 100) {
-    const rows = await db.query<{ id: string; created_at: string }>(`SELECT id,created_at FROM homes_inspection_requests
+    const page = await db.query<{ id: string; created_at: string }>(`SELECT id,created_at FROM homes_inspection_requests
       WHERE tenant_id=$1 AND status='pending_assignment' AND ($2::text IS NULL OR created_at<$2 OR (created_at=$2 AND id>$3))
       ORDER BY created_at DESC,id LIMIT 100`, [actor.tenantId,cursor?.created_at ?? null,cursor?.id ?? ""]);
-    for (const candidate of rows) {
-      try {
-        const { row } = await requireInspectionOpportunity(db, actor, candidate.id);
-        requests.push(opportunityProjection(row));
-        if (requests.length === 100) break;
-      } catch (error) { if ((error as { status?: number }).status !== 403) throw error; }
+    if (!page.length) break;
+    provider ??= await opportunityProvider(db, actor.tenantId, actor.participantId!);
+    const now = new Date().toISOString();
+    if (!providerCanOffer(provider, now)) break;
+    for (const row of await opportunityRows(db, actor.tenantId, now, page.map(request => request.id))) {
+      if (requests.length < 100 && requestAcceptsProvider(row, provider, now)) requests.push(opportunityProjection(row));
     }
-    if (rows.length < 100) break;
-    cursor = rows.at(-1);
+    if (page.length < 100) break;
+    cursor = page.at(-1);
   }
   return requests;
+}
+
+/** Everyone who may be told about one open request, decided by the same rule from one read of each table. */
+export async function inspectionAlertRecipients(db: AppDatabase, tenantId: string, requestId: string): Promise<string[]> {
+  const preferences = await alertedProviderPreferences(db, tenantId);
+  if (!preferences.size) return [];
+  const agents = await inspectionAgentsByParticipant(db, tenantId, [...preferences.keys()]);
+  const now = new Date().toISOString();
+  const [row] = await opportunityRows(db, tenantId, now, [requestId]);
+  if (!row) return [];
+  return [...preferences].map(([participantId, settings]) => ({ participantId, agent: agents.get(participantId), preferences: settings }))
+    .filter(provider => providerCanOffer(provider, now, true) && requestAcceptsProvider(row, provider, now)).map(provider => provider.participantId);
 }
 
 function opportunityProjection(row: OpportunityRow) {

@@ -214,6 +214,11 @@ export async function getInspectionAgent(db: AppDatabase, actor: ResolvedInspect
   return row ? mapAgent(row) : undefined;
 }
 
+export async function inspectionAgentsByParticipant(db: AppDatabase, tenantId: string, participantIds: string[]): Promise<Map<string, InspectionAgent>> {
+  const rows = await db.query<AgentRow>("SELECT * FROM homes_inspection_agents WHERE tenant_id = $1 AND participant_id = ANY($2::text[])", [tenantId, participantIds]);
+  return new Map(rows.map((row) => [row.participant_id, mapAgent(row)]));
+}
+
 export async function listInspectionAgentOperations(db: AppDatabase, actor: ResolvedInspectionActor): Promise<InspectionAgent[]> {
   requireStaff(actor);
   const rows = await db.query<AgentRow>("SELECT * FROM homes_inspection_agents WHERE tenant_id = $1 ORDER BY display_name, id LIMIT 100", [actor.tenantId]);
