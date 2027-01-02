@@ -17,6 +17,7 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 
 import { Icon, Spinner, Text, tones, type IconName, type Tone } from "@/components/ui";
 import { isConnectionError } from "@/components/load-error";
+import { PhotoStripes } from "@/components/homes/photo-stripes";
 import { listingsErrorMessage } from "@/features/homes/listings/api";
 import { cn } from "@/lib/cn";
 
@@ -78,20 +79,6 @@ export function FlowIcon({
 /* The handoff's marked photo slot                                            */
 /* -------------------------------------------------------------------------- */
 
-function PhotoStripes() {
-  return (
-    <View pointerEvents="none" className="absolute inset-0 overflow-hidden">
-      {Array.from({ length: 26 }).map((_, index) => (
-        <View
-          key={index}
-          className="absolute h-px bg-border"
-          style={{ width: 900, left: -240, top: index * 14, transform: [{ rotate: "-45deg" }] }}
-        />
-      ))}
-    </View>
-  );
-}
-
 /**
  * A photo slot rather than a fake photo: the handoff itself ships labelled
  * slots, so the app renders the same marked placeholder until media previews
@@ -111,7 +98,7 @@ export function Photo({
 }) {
   return (
     <View className={cn("overflow-hidden bg-surface-muted", className)} style={style}>
-      <PhotoStripes />
+      <PhotoStripes count={26} step={14} center={210} />
       {tag ? (
         <View className="absolute bottom-3 left-3 flex-row items-center gap-1.5 rounded-sm bg-surface px-2 py-1">
           <FlowIcon name="photo" size={14} />

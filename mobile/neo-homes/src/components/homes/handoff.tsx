@@ -5,6 +5,8 @@ import { Pressable, View } from "react-native";
 import { Icon, type IconName, Text } from "@/components/ui";
 import { cn } from "@/lib/cn";
 
+import { PhotoStripes } from "./photo-stripes";
+
 /**
  * The Neo Homes handoff primitives. These mirror the shipped design frames:
  * 28 pt status pills, 44/64 lavender icon tiles, bordered stat cards, 60 pt list
@@ -318,22 +320,10 @@ export function PhotoSlot({
   tag?: string;
   className?: string;
 }) {
+  const step = height < 120 ? 8 : 14;
   return (
     <View className={cn("overflow-hidden rounded-md bg-surface-muted", className)} style={{ width: width ?? "100%", height }}>
-      <View pointerEvents="none" className="absolute inset-0 overflow-hidden">
-        {Array.from({ length: Math.ceil((height + 360) / (height < 120 ? 8 : 14)) + 8 }).map((_, index) => (
-          <View
-            key={index}
-            className="absolute h-px bg-border"
-            style={{
-              width: 900,
-              left: -410,
-              top: index * (height < 120 ? 8 : 14),
-              transform: [{ rotate: "-45deg" }],
-            }}
-          />
-        ))}
-      </View>
+      <PhotoStripes count={Math.ceil((height + 360) / step) + 8} step={step} center={40} />
       {tag ? (
         <View className="absolute bottom-3 left-3 flex-row items-center gap-1.5 rounded-sm bg-surface px-2 py-1">
           <Icon name="listings" size={14} tone="ink" />
