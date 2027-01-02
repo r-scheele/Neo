@@ -57,7 +57,7 @@ name the source in the pull request.
 
 | Project | Repository | Commit | Licence | Decision | What we take | Attribution needed | Neo issues |
 |---|---|---|---|---|---|---|---|
-| MCP TypeScript SDK | [modelcontextprotocol/typescript-sdk](https://github.com/modelcontextprotocol/typescript-sdk) | `be37b5cdb5842d3ba256162956489f1fdc06ab3a` | Moving from MIT to Apache-2.0; docs CC-BY-4.0 | Adopt client; adapt guard | `@modelcontextprotocol/client`; server-side address guard | Yes: keep notices and mark changes in ported code | #278, #500, #758 |
+| MCP TypeScript SDK | [modelcontextprotocol/typescript-sdk](https://github.com/modelcontextprotocol/typescript-sdk) | `be37b5cdb5842d3ba256162956489f1fdc06ab3a` | Moving from MIT to Apache-2.0; docs CC-BY-4.0 | Use Neo adapter; keep SDK under review | Neo guarded HTTPS and bounded MCP wire adapter | No SDK code adopted | #278, #500, #758 |
 | Activepieces | [activepieces/activepieces](https://github.com/activepieces/activepieces) | `43b27a25514b15824832a30e2bdfcc732c93470c` | MIT, except `packages/ee` and `packages/server/api/src/app/ee` | Adapt | Action classes and manifest fields | MIT notice if ported; never from `ee` | #500 |
 | Composio | [ComposioHQ/composio](https://github.com/ComposioHQ/composio) | `6f333e3d67e715e1a7d30db18c7d914a78818aa8` | MIT | Avoid service; adapt idea | Extra blocked address ranges | MIT notice if ported | #278, #500, #758 |
 | Nango | [NangoHQ/nango](https://github.com/NangoHQ/nango) | `b3469ee1a278e177f683e6d5c4ff83adc4f211da` | Elastic License 2.0 | Avoid | No code or catalogue data | Do not copy | #500 |
@@ -117,16 +117,11 @@ or tested in Neo. "Unassigned" means no person has accepted ownership.
 
 ### MCP TypeScript client
 
-- **Decision and issue:** adopt for #278.
-- **Why:** it is the official implementation of a protocol that is still changing.
-- **Alternatives:** hand-written client (more protocol and OAuth risk); Composio (sends customer credentials to another service).
-- **Version:** 2.6.0 declared at the commit read. Exact release to pin: pending.
-- **Runtime and operations:** Node 20 or later; eight direct dependencies; no extra service.
-- **Security notes:** requirements MCP-R1 to R4 and MCP-S1 to S6 in the [research](OPEN-SOURCE-RESEARCH.md#delta-2026-12-22). No private-address check found. No `stdio`.
-- **Actual modifications:** pending; none planned.
-- **Maintenance owner:** unassigned; #278 must name one. Re-run redirect and resend tests on every upgrade.
-- **Exit plan:** keep it behind a Neo interface that exposes no SDK types, so it can be replaced without changing tools or stored records.
-- **Integration-test evidence:** pending.
+- **Decision and issue:** #278 reverses the original adoption recommendation. Ship a small Neo adapter over the guarded HTTPS client from #758.
+- **Why:** the reviewed SDK has separate reconnect, auth, header-recovery and automatic input follow-up paths. Neo needs a single send and bounded request-scoped streams. No SDK code was copied.
+- **Version reviewed:** `@modelcontextprotocol/client@2.6.0`, Apache-2.0, eight direct dependencies, 8,154,717 unpacked bytes. No advisories matched the exact client and core versions in the GitHub Advisory Database query.
+- **Security notes:** preserve MCP-R1 to R4 and MCP-S1 to S6 in the [research](OPEN-SOURCE-RESEARCH.md#delta-2026-12-22). OAuth retains its own guarded path.
+- **Maintenance owner:** Neo Core. Reconsider adoption when the SDK can guarantee a single send through Neo’s guard and pass both wire and replay checks.
 
 ### MCP outbound address guard (ported code)
 
