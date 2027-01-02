@@ -217,6 +217,10 @@ export async function reviewPrivacyRequest(
       [nextStatus, resolvedAt ?? null, resolutionNotes, before.id, before.status],
     );
     if (updated.changes !== 1) throw new Error("Privacy request changed during review; reload and try again.");
+    // A rejected request never runs again, so its chat step does not keep a number for later.
+    if (nextStatus === "rejected") {
+      await transaction.execute("UPDATE privacy_fulfilment_tasks SET evidence_json = evidence_json::jsonb - ARRAY['erasedNumber', 'erasedAt'] WHERE privacy_request_id = $1", [before.id]);
+    }
 
     const after = await getPrivacyRequest(transaction, before.id);
     if (input.status === "completed") {
