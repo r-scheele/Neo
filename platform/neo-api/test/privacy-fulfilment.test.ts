@@ -644,7 +644,11 @@ for (const held of [false, true]) {
           notes: "Keep it.", now: "2026-07-28T01:30:00.000Z" });
       }
 
+      const empty = () => db.query<{ id: string }>(`SELECT event.id FROM privacy_fulfilment_task_events event JOIN privacy_fulfilment_tasks task ON task.id = event.privacy_fulfilment_task_id
+        WHERE task.privacy_request_id = $1 AND task.operation = 'verify_postcondition'`, [request.id]);
+      const before = await empty();
       assert.equal(await review(storage, "2026-07-28T02:00:00.000Z"), "completed");
+      assert.deepEqual(await empty(), before, "the steps that found nothing stay done");
       const left = await db.queryOne("SELECT (SELECT COUNT(*) FROM chat_sessions WHERE user_id = $1)::int AS chats, (SELECT display_name FROM creators WHERE user_id = $1) AS creator", [buyer.id]);
       assert.deepEqual({ ...left }, held ? { chats: 1, creator: "Private Name" } : { chats: 0, creator: "Deleted creator" });
     });
