@@ -87,6 +87,16 @@ Offering a capability is not permission to act. Each handler checks ownership, v
 7. One transaction reads the session again, saves the inbound message, runs the handler, saves the reply and the decision, and
    updates the session. A `seller` label is not saved for someone without a shop.
 
+### What the model reads from earlier messages
+
+Before an earlier message goes back to a model, links become `[link]` and long numbers (six digits or more, however they are spaced)
+become `[number]`. That hides phone, account, card, BVN, NIN and order numbers and codes.
+
+One kind of number stays, so Neo can use a budget somebody stated or corrected: an amount of at most nine digits with ₦, $, £ or € joined
+to its front, as in `₦150,000`. It must end there. In `₦803,123 4567` or `₦150,000 128GB` everything is hidden, because the digits after it
+could be part of the same number. Every other way of writing money is hidden too: `₦ 150,000`, `NGN 150,000`, "150,000 naira", `N150,000`
+and "my budget is 150000". The rule is `maskLongNumbers` in `platform/neo-api/src/shared/conversation-about-neo.ts`.
+
 ## What assumed commerce before
 
 This is the state at `9146ba973`, in `whatsapp/neo-commerce/src/commerce-conversation.ts` unless another file is named.
