@@ -549,7 +549,7 @@ test("the direct check warns of a WhatsApp confirmation that a worker may try ag
   const expire = async ({ orderId }: Sale) => { await db.execute("UPDATE shipment_quotes SET expires_at = created_at WHERE order_id = $1", [orderId]); };
   const replace = async (sale: Sale) => { await expire(sale); await sellerDoes("request_dispatch", sale.orderId, sale.courier()); };
   const unclearBooking = async (sale: Sale) => { await sellerDoes("confirm_dispatch", sale.orderId, sale.courier()); await db.execute("UPDATE outbox_commands SET status = 'reconciling', reconciliation_status = 'pending', attempts = 1 WHERE idempotency_key = $1", [`logistics_book:${sale.quoteId}`]); };
-  const withoutIds = async () => { await db.execute("UPDATE chat_sessions SET metadata_json = (metadata_json::jsonb #- '{sellerOrders,dispatchConfirmation,orderId}' #- '{sellerOrders,dispatchConfirmation,quoteId}')::text WHERE phone_number = $1", [owner]); };
+  const withoutIds = async () => { await db.execute("UPDATE chat_sessions SET metadata_json = (metadata_json::jsonb #- '{sellerOrders,dispatchConfirmation,orderId}' #- '{sellerOrders,dispatchConfirmation,quoteId}')::text WHERE conversation_identity = 'whatsapp:' || $1", [owner]); };
   const seller = "The seller can book this order", unclearStep = "Look for order_number and queued_references at the courier. Close this line before anything starts and before replay-outbox.";
   /** What happened to the message or the order, whether the check warns, what else it says, and whether the worker books with the message afterwards. */
   const cases: { name: string; before?: (sale: Sale) => Promise<unknown>; then?: (sale: Sale, id: string) => Promise<unknown>; from?: string; tenant?: string; warns: boolean; also: string; books: boolean }[] = [
@@ -567,11 +567,14 @@ test("the direct check warns of a WhatsApp confirmation that a worker may try ag
   ];
   for (const { name, before: prepare, then, from, tenant, warns, also, books } of cases) {
     const sale = await readyOrder(), other = await readyOrder(), warning = "DANGER: a WhatsApp confirmation in the inbox may book this order without the seller. ";
+    // Each scenario clears the chat context so a previous order cannot remain selected.
+    await db.execute("UPDATE chat_sessions SET metadata_json = '{}' WHERE conversation_identity = 'whatsapp:' || $1", [owner]);
     courier = sale.courier();
     await prepare?.(sale);
     const { orderNumber } = await getOrder(db, sale.orderId), otherNumber = (await getOrder(db, other.orderId)).orderNumber;
     for (const text of ["orders", orderNumber, "Confirm dispatch"]) await read(await send(text));
-    const { token } = (await db.queryOne<{ token: string }>("SELECT metadata_json::jsonb #>> '{sellerOrders,dispatchConfirmation,token}' AS token FROM chat_sessions WHERE phone_number = $1", [owner]))!;
+    const { token } = (await db.queryOne<{ token: string }>("SELECT metadata_json::jsonb #>> '{sellerOrders,dispatchConfirmation,token}' AS token FROM chat_sessions WHERE conversation_identity = 'whatsapp:' || $1", [owner]))!;
+    assert.ok(token, name);
     const id = await send(`confirm_dispatch:${token}`, from, tenant);
     await then?.(sale, id);
     const rows = await staffQuery("direct-bookings"), step = (number: string) => rows.find((row) => row.order_number === number)!.next_step!, mine = step(orderNumber);
