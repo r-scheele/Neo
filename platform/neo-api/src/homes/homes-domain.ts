@@ -2,6 +2,7 @@ import { neoIntroduction } from "../shared/confirmed-features";
 import { defineDomainModule } from "../shared/platform/domain-module";
 import { dispatchDomainRead, defineDomainRuntimeRegistration } from "../shared/platform/domain-runtime";
 import { compileDomainToolPlan, defineDomainToolRegistration } from "../shared/platform/domain-tools";
+import { inOrder } from "../shared/words-in-order";
 import { isHomesDemandIntent, isHomesSupplyIntent } from "./homes-language";
 
 export const HOMES_DOMAIN_MANIFEST = Object.freeze({
@@ -170,7 +171,7 @@ export const HOMES_DOMAIN_MODULE = defineDomainModule<HomesConversationTurnInput
 
 function homesGoal(input: HomesConversationTurnInput): HomesGoal {
   const body = input.body?.trim() ?? "";
-  if (isHomesSupplyIntent(body) || /\bleaving\b[\s\S]*\b(?:apartment|flat|house|place|home)\b/i.test(body)) {
+  if (isHomesSupplyIntent(body) || inOrder(body, /\bleaving\b/i, /\b(?:apartment|flat|house|place|home)\b/i)) {
     return "moving_out";
   }
   if (isHomesDemandIntent(body)) {

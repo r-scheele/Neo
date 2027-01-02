@@ -910,7 +910,7 @@ export function renderDocumentationPage(env: RuntimeEnv, page?: DocumentationPag
 <body class="neo-docs">
   <a class="skip" href="#docs-content">Skip to content</a>
   <header class="site-header"><div class="wrap">
-    <a class="brand" href="${escapeAttr(documentationPath(env))}" aria-label="Neo Docs home"><img src="/assets/brand/neo/neo-mark.png" alt="" width="30" height="30"><span>Neo <small>Docs</small></span></a>
+    <a class="brand" href="${escapeAttr(documentationPath(env))}" aria-label="Neo Docs home"><img src="/assets/brand/neo/neo-mark-128.png" alt="" width="30" height="30"><span>Neo <small>Docs</small></span></a>
     <div class="header-actions"><button class="text-button" type="button" data-open-search aria-keyshortcuts="/"><span>Search</span><kbd aria-hidden="true">/</kbd></button>${page ? '<button class="text-button nav-button" type="button" data-toggle-nav aria-expanded="false" aria-controls="docs-navigation"><span>Menu</span></button>' : ""}<a href="${escapeAttr(neoHomeHref(env))}">Neo home</a></div>
   </div></header>
   ${page ? `<div class="docs-shell wrap">

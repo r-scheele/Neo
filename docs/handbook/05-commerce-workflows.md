@@ -248,7 +248,9 @@ Erasure deletes both the codes and the sessions (migration 198). The identity pu
 
 The signed-in `/sell` page lists the person's web items and adds new ones. The personal item service stores the draft. Chat cannot edit drafts started on the website. A draft saved with consent in chat can be finished on the website after sign-in.
 
-**Listings in chat.** `whatsapp/neo-commerce/src/listing-view.ts` answers whole messages such as “Show my listings” with the sender's own drafts and listings: a native list, then one record with what is saved, its review state, what is still missing and, for a web draft, its page. It reads only, re-checks ownership on every tap or typed “listing 2”, and hides sold, withdrawn and lapsed drafts. A number stays with its item: it is assigned by when the item was first saved, counting hidden ones, so adding or removing an item never renumbers another. Names are shortened until the message fits, the row titles also work as typed replies, and faults are always shown as a list, “none” or still needed. Opening My listings or a listing ends the previous draft’s photo and edit prompts. It leaves the saved draft unchanged. Type the full row title starting with “Listing” to select it. An unrelated numbered message stays in the conversation. Expired controls cannot change a draft. Sign-in returns the owner to the selected item if the link is still valid. Run `node --import tsx --test --test-concurrency=1 test/chat-photo.test.ts test/listing-view.test.ts` against isolated PostgreSQL. The signed test uses mock storage and delivery. It checks that photo downloads start only after a request, then opens the draft by tap and text. If the save rolls back, a separate cleanup reservation covers the uploaded file.
+**Listings in chat.** `whatsapp/neo-commerce/src/listing-view.ts` answers whole messages such as “Show my listings” with the sender's own drafts and listings: a native list, then one record with what is saved, its review state, what is still missing and, for a web draft, its page. Opening a listing re-checks ownership on every tap or typed “listing 2”, and hides sold, withdrawn and lapsed drafts. A number stays with its item: it is assigned by when the item was first saved, counting hidden ones, so adding or removing an item never renumbers another. Names are shortened until the message fits, the row titles also work as typed replies, and faults are always shown as a list, “none” or still needed. Opening My listings or a listing ends the previous draft’s photo and edit prompts. It leaves the saved draft unchanged. Type the full row title starting with “Listing” to select it. An unrelated numbered message stays in the conversation. Expired controls cannot change a draft. Sign-in returns the owner to the selected item if the link is still valid. Run `node --import tsx --test --test-concurrency=1 test/chat-photo.test.ts test/listing-view.test.ts` against isolated PostgreSQL. The signed test uses mock storage and delivery. It checks that photo downloads start only after a request, then opens the draft by tap and text. If the save rolls back, a separate cleanup reservation covers the uploaded file.
+
+**Change a saved price.** After “Show me my listings”, select a listing if several are shown. For a private draft saved in chat, say “Please make the price 370k.” Check the listing number, item and old and new prices, then tap or type “Confirm price” or “Keep old price”. Nothing is published. A new turn on another topic, a changed draft or a 15-minute timeout invalidates the review. Open My listings again to check the saved price. The signed chat-photo test covers owner checks, stale buttons and multiple drafts.
 
 | Step | Rule |
 | --- | --- |
@@ -418,13 +420,18 @@ kept, and then the size list for footwear. Nothing is added to a cart.
 A new search, another item or a new photo retires the earlier item and size choices and follow-ups. A button ID counts
 only when tapped, never when typed. A photo sent before a search counts for it only if the search points at it.
 
-`shopping-photo-reference.ts` holds the rule for when a typed request such as “shoes like this on Jumia” points at the
-person's own recent photo (same person, business and number, not expired or forwarded). The whole message has to be one short request to shop for what is shown, such as
-“shoes like this on Jumia”, “how much is this” or “find similar ones”. A refusal, a link, another named thing or a second
-sentence gets no photo. The router calls it, only while private turns are
-on, for a typed
-request that goes to the assistant, and sends the photo with that request. Neo keeps the photo only across turns that
-use it, or that the cart reply answers for a search that itself points at the photo. A cart or price request
+A typed shopping request can be about the person's own recent photo: same person, business and number, not expired, and not a
+forwarded message. The planner decides that from the meaning, in any wording: “can you find similar black sneakers?”, then “any
+cheaper ones?”. It also judges when the photo is not wanted, such as “leave my picture out of it”, a sale or a question about a link. No word
+list overrules it, so a misread refusal can send that person's own photo to the assistant's model provider again. That can happen on
+every misread message until 30 minutes after the photo was sent. Neo itself stores no new copy. What the provider keeps was not checked.
+The planner isn't told about a photo when code already knows the message can't use it: a greeting, a help request, a step waiting for an
+answer, a support case or a deletion status check. Short requests such as “shoes like this on Jumia”, “how much is this” or “find similar ones”
+count even when the planner misses them or fails. `shopping-photo-reference.ts` holds that fallback, where the whole message has to be one such
+request. An unrelated message in between ends the photo. This works only while private turns are on, for a
+request that goes to the assistant, which gets the photo with it. If the photo can't be downloaded, the words are answered alone
+and the photo can be tried again until it expires. Neo keeps the photo only across turns that
+use it or try to, or that the cart reply answers for a search that itself points at the photo. A cart or price request
 about another item forgets it. A photo button, a sale, “my listings”, a cancel or any other message forgets it.
 To check this, run `test/shopping-photo-reference.test.ts` and `test/shopping-photo-route.test.ts`.
 

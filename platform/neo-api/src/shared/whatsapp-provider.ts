@@ -24,12 +24,16 @@ const DEFAULT_META_GRAPH_API_VERSION = "v25.0";
 const DEFAULT_META_GRAPH_API_BASE_URL = "https://graph.facebook.com";
 
 const DEFAULT_META_REQUEST_TIMEOUT_MS = 10_000;
+/** A download may be slow, but one that only trickles must not hold the conversation for ever: 2 minutes by default. */
+const MEDIA_TOTAL_LIMIT_FACTOR = 12;
 
 export const DEFAULT_OPENAI_API_BASE_URL = "https://api.openai.com/v1";
 
 export const DEFAULT_OPENAI_CONVERSATION_MODEL = "gpt-5.6-luna";
 
 const DEFAULT_OPENAI_REQUEST_TIMEOUT_MS = 10_000;
+/** All tries of one plan together, waits included: 25 s by default, less than the 30 s a worker may hold a message. */
+const PLANNER_TOTAL_LIMIT_FACTOR = 2.5;
 
 const MESSAGE_TYPES: MessageType[] = ["text", "image", "video", "audio", "document", "location", "interactive", "template", "flow", "order"];
 
@@ -163,7 +167,7 @@ export function createMetaWhatsAppProvider(config: MetaWhatsAppProviderConfig): 
     const outboundPhoneNumberId = message.channelAddress?.phoneNumberId ?? phoneNumberId;
     const body = JSON.stringify(metaOutboundPayload(message));
     return async () => {
-      const response = await fetchWithTimeout(
+      const { response, payload } = await fetchWithTimeout(
         `${graphApiBaseUrl}/${graphApiVersion}/${encodeURIComponent(outboundPhoneNumberId)}/messages`,
         {
           method: "POST",
@@ -175,9 +179,13 @@ export function createMetaWhatsAppProvider(config: MetaWhatsAppProviderConfig): 
           body,
         },
         message.commandContext?.timeoutMs ?? requestTimeoutMs,
+        // WhatsApp already answered, so it may have the message. The queue retries a timeout, and a retry
+        // could deliver the message twice; this error is final.
+        (response) => readPayload(response).catch((cause) => {
+          throw new Error("WhatsApp answered the send but did not finish its answer.", { cause });
+        }),
         sendOnce,
       );
-      const payload = await responseJsonOrText(response);
       if (!response.ok) {
         throw new ProviderResponseError(
           `Meta WhatsApp send failed with HTTP ${response.status}: ${metaErrorMessage(payload)}`,
@@ -210,21 +218,27 @@ export function createMetaWhatsAppProvider(config: MetaWhatsAppProviderConfig): 
     async downloadMedia(media, options) {
       const maximumBytes = options?.maxBytes ?? 5_000_000;
       if (!Number.isSafeInteger(maximumBytes) || maximumBytes <= 0) throw new Error("WhatsApp media download limit must be a positive integer.");
-      const metadataResponse = await fetchWithTimeout(
+      const { response: metadataResponse, payload: metadata } = await fetchWithTimeout(
         `${graphApiBaseUrl}/${graphApiVersion}/${encodeURIComponent(media.id)}`,
         { headers: { authorization: `Bearer ${accessToken}` } },
         requestTimeoutMs,
+        readPayload,
       );
-      const metadata = await responseJsonOrText(metadataResponse);
       if (!metadataResponse.ok) throw new Error(`Meta media metadata failed with HTTP ${metadataResponse.status}: ${metaErrorMessage(metadata)}`);
       const record = recordValue(metadata);
       const mediaUrl = assertMetaMediaUrl(required(stringValue(record?.url), "Meta media download URL"));
       const contentType = required(stringValue(record?.mime_type) ?? media.mimeType, "Meta media content type");
       const declaredSize = numberValue(record?.file_size);
       if (declaredSize !== undefined && declaredSize > maximumBytes) throw new Error("WhatsApp media exceeds its private-upload limit.");
-      const mediaResponse = await fetchWithTimeout(mediaUrl, { headers: { authorization: `Bearer ${accessToken}` }, redirect: "error" }, requestTimeoutMs);
-      if (!mediaResponse.ok) throw new Error(`Meta media download failed with HTTP ${mediaResponse.status}.`);
-      const data = await readBoundedResponseBody(mediaResponse, maximumBytes);
+      const data = await fetchWithTimeout(
+        mediaUrl,
+        { headers: { authorization: `Bearer ${accessToken}` }, redirect: "error", signal: AbortSignal.timeout(requestTimeoutMs * MEDIA_TOTAL_LIMIT_FACTOR) },
+        requestTimeoutMs,
+        async (mediaResponse, restartTimeout) => {
+          if (!mediaResponse.ok) throw new Error(`Meta media download failed with HTTP ${mediaResponse.status}.`);
+          return await readBoundedResponseBody(mediaResponse, maximumBytes, restartTimeout);
+        },
+      );
       const expectedHash = stringValue(record?.sha256) ?? media.sha256;
       if (expectedHash && !matchesSha256Digest(data, expectedHash)) throw new Error("WhatsApp media hash did not match Meta metadata.");
       return { data, contentType, fileName: media.fileName ?? `whatsapp-${media.id}${extensionForMediaType(contentType)}`, ...(expectedHash ? { sha256: expectedHash } : {}) };
@@ -237,12 +251,12 @@ export function createMetaWhatsAppProvider(config: MetaWhatsAppProviderConfig): 
       const data = new Uint8Array(file.data.byteLength);
       data.set(file.data);
       form.set("file", new Blob([data], { type: file.contentType }), required(file.fileName, "WhatsApp media file name"));
-      const response = await fetchWithTimeout(
+      const { response, payload } = await fetchWithTimeout(
         `${graphApiBaseUrl}/${graphApiVersion}/${encodeURIComponent(phoneNumberId)}/media`,
         { method: "POST", headers: { authorization: `Bearer ${accessToken}` }, body: form },
         requestTimeoutMs,
+        readPayload,
       );
-      const payload = await responseJsonOrText(response);
       if (!response.ok) throw new ProviderResponseError(`Meta WhatsApp media upload failed with HTTP ${response.status}: ${metaErrorMessage(payload)}`, payload, response.status);
       return { mediaId: required(stringValue(recordValue(payload)?.id), "Meta WhatsApp media id"), rawPayload: payload };
     },
@@ -290,8 +304,10 @@ export function createOpenAiJsonPlannerTransport(config: OpenAiConversationPlann
   }
 
   const generate = async (buildPayload: (model: string) => unknown, signal?: AbortSignal) => {
+    const endsBy = performance.now() + requestTimeoutMs * PLANNER_TOTAL_LIMIT_FACTOR;
+    let attemptLimitMs = requestTimeoutMs;
     for (let attempt = 0; attempt < maximumAttempts; attempt += 1) {
-      const response = await fetchWithTimeout(
+      const { response, payload } = await fetchWithTimeout(
         `${baseUrl}/responses`,
         {
           method: "POST",
@@ -302,9 +318,9 @@ export function createOpenAiJsonPlannerTransport(config: OpenAiConversationPlann
           body: JSON.stringify(redactUserInput(buildPayload(model))),
           signal,
         },
-        requestTimeoutMs,
+        attemptLimitMs,
+        readPayload,
       );
-      const payload = await responseJsonOrText(response);
 
       if (response.ok) {
         let proposedOutput: Record<string, unknown>;
@@ -319,8 +335,12 @@ export function createOpenAiJsonPlannerTransport(config: OpenAiConversationPlann
       }
 
       if (attempt < maximumAttempts - 1 && isRetryableOpenAiResponse(response.status, payload)) {
-        await waitFor(openAiRetryDelayMs(response, payload, attempt));
-        continue;
+        const delay = openAiRetryDelayMs(response, payload, attempt);
+        if (performance.now() + delay < endsBy) {
+          await waitFor(delay);
+          attemptLimitMs = Math.min(requestTimeoutMs, endsBy - performance.now()); // The wait can end late.
+          if (attemptLimitMs > 0) continue;
+        }
       }
       throw new OpenAiJsonPlannerError("http_error", `OpenAI conversation planner failed with HTTP ${response.status}: ${openAiErrorMessage(payload)}`);
     }
@@ -419,7 +439,7 @@ export function redactSensitiveIdentityEvent(event: WhatsAppInboundWebhookEvent)
   // Outside the reply's own id field, a string that is only a button id is removed from the stored payload.
   const dropButtonId = (value: string) => ANY_CASE_ACTION_ID.test(value.trim()) ? REMOVED_BUTTON_CODE : value;
   const redact = (value: string) => dropUnbound(redactSecrets(value)
-    .replace(/(\b(?:provider\s+|verification\s+)?token\s*(?:is|:|=)?\s*)[A-Za-z0-9._-]{4,}/gi, "$1[REDACTED SECRET]")
+    .replace(/(\b(?:provider\s+|verification\s+)?token\s*(?:(?:is|:|=)\s*)?)[A-Za-z0-9._-]{4,}/gi, "$1[REDACTED SECRET]")
     .replace(/\b(?:Bearer\s+)?(?:tok|sk|pk|access|refresh|provider|verification)[_-](?:live|test)?[_-]?[A-Za-z0-9._-]{4,}\b/gi, "[REDACTED SECRET]")
     .replace(/\b\d{4,12}\b/g, "[REDACTED SECRET]"));
 
@@ -1198,13 +1218,20 @@ function metaInteractivePayload(interactive: WhatsAppInteractiveMessage): Record
   return payload;
 }
 
-async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number, send: (url: string, init: RequestInit) => Promise<Response> = fetch): Promise<Response> {
+/** The limit covers the body too: a provider can send its headers and then stall. */
+async function fetchWithTimeout<T>(
+  url: string, init: RequestInit, timeoutMs: number, read: (response: Response, restartTimeout: () => void) => Promise<T>,
+  send: (url: string, init: RequestInit) => Promise<Response> = fetch,
+): Promise<T> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
     const signal = init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal;
-    return await send(url, { ...init, signal });
+    return await read(await send(url, { ...init, signal }), () => timeout.refresh());
+  } catch (error) {
+    controller.abort(); // An unread body would keep its connection open.
+    throw error;
   } finally {
     clearTimeout(timeout);
   }
@@ -1233,7 +1260,7 @@ function matchesSha256Digest(data: Buffer, expected: string): boolean {
   return expectedBytes.byteLength === actual.byteLength && timingSafeEqual(expectedBytes, actual);
 }
 
-async function readBoundedResponseBody(response: Response, maximumBytes: number): Promise<Buffer> {
+async function readBoundedResponseBody(response: Response, maximumBytes: number, restartTimeout: () => void): Promise<Buffer> {
   const declaredLength = Number(response.headers.get("content-length"));
   if (Number.isFinite(declaredLength) && declaredLength > maximumBytes) throw new Error("WhatsApp media exceeds Neo's 5 MB private-upload limit.");
   if (!response.body) return Buffer.alloc(0);
@@ -1241,6 +1268,7 @@ async function readBoundedResponseBody(response: Response, maximumBytes: number)
   const chunks: Buffer[] = [];
   let total = 0;
   while (true) {
+    restartTimeout(); // Limit the silence between pieces: a large file on a slow connection may take longer in total.
     const { done, value } = await reader.read();
     if (done) break;
     total += value.byteLength;
@@ -1259,7 +1287,7 @@ function isRetryableOpenAiResponse(status: number, payload: unknown): boolean {
 }
 
 function openAiRetryDelayMs(response: Response, payload: unknown, attempt: number): number {
-  const retryAfter = Number(response.headers.get("retry-after"));
+  const retryAfter = Number(response.headers.get("retry-after") || Number.NaN); // Number(null) is 0, which would mean "do not wait".
   if (Number.isFinite(retryAfter) && retryAfter >= 0) return Math.min(10_000, retryAfter * 1_000);
   const match = openAiErrorMessage(payload).match(/try again in\s+(\d+)ms/i);
   if (match) return Math.min(10_000, Number(match[1]));
@@ -1268,6 +1296,10 @@ function openAiRetryDelayMs(response: Response, payload: unknown, attempt: numbe
 
 function waitFor(milliseconds: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, Math.max(0, milliseconds)));
+}
+
+async function readPayload(response: Response): Promise<{ response: Response; payload: unknown }> {
+  return { response, payload: await responseJsonOrText(response) };
 }
 
 async function responseJsonOrText(response: Response): Promise<unknown> {

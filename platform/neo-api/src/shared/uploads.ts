@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { open } from "node:fs/promises";
+import type { Readable } from "node:stream";
 import { basename, dirname, extname, join, resolve } from "node:path";
 import { tmpdir } from "node:os";
-import { CreateBucketCommand, DeleteObjectCommand, GetObjectCommand, HeadBucketCommand, HeadObjectCommand, PutObjectCommand, S3Client, type BucketLocationConstraint } from "@aws-sdk/client-s3";
+import { CreateBucketCommand, DeleteObjectCommand, GetObjectCommand, HeadBucketCommand, HeadObjectCommand, PutObjectCommand, S3Client, type BucketLocationConstraint, type GetObjectCommandOutput } from "@aws-sdk/client-s3";
 
 import type { AppDatabase } from "./db";
 import type { RuntimeEnv } from "./env";
@@ -40,7 +42,9 @@ export type IncomingUploadFile = {
 };
 
 export type UploadStorage = {
-  get(key: string): Promise<Buffer>;
+  get(key: string, signal?: AbortSignal): Promise<Buffer>;
+  /** Reads the bytes from start to end, both included, of a file of this size. Undefined when storage answers with anything else. */
+  getRange?(key: string, start: number, end: number, size: number, signal?: AbortSignal): Promise<Buffer | undefined>;
   put(key: string, file: { contentType: string; data: Buffer }): Promise<void>;
   remove(key: string, options?: { rollback: true }): Promise<void>;
 };
@@ -287,6 +291,16 @@ function createLocalUploadStorage(env: RuntimeEnv): UploadStorage {
     async get(key) {
       return readFileSync(localUploadPath(root, key));
     },
+    async getRange(key, start, end, size) {
+      const file = await open(localUploadPath(root, key));
+      try {
+        if ((await file.stat()).size !== size) return undefined;
+        const data = Buffer.alloc(end - start + 1);
+        return (await file.read(data, 0, data.length, start)).bytesRead === data.length ? data : undefined;
+      } finally {
+        await file.close();
+      }
+    },
     async put(key, file) {
       const path = localUploadPath(root, key);
       mkdirSync(dirname(path), { recursive: true });
@@ -320,9 +334,16 @@ function createMinioUploadStorage(env: RuntimeEnv, limits: StorageLimits): Uploa
   }
 
   return {
-    async get(key) {
+    async get(key, signal) {
       await ensureBucket();
-      return readMinioObject(client, bucket, key);
+      return readMinioObject(client, bucket, key, signal);
+    },
+    async getRange(key, start, end, size, signal) {
+      await ensureBucket();
+      return await client.within(end - start + 1, async (s3, deadline) => {
+        const abortSignal = signal ? AbortSignal.any([deadline, signal]) : deadline;
+        return await exactPart(await s3.send(new GetObjectCommand({ Bucket: bucket, Key: key, Range: `bytes=${start}-${end}` }), { abortSignal }), start, end, size);
+      });
     },
     async put(key, file) {
       await ensureBucket();
@@ -407,13 +428,32 @@ async function minioBucketExists(client: StorageClient, bucket: string): Promise
   }
 }
 
+/**
+ * The part that was asked for, or undefined when storage answered with anything else, such as the whole file or other bytes.
+ * Reading stops at the first byte too many. Leaving the loop, or an abort, closes the connection to storage.
+ */
+async function exactPart({ Body, ContentLength, ContentRange }: GetObjectCommandOutput, start: number, end: number, size: number): Promise<Buffer | undefined> {
+  if (!Body) throw new Error("Object storage returned no body.");
+  const body = Body as Readable, length = end - start + 1;
+  if (ContentRange !== `bytes ${start}-${end}/${size}` || (ContentLength ?? length) !== length) { body.destroy(); return undefined; }
+  const chunks: Buffer[] = [];
+  let read = 0;
+  for await (const chunk of body) {
+    read += chunk.length;
+    if (read > length) return undefined;
+    chunks.push(chunk);
+  }
+  return read === length ? Buffer.concat(chunks, length) : undefined;
+}
+
 async function putMinioObject(client: StorageClient, bucket: string, key: string, file: { contentType: string; data: Buffer }): Promise<void> {
   await client.within(file.data.byteLength, (s3, abortSignal) =>
     s3.send(new PutObjectCommand({ Bucket: bucket, Key: key, Body: file.data, ContentType: file.contentType }), { abortSignal }));
 }
 
-async function readMinioObject(client: StorageClient, bucket: string, key: string): Promise<Buffer> {
-  return await client.within(0, async (s3, abortSignal, allow) => {
+async function readMinioObject(client: StorageClient, bucket: string, key: string, signal?: AbortSignal): Promise<Buffer> {
+  return await client.within(0, async (s3, deadline, allow) => {
+    const abortSignal = signal ? AbortSignal.any([deadline, signal]) : deadline;
     const { Body, ContentLength } = await s3.send(new GetObjectCommand({ Bucket: bucket, Key: key }), { abortSignal });
     if (!Body) throw new Error("Object storage returned no body.");
     allow(ContentLength ?? 0);

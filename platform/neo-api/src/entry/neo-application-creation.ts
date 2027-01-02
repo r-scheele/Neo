@@ -72,6 +72,7 @@ function createPlanner(db: AppDatabase, env: RuntimeEnv, actor: NeoApplicationPr
         async call(model) {
           const transport = createOpenAiJsonPlannerTransport({
             apiKey: apiKey!, model: model.model, baseUrl: env.AI_DRAFT_BASE_URL, maximumAttempts: 1,
+            requestTimeoutMs: 60_000, // A whole application is up to 6,000 tokens; the usual 10 s could cut a good answer that is still charged.
           });
           const response = await transport.generate((selectedModel) => ({
             model: selectedModel, input, max_output_tokens: model.maximumOutputTokens, text: { format: { type: "json_object" } },

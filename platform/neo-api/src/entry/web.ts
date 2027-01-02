@@ -232,6 +232,10 @@ type WebRequestContext = {
   authorization?: string;
   contentType?: string;
   cookie?: string;
+  range?: string;
+  ifRange?: string;
+  /** Ends when the person who asked has gone. */
+  signal?: AbortSignal;
   uploadStorage?: UploadStorage;
   inspectNeoDocument?: NeoDocumentInspection;
   identityProvider?: IdentityProvider;
@@ -265,6 +269,8 @@ export type WebResponse = {
   status: number;
   contentType: string;
   body: string | Buffer;
+  /** Sent instead of the body, for files that are read while they are sent. */
+  stream?: import("node:stream").Readable;
   compress?: boolean;
   headers?: Record<string, string>;
   operationError?: Error;
@@ -345,6 +351,8 @@ const PUBLIC_ASSETS = new Map<string, { body: Buffer; contentType: string }>([
   ["/assets/web/neo-scroll-motion.js", { body: readFileSync(new URL("../../assets/web/neo-scroll-motion.js", import.meta.url)), contentType: "text/javascript; charset=utf-8" }],
   ["/assets/brand/neo/neo-logo.png", { body: readFileSync(new URL("../../assets/brand/neo/neo-logo.png", import.meta.url)), contentType: "image/png" }],
   ["/assets/brand/neo/neo-mark.png", { body: readFileSync(new URL("../../assets/brand/neo/neo-mark.png", import.meta.url)), contentType: "image/png" }],
+  ["/assets/brand/neo/neo-mark-128.png", { body: readFileSync(new URL("../../assets/brand/neo/neo-mark-128.png", import.meta.url)), contentType: "image/png" }],
+  ["/assets/brand/neo/neo-mark-256.png", { body: readFileSync(new URL("../../assets/brand/neo/neo-mark-256.png", import.meta.url)), contentType: "image/png" }],
   ["/assets/brand/commerce/neo-commerce-logo.png", { body: readFileSync(new URL("../../assets/brand/commerce/neo-commerce-logo.png", import.meta.url)), contentType: "image/png" }],
   ["/assets/brand/commerce/neo-commerce-mark.png", { body: readFileSync(new URL("../../assets/brand/commerce/neo-commerce-mark.png", import.meta.url)), contentType: "image/png" }],
   ["/assets/brand/homes/neo-homes-logo.png", { body: readFileSync(new URL("../../assets/brand/homes/neo-homes-logo.png", import.meta.url)), contentType: "image/png" }],
@@ -520,6 +528,7 @@ export async function webResponseForRequest(
   }
   const registration = isNeoPublicRegistrationPath(url.pathname);
   if (method !== "GET" && method !== "POST") {
+    if (method === "HEAD" && url.pathname.startsWith("/homes/videos/")) return await homesPhotoResponse(db, env, url, request?.uploadStorage, { head: true, signal: request?.signal });
     return registration
       ? { status: 405, contentType: "text/plain; charset=utf-8", body: "Method not allowed.", headers: { Allow: "GET, POST" } }
       : undefined;
@@ -619,7 +628,9 @@ export async function webResponseForRequest(
     if (parts[0] === "data-deletion") return htmlResponse(renderDataDeletionPage(escapeAttr(documentationPath(env))));
   }
 
-  if (method === "GET" && parts[0] === "homes" && (parts[1] === "photos" || parts[1] === "videos") && parts.length === 3) return await homesPhotoResponse(db,env,url,request?.uploadStorage);
+  if (method === "GET" && parts[0] === "homes" && (parts[1] === "photos" || parts[1] === "videos") && parts.length === 3) {
+    return await homesPhotoResponse(db, env, url, request?.uploadStorage, { range: request?.range, ifRange: request?.ifRange, signal: request?.signal });
+  }
 
 
   if (parts[0] === "admin" && parts[1] === "provider-registry") {
@@ -1542,7 +1553,7 @@ async function adminRoute(
 export function renderStoreCataloguePage(storefront: PublicStorefront, neoWhatsAppPhoneNumber?: string): string {
   const title = `${storefront.store.name} on Neo`;
   const products = storefront.products.length
-    ? storefront.products.map((product) => productCard(storefront, product)).join("")
+    ? storefront.products.map((product, index) => productCard(storefront, product, index < 4)).join("")
     : `<p class="empty">No in-stock products are public yet. Continue in WhatsApp to ask the seller what is available.</p>`;
 
   return pageShell(
@@ -5948,7 +5959,8 @@ function groupDealJoinNotice(result: GroupDealJoinResult): string {
   return `You joined this group deal. ${result.page.remainingToSuccess} more ${result.page.remainingToSuccess === 1 ? "buyer is" : "buyers are"} needed.`;
 }
 
-function productCard(storefront: PublicStorefront, result: CatalogueSearchResult): string {
+/** Photos below the first row wait until the buyer scrolls near them. */
+function productCard(storefront: PublicStorefront, result: CatalogueSearchResult, firstRow: boolean): string {
   const image = safeImageUrl(result.product.images[0]);
   const productHref = `/stores/${encodeURIComponent(storefront.store.slug)}/products/${encodeURIComponent(result.product.id)}`;
   const checkoutHref = `${productHref}/checkout`;
@@ -5956,7 +5968,7 @@ function productCard(storefront: PublicStorefront, result: CatalogueSearchResult
   return `
     <article class="product-card">
       <a class="product-link" href="${escapeAttr(productHref)}">
-        ${image ? `<img src="${escapeAttr(image)}" alt="${escapeAttr(result.product.title)}">` : `<div class="image-fallback">${escapeHtml(result.product.category)}</div>`}
+        ${image ? `<img src="${escapeAttr(image)}" alt="${escapeAttr(result.product.title)}"${firstRow ? "" : ' loading="lazy"'}>` : `<div class="image-fallback">${escapeHtml(result.product.category)}</div>`}
         <span>${escapeHtml(result.product.title)}</span>
       </a>
       <p class="price">${formatPrice(result.variant.price, result.product.currency)}</p>
@@ -6087,7 +6099,7 @@ function pageShell(title: string, body: string, brandId: "commerce" | "neo" = "c
   <meta property="og:image" content="/assets/brand/neo/neo-logo.png">
   <title>${escapeHtml(`${brand.name} | ${title}`)}</title>
   <meta name="theme-color" content="${brand.themeColor}">
-  <link rel="icon" type="image/png" href="/assets/brand/neo/neo-mark.png">
+  <link rel="icon" type="image/png" href="/assets/brand/neo/neo-mark-128.png">
   <link rel="stylesheet" href="/assets/web/neo-web-system.css?v=20270101-1">
   <style>
     ${TYPOGRAPHY_CSS}
@@ -6233,7 +6245,7 @@ function pageShell(title: string, body: string, brandId: "commerce" | "neo" = "c
   </style>
 </head>
 <body class="neo-web neo-app-shell">
-<header class="site-brand"><a class="neo-web-lockup" href="/" aria-label="Neo home"><span class="neo-mark"><img src="/assets/brand/neo/neo-mark.png" alt=""></span><span>Neo${webProductLabel ? ` <small>${escapeHtml(webProductLabel)}</small>` : ""}</span></a></header>
+<header class="site-brand"><a class="neo-web-lockup" href="/" aria-label="Neo home"><span class="neo-mark"><img src="/assets/brand/neo/neo-mark-128.png" srcset="/assets/brand/neo/neo-mark-128.png 2x, /assets/brand/neo/neo-mark-256.png 3x" alt=""></span><span>Neo${webProductLabel ? ` <small>${escapeHtml(webProductLabel)}</small>` : ""}</span></a></header>
 ${body}
 <footer class="site-footer"><span>Neo Commerce Labs Ltd</span><a href="/privacy">Privacy</a><a href="/terms">Terms</a><a href="/data-deletion">Delete my data</a></footer>
 </body>

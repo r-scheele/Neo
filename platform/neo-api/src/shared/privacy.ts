@@ -135,12 +135,18 @@ export async function privacyDeletionRequestForPhone(db: AppDatabase, phoneNumbe
 }
 
 export async function privacyRequestsForReview(db: AppDatabase): Promise<PrivacyRequestRecord[]> {
-  const rows = await db.query<PrivacyRequestRow>(
-    "SELECT * FROM privacy_requests ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'in_review' THEN 1 WHEN 'fulfilment_blocked' THEN 2 ELSE 3 END, requested_at ASC, id ASC",
+  const rows = await db.query<PrivacyRequestRow & { assessment: PrivacyAssessmentRow | null }>(
+    `SELECT r.*, row_to_json(latest) AS assessment
+     FROM privacy_requests r
+     LEFT JOIN (
+       SELECT DISTINCT ON (privacy_request_id) *
+       FROM privacy_fulfilment_assessments
+       ORDER BY privacy_request_id, assessed_at DESC, id DESC
+     ) latest ON latest.privacy_request_id = r.id
+     ORDER BY CASE r.status WHEN 'pending' THEN 0 WHEN 'in_review' THEN 1 WHEN 'fulfilment_blocked' THEN 2 ELSE 3 END,
+              r.requested_at ASC, r.id ASC`,
   );
-  const requests: PrivacyRequestRecord[] = [];
-  for (const row of rows) requests.push(await attachLatestFulfilmentAssessment(db, mapPrivacyRequest(row)));
-  return requests;
+  return rows.map((row) => withFulfilmentAssessment(mapPrivacyRequest(row), row.assessment));
 }
 
 export async function reviewPrivacyRequest(
@@ -343,20 +349,26 @@ async function recordPrivacyFulfilmentAssessment(
   return assessment;
 }
 
+type PrivacyAssessmentRow = {
+  id: string;
+  privacy_request_id: string;
+  plan_version: string;
+  outcome: "complete" | "blocked" | "review_required";
+  category_results_json: string;
+  assessed_at: string;
+};
+
 async function attachLatestFulfilmentAssessment(db: AppDatabase, request: PrivacyRequestRecord): Promise<PrivacyRequestRecord> {
-  const row = await db.queryOne<{
-    id: string;
-    privacy_request_id: string;
-    plan_version: string;
-    outcome: "complete" | "blocked" | "review_required";
-    category_results_json: string;
-    assessed_at: string;
-  }>(
+  const row = await db.queryOne<PrivacyAssessmentRow>(
     `SELECT * FROM privacy_fulfilment_assessments
      WHERE privacy_request_id = $1
      ORDER BY assessed_at DESC, id DESC LIMIT 1`,
     [request.id],
   );
+  return withFulfilmentAssessment(request, row);
+}
+
+function withFulfilmentAssessment(request: PrivacyRequestRecord, row: PrivacyAssessmentRow | null | undefined): PrivacyRequestRecord {
   if (!row) return request;
   return {
     ...request,

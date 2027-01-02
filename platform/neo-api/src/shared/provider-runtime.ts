@@ -3,7 +3,7 @@ import { answerAdminSignIn } from "../commerce/admin-chat-sign-in";
 import { recordReplyCost, settleReplyCost } from "./costs/whatsapp-pricing";
 import { reminderFallbackText } from "../../../../whatsapp/neo-commerce/src/task-conversation";
 import { verifiedPrivateHomesRoute } from "../../../../whatsapp/neo-commerce/src/private-turn";
-import { applyNotificationIngressForEvent, applyVerifiedNotificationIngress, recordNotificationIngress, verifiedNotificationIngress, withLegacyNotificationPolicy, type VerifiedNotificationIngress } from "./notifications/preferences";
+import { applyNotificationIngressForEvent, applyVerifiedNotificationIngress, notificationIngressAlongside, verifiedNotificationIngress, withLegacyNotificationPolicy, type VerifiedNotificationIngress } from "./notifications/preferences";
 import { claimRetentionSend, isCheckoutReminder, receiveVerifiedRetentionStatuses, releaseRetentionSend, retentionCallbackData, retentionSendUnproven } from "./retention-notifications";
 import { receiveVerifiedNotificationStatuses } from "./notifications/whatsapp";
 import { recordNotificationQueueFailure } from "./notifications/dispatch";
@@ -38,7 +38,7 @@ import { type HomesDomainNotificationCommandPayload } from "../homes/homes-match
 import { completeMerchantNinVerification, type NinVerificationProvider } from "./nin-verification";
 import type { UploadStorage } from "./uploads";
 import { HOMES_ACCESS_STANDARD_ALERT_DELAY_MINUTES } from "../homes/mobile-access-passes/access-pass-entitlements";
-import { AmbiguousProviderError, DeferredCommandError, ProviderResponseError, TransientProviderError, enqueueOutboxCommand, getOutboxCommand, inboxEventPrivacyErased, isAmbiguousProviderFailure, isSentOnce, isRetryableDurablePreDispatchDatabaseError, isRetryablePostgresError, receiveInboxEvent, resolveOutboxReconciliation, refuseSecondSend, singleSendStarted, startSingleSend, type DeliveryMode, type InboxEvent, type OutboxCommand } from "./durable-queue";
+import { AmbiguousProviderError, DeferredCommandError, ProviderResponseError, TransientProviderError, enqueueOutboxCommand, getOutboxCommand, inboxEventPrivacyErased, isAmbiguousProviderFailure, isSentOnce, isRetryableDurablePreDispatchDatabaseError, isRetryablePostgresError, receiveInboxEvent, resolveOutboxReconciliation, REPLY_PRIORITY, refuseSecondSend, singleSendStarted, startSingleSend, type DeliveryMode, type InboxEvent, type OutboxCommand } from "./durable-queue";
 import { deliverPaymentInitializationCommand, recoverPaymentInitializationCommand, type PaymentInitializeCommandPayload, type PaymentProvider, type PaymentProviderInitiation, type PaymentWebhookEvent } from "./payments";
 import { deliverPaymentRefundCommand, processPaymentAdjustmentInboxEvent, type PaymentRefundCommandPayload } from "../commerce/payment-adjustments";
 import type { PaymentAdjustmentWebhookEvent, PaymentProviderEvent } from "./payments";
@@ -149,10 +149,41 @@ export type RuntimeWorkerDependencies = PersonalShoppingRuntime & {
   signInPhoneNumberId?: string;
 };
 
+/**
+ * An answer to somebody who just wrote moves ahead of standard work, unless an older message to the same person
+ * is already waiting: then it queues behind that one, so the chat keeps its order.
+ */
+async function replyPriority(db: AppDatabase, phoneNumber: string): Promise<number | undefined> {
+  const key = canonicalParticipantPhoneKeyOf(phoneNumber);
+  if (!key) return undefined;
+  // Only messages count: a payment or delivery job for the same person is not part of the chat. Most payloads carry
+  // the number. Introductions, notifications and programme messages name the person by ID.
+  const waiting = await db.queryOne(
+    `SELECT 1 FROM outbox_commands command
+     WHERE (command.status IN ('retry', 'processing') OR (command.status = 'pending' AND command.next_attempt_at <= $1)) AND command.priority > $2
+       AND ((command.command_type IN ('whatsapp_send', 'domain_notification') AND strpos(command.canonical_payload_json, $3) > 0)
+         OR (command.command_type = 'domain_notification' AND command.canonical_payload_json LIKE ANY (ARRAY(
+           SELECT '%' || person.id || '%' FROM homes_participants person WHERE canonical_participant_phone_key(person.canonical_phone) = $4)))
+         OR (command.command_type = 'neo_notification' AND EXISTS (SELECT 1 FROM neo_notification_deliveries delivery
+           JOIN users person ON person.id = delivery.participant_id
+           WHERE delivery.outbox_id = command.id AND canonical_participant_phone_key(person.phone_number) = $4))
+         OR (command.command_type = 'neo_application_message' AND EXISTS (SELECT 1 FROM neo_application_messages message
+           JOIN users person ON person.id = message.recipient_user_id
+           WHERE message.outbox_id = command.id AND canonical_participant_phone_key(person.phone_number) = $4)))
+     LIMIT 1`,
+    [new Date().toISOString(), REPLY_PRIORITY, key.slice(-10), key],
+  );
+  return waiting ? undefined : REPLY_PRIORITY;
+}
+
 export function createOutboxWhatsAppProvider(
   db: AppDatabase,
   provider: WhatsAppProvider,
-  context: { sourceEventId: string; aggregateId: string; traceId: string; tenantId?: string; domain?: string; commandContractVersion?: string },
+  context: {
+    sourceEventId: string; aggregateId: string; traceId: string; tenantId?: string; domain?: string; commandContractVersion?: string;
+    /** The person whose message is being answered. Only sends to this number are replies. */
+    replyTo?: string;
+  },
 ): WhatsAppProvider {
   let sequence = 0;
   return {
@@ -184,6 +215,7 @@ export function createOutboxWhatsAppProvider(
         },
         idempotencyKey: `${context.sourceEventId}:whatsapp_response:${orderingSequence}`,
         orderingSequence,
+        priority: context.replyTo === message.toPhoneNumber ? await replyPriority(db, message.toPhoneNumber) : undefined,
         provider: provider.name,
         traceId: context.traceId,
       });
@@ -588,6 +620,7 @@ async function enqueueWhatsAppFailureFallback(
     },
     idempotencyKey: `${command.idempotencyKey}:${flow ? "flow_failure_fallback" : "text_fallback"}`,
     orderingSequence: command.orderingSequence + 1,
+    priority: command.priority === REPLY_PRIORITY ? await replyPriority(db, fallback.toPhoneNumber) : undefined,
     provider: command.provider,
     traceId: command.traceId,
     });
@@ -859,7 +892,8 @@ async function receiveVerifiedWhatsAppMessage(
     if (error instanceof WebhookReceiptError) throw error;
     throw new WebhookReceiptError(400, safeMalformedMessage(error, "Malformed signed WhatsApp event."));
   }
-  const receive = (tx: AppDatabase) => receiveInboxEvent(tx, {
+  const now = input.now ?? new Date().toISOString();
+  const receipt = await receiveInboxEvent(db, {
     tenantId: route?.tenantId,
     domain: route?.domain,
     eventContractVersion: route?.eventContractVersion,
@@ -872,24 +906,13 @@ async function receiveVerifiedWhatsAppMessage(
     payload: event,
     payloadHashSource: input.rawBody,
     traceId: input.traceId,
-    now: input.now,
+    now,
+    alongside: notificationIngress && notificationIngressAlongside(notificationIngress, now),
   });
-  if (!notificationIngress) return await receive(db);
-  const ingress = notificationIngress;
-  const store = () => db.transaction(async (tx) => {
-    const stored = await receive(tx);
-    if (!stored.duplicate) await recordNotificationIngress(tx, stored.event, ingress);
-    return stored;
-  });
-  // Ingress takes no participant lock. A concurrent copy of one message can lose the unique insert,
-  // which aborts its transaction; the second pass reads the stored winner.
-  const receipt = await store().catch((error: { code?: string }) => {
-    if (error.code !== "23505" && error.code !== "25P02") throw error;
-    return store();
-  });
+  if (!notificationIngress) return receipt;
   // Inbox acceptance survives a bookkeeping failure. Dispatch consumes the same durable facts
   // under the participant lock before any provider reservation and fails closed on pending work.
-  await applyVerifiedNotificationIngress(db, ingress.phone).catch(() => undefined);
+  await applyVerifiedNotificationIngress(db, notificationIngress.phone).catch(() => undefined);
   return receipt;
 }
 
@@ -1115,7 +1138,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
       const useOutbox = dependencies.whatsappDeliveryMode === "outbox"
         || (inbound.channelRoute?.tenantId === event.tenantId && await hasNeoSandboxBilling(db, event.tenantId));
       const deliveryProvider = useOutbox
-        ? createOutboxWhatsAppProvider(db, routeProvider, { sourceEventId: event.id, aggregateId: event.conversationKey, traceId: inboxTraceId(event), tenantId: event.tenantId })
+        ? createOutboxWhatsAppProvider(db, routeProvider, { sourceEventId: event.id, aggregateId: event.conversationKey, traceId: inboxTraceId(event), tenantId: event.tenantId, replyTo: inbound.fromPhoneNumber })
         : routeProvider;
       const provider = inbound.channelAddress
         ? createRoutedWhatsAppProvider(deliveryProvider, inbound.channelAddress, inbound.channelRoute?.routeId)
@@ -1290,6 +1313,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
             tenantId: event.tenantId,
             domain: "homes",
             commandContractVersion: "neo-homes-provider-commands-v1",
+            replyTo: event.payload.fromPhoneNumber,
           })
           : routeProvider;
         const provider = event.payload.channelAddress
@@ -1417,6 +1441,7 @@ async function answerNotificationTap(db: AppDatabase, dependencies: RuntimeWorke
   const deliveryProvider = useOutbox
     ? createOutboxWhatsAppProvider(db, routeProvider, {
       sourceEventId: event.id, aggregateId: event.conversationKey, traceId: inboxTraceId(event), tenantId: event.tenantId,
+      replyTo: event.payload.fromPhoneNumber,
       ...(domain === "homes" && { domain, commandContractVersion: "neo-homes-provider-commands-v1" }),
     })
     : routeProvider;

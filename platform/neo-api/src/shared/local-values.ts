@@ -35,9 +35,11 @@ function unresolved<R extends string>(source: string, reason: R) {
 
 // The only period pattern. "in a month" and "once a year" are timing, not a price period.
 type Period = "hour" | "day" | "week" | "month" | "year";
-const each = String.raw`(?:(?:\bper|(?<!\b(?:in|within|once|twice|after)\s)\ban?|\beach|\bevery|\bfor the(?: whole)?)\s+|\/\s*)`;
-const periods = ([["month", "monthly", "month|mth"], ["year", String.raw`yearly|annual|annually|p\.a`, "year|yr|annum"], ["week", "weekly", "week"], ["day", "daily", "day"], ["hour", "hourly", "hour"]] as [Period, string, string][])
-  .map(([unit, adverb, noun]) => [unit, new RegExp(String.raw`\b(?:${adverb})\b\.?|${each}(?:${noun})\b`, "i")] as const);
+const periodLead = String.raw`\bper|(?<!\b(?:in|within|once|twice|after)\s)\ban?|\beach|\bevery|\bfor the(?: whole)?`;
+const each = String.raw`(?:(?:${periodLead})\s+|\/\s*)`;
+const periodWords: [Period, string, string][] = [["month", "monthly", "month|mth"], ["year", String.raw`yearly|annual|annually|p\.a`, "year|yr|annum"], ["week", "weekly", "week"], ["day", "daily", "day"], ["hour", "hourly", "hour"]];
+const periods = periodWords.map(([unit, adverb, noun]) => [unit, new RegExp(String.raw`\b(?:${adverb})\b\.?|${each}(?:${noun})\b`, "i")] as const);
+const globalPeriods = periods.map(([unit, pattern]) => [unit, new RegExp(pattern, "gi")] as const);
 
 export function localPeriod(text: string): { unit: Period; start: number; end: number } | undefined {
   for (const [unit, pattern] of periods) {
@@ -45,6 +47,35 @@ export function localPeriod(text: string): { unit: Period; start: number; end: n
     if (match) return { unit, start: match.index, end: match.index + match[0].length };
   }
   return undefined;
+}
+
+/** Replaces every period in one pass for each unit, in the order of localPeriod: "p.a month" holds a month, not a year. */
+export function replacePeriods(text: string, replacement: (period: string, unit: Period) => string): string {
+  return globalPeriods.reduce((rest, [unit, pattern]) => rest.replace(pattern, period => replacement(period, unit)), text);
+}
+
+// Months first: "p.a monthly month" holds two months, not a year. Groups: "monthly", "per" and "month".
+const nestedPeriods = [periodWords.slice(0, 1), periodWords].map(words => new RegExp(
+  String.raw`(\b(?:${words.map(([, adverb]) => adverb).join("|")})\b\.?)|((?:${periodLead})\b|\/)|((?:${words.map(([, , noun]) => noun).join("|")})\b)|\s+|\w+|[^]`, "gi"));
+
+/** Puts spaces in place of every period. The spaces can bring a new period together: "per monthly month" becomes "per month", and then nothing. */
+export function maskPeriods(text: string): string {
+  if (!localPeriod(text)) return text;
+  for (const words of nestedPeriods) {
+    const blanks: { start: number; end: number }[] = [];
+    let open: number[] = [];
+    for (const { 0: word, 1: adverb, 2: opener, 3: noun, index } of text.matchAll(words)) {
+      if (opener) open.push(index);
+      else if (adverb || (noun && open.length)) {
+        const start = adverb ? index : open.pop()!;
+        while (blanks.length && blanks.at(-1)!.start >= start) blanks.pop();
+        blanks.push({ start, end: index + word.length });
+      } else if (word.trim()) open = [];
+    }
+    let end = 0;
+    text = blanks.map(blank => text.slice(end, blank.start) + " ".repeat((end = blank.end) - blank.start)).join("") + text.slice(end);
+  }
+  return text;
 }
 
 type Money = { currency: string; period?: Period; needsPeriod: boolean } &

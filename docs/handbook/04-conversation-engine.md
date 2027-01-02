@@ -132,6 +132,8 @@ Policy owns rules such as:
 
 Policy is deterministic so the same input and state produce the same decision. This makes regression tests meaningful.
 
+The word patterns behind these rules read messages of any length on the one process that answers everybody, so a pattern must read a long run of spaces, letters or repeated words once, not again from each of its characters: use `inOrder` from `src/shared/words-in-order.ts` for words that follow each other, and add new readers to `neo-long-messages.test.ts`, which compares the work for one long message with the work for sixteen short ones.
+
 ## Safe tool orchestration
 
 The registry in `src/commerce-conversation-tools.ts` is the contract between conversation and Commerce.
