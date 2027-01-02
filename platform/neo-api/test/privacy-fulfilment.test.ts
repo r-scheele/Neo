@@ -9,7 +9,7 @@ import { ingestWhatsAppWebhook } from "../../../whatsapp/neo-commerce/src/commer
 import { createUser, getUser } from "../src/commerce/commerce";
 import { createDemandRequest, openDemandReview } from "../src/neo-core/demand-requests";
 import { createNeoTask } from "../src/neo-core/tasks";
-import { canonicalEntryFromVerifiedRoute } from "../src/shared/identity";
+import { canonicalEntryFromVerifiedRoute, withCanonicalParticipantLock } from "../src/shared/identity";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 import { confirmationWebHandoffStore } from "../src/shared/platform/web-handoff-store";
 import { issueScopedWebHandoff } from "../src/shared/presentation/web-handoff";
@@ -817,6 +817,64 @@ for (const [ended, second, reused] of [["released", false, true], ["expired", fa
     });
   });
 }
+
+test("a message that came while the deletion waited for the person's lock is theirs, and goes when the hold is released", async () => {
+  await withPrivacyDb(async (db) => {
+    const phone = "+2348011100018", buyer = await createUser(db, { phoneNumber: phone, roles: ["buyer"], name: "Waiting" }), admin = { actorType: "admin", actorId: (await createAdmin(db, "12")).id } as const;
+    await seedConversation(db, buyer.id, phone, "waits");
+    const { request } = await createPrivacyDeletionRequest(db, { userId: buyer.id, phoneNumber: phone });
+    const hold = await applyPrivacyLegalHold(db, { actor: admin, requestId: request.id, category: "conversation_records", legalBasis: "court_order", scopeReference: `user:${buyer.id}`, notes: "Keep it." });
+    const review = async () => (await reviewPrivacyRequest(db, { actor: admin, requestId: request.id, status: "completed", notes: "Finish the deletion.", executionEnabled: true, uploadStorage: memoryStorage() })).status;
+    const messages = async () => Number((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM inbox_events WHERE position($1 in payload_json) > 0", [phone]))!.count);
+    const message = (id: string) => receiveInboxEvent(db, { provider: "meta", eventType: "whatsapp_message", providerEventId: id, conversationKey: `commerce-primary:${phone}`, payload: { from: phone, text: id } });
+    let finish = () => {}, turn: Promise<unknown> = Promise.resolve();
+    const done = new Promise<void>(resolve => { finish = resolve; });
+    await new Promise<void>(resolve => { turn = withCanonicalParticipantLock(db, phone, async () => { resolve(); await done; }); });
+    const deletion = review();
+    // The run has read its time once its transaction waits for the lock.
+    for (let tries = 0; !await db.queryOne("SELECT 1 FROM pg_locks WHERE locktype = 'advisory' AND NOT granted AND database = (SELECT oid FROM pg_database WHERE datname = current_database())"); tries++) {
+      assert.ok(tries < 200, "the deletion waits for the lock");
+      await new Promise(resolve => setTimeout(resolve, 25));
+    }
+    await message("while it waits");
+    assert.equal((await getUser(db, buyer.id))?.phoneNumber, phone);
+    finish(); await turn;
+    assert.deepEqual([await deletion, await messages()], ["completed", 1]);
+    await new Promise(resolve => setTimeout(resolve, 25));
+    await message("the next owner");
+    await releasePrivacyLegalHold(db, { actor: admin, holdId: hold.id, notes: "Ended." });
+    assert.deepEqual([await review(), await messages()], ["completed", 1]);
+    assert.ok(await db.queryOne("SELECT 1 FROM inbox_events WHERE position('the next owner' in payload_json) > 0"));
+  });
+});
+
+test("the number is kept only for a chat that is still under a hold, and never on a rejected request", async () => {
+  await withPrivacyDb(async (db) => {
+    const admin = { actorType: "admin", actorId: (await createAdmin(db, "13")).id } as const;
+    for (const [n, when, held] of [[1, "before", false], [2, "before", true], [3, "after", true]] as const) {
+      const phone = `+234801110002${n}`, buyer = await createUser(db, { phoneNumber: phone, roles: ["buyer"], name: "Asks Twice" });
+      await seedConversation(db, buyer.id, phone, `twice-${n}`);
+      const ask = async () => (await createPrivacyDeletionRequest(db, { userId: buyer.id, phoneNumber: phone })).request.id;
+      const review = (requestId: string, status: "completed" | "rejected", executionEnabled = true) => reviewPrivacyRequest(db, { actor: admin, requestId, status, notes: "Review.", executionEnabled, uploadStorage: memoryStorage() });
+      const kept = async () => (await db.query<{ id: string }>("SELECT privacy_request_id AS id FROM privacy_fulfilment_tasks WHERE position($1 in evidence_json) > 0", [phone])).map(row => row.id);
+      // Looked at while deletion is off, so its chat step waits.
+      const one = await ask();
+      await review(one, "completed", false);
+      if (when === "before") await review(one, "rejected");
+      // Only one request can be open, so the other one exists from before that rule.
+      else await db.execute("UPDATE privacy_requests SET status = 'completed' WHERE id = $1", [one]);
+      const two = await ask();
+      if (held) await applyPrivacyLegalHold(db, { actor: admin, requestId: two, category: "conversation_records", legalBasis: "court_order", scopeReference: `user:${buyer.id}`, notes: "Keep it." });
+      assert.equal((await review(two, "completed")).status, "completed");
+      assert.deepEqual((await kept()).sort(), (!held ? [] : when === "before" ? [two] : [one, two]).sort(), `${when} ${held}`);
+      if (when === "after") {
+        await db.execute("UPDATE privacy_requests SET status = 'in_review' WHERE id = $1", [one]);
+        assert.equal((await review(one, "rejected")).status, "rejected");
+        assert.deepEqual(await kept(), [two]);
+      }
+    }
+  });
+});
 
 test("historical terminal completions are re-evaluated under the current plan", async () => {
   await withPrivacyDb(async (db) => {

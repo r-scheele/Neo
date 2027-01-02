@@ -282,11 +282,17 @@ still open, the next run deletes what it kept. When the request is already compl
 the request again.
 
 A chat can stay under its hold after the account was erased. The identity step then does two things. It keeps the number and the time of
-the erasure on the waiting chat step (`erasedNumber` and `erasedAt` in `evidence_json`), until that step has erased the chat. And it
+the erasure on the waiting chat step (`erasedNumber` and `erasedAt` in `evidence_json`), until that step has erased the chat. The time is
+taken when the account loses its number, not when the run began, because a message can come while the run waits for the person's lock. A
+request whose chat was erased keeps no number, and neither does a rejected request. And it
 takes the number off the kept chat, so the number's next owner starts a new chat instead of continuing in it. When the hold is released,
 the run deletes what is stored by number up to that time: incoming messages, queued replies and mentions. What came later belongs to the
 next owner and stays. An account that was erased under a chat hold by an older release has no such note: its run can say completed while
 messages stored by number remain, so an engineer checks that chat.
+
+Two limits while such a chat is kept. If the number's next owner also asks for deletion, their run deletes the held messages that are
+stored by number, because a hold counts only for its own request (#1124). And a reply that was already queued can still be sent to the
+number.
 
 Provider evidence is not asked for again: it covers what the provider held when staff reviewed it, so staff check the
 provider shortly before the run that finishes the request.
