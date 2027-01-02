@@ -589,7 +589,18 @@ test("the writer and the checker read a long message to its end", () => {
   for (const kind of ["chat", "about_neo", "closing"] as const) {
     assert.equal(sent(openAiConversationalReplyPayload("gpt-test", { kind, body, capabilities: [] })).message, body);
   }
-  assert.equal(sent(openAiConversationalReplyCheckPayload("gpt-test", { kind: "chat", body, reply: "Happy birthday to him!", capabilities: [] })).customerMessage, body);
+  const check = (text: string) => sent(openAiConversationalReplyCheckPayload("gpt-test", { kind: "chat", body: text, reply: "Happy birthday to him!", capabilities: [] })).customerMessage;
+  assert.equal(check(body), body);
+  // No model reads more of a message that may hold a code or a key than it did before.
+  const start = "She likes music and good food. ".repeat(20);
+  for (const end of ["Your verification code is 482103", "Your verification code for this order is 482103", "482103 is your login code", "Use 482103 to log in", "OTP 4821", "my code na four eight two one",
+    "my key is sk_live_SyntheticKey12345", "sk_live_SyntheticKey", "FLWSECK_TEST-synthetic-X", "a1b2c3d4e5f6a7b8c9d0", "one-time number 4821", "API key: abcd"]) {
+    assert.equal(sent(openAiConversationalReplyPayload("gpt-test", { kind: "chat", body: start + end, capabilities: [] })).message, start.slice(0, 400), end);
+    assert.equal(check(start + end), start.slice(0, 400), end);
+  }
+  for (const end of ["My budget is ₦150,000.", "My order is NEO-20261226-482913.", "Call me on 08031234567.", "The key thing is the music.", "See https://shop.example/samsung-galaxy-a15-128gb-blue.html", "I want a verified seller."]) {
+    assert.equal(check(start + end), start + end, end);
+  }
 });
 
 test("chat prompts carry earlier messages without their links or long numbers", () => {

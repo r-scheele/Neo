@@ -106,6 +106,26 @@ export type ConversationHistory = {
   recent: ReadonlyArray<{ from: "person" | "neo"; text: string }>;
 };
 
+const CODE_OR_KEY = new RegExp([
+  String.raw`(?<!\p{L})(?:codes?|otp|tokens?|one[\s-]time|verification|verify|confirmation|activation|authentication|log[\s-]?in|sign[\s-]?in|(?:api|access|private|public|secret|licen[cs]e) keys?|key(?= *(?:is|na|[:=])))(?!\p{L})`,
+  // The shape of a key: twelve or more letters, digits and underscores together, not all letters or all digits.
+  String.raw`(?<!\w)(?=\w*[a-z])(?=\w*[\d_])\w{12,}`,
+].join("|"), "iu");
+
+/**
+ * Whether a message may hold a one-time code or a payment key. The secret filter removes passwords and PINs, not these.
+ * A wrong "yes" costs little: a long message is then read as far as it was before, and no model sees more of it.
+ */
+export function mayHoldCodeOrKey(text: string): boolean {
+  return CODE_OR_KEY.test(text);
+}
+
+/** The chat writer and the reply check read the whole message, or its first 400 characters when it may hold a code or key. */
+function messageForChat(body: string): string {
+  const message = body.trim();
+  return mayHoldCodeOrKey(message) ? Array.from(message).slice(0, 400).join("") : message;
+}
+
 /** Links and long numbers (phones, accounts, codes) never travel back to the model with old messages. */
 function promptHistory(history: ConversationHistory) {
   const clean = (text: string) => Array.from(redactSecrets(text)
@@ -790,7 +810,7 @@ export function openAiConversationalReplyPayload(model: string, input: Conversat
       {
         role: "user",
         content: JSON.stringify({
-          message: input.body.trim(),
+          message: messageForChat(input.body),
           ...(input.kind === "closing" ? {} : {
             aboutNeo,
             capabilities: input.capabilities.map((capability) => capability.summary),
@@ -859,7 +879,7 @@ export function openAiConversationalReplyCheckPayload(model: string, input: Para
           kind: input.kind,
           aboutNeo,
           capabilities: input.capabilities.map((capability) => capability.summary),
-          customerMessage: input.body.trim(),
+          customerMessage: messageForChat(input.body),
           reply: input.reply,
           ...(input.history ? promptHistory(input.history) : {}),
         }),
