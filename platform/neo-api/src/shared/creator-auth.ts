@@ -4,6 +4,7 @@ import { findUserByPhoneNumber, getUser, type UserRecord } from "../commerce/com
 import { creatorForUser, getCreatorProfile, type CreatorRecord } from "../commerce/creators";
 import type { AppDatabase } from "./db";
 
+import { CHALLENGE_RESEND_WINDOW_MS } from "../commerce/buyer-auth";
 const COOKIE = "neo_creator_session";
 const CHALLENGE_TTL_MS = 15 * 60 * 1000;
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
@@ -15,6 +16,22 @@ export type CreatorAuthChallenge = { id: string; userId: string; creatorId: stri
 export type CreatorSessionRecord = { id: string; userId: string; creatorId: string; expiresAt: string; revokedAt?: string; createdAt: string };
 export type CreatorSessionContext = { creator: CreatorRecord; session: CreatorSessionRecord; user: UserRecord };
 
+export const CREATOR_SIGN_IN_CTA = { body: "Your secure Neo creator payout link is ready.", buttonText: "Open payout setup" } as const;
+
+/** Read only: the live, unused challenge whose exact payout link this is, for that person's own creator profile. */
+export async function pendingCreatorSignInChallengeId(db: AppDatabase, cta: { body: string; buttonText: string; url: string }, phoneNumber: string, origin: string): Promise<string | undefined> {
+  const token = URL.canParse(cta.url) ? new URL(cta.url).searchParams.get("token") : null;
+  if (!token || cta.url !== origin + creatorVerifyPath({ token })
+      || cta.body !== CREATOR_SIGN_IN_CTA.body || cta.buttonText !== CREATOR_SIGN_IN_CTA.buttonText) return;
+  const challenge = await db.queryOne<ChallengeRow>(
+    `SELECT c.* FROM creator_auth_challenges c JOIN users u ON u.id = c.user_id
+     WHERE c.token_hash = $1 AND c.consumed_at IS NULL AND c.expires_at > $2 AND c.phone_number = $3
+       AND u.phone_number = c.phone_number AND u.identity_state = 'active'`,
+    [hashToken(token), new Date().toISOString(), phoneNumber],
+  );
+  return challenge && (await creatorForUser(db, challenge.user_id))?.id === challenge.creator_id ? challenge.id : undefined;
+}
+
 export async function createCreatorAuthChallenge(db: AppDatabase, phoneNumber: string): Promise<CreatorAuthChallenge> {
   const user = await findUserByPhoneNumber(db, required(phoneNumber, "WhatsApp phone"));
   const creator = user ? await creatorForUser(db, user.id) : undefined;
@@ -25,6 +42,17 @@ export async function createCreatorAuthChallenge(db: AppDatabase, phoneNumber: s
   const expiresAt = new Date(now.getTime() + CHALLENGE_TTL_MS).toISOString();
   await db.execute("INSERT INTO creator_auth_challenges (id, user_id, creator_id, phone_number, token_hash, expires_at, consumed_at, created_at) VALUES ($1, $2, $3, $4, $5, $6, NULL, $7)", [id, user.id, creator.id, user.phoneNumber, hashToken(token), expiresAt, now.toISOString()]);
   return { id, userId: user.id, creatorId: creator.id, phoneNumber: user.phoneNumber, token, expiresAt, createdAt: now.toISOString() };
+}
+
+/** Unused, unexpired links issued to this phone inside the same resend window as order links. */
+export async function recentCreatorAuthChallengeIds(db: AppDatabase, phoneNumber: string): Promise<string[]> {
+  const user = await findUserByPhoneNumber(db, required(phoneNumber, "WhatsApp phone"));
+  if (!user) return [];
+  const now = Date.now();
+  const rows = await db.query<{ id: string }>(
+    "SELECT id FROM creator_auth_challenges WHERE user_id = $1 AND consumed_at IS NULL AND expires_at > $2 AND created_at >= $3",
+    [user.id, new Date(now).toISOString(), new Date(now - CHALLENGE_RESEND_WINDOW_MS).toISOString()]);
+  return rows.map((row) => row.id);
 }
 
 export async function verifyCreatorAuthChallenge(db: AppDatabase, token: string): Promise<CreatorSessionRecord> {

@@ -1,3 +1,4 @@
+import { TYPOGRAPHY_CSS } from "../shared/typography";
 import { readNeoProgrammeInsights, type NeoInsightSelector } from "../neo-core/programme-insights";
 import {
   authorizeNeoReport, listNeoReportProgrammes, NEO_REPORT_METRICS, NeoReportError, neoReportMonth, readNeoProgrammeReport,
@@ -225,8 +226,9 @@ function html(body: string, copy: NeoWebCopy, title = "Programme reports"): WebR
   return { status: 200, compress: true, headers: { ...headers, "Content-Language": copy.locale }, contentType: "text/html; charset=utf-8",
     body: `<!doctype html><html lang="${escapeHtml(copy.locale)}" dir="${copy.direction}"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
       <title${englishFallbackAttributes(titleMessage)}>${escapeHtml(titleMessage.value)} · Neo</title><style>
-      *{box-sizing:border-box}body{overflow-wrap:anywhere;margin:0;background:#f4f6f8;color:#182730;font:1rem/1.5 system-ui,sans-serif}
-      main{max-width:78rem;margin:auto;padding:clamp(1rem,4vw,3rem)}a{color:#006a62}h1,h2{line-height:1.15}
+    ${TYPOGRAPHY_CSS}h1,h2,h3,th,strong,b{font-weight:600}
+      *{box-sizing:border-box}body{overflow-wrap:anywhere;margin:0;background:#f4f6f8;color:#182730;font:var(--neo-text-body)/1.5 var(--neo-font-sans)}
+      main{max-width:78rem;margin:auto;padding:clamp(1rem,4vw,3rem)}a{color:#006a62}h1,h2{line-height:1.15;font-weight:600;letter-spacing:var(--neo-tracking-heading)}
       form,section,details{background:white;border:1px solid #dce4e9;border-radius:.75rem;padding:1rem;margin:1rem 0}
       .stop-schedule{padding:0;margin:0;border:0;background:none}.stop-schedule button{margin:0}
       fieldset{min-inline-size:0;margin:0 0 .75rem;border:1px solid #dce4e9}label{display:block;margin:.35rem 0}input,button{font:inherit}
@@ -237,7 +239,7 @@ function html(body: string, copy: NeoWebCopy, title = "Programme reports"): WebR
       @media(max-width:640px){
         .table table,.table tbody{display:block}.table thead{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
         .table tbody tr{display:grid;grid-template-columns:6.5rem 1fr;gap:.2rem;border-bottom:1px solid #dce4e9;padding:.65rem 0}
-        .table td{border:0;padding:0 .25rem;overflow-wrap:anywhere}.table td:nth-child(n+3){grid-column:1/-1}.table td:nth-child(3){font-weight:650}
+        .table td{border:0;padding:0 .25rem;overflow-wrap:anywhere}.table td:nth-child(n+3){grid-column:1/-1}.table td:nth-child(3){font-weight:600}
       }
       </style><main>${renderNeoCopyNotice(copy)}${body}</main></html>` };
 }

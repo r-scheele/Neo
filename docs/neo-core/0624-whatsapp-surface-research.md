@@ -180,3 +180,98 @@ Repo evidence:
 - [P3] `platform/neo-api/src/shared/whatsapp-provider.ts:31,429-430,1050-1053` (message-type assertion; template `button` webhook rejected)
 - [P4] `platform/neo-api/src/shared/whatsapp-provider.ts:719-733` (media header only for image/video reply buttons)
 - [P5] `platform/neo-api/src/shared/env.ts:111,695` (`META_GRAPH_API_VERSION` override and validation)
+
+## Private Commerce routing and interaction coverage, 31 December 2026
+
+The assistant's read-only tools and web lookup return prose. Passing that prose to
+`textInputPrompt` cannot create a validated callback. The Commerce router therefore
+checks the verified route, sender and workflow before planning. A claimed turn bypasses
+the model. Only the owning handler may load the relevant records, ask for missing
+details, offer an action or change state. The router checks the canonical participant
+again inside the inbox transaction. A typed control ID is not a selection.
+
+Enable `privateTurnsEnabled` on a local or test Commerce WhatsApp route. In staging
+also require `STAGING_PRIVATE_TURNS_ENABLED`. With `STAGING_OPEN_ACCESS_ENABLED`,
+any valid WhatsApp sender can use these turns without enrollment. Closed staging
+still requires both sender lists. Check both modes in `private-turn.test.ts`.
+Production is excluded. Staging property writes require an explicit privateHomesRoute matching both Commerce tenant and route. The read-only catalogue default cannot authorize them. Reminder delivery is
+checked with the actual due time and transaction on review and confirmation. Saving a
+reminder does not prove that a message can be delivered. Property watch registration is simulated only on a test route with a stored mock
+WhatsApp message, a matching Meta route, a mapped Homes tenant and a positive
+`propertyDeliveryAvailable` check for the verified sender. “Allow alerts” records
+the watch once. STOP overrides a pending review. Local and staging chats do not
+offer these alerts. From `platform/neo-api`, run
+`node --import tsx --test test/private-watch-registration.test.ts` with mock
+providers and a test database. The signed Karsana test publishes a matching
+listing and runs the sweep directly. It expects one simulated match, no duplicate
+on a fresh database connection and no further capture for a second matching
+listing after STOP. It checks that no property notification was queued or sent.
+
+| Customer intent | Expected and implemented surface | Operation and fallback | Check |
+| --- | --- | --- | --- |
+| Fact or web lookup | Text, no invented controls | Read-only answer or clarification | Ordinary assistant path, private-presentation.test.ts |
+| Create or change a reminder | Local time and three review buttons | Tap or type Confirm reminder, Change time or Cancel. If WhatsApp rejects the buttons, Neo lists those replies for a current review or directs the sender to Show pending reminders for an expired review. Unavailable delivery is disclosed | private-turn.test.ts, interactive-reply-fallback.test.ts |
+| Manage reminders | Described list, then management choices | Load own reminders and resolve current selection. Type Reminder 1 or ask again after expiry | private-turn.test.ts |
+| Check activity | Text summary, no cross-domain management menu | Read current activity. Ask for reminders to manage them | activity-turn.ts |
+| Find an apartment | Rent, Buy, Short stay | Continue the same search. Explain unsupported tenures | private-turn.test.ts |
+| No matching home | Edit search, Nearby areas, Notify me only when enabled | Update the search or explain unavailable alerts | homes-matching.test.ts, private-turn.test.ts |
+| Uncaptioned item photo | Buy and Sell buttons or typed reply | Ask for an item name or open private listing guidance. No automatic listing or photo transfer | private-turn.test.ts |
+| Another shop’s cart | Text explaining that nothing was added, with a size list for supported footwear requests | Read the sender’s recent search only on an enabled private route. Tap a size or type it. Old or foreign size taps ask the sender to try again without searching the catalogue, even after private shopping is switched off. No external cart or order writes. During another pending step, ignore size taps without replacing the pending reply or searching for the control ID | outside-shop-route.test.ts |
+| Orders, payments and saved requests | Existing bound controls and reviews | Keep owning workflow checks and reject stale selections | commerce-bound-choices.test.ts |
+
+The private presenter uses the shared selector and existing limits. It preserves
+workflow IDs and uses a list for descriptions. Duplicate or invalid choices fall back
+to the original text. See [Meta reply buttons](https://developers.facebook.com/documentation/business-messaging/whatsapp/messages/interactive-reply-buttons-messages)
+and R3 above. This path does not publish templates or Flows.
+
+Subscribe locally to `neo.whatsapp.private-turn` for workflow and event only.
+Compare eligible turns, buttons or lists prepared, fallback reasons, selections,
+expired replies, cancellation and completion where reported by the handler.
+These are application events, not delivery receipts or a count of unique users.
+Run the named tests with the reminder, property and delivery modules installed,
+mock providers and an isolated test database.
+
+### Due reminder actions
+
+Tap Done, Snooze 15 mins or Reschedule. To use text, type “Show my reminders”,
+then select the matching number (for example, “Reminder 1”) and type the action.
+For Reschedule, send the new time and type “Confirm reminder”. The signed tests
+in `reminder-acceptance.test.ts` check both paths and replay all three old buttons
+after each completed change. Old buttons must leave the reminder unchanged.
+
+If WhatsApp rejects a reminder menu as unsupported, Neo sends the choices you
+can type, such as “Reminder 1” and then “Pause reminder”. Neo checks the owner,
+route, review and reminder versions before including any private details.
+“Stop everything” still says “Nothing stopped yet” before listing reminders.
+An outdated menu asks you to reopen your reminders. This fallback only applies
+to conversation replies. An uncertain send or a due notification gets no second
+message. Check with `interactive-reply-fallback.test.ts`.
+
+### Photo follow-up
+
+With image download and assistant tools available, a photo without a caption offers
+Find similar, Sell this and Identify item. Only an explicit search or identification
+choice can fetch the image. With web lookup enabled, Find similar can use the
+same text search as a captioned photo. The search receives a product query, never
+the image. Identify item has no web search tool. The prompt retains a media ID scoped to the current user,
+tenant and route for at most 30 minutes of use. It expires even if another private
+turn keeps the chat active. The next ordinary turn clears the reference, and account
+erasure removes the chat. No image bytes are added to the prompt. Sell this follows
+the private listing guidance without uploading the image. Test with
+`private-photo.test.ts` and a mock media provider.
+
+### Private sender checks
+
+Staging property writes also require the queued Meta account and phone number ID
+to match the approved current route. A sender rotation invalidates the previous
+binding even if the route name stays the same. Check `private-turn.test.ts`.
+
+With assistant tools off, “What’s my name?” gets a short text answer from the
+verified participant's own active profile. An absent or unusable name gets
+“I don’t know your name yet.” No other chat, recipient or contact is consulted.
+Check `private-name.test.ts`.
+
+On enabled private routes, typed football schedule questions get a text reply
+before the assistant can guess a kickoff time. Neo suggests a manual reminder
+only if delivery is available for that sender now. The reminder request still
+checks its actual due time. Check the football case in `private-turn.test.ts`.

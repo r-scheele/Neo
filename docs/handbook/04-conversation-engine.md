@@ -189,6 +189,18 @@ The confirmation control carries the action identity and digest. Execution reche
 
 “Publish this product” first displays the exact product, price, and stock. Only `Confirm publish` for that checkpoint can publish. Saving a form, adding a photo, sending free text, replaying an old button, or changing the draft invalidates that authority.
 
+### Declining
+
+On Homes WhatsApp, saying no cancels the pending confirmation for the same person and chat. The older confirm button, or its typed label, then changes nothing and says so.
+
+A decline button names what it declines and covers the search action review, interest review, contact-sharing consent, photo or video permission and listing publication. The visit time review has no decline button. It is honoured even while staff own the conversation or matching is off, and a late “Not now” after a confirmation says it was already confirmed.
+
+A typed refusal such as “no”, “no thanks”, “not now” or “cancel” answers only the prompt that is on screen: a search action, interest, contact-sharing, photo or video permission, listing publication or visit time review, or the match alerts question. “Don't share” answers only a contact review, and “No alerts” or “don't notify me” only the alerts question. Any later turn or notification moves on from the prompt, and the message then takes its usual route. That includes a turn received earlier than the prompt (the queue runs turns in the order they were sent): it cannot answer the prompt, but it still moves on from it. Permission, publication and visit reviews have no stored offer, so showing one is noted in the participant’s journey journal. Refusing a visit time leaves the visit itself unchanged.
+
+Saying no to match alerts is kept on that search. From then on a bare “yes” does not turn alerts on; the customer has to say “notify me” or tap an accept button on a newly asked question; the repeated question says so. While staff own the conversation the decline is only acknowledged, with no search results.
+
+A button sent before this behaviour was added carries no confirmation id, so declining it cancels nothing and the confirmation lapses with its own window. `whatsapp/neo-homes/test/homes-decline-confirmation.test.ts` checks these cases.
+
 ## Conversation state machines
 
 Neo has two related kinds of state machine:
@@ -234,6 +246,44 @@ Surface follows purpose:
 - `cta_url` for persistent or protected work;
 - `text` for focused questions, notices, and arbitrary input.
 
+### Which Commerce taps still count
+
+Some Commerce rows and buttons have ids that name no record, such as a list position or `mark_ready`. When one is sent in answer to a message, its id is replaced by a control id that is bound to that chat, the records on screen and an expiry ([`commerce-bound-choices.ts`](../../whatsapp/neo-commerce/src/commerce-bound-choices.ts)). This covers product, seller order and customer lists, order card actions, return and reorder options, product draft buttons, and Continue / Cancel this task.
+
+| Choice | Stays usable for | Tied to |
+| --- | --- | --- |
+| Buttons on a seller's order card (accept, preparing, ready, dispatch, complete) | 24 hours, including after a quiet spell | That one order |
+| Every other bound choice | 30 minutes | The records on screen |
+
+A tap changes nothing and gets an out-of-date reply when it comes from another chat, when the records have changed, when it has expired, or when a newer set of bound choices has been sent. Two exceptions:
+
+- **A greeting.** Its Continue / Cancel buttons do not replace the list or card sent before them. Both stay usable, each under its own record check and expiry.
+- **An expired order card** whose order is still the selected one. Neo sends the order as it stands now, with working buttons, and does not run the old action.
+
+**A second tap** on the same button, with no other turn from that chat in between and within 30 minutes, never acts again.
+
+1. If the first reply is still queued for delivery (`pending`, `processing` or `retry`), Neo leaves it to arrive.
+2. Otherwise Neo sends it again, but only while it is still the latest message to that chat and the card of any order it was about would still read the same (status, payment, shipment, delivery quote and next action).
+3. If not, Neo shows that order as it is now, or says the option is out of date.
+
+Only message ids are kept for this. A reply is rebuilt from its outbox command, which erasure empties, or in local direct delivery from what the mock provider echoed. A direct delivery through another provider keeps no content to resend, so it falls to step 3.
+
+**A confirmation that was already carried out** can be tapped again at any time. Nothing runs, no draft or basket changes, and a pending payment stays pending.
+
+| Button | What a later tap is told |
+| --- | --- |
+| Confirm request (delete my data) | The status of the request it submitted, with the same reference |
+| Confirm publish or its Cancel | The product is already published, with its price and stock now. If the first answer is still queued, that one is left to arrive |
+| Pay Now, its Cancel or Edit Checkout, and Confirm join | The confirmation has already been used or is no longer available |
+
+Only the chat's last confirmed publication is remembered. An older publication card, one whose product is no longer published, or one without a draft gets the out-of-date reply; if another draft is waiting for review, that draft is shown again. In the same way, a checkout that is still open is shown again after a tap on an earlier one. An expired, cancelled or foreign Confirm request is still refused, and nothing is submitted.
+
+A current tap, or the exact button label typed while that message is still the latest, goes to the same parsers, reviews and confirmations as before. Typed numbers are read as before. While support holds a chat, a tap runs nothing and the history records the label that was tapped.
+
+Ids that already name an order or carry a confirmation token are unchanged, as are Flows, static menus and messages Neo sends on its own. The stored offers, last tap and last publication are left out of the planner's context and of a support case's resume point.
+
+To check: `test/commerce-bound-choices.test.ts` and `test/whatsapp-second-tap.test.ts` in `platform/neo-api`.
+
 ## Workflow management
 
 Workflows derive progress from requested tools and actual outcomes.
@@ -262,6 +312,18 @@ Action replay additionally checks bound result evidence. Seller actions require 
 ### Why replay matters
 
 If a model, prompt, tool schema, policy, or response composer changes, replay can show the first layer where behavior diverges without reproducing a real side effect.
+
+### Compare recorded replies offline
+
+A direct reply can have a recorded message without grounded composition. Candidate replay reports that gap as unsupported. One unsupported turn prevents candidate replay of the full conversation. A recorded reply cannot reconstruct private records or controls.
+
+For evaluation, record the same ordered text inputs in two independent local mock sessions. Pass their exported traces to `compareRecordedReplies(baseline, candidate)` in `platform/neo-api/src/shared/conversation-replay.ts`. It verifies both traces and rejects empty, unequal, redacted, URL or non-text inputs.
+
+Only one recorded outbound message per turn is compared. The ordered `replies` statuses distinguish missing messages on either or both sides. When both messages exist, a redaction placeholder or HTTP(S) link in either body makes the comparison `unverifiable` because masking or removing URL parameters can hide differences. The layer diff compares stored evidence only and may include session and version differences.
+
+Matching text does not establish equivalent initial state, timing or fixtures. This check cannot verify additional replies, button payloads, delivery or correctness. It gives no candidate execution credit.
+
+Check with `node --import tsx --test test/recorded-replies.test.ts` from `platform/neo-api`.
 
 ### Interval replay
 

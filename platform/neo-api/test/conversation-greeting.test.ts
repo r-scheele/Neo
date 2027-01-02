@@ -1,3 +1,4 @@
+import "./support/block-network";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { acceptableGreeting, composeGreetingReply, createOpenAiGreetingWriter, fallbackGreeting, greetingStyle, normalizeGreetingText, openAiGreetingPayload } from "../src/shared/conversation-greeting";

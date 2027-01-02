@@ -48,6 +48,7 @@ export async function openJobReportHarness(start: string, phone = "+234801960002
   const meta = createMetaWhatsAppProvider({ appSecret: SECRET, accessToken: "fake", phoneNumberId: journeyRoute.addressId });
   const fake = {
     ...meta,
+    prepareMessageSend: undefined,
     async sendMessage(message: WhatsAppOutboundMessage) {
       const status = rejections.shift();
       if (status) throw new ProviderResponseError("Fake rejection", {}, status);

@@ -1,3 +1,4 @@
+import "./support/block-network";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import test from "node:test";
@@ -507,6 +508,7 @@ test("the same phone has isolated Commerce and Homes conversations and replies t
   const signature = (rawBody: string) => `sha256=${createHmac("sha256", secret).update(rawBody).digest("hex")}`;
 
   try {
+    // Both Commerce messages carry the same second. The unknown second message gets a clarification on the same route.
     const commerceBody = body("waba-commerce", "phone-commerce", "wamid.same-user-commerce", "Hello Neo");
     const commerceHomesIntentBody = body("waba-commerce", "phone-commerce", "wamid.homes-intent-commerce", "I am moving out of my apartment");
     const homesGreetingBody = body("waba-homes", "phone-homes", "wamid.greeting-homes", "Hello");
@@ -557,6 +559,7 @@ test("the same phone has isolated Commerce and Homes conversations and replies t
     assert.equal(commerceGreeting?.body, "Hello! I’m Neo. Tell me what you need, and I’ll help you get it done.");
     assert.equal(commerceGreeting?.messageType, "text");
     assert.equal(commerceGreeting?.interactive, undefined);
+    assert.equal(sends[1]?.message.body, "What would you like me to check? Please tell me a little more.");
     const homesGreeting = sends[2]?.message;
     assert.equal(homesGreeting?.body, "Hi, I’m Neo. I’m still being tested, so I can’t promise what I can do yet. Tell me what you need.");
     assert.equal(homesGreeting?.interactive, undefined);
@@ -850,7 +853,7 @@ test("a rejected Meta Flow preserves error details and automatically delivers it
     },
   };
   globalThis.fetch = (async (_url, init) => {
-    requests.push(JSON.parse(String(init?.body)) as Record<string, any>);
+    requests.push(JSON.parse(await new Response(init?.body).text()) as Record<string, any>);
     if (requests.length === 1) {
       return new Response(JSON.stringify(providerError), { status: 400, headers: { "content-type": "application/json" } });
     }
