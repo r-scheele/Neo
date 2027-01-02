@@ -10079,7 +10079,7 @@ async function prepareConversationalReply(
   // The assistant may already have run out of time on a long chat, so this shorter call starts with the latest messages.
   const latest = input.history && latestHistory(input.history);
   let retried = false;
-  const retry = () => composeConversationalReply(planner.converse && ((draft) => { retried = true; return planner.converse!(draft); }), { ...input, history: latest }, planner.checkReply, timeLeftMs());
+  const retry = () => composeConversationalReply(planner.converse && ((draft, signal) => { retried = true; return planner.converse!(draft, signal); }), { ...input, history: latest }, planner.checkReply, timeLeftMs());
   // The first try with a long chat leaves the shorter one its time.
   let reply = latest && afterFailure ? await retry() : await composeConversationalReply(planner.converse, input, planner.checkReply, timeLeftMs() - (latest ? SHORT_REPLY_MS : 0));
   let firstTry: PreparedConversationalReply["firstTry"];

@@ -20,7 +20,7 @@ let phones = 0;
 const person = () => "+23480111197" + String(phones++).padStart(2, "0");
 
 /** One turn of ordinary talk. `assistant` and `writer` stand in for the two models that can answer it. */
-async function say(phone: string, body: string, options: { assistant?: (turn: AssistantTurnInput) => void | "fails"; writer?: (input: ConversationalReplyContext) => void | Promise<string>; planned?: () => void; greeter?: () => void; planMs?: number; never?: boolean; unwritten?: boolean } = {}) {
+async function say(phone: string, body: string, options: { assistant?: (turn: AssistantTurnInput) => void | "fails"; writer?: (input: ConversationalReplyContext, signal?: AbortSignal) => void | Promise<string>; planned?: () => void; greeter?: () => void; planMs?: number; never?: boolean; unwritten?: boolean } = {}) {
   const eventId = randomUUID();
   const planner: ConversationPlanner = { ...mockConversationPlanner,
     plan: async input => {
@@ -34,7 +34,7 @@ async function say(phone: string, body: string, options: { assistant?: (turn: As
       if (options.assistant?.(turn) === "fails") return undefined;
       return { reply: "Alright.", toolsUsed: [], sourceUrls: [], latencyMs: 1 };
     },
-    converse: options.unwritten ? undefined : async input => { if (options.never) return new Promise(() => {}); return await options.writer?.(input) ?? "I hear you."; }, checkReply: async () => ({ grounded: true, violations: [] }),
+    converse: options.unwritten ? undefined : async (input, signal) => { if (options.never) return new Promise(() => {}); return await options.writer?.(input, signal) ?? "I hear you."; }, checkReply: async () => ({ grounded: true, violations: [] }),
   };
   const result = await ingestWhatsAppWebhook(db, {
     verifiedEvent: { eventId, providerMessageId: eventId, fromPhoneNumber: phone, channelRoute: alertRoute, body, rawPayload: {}, messageType: "text" },
@@ -244,6 +244,16 @@ test("a call nobody waits for any more is stopped", async (t) => {
   const checked = await checkClarificationQuestion(createOpenAiConversationalReplyChecker(config), { body: "Find me shoes", question: "What size do you wear?", capabilities: [] }, 50);
   assert.equal(checked.failure, "check_error");
   assert.deepEqual(signals.map(({ aborted }) => aborted), [true]);
+});
+
+test("the shorter try can be stopped like the first one", async () => {
+  const phone = person();
+  const { session } = await say(phone, "Hello");
+  await backdate(phone, session);
+  await fill(session, 60, index => `Line ${index}`, index => daysAgo(0, -1000 + index));
+  const signals: (AbortSignal | undefined)[] = [];
+  await say(phone, "How you see am?", { writer: (_input, signal) => { signals.push(signal); return signals.length === 1 ? Promise.reject(new Error("down")) : Promise.resolve("I hear you."); } });
+  assert.deepEqual(signals.map((signal) => signal?.aborted), [true, true]);
 });
 
 test("the record claims a second try only when a model was asked", async () => {
