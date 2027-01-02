@@ -355,7 +355,7 @@ reply. The two product beta flags alone cannot establish public staging access.
 
 ## WhatsApp assistant: what it remembers and sees
 
-The models that write and check a reply read this person's whole chat: both sides, every message in full, oldest first, for as
+The models that plan, write and check a reply read this person's whole chat: both sides, every message in full, oldest first, for as
 long as the messages are kept. There is no cut by number of messages, age, length or wording, so a name or a size said once, in any
 words, is still there many messages later (`readConversationHistory` in `whatsapp/neo-commerce/src/conversation-history.ts`).
 
@@ -373,22 +373,43 @@ words, is still there many messages later (`readConversationHistory` in `whatsap
   encoding (`src/shared/model-tokens.ts`); a provider with another encoding counts a little differently. An ordinary chat reaches
   the limit at roughly 5,300 messages. Past it the newest part is sent, the model is told older messages were left out, and the log
   says so without any message text. Every finished request is counted again before it is sent, and one over the limit is not sent
-  (`overRequestCeiling`; 10,000 tokens are kept free when there is a photo). When something is not in what the model was given, it is told to say it cannot
-  find it, never that it was not said.
+  (`overRequestCeiling`; 10,000 tokens are kept free when there is a photo). The planner then plans with the latest messages. When
+  something is not in what the model was given, it is told to say it cannot find it, never that it was not said.
 - **A slow or failed answer.** The next try gets only the latest messages, at most 30 and 10,000 tokens, so a long chat does not
-  cost the person their reply. Planning gets at most 10 seconds with its retries (`PLAN_MS`). Planning, answering, checking and that
-  second try share 26 seconds (`TURN_MODEL_MS`), because another worker may take the message after 30. Once they are used up no model
-  is asked, and a call nobody waits for any more is stopped. If nothing is ready in time, the person gets a fixed reply.
+  cost the person their reply. Planning gets at most 10 seconds (`PLAN_MS`), and its retries, the shorter plan and the second look
+  at a request for a person all share them. Planning, answering, checking and that second try share 26 seconds (`TURN_MODEL_MS`),
+  because another worker may take the message after 30. Once they are used up no model is asked, and a call nobody waits for any
+  more is stopped. Preparing a large request takes time too, so the planner, the greeting, the writer and its check look at the
+  clock again right before sending (`assertInTime`) and do not send a request whose time is up. If nothing is ready in time, the
+  person gets a fixed reply.
 - **Size and time.** When a model was due to get the chat, the decision record keeps `history: {messages, tokens, readMs}` in
   `tool_results_json`: what was read from the chat, before masking, not the size of a request. `failed` means the chat could not
   be read, or that reading took over two seconds; the turn then goes on without it. Reading never commits, so a message whose
   database connection is lost before anything was saved is still tried again. `retry` is the size the second try got, and is there
   only if a model was asked. The first try's time is in `assistant: {failed, latencyMs}` or `conversationalReply.firstTry`. None
   of it holds words.
-- **Storage at the provider.** The assistant, the writer and its check all send `store: false`. What the provider keeps beyond that
-  is set by its own terms and was not checked.
+- **Storage at the provider.** The planner, the assistant, the writer and its check all send `store: false`. What the provider
+  keeps beyond that is set by its own terms and was not checked.
 
-The planner, which decides what a message is about, does not read the chat yet.
+The planner, which decides what a message asks for, gets the same chat, so "the other one" or a size given last month is
+understood without being repeated. It is told to plan only the current message: nothing in the chat counts as a new request or as
+a confirmation, and every action still goes through its own checks. Two things ask nothing more before they happen: opening a
+staff case, and leaving a home search for later, which closes a question Neo had open about it. So when a plan made with the chat
+asks for either, the message is planned again by itself and that plan is used. The earlier check for "leave this for later", made
+while Neo is talking about a home, does not get the chat at all. When the second plan for a staff case fails or has no time left,
+no case is opened: the person is told that nobody was asked, and that sending “talk to someone” asks for a person without needing
+a plan. This does not cover a message that itself quotes someone else's request: that still depends on the planner reading it
+correctly, as it did before.
+A question the planner writes is checked against the same chat. It may not repeat a number, price or offer from it, because an old
+one may no longer be right.
+
+When planning fails on a long chat, or has not answered after half its time, a second call with only the latest messages runs
+beside it and the first answer is used (`withShorterTry`). Both end within the 10 seconds planning has, or the time the turn has
+left after the chat was read, and the one still running is stopped. `history.shorterPlan` in the decision record says the second
+one was started. No answer that comes after that time is used. The chat is not copied into the record kept for replay, so a
+replayed turn is planned without it. The planner's explanations of a plan made with the chat, and a question of its that was not
+approved, are not stored either, because they can repeat old words. What the turn acts on is stored as before, and may come from
+the chat: the product, size or colour to look for, a changed detail, and the reply itself.
 
 The assistant answers chat, any message the planner failed to read, and shopping requests Neo's catalogue cannot
 serve: no product named, nothing listed, or another shop (Jumia, Konga, Jiji, Temu, AliExpress, Amazon, Shein)

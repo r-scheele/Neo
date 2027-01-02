@@ -4,11 +4,13 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, before, mock, test } from "node:test";
 import { createOpenAiConversationPlanner, ingestWhatsAppWebhook, mockConversationPlanner } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
-import { HISTORY_TOKEN_CEILING, latestHistory, messageTokens, readConversationHistory } from "../../../whatsapp/neo-commerce/src/conversation-history";
+import { HISTORY_TOKEN_CEILING, latestHistory, messageTokens, readConversationHistory, withShorterTry } from "../../../whatsapp/neo-commerce/src/conversation-history";
 import { createOpenAiAssistant, type AssistantTurnInput } from "../src/shared/assistant-turn";
-import type { ConversationPlan, ConversationPlanner } from "../src/shared/commerce-conversation-contracts";
-import { checkClarificationQuestion, createOpenAiConversationalReplyChecker, createOpenAiConversationalReplyWriter, openAiConversationalReplyCheckPayload, openAiConversationalReplyPayload, type ConversationalReplyContext } from "../src/shared/conversation-about-neo";
+import type { ConversationPlan, ConversationPlanner, ConversationPlannerInput } from "../src/shared/commerce-conversation-contracts";
+import { checkClarificationQuestion, createOpenAiConversationalReplyChecker, createOpenAiConversationalReplyWriter, openAiConversationalReplyCheckPayload, openAiConversationalReplyPayload, PLANNER_HISTORY_INSTRUCTION, type ConversationHistory, type ConversationalReplyContext } from "../src/shared/conversation-about-neo";
+import { SEMANTIC_TURN_DELTA_VERSION } from "../src/shared/conversation-policy";
 import { openTestDatabase, runMigrations } from "../src/shared/db";
+import { withinDeadline } from "../src/shared/deadline";
 import { modelTokens, overRequestCeiling } from "../src/shared/model-tokens";
 import { WITHHELD_IDENTITY_MESSAGE, WITHHELD_MESSAGE } from "../src/shared/secret-redaction";
 import { alertRoute } from "./neo-demand-receipt-fixture";
@@ -20,13 +22,13 @@ let phones = 0;
 const person = () => "+23480111197" + String(phones++).padStart(2, "0");
 
 /** One turn of ordinary talk. `assistant` and `writer` stand in for the two models that can answer it. */
-async function say(phone: string, body: string, options: { assistant?: (turn: AssistantTurnInput) => void | "fails"; writer?: (input: ConversationalReplyContext, signal?: AbortSignal) => void | Promise<string>; planned?: () => void; greeter?: () => void; planMs?: number; never?: boolean; unwritten?: boolean } = {}) {
+async function say(phone: string, body: string, options: { assistant?: (turn: AssistantTurnInput) => void | "fails"; writer?: (input: ConversationalReplyContext, signal?: AbortSignal) => void | Promise<string>; planner?: (input: ConversationPlannerInput) => void | Partial<ConversationPlan>; check?: (input: Parameters<NonNullable<ConversationPlanner["checkReply"]>>[0]) => void; greeter?: () => void; planMs?: number; never?: boolean; unwritten?: boolean } = {}) {
   const eventId = randomUUID();
   const planner: ConversationPlanner = { ...mockConversationPlanner,
     plan: async input => {
-      options.planned?.();
+      const chosen = options.planner?.(input);
       if (options.planMs) await new Promise(done => setTimeout(done, options.planMs).unref());
-      return { ...(mockConversationPlanner.plan(input) as ConversationPlan), intent: "unknown", conversationalAct: "chat", needsClarification: false };
+      return { ...(mockConversationPlanner.plan(input) as ConversationPlan), intent: "unknown", conversationalAct: "chat", needsClarification: false, ...chosen };
     },
     greet: options.greeter && (async () => { options.greeter!(); return "Hello! Wetin you need today?"; }),
     assist: options.writer && !options.assistant ? undefined : async turn => {
@@ -34,14 +36,14 @@ async function say(phone: string, body: string, options: { assistant?: (turn: As
       if (options.assistant?.(turn) === "fails") return undefined;
       return { reply: "Alright.", toolsUsed: [], sourceUrls: [], latencyMs: 1 };
     },
-    converse: options.unwritten ? undefined : async (input, signal) => { if (options.never) return new Promise(() => {}); return await options.writer?.(input, signal) ?? "I hear you."; }, checkReply: async () => ({ grounded: true, violations: [] }),
+    converse: options.unwritten ? undefined : async (input, signal) => { if (options.never) return new Promise(() => {}); return await options.writer?.(input, signal) ?? "I hear you."; }, checkReply: async input => { options.check?.(input); return { grounded: true, violations: [] }; },
   };
   const result = await ingestWhatsAppWebhook(db, {
     verifiedEvent: { eventId, providerMessageId: eventId, fromPhoneNumber: phone, channelRoute: alertRoute, body, rawPayload: {}, messageType: "text" },
     conversationPlanner: planner, assistantToolsEnabled: true, identityHashSecret: "test-only-replay-key-of-enough-length",
   });
   const [decision] = await db.query<{ trace: string }>("SELECT tool_results_json AS trace FROM conversation_decisions WHERE message_event_id = $1", [result.message.id]);
-  return { session: result.session.id, text: result.outboundMessage?.body ?? "", trace: JSON.parse(decision.trace) as { history?: Record<string, unknown>; assistant?: { failed?: boolean }; conversationalReply?: { firstTry?: { failure?: string } } } };
+  return { session: result.session.id, message: result.message.id, text: result.outboundMessage?.body ?? "", trace: JSON.parse(decision.trace) as { history?: Record<string, unknown>; assistant?: { failed?: boolean }; conversationalReply?: { firstTry?: { failure?: string } } } };
 }
 /** Fills a chat without running turns: one message from the person and one from Neo for each pair. */
 const fill = (session: string, pairs: number, words: (index: number) => string, at: (index: number) => string) => db.execute(
@@ -291,9 +293,10 @@ test("with the fullest chat that is read, every finished request stays under 200
       await assistant({ message, history: { recent: history }, tools, now });
       await createOpenAiConversationalReplyWriter(config)({ ...input, history: { recent: history } }).catch(() => {});
       await createOpenAiConversationalReplyChecker(config)({ ...input, history: { recent: history }, reply: "word ".repeat(300) }).catch(() => {});
+      await Promise.resolve(createOpenAiConversationPlanner({ ...config, maximumAttempts: 1 }).plan({ body: message, messageType: "text", history: { recent: history } })).catch(() => {});
     };
     await ask(recent);
-    assert.equal(sent.length, 6, name);
+    assert.equal(sent.length, 7, name);
     for (const payload of sent.splice(0)) assert.ok(size(payload) > 120_000 && size(payload) < 200_000, `${name} ${size(payload)}`);
     await ask([...recent, ...recent]);
     assert.equal(sent.length, 0, name);
@@ -314,7 +317,7 @@ test("when earlier work has used up the time, no model is asked to plan or write
   const mock = t.mock.method(performance, "now", now);
   mock.mock.mockImplementationOnce(() => now() - 30_000);
   let asked = 0;
-  const turn = await say(phone, "How you see am?", { planned: () => { asked += 1; }, assistant: () => { asked += 1; }, writer: () => { asked += 1; } });
+  const turn = await say(phone, "How you see am?", { planner: () => { asked += 1; }, assistant: () => { asked += 1; }, writer: () => { asked += 1; } });
   assert.equal(asked, 0);
   assert.ok(turn.text);
   mock.mock.mockImplementationOnce(() => now() - 30_000);
@@ -345,4 +348,186 @@ test("reading the chat saves nothing, and a slow read ends by itself so the pers
   assert.ok(performance.now() - startedAt < 6_000);
   assert.equal(turn.text, "Alright.");
   assert.equal(turn.trace.history!.failed, true);
+});
+
+test("the planner gets the same chat, a shorter one when it fails, and the chat is not copied into the record", async () => {
+  const phone = person();
+  const { session } = await say(phone, "my pikin dey wear size 32 o");
+  await backdate(phone, session);
+  await fill(session, 60, index => `Line ${index}`, index => daysAgo(0, -1000 + index));
+  const given: (ConversationHistory | undefined)[] = [];
+  const turn = await say(phone, "Any trainers wey go fit am?", { planner: input => { given.push(input.history); if (given.length === 1) throw new Error("too slow"); } });
+  assert.equal(given[0]!.recent[0]!.text, "my pikin dey wear size 32 o");
+  assert.equal(given[0]!.recent.length, 122);
+  assert.deepEqual([given[1]!.recent.length, given[1]!.olderLeftOut], [30, true]);
+  assert.equal(given.length, 2);
+  assert.equal(turn.trace.history!.messages, 122);
+  assert.equal(turn.trace.history!.shorterPlan, true);
+  const [stored] = await db.query<{ copies: string }>("SELECT count(*) AS copies FROM conversation_replay_envelopes e WHERE e.message_event_id = $1 AND e::text LIKE '%Line 5%'", [turn.message]);
+  assert.equal(Number(stored!.copies), 0);
+  // A chat short enough to be whole gets no second try, and a first message has no history.
+  const newcomer = person(); let calls = 0;
+  await say(newcomer, "Hello there my friend", { planner: input => { calls += 1; assert.equal(input.history, undefined); throw new Error("down"); } });
+  assert.equal(calls, 1);
+});
+
+test("a planner question is checked against the same chat, and never repeats a number, price or offer from it", async () => {
+  const phone = person();
+  const { session } = await say(phone, "I dey find shoe for my brother Tunde");
+  await backdate(phone, session);
+  await fill(session, 60, index => `Line ${index}`, index => daysAgo(0, -1000 + index));
+  const checked: (ConversationHistory | undefined)[] = [];
+  const turn = await say(phone, "Find am now", { writer: () => {}, check: input => { if (input.kind === "clarification") checked.push(input.history); },
+    planner: () => ({ intent: "buyer_discovery", roleContext: "buyer", confidence: 0.5, conversationalAct: "none", needsClarification: true, clarificationQuestion: "Which type of shoe does Tunde like?", missingInformation: ["type"] }) });
+  assert.match(turn.text, /Which type of shoe does Tunde like\?/);
+  assert.equal(checked[0]!.recent[0]!.text, "I dey find shoe for my brother Tunde");
+  // An old number, a corrected one and a refused offer are not what the person means now, even when the check would let them pass.
+  const history = { recent: ["My child wears size 32", "My old budget was ₦5000", "Correction, size 34", "I do not need free delivery"].map(text => ({ from: "person" as const, text })) };
+  for (const question of ["Is your budget ₦32?", "Still size 32?", "Do you want free delivery?"])
+    assert.equal((await checkClarificationQuestion(async () => ({ grounded: true, violations: [] }), { body: "Which shoes fit my child?", history, question, capabilities: [] })).approved, false, question);
+});
+
+test("an older or quoted request for a person opens no staff case, and the same words sent now do", async () => {
+  const words = "Could this be taken over from here?";
+  const escalation: Partial<ConversationPlan> = { conversationalAct: "none", action: "none", requiresConfirmation: false, intents: [{ type: "human_support_request", confidence: 1 }], requiredTools: ["request_human_support"],
+    semanticDelta: { schemaVersion: SEMANTIC_TURN_DELTA_VERSION, dialogueActs: ["request_support"], goal: { operation: "start", type: "human_support_escalation" }, constraints: [], reference: { type: "active_goal" }, clarification: "proceed" } };
+  const phone = person();
+  const { session } = await say(phone, `My friend wrote "${words}"`);
+  const cases = async () => (await db.query("SELECT 1 FROM support_cases WHERE chat_session_id = $1", [session])).length;
+  // A planner that mistakes words from the chat for a request.
+  const planner = (input: ConversationPlannerInput) => `${input.body} ${input.history?.recent.map(({ text }) => text).join(" ")}`.includes(words) ? escalation : undefined;
+  const turn = await say(phone, "Have any trainers?", { planner });
+  assert.equal(await cases(), 0);
+  assert.equal(turn.text, "Alright.");
+  await say(phone, words, { planner });
+  assert.equal(await cases(), 1);
+});
+
+test("planning a request for a person again shares the time of the first plan, and when it can't finish the person is told nobody was asked", async (t) => {
+  const escalation: Partial<ConversationPlan> = { conversationalAct: "none", action: "none", requiresConfirmation: false, intents: [{ type: "human_support_request", confidence: 1 }], requiredTools: ["request_human_support"],
+    semanticDelta: { schemaVersion: SEMANTIC_TURN_DELTA_VERSION, dialogueActs: ["request_support"], goal: { operation: "start", type: "human_support_escalation" }, constraints: [], reference: { type: "active_goal" }, clarification: "proceed" } };
+  const now = performance.now.bind(performance); let late = 0;
+  t.mock.method(performance, "now", () => now() + late);
+  // A first plan that itself comes too late is not used, so nothing says a person was asked for: it is answered like any failed plan.
+  for (const [firstTook, calls, reply] of [[9_900, [true, false], /I have not asked anyone to help you/], [10_000, [true], /^Alright\.$/]] as const) {
+    const phone = person();
+    const { session } = await say(phone, "Hello");
+    const cases = async () => (await db.query("SELECT 1 FROM support_cases WHERE chat_session_id = $1", [session])).length;
+    const withChat: boolean[] = [];
+    const startedAt = now();
+    // The first plan takes `firstTook`; a second one never finishes by itself.
+    const options: NonNullable<Parameters<typeof say>[2]> = { planner: (input) => { withChat.push(Boolean(input.history)); if (withChat.length === 1) late += firstTook; else options.planMs = 20_000; return escalation; } };
+    const turn = await say(phone, "Please connect me with your team.", options);
+    assert.ok(now() - startedAt < 5_000, "the second plan had only what the first one left");
+    assert.deepEqual(withChat, calls);
+    assert.match(turn.text, reply);
+    assert.equal(await cases(), 0);
+    if (calls.length === 1) continue;
+    // What the reply offers works without a plan, even when planning fails again.
+    const offered = turn.text.match(/send “(.+?)”/)![1]!;
+    await say(phone, offered, { planner: () => { throw new Error("down"); } });
+    assert.equal(await cases(), 1);
+  }
+});
+
+test("a request whose time ran out while it was being prepared is never sent", async (t) => {
+  const now = performance.now.bind(performance); let late = 0, sent = 0;
+  t.mock.method(performance, "now", () => now() + late);
+  const planner = createOpenAiConversationPlanner({ apiKey: "test", baseUrl: "https://model.invalid", maximumAttempts: 1 });
+  const recent = Array.from({ length: 40 }, () => ({ from: "person" as const, text: "x" }));
+  const plan = (sizes: number[], lateAt?: number) => withShorterTry({ recent }, async (chat, signal) => {
+    sizes.push(chat!.recent.length);
+    // Preparing this request takes longer than the time there is, and no timer can fire meanwhile.
+    const history = { ...chat!, get recent() { if (sizes.length === lateAt) late += 20_000; return chat!.recent; } };
+    return planner.plan({ body: "Any trainers?", messageType: "text", history }, signal);
+  }, 10_000, 20);
+  let fail = (_error: Error) => {};
+  t.mock.method(globalThis, "fetch", async () => { sent += 1; return new Promise((_resolve, reject) => { fail = reject; }); });
+  await assert.rejects(plan([], 1));
+  assert.equal(sent, 0);
+  // An answer that comes after the time is not used, even when it is there before any timer could fire.
+  const fetching = globalThis.fetch;
+  globalThis.fetch = (async () => { late += 20_000; return Response.json({ output_text: "{}" }); }) as never;
+  await assert.rejects(withinDeadline(async (signal) => { await (await fetch("https://model.invalid", { signal })).json(); return "late"; }, 10_000), /deadline/);
+  globalThis.fetch = fetching;
+  // The whole chat is sent in time and is slow. The shorter one is not ready in time.
+  const second: number[] = [];
+  const both = assert.rejects(plan(second, 2));
+  while (second.length < 2) await new Promise((done) => setTimeout(done, 5));
+  fail(new Error("down"));
+  await both;
+  assert.deepEqual(second, [40, 30]);
+  assert.equal(sent, 1);
+});
+
+test("time spent reading the chat counts, so no plan starts after the turn's time", async (t) => {
+  const phone = person();
+  await say(phone, "Hello");
+  const now = performance.now.bind(performance); let late = 0, asked = 0;
+  t.mock.method(performance, "now", () => now() + late);
+  const query = db.query.bind(db);
+  t.mock.method(db, "query", (async (sql: string, values?: unknown[]) => { const rows = await query(sql, values as never); if (sql.includes("body IS NOT NULL AND (created_at, id) <")) late = 30_000; return rows; }) as never);
+  const turn = await say(phone, "How you see am?", { planner: () => { asked += 1; }, assistant: () => { asked += 1; }, writer: () => { asked += 1; } });
+  assert.equal(late, 30_000);
+  assert.equal(asked, 0);
+  assert.ok(turn.text);
+});
+
+test("a plan that repeats old words leaves none of them in a stored record", async () => {
+  const phone = person(), old = "The green velvet sample is called Meadow Canary";
+  await say(phone, old);
+  const stored = async (message: string) => JSON.stringify(await Promise.all(["conversation_replay_envelopes", "conversation_decisions"].map(table => db.query(`SELECT * FROM ${table} WHERE message_event_id = $1`, [message]))));
+  const said = (input: ConversationPlannerInput) => input.history!.recent[0]!.text;
+  const chat = await say(phone, "How you see am?", { planner: input => ({ reason: said(input), responsePlan: said(input), missingInformation: [said(input)], clarificationQuestion: `${said(input)}?` }) });
+  // A question that is refused, here because it repeats a number from the chat.
+  await say(phone, "It costs 45000");
+  const asked = await say(phone, "Find am shoe", { planner: input => ({ intent: "buyer_discovery", roleContext: "buyer", confidence: 0.5, conversationalAct: "none", needsClarification: true,
+    clarificationQuestion: `Is it ${said(input)} at 45000?`, reason: said(input), missingInformation: [said(input)] }) });
+  for (const { message, text } of [chat, asked]) {
+    const record = await stored(message);
+    assert.match(record, /Planned with the chat/);
+    assert.doesNotMatch(record + text, /Meadow Canary|45000/);
+  }
+});
+
+test("an older wish to leave something for later is not taken from the chat", async () => {
+  const phone = person();
+  await say(phone, "Let us come back to this apartment search later");
+  const given: boolean[] = [];
+  await say(phone, "I saw a nice apartment near my office", { planner: input => { given.push(Boolean(input.history)); return input.history ? { purpose: "leave_home" } : undefined; } });
+  assert.deepEqual(given, [true, false], "planned again from the message alone");
+});
+
+test("the planner request puts the chat first, masks it, and says it is not what to act on", async (t) => {
+  const sent: { store: boolean; input: { role: string; content: string }[] }[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => { sent.push(JSON.parse(String(init.body))); return new Response("{}", { status: 400 }); });
+  const planner = createOpenAiConversationPlanner({ apiKey: "test", baseUrl: "https://model.invalid", maximumAttempts: 1 });
+  const recent = [{ from: "person" as const, text: "call me on 08012345678, size 32" }, { from: "neo" as const, text: "Alright." }];
+  await assert.rejects(async () => planner.plan({ body: "Any trainers?", messageType: "text", history: { recent } }));
+  await assert.rejects(async () => planner.plan({ body: "Any trainers?", messageType: "text" }));
+  const [withChat, without] = sent.map(({ input }) => ({ system: input[0]!.content, user: input[1]!.content }));
+  assert.ok(withChat!.user.startsWith('{"history":[{"from":"person","text":"call me on [number], size 32"}'));
+  assert.ok(withChat!.system.startsWith(without!.system) && withChat!.system.endsWith(PLANNER_HISTORY_INSTRUCTION));
+  assert.equal("history" in JSON.parse(without!.user), false);
+  assert.ok(sent.every(({ store }) => store === false));
+});
+
+test("a slow whole-chat plan is joined by a shorter one, and both end in the time one plan has", async () => {
+  const recent = Array.from({ length: 40 }, () => ({ from: "person" as const, text: "x" }));
+  const wait = (ms: number, value: string) => new Promise<string>((resolve) => { setTimeout(() => resolve(value), ms).unref(); });
+  const sizes: number[] = [];
+  const by = (whole: () => Promise<string>, short: () => Promise<string>) => async (history?: ConversationHistory) => { sizes.push(history!.recent.length); return history!.recent.length === 40 ? whole() : short(); };
+  assert.equal(await withShorterTry({ recent }, by(() => wait(1, "whole"), () => wait(1, "short")), 400, 200), "whole");
+  assert.deepEqual(sizes.splice(0), [40]);
+  assert.equal(await withShorterTry({ recent }, by(() => wait(5_000, "whole"), () => wait(1, "short")), 400, 20), "short");
+  assert.equal(await withShorterTry({ recent }, by(() => wait(60, "whole"), () => Promise.reject(new Error("down"))), 400, 20), "whole");
+  await assert.rejects(withShorterTry({ recent }, by(() => Promise.reject(new Error("down")), () => Promise.reject(new Error("down"))), 400, 20));
+  const startedAt = performance.now();
+  await assert.rejects(withShorterTry({ recent }, by(() => wait(5_000, "whole"), () => wait(5_000, "short")), 60, 20), /deadline/);
+  assert.ok(performance.now() - startedAt < 2_000);
+  // A chat sent whole is held to the same time, and a call nobody waits for any more is stopped.
+  const signals: AbortSignal[] = [];
+  await assert.rejects(withShorterTry({ recent: recent.slice(0, 3) }, async (_chat, signal) => { signals.push(signal); return wait(5_000, "late"); }, 20), /deadline/);
+  assert.equal(await withShorterTry({ recent }, async (chat, signal) => { signals.push(signal); return wait(chat!.recent.length === 40 ? 5_000 : 1, "done"); }, 400, 20), "done");
+  assert.deepEqual(signals.map(({ aborted }) => aborted), [true, true, true]);
 });

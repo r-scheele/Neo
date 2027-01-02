@@ -11,7 +11,7 @@ import { type CommerceSessionState, type ConversationEntities, type Conversation
 import type { MessageType, WhatsAppOutboundMessage, WhatsAppOutboundMessagePayload, MaybePromise } from "./whatsapp-contracts";
 import type { PresentationOffer } from "./presentation";
 import type { GreetingWriter } from "./conversation-greeting";
-import type { ConversationalAct, ConversationalReplyChecker, ConversationalReplyWriter } from "./conversation-about-neo";
+import type { ConversationalAct, ConversationalReplyChecker, ConversationalReplyWriter, ConversationHistory } from "./conversation-about-neo";
 
 export type ChatRoleContext = "buyer" | "seller" | "unknown";
 
@@ -398,6 +398,8 @@ export type ConversationPlannerInput = {
   offered?: readonly TurnCapabilityId[];
   /** Redacted, and sent to the planner only: it is left out of the record kept for replay. */
   openItems?: readonly OpenItem[];
+  /** The chat so far, to understand what the message points to. It never goes into a stored record. */
+  history?: ConversationHistory;
 };
 
 export type ConversationPlannerCapture = {

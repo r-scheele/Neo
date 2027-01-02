@@ -6,6 +6,7 @@ import { isBuyerCheckoutFlowKey } from "./whatsapp-flow-contracts";
 import type { MessageType, WhatsAppProvider, WhatsAppInboundWebhookEvent, MetaWhatsAppProviderConfig, WhatsAppOutboundMessage, WhatsAppInteractiveMessage } from "./whatsapp-contracts";
 import type { OpenAiConversationPlannerConfig, ConversationPlannerInput, ConversationPlan, ConversationPlanner, ConversationPlannerCapture } from "./commerce-conversation-contracts";
 import { sensitiveCheckoutFields } from "./checkout-address-privacy";
+import { assertInTime } from "./deadline";
 import { overRequestCeiling } from "./model-tokens";
 import { sendOnce } from "./send-once";
 
@@ -294,6 +295,7 @@ export function createOpenAiJsonPlannerTransport(config: OpenAiConversationPlann
     const body = JSON.stringify(redactUserInput(buildPayload(model)));
     if (overRequestCeiling(body)) throw new Error("The model request is too large.");
     for (let attempt = 0; attempt < maximumAttempts; attempt += 1) {
+      assertInTime(signal);
       const response = await fetchWithTimeout(
         `${baseUrl}/responses`,
         {
