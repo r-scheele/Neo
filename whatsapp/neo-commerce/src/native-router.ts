@@ -120,8 +120,7 @@ function recordChoice(args: Fields, input: ConversationPlannerInput): SavedRecor
   if (picked === LAST) {
     // Every reminder reads the same to the model; which one was opened is looked up when the card is.
     if (input.lastRecord === "a reminder") return { operation, kind: "reminder", focus: true };
-    const meant = input.savedRecords?.filter(record => option(record) === input.lastRecord) ?? [];
-    if (!meant[0]) return { operation, id: "gone" };
+    const meant = input.savedRecords!.filter(record => option(record) === input.lastRecord);
     return meant.length === 1 ? { operation, kind: meant[0].kind, id: meant[0].id } : { operation, kind: meant[0].kind, words: meant[0].label };
   }
   const record = matches[0]!;
@@ -139,7 +138,9 @@ export function nativeDecision(output: Fields, input: ConversationPlannerInput, 
   if (!name) throw new Error("Invalid Native choice");
   const plan: ConversationPlan = { intent: "unknown", roleContext: "unknown", confidence: 0.95, replyMode: "text", action: "none", selectionIndex: 0,
     needsClarification: false, clarificationQuestion: "", language: "en-NG", reason: "Native: " + name, purpose: "answer" };
-  const unclear = name === "use_saved_record" && output.record === UNCLEAR;
+  // A record renamed or removed since it was picked is asked about, never swapped for another.
+  const unclear = name === "use_saved_record" && (output.record === UNCLEAR || (output.record === LAST && Boolean(input.lastRecord)
+    && input.lastRecord !== "a reminder" && !input.savedRecords?.some(r => option(r) === input.lastRecord)));
   const record = name === "use_saved_record" && !unclear ? recordChoice(output, input) : undefined;
   // Not understood, so Neo asks, remembers that it asked and reads the answer with its question.
   // The words are Neo's own: a model's question can repeat a saved record, and questions are kept for replay.

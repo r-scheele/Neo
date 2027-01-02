@@ -920,7 +920,8 @@ export async function ingestWhatsAppWebhook(
     if (existingSession) plannerInput.neoAsked = await askedBecauseUnclear(db, existingSession.id, now);
     if (privateEnabled && homesHere) plannerInput.openItems = await (openItems ??= openItemsFor(db, event, now, homesHere, { sessionId: existingSession?.id, inboundEventId: input.inboxEvent?.id }));
     const saved = await readSavedRecords();
-    const memory = conversationPlanner.usesSavedRecords && existingSession && !event.forwarded ? rememberedTurns(readChatMetadata(existingSession), now) : undefined;
+    // Earlier lines name records, so they are sent only on a turn that may read records.
+    const memory = savedRecordScope && existingSession ? rememberedTurns(readChatMetadata(existingSession), now) : undefined;
     // Keep history and records off the shared input recorded for replay.
     return conversationPlanner.usesRecentHistory ? { ...plannerInput, recent: nativeRecent(await readHistory()),
       ...(saved && { savedRecords: saved.records }), ...(memory && { earlierTurns: memory.lines, lastRecord: memory.last }) } : plannerInput;

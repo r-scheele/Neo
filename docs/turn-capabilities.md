@@ -269,9 +269,8 @@ reads them from the live records, at most ten of a kind.
   listing detail. A home search is shown with the
   same buttons as its activity card. “I no longer need the flat” also opens that card; the “come back
   to it later” replies are not reached.
-- “That one” is the record the decision was told it means: the last one it picked. For a reminder it is
-  the reminder last opened, and after a list of reminders, or once that reminder is
-  done or gone, Neo lists them again. Records shown by other
+- “That one” is the record the decision was told it means: the last one it picked. For a reminder Neo
+  always lists them to choose from, because its own lists and deliveries show reminders too. Records shown by other
   replies are not remembered yet. Choice lines are used for three days.
 - When it cannot tell which record is meant, Neo asks “Which one do you mean?” in its own words.
 - Forwarded messages are not remembered as choice lines.

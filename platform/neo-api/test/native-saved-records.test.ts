@@ -54,7 +54,9 @@ test("Native picks a saved record in one request and never accepts one it was no
   // “That one” is the record the request named, and one no longer listed is not swapped for another.
   assert.deepEqual((await planner.plan({ ...input, lastRecord: "home search: 2 bedroom in Lekki" })).savedRecord,
     { operation: "pause", kind: "home_search", id: "record_1" });
-  assert.deepEqual((await planner.plan({ ...input, lastRecord: "home search: Ikoyi" })).savedRecord, { operation: "pause", id: "gone" });
+  const renamed = await planner.plan({ ...input, lastRecord: "home search: Ikoyi" });
+  assert.equal(renamed.savedRecord, undefined);
+  assert.equal(renamed.needsClarification, true);
 
   for (call of [pick("home search: Ajah", "show"), pick("the one just discussed", "show"), pick("a reminder", "delete"),
     ["track_order"] as [string]]) {
@@ -243,9 +245,17 @@ test("signed Native turns open the sender's own records without changing them", 
   assert.match(await send("the bank one"), /call the bank/i);
   assert.match(await send("Pause reminder"), /call the bank · paused/i);
   want = { kind: "the one just discussed", operation: "show" };
-  assert.match(await send("that one again"), /call the bank · paused/i);
+  assert.match(await send("that one again"), /^Your reminders.*call the bank · paused/is);
 
-  // Once that reminder is done, “that one” lists reminders instead of opening another.
+  // Neo’s own list and choice show a reminder too, so “that one” never opens an earlier one.
+  want = { kind: "a reminder", operation: "show", words: "bank" };
+  await send("the bank one");
+  await send("Show my reminders");
+  await send("Reminder 2");
+  want = { kind: "the one just discussed", operation: "cancel" };
+  assert.match(await send("cancel that one"), /^Your reminders/);
+
+  // Once a reminder is done, “that one” lists reminders instead of opening another.
   want = { kind: "a reminder", operation: "show", words: "medicine" };
   const done = /"id":"([^"]+)","title":"Done"/.exec(await send("the medicine one"))![1]!;
   assert.match(await send("Done", phone, { messageType: "interactive", body: done }), /take the medicine.*(?:done|completed)/is);
