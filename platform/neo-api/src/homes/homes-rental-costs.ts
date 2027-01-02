@@ -191,13 +191,13 @@ export function extractRentalCosts(description: string, policies: RentalFeeType[
   const lines: string[] = [];
   let costLine: number | undefined;
   for (const raw of description.split(/\r?\n|;\s*|[.!?]\s+(?=[A-Za-z])/).map(s => s.trim()).filter(Boolean)) {
-    const label = /^(.+?)(?:\s+is\s*|\s*:\s*)(.+?)\s*$/i.exec(raw)?.[1]?.trim().toLowerCase();
+    const label = /^(.+?)(?<!\s)(?:\s+is|\s*:)\s*.+$/i.exec(raw)?.[1]?.trim().toLowerCase();
     // Keep unlabelled money corrections with the preceding field so they cannot silently choose its first amount.
     if (costLine !== undefined && !labels.has(label ?? "") && /₦|\bNGN\b|\b\d[\d,.]*\s*(?:k|m|million|thousand|naira|%)(?=\W|$)|\b\d[\d,.]*\s+(?:a|per|\/)\s*(?:year|month|annum)\b|^\D*\d+(?:[,.]\d+)*(?:\s+or\s+\d+(?:[,.]\d+)*)*[.!?]?$/i.test(raw)) lines[costLine] += ` ${raw}`;
     else { if (labels.has(label ?? "")) costLine = lines.length; lines.push(raw); }
   }
   for (const raw of lines) {
-    const match = /^(.+?)\s+(?:is|:)\s*(.+?)\s*$/i.exec(raw) ?? /^(.+?)\s*:\s*(.+?)\s*$/.exec(raw);
+    const match = /^(.+?)(?<!\s)\s+(?:is|:)\s*(.+)$/i.exec(raw) ?? /^(.+?)(?<!\s)\s*:\s*(.+)$/.exec(raw);
     if (!match) continue;
     const label = match[1]!.trim().toLowerCase(); const value = match[2]!.replace(/[.]$/, "").trim();
     const field = /^(rent|total package)$/.test(label) ? label : undefined;
@@ -217,7 +217,7 @@ export function extractRentalCosts(description: string, policies: RentalFeeType[
     assignments.add(assignment);
     try {
       if (field === "rent") {
-        const period = /(?:\s*(?:(?:per|a)\s+|\/)(month|year|annum)|\s+(monthly|annually|annual))$/i.exec(value);
+        const period = /(?:(?:(?:per|a)\s+|\/)(?:month|year|annum)|\s(?:monthly|annually|annual))$/i.exec(value);
         const amount = period ? value.slice(0, period.index).trim() : value;
         parseRentalAmount(amount, "Rent", false); result.input.rent = amount;
         if (period) result.input.rentPeriod = /month/i.test(period[0]) ? "monthly" : "annual";
