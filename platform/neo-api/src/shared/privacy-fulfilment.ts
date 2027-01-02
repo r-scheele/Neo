@@ -8,6 +8,7 @@ import { erasePersonalNeoTasks, hasPersonalNeoTasks, neoTaskPrivacyReference, st
 
 import { type AuditActor, insertAuditLogAsync } from "./audit";
 import type { AppDatabase } from "./db";
+import { RECIPIENT_PHONE } from "./durable-queue";
 import { canonicalParticipantPhoneKeyOf, homesErasurePhoneKey, withCanonicalParticipantLock } from "./identity";
 import { createPlatformLifecycleRecorder } from "./platform/domain-observability";
 import { fulfilRetentionPrivacyDeletion } from "./saved-intents";
@@ -277,8 +278,16 @@ const identityHandler = defineHandler({
            AND own.subject_reference = 'user:' || $1 AND own.reason_code IS DISTINCT FROM 'handler_complete')`,
       [subject.userId, JSON.stringify({ erasedNumber: subject.phoneNumber, erasedAt: clock?.() ?? now }), subject.requestId],
     );
-    // The kept chat lets go of the number too. Otherwise the next owner of the number would continue in it.
     if (waiting.changes) {
+      // A message whose sending is not settled is kept as part of the chat, but must not reach the number's next owner. Once it is marked as erased, nobody
+      // can send it again, it holds no later message back, and only a result that still comes in is recorded.
+      await db.execute(
+        `UPDATE outbox_commands command SET status = 'cancelled', privacy_erased_at = $2, lease_owner = NULL, lease_expires_at = NULL,
+           error_type = CASE WHEN status IN ('processing', 'reconciling') THEN 'privacy_erased_in_flight' ELSE 'privacy_erased' END, error_message = NULL, updated_at = $2
+         WHERE command_type = 'whatsapp_send' AND status NOT IN ('completed', 'cancelled') AND ${RECIPIENT_PHONE} = $1`,
+        [subject.phoneNumber, now],
+      );
+      // The kept chat lets go of the number too. Otherwise the next owner of the number would continue in it.
       await db.execute(
         `UPDATE chat_sessions SET user_id = COALESCE(user_id, $1), phone_number = $3, conversation_identity = 'deleted:' || id
          WHERE user_id = $1 OR phone_number = $2`,
@@ -1227,11 +1236,21 @@ export async function releasePrivacyLegalHold(
   if (input.actor.actorType !== "admin") throw new Error("Only admins can release privacy legal holds.");
   if (!input.notes.trim()) throw new Error("Legal-hold release notes are required.");
   const now = input.now ?? new Date().toISOString();
-  return await db.transaction(async (transaction) => {
+  const held = await db.queryOne<{ id: string }>("SELECT privacy_request_id AS id FROM privacy_legal_holds WHERE id = $1", [input.holdId]);
+  if (!held) throw new Error("Privacy legal hold not found.");
+  // A run that is working still sees the hold. The release waits for it, so it finds what the run kept and opens the request again.
+  return await db.withAdvisoryLock(`privacy-request:${held.id}`, async () => await db.transaction(async (transaction) => {
     const row = await transaction.queryOne<PrivacyLegalHoldRow>("SELECT * FROM privacy_legal_holds WHERE id = $1", [input.holdId]);
     if (!row) throw new Error("Privacy legal hold not found.");
     const before = mapLegalHold(row);
     if (before.status !== "active") return before;
+    const other = await transaction.queryOne(
+      `SELECT 1 FROM privacy_requests own JOIN privacy_requests other ON other.user_id = own.user_id AND other.request_type = own.request_type AND other.id <> own.id
+       WHERE own.id = $1 AND own.status = 'completed' AND own.coordinated_by_request_id IS NULL
+         AND other.status IN ('pending', 'in_review', 'fulfilment_blocked') AND other.coordinated_by_request_id IS NULL`,
+      [before.requestId],
+    );
+    if (other) throw new Error("This person has another open privacy request. Finish that one first, then release this hold.");
     const updated = await transaction.execute(
       `UPDATE privacy_legal_holds
        SET status = 'released', released_at = $1
@@ -1272,7 +1291,7 @@ export async function releasePrivacyLegalHold(
       after,
     });
     return after;
-  });
+  }));
 }
 
 type DefineHandlerInput = {

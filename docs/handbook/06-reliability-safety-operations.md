@@ -290,9 +290,16 @@ the run deletes what is stored by number up to that time: incoming messages, que
 next owner and stays. An account that was erased under a chat hold by an older release has no such note: its run can say completed while
 messages stored by number remain, so an engineer checks that chat.
 
-Two limits while such a chat is kept. If the number's next owner also asks for deletion, their run deletes the held messages that are
-stored by number, because a hold counts only for its own request (#1124). And a reply that was already queued can still be sent to the
-number.
+When the account loses its number, every WhatsApp message to the person that is not settled is closed: one that waits, failed, is being sent,
+or has an unknown outcome. This includes replies about a registration. The messages stay in the kept chat, but nobody can send them again, no
+text copy takes their place, and they no longer hold back messages to the number's next owner. A send that WhatsApp already has can still
+arrive. Its result is recorded, without the WhatsApp reference. Messages to other people are still sent.
+
+One limit while such a chat is kept: if the number's next owner also asks for deletion, their run deletes the held messages that are
+stored by number, because a hold counts only for its own request (#1124).
+
+Releasing a hold waits for a run of the same request that is still working, and then opens the request again. So what that run kept is deleted
+by the next run. A person can have one open request at a time. If another one is open, staff finish that one before they release the hold.
 
 Provider evidence is not asked for again: it covers what the provider held when staff reviewed it, so staff check the
 provider shortly before the run that finishes the request.
