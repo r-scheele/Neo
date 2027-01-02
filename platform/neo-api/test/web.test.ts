@@ -5240,9 +5240,10 @@ async function sellerCookieFor(db: AppDatabase, baseUrl: string, phoneNumber: st
 }
 
 async function adminCookieFor(db: AppDatabase, baseUrl: string): Promise<string> {
-  const outbound = await db.queryOne<{ raw_payload: string }>("SELECT raw_payload FROM message_events WHERE direction = 'outbound' ORDER BY created_at DESC, id DESC LIMIT 1");
-  const token = outbound ? JSON.stringify(JSON.parse(outbound.raw_payload)).match(/token=([^"\\]+)/)?.[1] : undefined;
-  assert.ok(token);
+  const requested = await db.queryOne<{ phone_number: string }>("SELECT phone_number FROM admin_auth_challenges ORDER BY created_at DESC, id DESC LIMIT 1");
+  assert.ok(requested, "a sign-in link was asked for");
+  // The sent link is deliberately not in chat history, so the test issues its own for the same staff member.
+  const { token } = await createAdminAuthChallenge(db, requested.phone_number);
 
   const verifyResponse = await fetch(`${baseUrl}/admin/verify?token=${token}`, { redirect: "manual" });
   const cookie = verifyResponse.headers.get("set-cookie");
