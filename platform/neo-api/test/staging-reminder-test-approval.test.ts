@@ -194,7 +194,7 @@ test("another signed-in account has no page and can write nothing", async (t) =>
     assert.equal((await other.send(PAGE, { csrf: "x", action })).status, 404);
   }
   const env = readEnv(source);
-  assert.equal(await press(db, env, new Date(), { userId: "other", canonicalPhone: OTHER }), "refused");
+  assert.equal(await press(db, env, MORNING, { userId: "other", canonicalPhone: OTHER }), "refused");
   assert.deepEqual(await written(db), [0, 0]);
 });
 
@@ -209,8 +209,11 @@ test("with no account named there is no approval page", async (t) => {
 
 const me = { userId: "owner", canonicalPhone: OWNER };
 
+/** Mid-morning. No window is offered in the last 15 minutes of a UTC day, so a press on the real clock could be refused for that alone. */
+const MORNING = new Date("2027-03-01T10:00:00Z");
+
 /** Presses the button the page would have shown at `at`. */
-async function press(db: AppDatabase, env: ReturnType<typeof readEnv>, at = new Date(), owner = me) {
+async function press(db: AppDatabase, env: ReturnType<typeof readEnv>, at = MORNING, owner = me) {
   const shown = await reminderTestOffer(db, env, routeOf(env), owner, at)
     ?? { capMinor: 926, expiresAt: new Date(at.getTime() + 60 * 60_000).toISOString() };
   return await db.transaction((tx) => approveReminderTest(tx, env, routeOf(env), owner, shown, at));
@@ -224,6 +227,9 @@ test("the window ends with the day and the quote, and an expired approval allows
   assert.deepEqual(await offer("2027-03-01T23:00:00Z"), { capMinor: 926, expiresAt: "2027-03-02T00:00:00.000Z" });
   assert.equal(await offer("2027-03-01T23:50:00Z"), undefined, "too short a window");
   assert.equal(await offer("2027-03-02T10:00:00Z"), undefined, "the quote has lapsed");
+
+  assert.equal(await press(db, env, new Date("2027-03-01T23:50:00Z")), "refused", "too close to midnight to approve");
+  assert.deepEqual(await written(db), [0, 0]);
 
   const past = new Date(Date.now() - 24 * 60 * 60_000);
   past.setUTCHours(10, 0, 0, 0);
