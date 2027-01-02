@@ -75,7 +75,17 @@ function nairaCeiling(words: string) {
 
 const itemTokens = (value = "") => (value.toLowerCase().match(/[a-z0-9]+/g) ?? []).sort().join(" ");
 
-type Offer = { id: string; query: string; words?: string };
+/** `item` marks an offer for the product the planner named for a search that Neo answered with web links. */
+type Offer = { id: string; query: string; words?: string; item?: boolean };
+
+/** Pure: whether the message is the bare ask to watch or track a price. */
+export const asksToWatchPrice = (body: string | undefined) => TRACK.test(body ?? "");
+
+/** Pure: the product alone, without a price or other terms, so nothing is filled in that was not confirmed. */
+export function namedProduct(query: string | undefined): string | undefined {
+  const product = query?.trim() ? readSearch(query).requirements.product : undefined;
+  return product && product.length <= 200 && !NOT_ITEM.test(product) ? product : undefined;
+}
 
 /**
  * The request terms an offered search can be saved with, taken from what the customer typed: a naira limit and the
@@ -141,7 +151,7 @@ export function savedRequestIntent(input: { body?: string; controlId?: string; f
   if (body.startsWith("saved-request:")) return "untrusted";
   if (input.forwarded) return undefined;
   // Without a savable search this is left to the caller's own reply, and never read as a detail of an open prompt.
-  if (TRACK.test(body)) return offeredTerms(input.offer) ? "track-price" : undefined;
+  if (TRACK.test(body)) return input.offer?.item || offeredTerms(input.offer) ? "track-price" : undefined;
   if (SAVE.test(body)) return "save";
   if (LIST.test(body)) return "list";
   if (CANCEL.test(body)) return "cancel";
@@ -367,7 +377,8 @@ const UNTRACKED = "I can’t track prices or send a price alert. Nothing was sav
 
 /** Says what cannot be done and offers the existing private request. Writes nothing: the button does that. */
 function trackPrice(turn: Turn): SavedRequestReply {
-  const terms = priceTrackOffer(turn.body, turn.offer, turn.previousBody);
+  const terms = turn.offer?.item ? searchDetails(turn.offer.query).requirements
+    : priceTrackOffer(turn.body, turn.offer, turn.previousBody);
   if (!terms) return reply(UNTRACKED);
   // A saved request matches listings; it never follows one item. Alerts are promised only where they can be sent.
   const [cannot, next] = turn.alertsAvailable
@@ -375,7 +386,7 @@ function trackPrice(turn: Turn): SavedRequestReply {
       "Once it is saved you can turn on match alerts. They cover a Neo listing whose name or model is "
         + `“${terms.product}” and fits these terms, including one whose price comes down into your budget. `
         + "Your alert settings and WhatsApp sending limits still apply."]
-    : ["I can’t track prices or send a price alert.",
+    : [turn.offer?.item ? "I can’t watch the price on that page or send a price alert." : "I can’t track prices or send a price alert.",
       "It keeps what you are looking for and does not watch any item’s price. Match alerts are not open yet, "
         + "so I will not message you about it."];
   return reply(`${cannot}\nI can save a private request for Neo listings:\n${describe(terms)}\n${next}\n`

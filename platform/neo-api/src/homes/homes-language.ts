@@ -477,7 +477,10 @@ function requestedLocation(body: string, places: string): { match: RegExpMatchAr
   return { match: null, unread: place, ...(priced ? { priced: { ...priced, start: priced.start + request.index, end: priced.end + request.index } } : {}) };
 }
 
-const kindOfHome = String.raw`(?:self[- ]?con(?:tain(?:ed)?)?|studio|duplex|bungalow|(?:mini[- ])?flat|apartment|house|home)`;
+// A self-contain is always a home, whatever words surround it.
+const selfContain = String.raw`self[- ]?con(?:tain(?:ed)?)?`;
+export const namesSelfContain = (text: string) => new RegExp(String.raw`\b${selfContain}\b`, "i").test(text);
+const kindOfHome = String.raw`(?:${selfContain}|studio|duplex|bungalow|(?:mini[- ])?flat|apartment|house|home)`;
 const onlyRooms = new RegExp(String.raw`^\s*(${bedrooms})s?\s*$`, "i");
 // “Ilorin, two bedroom” is the area and then the home. “Lekki, Flat Top Estate” is all area.
 const homeAfterArea = new RegExp(String.raw`,\s*(?:an?\s+)?(?:${bedrooms}s?(?:\s+${kindOfHome})?|${kindOfHome})\s*(?:,.*)?$`, "i");
