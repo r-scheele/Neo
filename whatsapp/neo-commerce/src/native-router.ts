@@ -71,7 +71,9 @@ const option = (record: SavedRecord) => record.kind === "reminder" ? "a reminder
 
 /** A step that is already waiting for an answer keeps the full routing request: the first decision has no tool for it. */
 export function nativeDecides(input: ConversationPlannerInput, offered: readonly TurnCapabilityId[]) {
-  return input.messageType === "text" && !input.neoAsked && !offered.includes("shown_photo")
+  // Neo’s “which one?” is answered by picking a record, which only the first decision can do.
+  const askedWhich = /\((?:ask_which|use_saved_record: \w+ not clear which)\)$/.test(input.earlierTurns?.at(-1) ?? "");
+  return input.messageType === "text" && (!input.neoAsked || askedWhich) && !offered.includes("shown_photo")
     && !input.openItems?.some(item => item.waitingFor);
 }
 

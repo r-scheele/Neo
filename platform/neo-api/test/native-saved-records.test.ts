@@ -237,7 +237,7 @@ test("signed Native turns open the sender's own records without changing them", 
   // The reminder's own card changes its version, and “that one” still finds it.
   assert.match(await send("Remind me every day at 8pm to call the bank"), /Confirm reminder/);
   want = { kind: "a reminder", operation: "show", words: "bank" };
-  assert.match(await send("and the other one"), /waiting to be saved/);
+  assert.match(await send("and the other one"), /isn’t saved yet/);
   assert.match(await send("Confirm reminder"), /Reminder saved/);
   want = { kind: "a reminder", operation: "show", words: "bank" };
   assert.match(await send("the bank one"), /call the bank/i);
@@ -257,6 +257,18 @@ test("signed Native turns open the sender's own records without changing them", 
   await send("hello again");
   assert.doesNotMatch(seen.at(-1)!, /FORWARDED/);
   assert.match(seen.at(-1)!, /Earlier messages:/);
+
+  // The answer to Neo’s question is read by the decision again, so it can open the record.
+  want = { kind: "not clear which", operation: "show" };
+  assert.match(await send("open that request"), /not sure what you mean|Which one do you mean/);
+  want = { kind: "request to find an item", operation: "show" };
+  assert.match(await send("the kettle one"), /kettle.*Status: draft/is);
+
+  // A half-written reminder is not replaced by a card.
+  assert.match(await send("Remind me to buy bread"), /time|when/i);
+  want = { kind: "a reminder", operation: "show", words: "bank" };
+  assert.match(await send("the bank one"), /isn’t saved yet/);
+  await send("Cancel");
 
   // A day later the choices are still remembered; after three they are not.
   t.mock.timers.tick(24 * 60 * 60_000);

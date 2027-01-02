@@ -275,7 +275,9 @@ reads them from the live records, at most ten of a kind.
   replies are not remembered yet. Choice lines are used for three days.
 - When it cannot tell which record is meant, Neo asks “Which one do you mean?” in its own words.
 - Forwarded messages are not remembered as choice lines.
-- While a new reminder waits for your yes, Neo does not open or list others over it.
+- While a new reminder is unsaved, Neo does not open or list others over it.
+- Your answer to “Which one do you mean?” goes back to the decision, which can then open it. Two
+  records with exactly the same name cannot be told apart by name.
 - If the home-details request fails, the first decision stands without the details. The two requests
   share one request’s time limit.
 - Saved records and the choice are left out of replay records.

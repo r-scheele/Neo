@@ -1316,6 +1316,8 @@ export async function ingestWhatsAppWebhook(
       const phone = canonicalParticipantPhoneKeyOf(event.fromPhoneNumber);
       if (!phone || userId !== existingSession!.userId) return expiredPrivateReply("shopping");
       if (!choice && wanted === "reminders") {
+        // After the reminders are listed or refused, “that one” no longer means the one opened before.
+        if (scope) listedRecords = { ...scope, actorUserId: userId };
         if (await reminderWaiting(tx, { tenantId: route.tenantId, routeId: route.routeId, userId, now })) {
           return { messageType: "text", body: REMINDER_WAITING };
         }

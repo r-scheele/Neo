@@ -80,7 +80,7 @@ export async function savedRecordReply(tx: AppDatabase, turn: SavedRecordTurn): 
   const reference: TurnGoal["reference"] = picked ? { type: "selected", target: picked }
     : choice.words ? { type: "named", kind: choice.kind, hint: choice.words } : { type: "none", kind: choice.kind };
   if (choice.kind === "reminder" && await reminderWaiting(tx, { tenantId: scope.context.tenantId, routeId: scope.context.routeId, userId, now: scope.now })) {
-    return { message: text(REMINDER_WAITING) };
+    return { listed: true, message: text(REMINDER_WAITING) };
   }
   // The reminder “that one” meant is no longer there, so another is never opened in its place.
   const found = choice.focus && !picked ? { status: "none" as const } : await resolveTurnTarget(tx, scope, { operation: choice.operation, reference });
