@@ -62,6 +62,32 @@ test('Photo dates use only valid original EXIF dates, tolerate malformed metadat
   assert.equal(photoCaptureDate(Buffer.concat([Buffer.from([255,216]),jpegExif(exifDate('2026:10:06 12:00:00')),jpegExif(exifDate('2026:10:05 12:00:00')),Buffer.from([255,217])]),'image/jpeg',now),undefined,'conflicting original dates stay unknown');
 });
 
+// A 32x24 test picture saved as a progressive JPEG, as web tools and photo editors do. ffmpeg cannot write one.
+const progressive = Buffer.from('/9j/2wBDAAgQEBMQExYWFhYWFhoYGhsbGxoaGhobGxsdHR0iIiIdHR0bGx0dICAiIiUmJSMjIiMmJigoKDAwLi44ODpFRVP/wgARCAAYACADASIAAhEAAxEA/8QAGAAAAwEBAAAAAAAAAAAAAAAAAAMFBAb/xAAXAQADAQAAAAAAAAAAAAAAAAADBAUB/9oADAMBAAIQAxAAAAHlrGSgk9zVNbqIZzAn5O1hXB//xAAcEAADAAEFAAAAAAAAAAAAAAAAAQIhAxARMUL/2gAIAQEAAQUCzyr1EZlzdiPLJH2tkf/EACIRAAECBQQDAAAAAAAAAAAAAAEAAgMREjOBITJCUZGhsf/aAAgBAwEBPwF8IV6nbVI+pBFgLHM49YB84Ue8c/SjbK//xAAgEQABBAIBBQAAAAAAAAAAAAABAAIRIQNBBDFScYGR/9oACAECAQE/AeRmOY22poG4lOzPLZk/T3RPjfVa9Jy//8QAIRAAAAQFBQAAAAAAAAAAAAAAAAECIRARMYHBIEFxobH/2gAIAQEABj8CYV8g2AouGEurhBUN7TMK3zp//8QAIhAAAgIBAwQDAAAAAAAAAAAAAREAITEQQVFhcYGhscHw/9oACAEBAAE/IbkO7b5MPEDY8KuWkpUdHOxz6lxvX2i8xL9SzARhvPNWXdeYaRUSR6wOXU2JBrgbU/fjQM6P/9oADAMBAAIAAwAAABDwd1z/xAAdEQEAAgICAwAAAAAAAAAAAAABABExQSGhYYGx/9oACAEDAQE/EMyL7C3CaUL4b8RAKpF1UoJWwG16nek7p9J//8QAHREAAgICAwEAAAAAAAAAAAAAASERMQBBEFFx0f/aAAgBAgEBPxBAiHQUSS4QqgFeS8Q0yLQmE+m8NfHD/8QAHxABAAICAgIDAAAAAAAAAAAAAQARITFBUWGhgZGx/9oACAEBAAE/EF46LaABauAPKyrAo3MC/oLqeOFHAgwiWh7Lj0cNugC8qKCNNGIWpLsD3XBnqexu+Vej6TVlkF0C2joy3mtkWmrJc9uK2ZKzWibfiOU1TlP/2Q==', 'base64');
+
+test('Progressive photos and photos with an HDR second picture are shown, without metadata or the second picture', async () => {
+  const start = progressive.subarray(0, 2), picture = progressive.subarray(2), privateTags = jpegExif(exifDate('2026:10:06 12:00:00'));
+  const second = Buffer.concat([start, privateTags, picture]);
+  assert.ok(progressive.toString('latin1').split('\xff\xda').length > 3, 'the sample has several scans');
+  for (const photo of [Buffer.concat([start, privateTags, picture]), Buffer.concat([start, privateTags, picture, second]), Buffer.concat([progressive, Buffer.from('PRIVATE_GPS_MARKER')])]) {
+    assert.deepEqual(safePhoto(photo, 'image/jpeg'), progressive);
+    const media = { id: 'photo', tenant_id: 'neo-homes', storage_key: 'photo', content_type: 'image/jpeg', byte_size: photo.length, content_sha256: createHash('sha256').update(photo).digest('hex') };
+    const storage = { get: async () => photo, put: async () => assert.fail('no copy is stored'), remove: async () => assert.fail('nothing is removed') };
+    assert.equal((await preparedPhoto({} as never, storage, media)).storageKey, 'photo');
+  }
+});
+
+test('Photos with metadata between scans, too many scans or no end are still refused', () => {
+  const lastScan = progressive.lastIndexOf(Buffer.from([255, 218]));
+  const hidden = (segment: Buffer) => Buffer.concat([progressive.subarray(0, lastScan), segment, progressive.subarray(lastScan)]);
+  assert.deepEqual(safePhoto(hidden(Buffer.alloc(0)), 'image/jpeg'), progressive);
+  const applicationTags = Array.from({ length: 16 }, (_, n) => Buffer.from([255, 0xe0 + n, 0, 6, 71, 80, 83, 0]));
+  for (const segment of [jpegExif(exifDate('2026:10:06 12:00:00')), ...applicationTags, Buffer.from([255, 254, 0, 6, 71, 80, 83, 0]), Buffer.from([255, 192, 0, 4, 0, 0])]) assert.throws(() => safePhoto(hidden(segment), 'image/jpeg'), /late metadata/);
+  const scan = progressive.subarray(lastScan, -2);
+  assert.throws(() => safePhoto(hidden(Buffer.concat(Array.from({ length: 31 }, () => scan))), 'image/jpeg'), /Too many scans/);
+  for (let length = 0; length < progressive.length; length++) assert.throws(() => safePhoto(progressive.subarray(0, length), 'image/jpeg'));
+});
+
 test('Homes native preview, complete requested gallery, preference, video chapters and send-time permission', { timeout: 120_000 }, async () => {
   const db = openTestDatabase();
   await runMigrations(db);

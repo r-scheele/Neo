@@ -118,6 +118,15 @@ export async function drainHomesMediaCleanup(db: AppDatabase, storage: UploadSto
   });
 }
 
+// Cameras and editors write about ten. A small file with many more can take seconds to open on a phone.
+const MAX_SCANS = 30;
+// What a JPEG needs between scans: Huffman tables, the next scan, quantization tables, restart interval, the end.
+const BETWEEN_SCANS = new Set([0xc4, 0xda, 0xdb, 0xdd, 0xd9]);
+
+/**
+ * A photo without its metadata. Progressive JPEGs hold several scans, and HDR phones add a second picture
+ * after the end of the first: only the first picture is kept. Metadata hidden between scans is refused.
+ */
 export function safePhoto(data: Buffer, type: string): Buffer {
   if (!data.length || data.length > IMAGE_LIMIT) throw new Error('Photo exceeds supported size');
   if (type === 'image/png') {
@@ -138,28 +147,31 @@ export function safePhoto(data: Buffer, type: string): Buffer {
   if (type !== 'image/jpeg' || data[0] !== 255 || data[1] !== 216) throw new Error('Unsupported photo');
   const parts: Buffer[] = [data.subarray(0, 2)];
   let offset = 2;
+  let scans = 0;
   while (offset < data.length) {
     if (data[offset] !== 255) throw new Error('Invalid JPEG');
     let cursor = offset + 1;
     while (data[cursor] === 255) cursor++;
     const marker = data[cursor];
+    if (scans && !(marker !== undefined && BETWEEN_SCANS.has(marker))) throw new Error('Unsupported late metadata');
     if (marker === 0xda) {
+      if (++scans > MAX_SCANS) throw new Error('Too many scans');
       if (cursor + 3 > data.length) throw new Error('Invalid scan');
       const size = data.readUInt16BE(cursor + 1);
       let scan = cursor + 1 + size;
       if (size < 2 || scan > data.length) throw new Error('Invalid scan');
-      while (scan < data.length) {
+      let end: number | undefined;
+      while (scan < data.length && end === undefined) {
+        const start = scan;
         if (data[scan++] !== 255) continue;
         while (data[scan] === 255) scan++;
         const next = data[scan++];
-        if (next === 0 || (next !== undefined && next >= 0xd0 && next <= 0xd7)) continue;
-        if (next === 0xd9 && scan === data.length) {
-          parts.push(data.subarray(offset));
-          return Buffer.concat(parts);
-        }
-        throw new Error('Unsupported late metadata, extra scan or trailing payload');
+        if (next !== 0 && !(next !== undefined && next >= 0xd0 && next <= 0xd7)) end = start;
       }
-      throw new Error('Incomplete JPEG');
+      if (end === undefined) throw new Error('Incomplete JPEG');
+      parts.push(data.subarray(offset, end));
+      offset = end;
+      continue;
     }
     if (marker === 0xd9) {
       parts.push(data.subarray(offset, cursor + 1));
