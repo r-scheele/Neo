@@ -3,7 +3,7 @@ import { answerAdminSignIn } from "../commerce/admin-chat-sign-in";
 import { recordReplyCost, settleReplyCost } from "./costs/whatsapp-pricing";
 import { reminderFallbackText } from "../../../../whatsapp/neo-commerce/src/task-conversation";
 import { verifiedPrivateHomesRoute } from "../../../../whatsapp/neo-commerce/src/private-turn";
-import { applyNotificationIngressForEvent, applyVerifiedNotificationIngress, recordNotificationIngress, verifiedNotificationIngress, withLegacyNotificationPolicy, type VerifiedNotificationIngress } from "./notifications/preferences";
+import { applyNotificationIngressForEvent, applyVerifiedNotificationIngress, notificationIngressAlongside, verifiedNotificationIngress, withLegacyNotificationPolicy, type VerifiedNotificationIngress } from "./notifications/preferences";
 import { claimRetentionSend, isCheckoutReminder, receiveVerifiedRetentionStatuses, releaseRetentionSend, retentionCallbackData, retentionSendUnproven } from "./retention-notifications";
 import { receiveVerifiedNotificationStatuses } from "./notifications/whatsapp";
 import { recordNotificationQueueFailure } from "./notifications/dispatch";
@@ -892,7 +892,8 @@ async function receiveVerifiedWhatsAppMessage(
     if (error instanceof WebhookReceiptError) throw error;
     throw new WebhookReceiptError(400, safeMalformedMessage(error, "Malformed signed WhatsApp event."));
   }
-  const receive = (tx: AppDatabase) => receiveInboxEvent(tx, {
+  const now = input.now ?? new Date().toISOString();
+  const receipt = await receiveInboxEvent(db, {
     tenantId: route?.tenantId,
     domain: route?.domain,
     eventContractVersion: route?.eventContractVersion,
@@ -905,24 +906,13 @@ async function receiveVerifiedWhatsAppMessage(
     payload: event,
     payloadHashSource: input.rawBody,
     traceId: input.traceId,
-    now: input.now,
+    now,
+    alongside: notificationIngress && notificationIngressAlongside(notificationIngress, now),
   });
-  if (!notificationIngress) return await receive(db);
-  const ingress = notificationIngress;
-  const store = () => db.transaction(async (tx) => {
-    const stored = await receive(tx);
-    if (!stored.duplicate) await recordNotificationIngress(tx, stored.event, ingress);
-    return stored;
-  });
-  // Ingress takes no participant lock. A concurrent copy of one message can lose the unique insert,
-  // which aborts its transaction; the second pass reads the stored winner.
-  const receipt = await store().catch((error: { code?: string }) => {
-    if (error.code !== "23505" && error.code !== "25P02") throw error;
-    return store();
-  });
+  if (!notificationIngress) return receipt;
   // Inbox acceptance survives a bookkeeping failure. Dispatch consumes the same durable facts
   // under the participant lock before any provider reservation and fails closed on pending work.
-  await applyVerifiedNotificationIngress(db, ingress.phone).catch(() => undefined);
+  await applyVerifiedNotificationIngress(db, notificationIngress.phone).catch(() => undefined);
   return receipt;
 }
 

@@ -8,6 +8,8 @@ Provider callbacks are verified and stored before asynchronous work begins.
 
 The inbox records event type, provider identity, conversation or aggregate key, occurrence and receipt order, redacted payload, status, attempts, lease, and failure state.
 
+One statement looks for an earlier copy, takes the next receipt number and stores the event together with its STOP and reply-window facts, so either all of it is stored or nothing is. The number comes from one shared row that stays locked until the commit. Keep other work out of that statement, because every incoming webhook waits for it.
+
 Duplicate provider events converge on the existing record. A worker crash does not erase the callback.
 
 ## Transactional outbox
