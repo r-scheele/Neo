@@ -796,7 +796,11 @@ export async function ingestWhatsAppWebhook(
     capabilities: chatCapabilities.map((capability) => capability.summary),
     commerceEnabled,
     offered,
-    openItems: privateEnabled && homesHere ? await openItemsFor(db, event, now, homesHere) : undefined,
+  };
+  // Read just before a plan is asked for, and once in a turn. Most fixed answers never need it.
+  let openItems: ReturnType<typeof openItemsFor> | undefined;
+  const readOpenItems = async () => {
+    if (privateEnabled && homesHere) plannerInput.openItems = await (openItems ??= openItemsFor(db, event, now, homesHere, existingSession?.id));
   };
   const activityTurn = personalRoute && (input.savedRequestsEnabled || privateEnabled) && activityIntent(event, privateEnabled);
   const sale = canNavigate && existingSession
@@ -848,6 +852,7 @@ export async function ingestWhatsAppWebhook(
     leavesHome: async () => {
       if (conversationSupportHold || lexicalSupportRequested || input.lateEvent || event.forwarded || hasSensitiveIdentityEvent(event)) return false;
       try {
+        await readOpenItems();
         const plan = withinCapabilities(await conversationPlanner.plan({ ...plannerInput, body: turn.body }), offered);
         return plan.purpose === "leave_home" && choosesOnlyPurpose(plan);
       } catch { return false; }
@@ -979,6 +984,7 @@ export async function ingestWhatsAppWebhook(
       intents: [{ type: "seller_action", confidence: 1 }], conversationalAct: "none", reason: "A shop command used by name" };
   } else {
     try {
+      await readOpenItems();
       const proposed = await conversationPlanner.plan(plannerInput);
       proposedIntent = proposed.intent;
       // Owning a shop is not asking about it. A shop read the planner did not spell out is ordinary conversation too.

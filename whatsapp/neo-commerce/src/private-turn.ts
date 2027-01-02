@@ -1,3 +1,5 @@
+import { operationErrorMetadata } from "../../../platform/neo-api/src/neo-core/operation-telemetry";
+import { maskLongNumbers } from "../../../platform/neo-api/src/shared/conversation-about-neo";
 import { fixtureIntent, fixtureReply } from "./fixture-turn";
 import { simulatedWatchRegistration } from "./property-watch-worker";
 import { type TurnFocus, mayLeaveHome, openHomes, reviewHomeFocus, propertyWatch, propertyWatchIntent, stopMonitoring } from "./property-watch";
@@ -43,15 +45,27 @@ export function privateRouteAllowed(route: ChannelRoute, phone: string, staging?
   return staging.STAGING_ALLOWED_RECIPIENT_PHONES?.includes(phone) === true && staging.CLOSED_BETA_PHONE_NUMBERS?.includes(phone) === true;
 }
 
-/** What the verified sender has open on this number. The planner works without it, so a failed read never stops a turn. */
-export async function openItemsFor(db: AppDatabase, event: WhatsAppInboundWebhookEvent, now: string, homesBrowseTenantId: string): Promise<OpenItem[] | undefined> {
+/** The planner does without the list rather than keep a person waiting. */
+const OPEN_ITEMS_LIMIT_MS = 300;
+/** What the verified sender has open on this number. The planner works without it, so a failed or slow read never stops a turn. */
+export async function openItemsFor(db: AppDatabase, event: WhatsAppInboundWebhookEvent, now: string, homesBrowseTenantId: string, sessionId?: string): Promise<OpenItem[] | undefined> {
   const route = event.channelRoute, phone = canonicalParticipantPhoneKeyOf(event.fromPhoneNumber);
   if (!route || !phone || event.messageType !== "text") return;
-  try {
+  const read = async () => {
     const user = await db.queryOne<{ id: string }>("SELECT id FROM users WHERE phone_number=$1 AND identity_state='active'", [phone]);
-    const items = user && await openHomes(db, { tenantId: route.tenantId, routeId: route.routeId, phone, userId: user.id, homesBrowseTenantId, now });
-    return items?.length ? redactSecretsDeep(items) : undefined;
-  } catch { return; }
+    return user && openHomes(db, { tenantId: route.tenantId, routeId: route.routeId, phone, userId: user.id, homesBrowseTenantId, now, focus: sessionId ? { sessionId } : undefined });
+  };
+  let timer: NodeJS.Timeout | undefined;
+  try {
+    const items = await Promise.race([read(), new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(new Error("Reading open items took too long.")), OPEN_ITEMS_LIMIT_MS);
+    })]);
+    return items?.length ? redactSecretsDeep(items).map(item => ({ ...item, label: maskLongNumbers(item.label),
+      ...(item.waitingFor ? { waitingFor: maskLongNumbers(item.waitingFor) } : {}) })) : undefined;
+  } catch (error) {
+    console.warn("whatsapp.open_items.unread", operationErrorMetadata(error));
+    return;
+  } finally { clearTimeout(timer); }
 }
 
 // Only an intent read may run before the inbox duplicate check. A tap is never inferred from typed text.
