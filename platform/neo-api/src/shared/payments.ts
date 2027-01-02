@@ -170,6 +170,8 @@ export type PaymentRefundStatusResult = {
 
 export type PaymentProvider = {
   name: PaymentProviderName;
+  /** Whether a payment by this person would be let through now. It grants nothing: the same check runs again when they pay. */
+  acceptsPayment?(customerPhone: string): Promise<boolean>;
   initiatePayment(request: {
     orderId: string;
     orderNumber: string;

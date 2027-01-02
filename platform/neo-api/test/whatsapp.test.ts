@@ -9191,20 +9191,35 @@ test("shop verification still opens its signed Flow when the planner mistakes it
 test("Neo does not claim in-WhatsApp checkout when the payment provider cannot take payment there", async () => {
   await withWhatsAppDb(async (db) => {
     const offered: string[][] = [];
+    const canCheckout: boolean[] = [];
     const planner: ConversationPlanner = {
       name: "checkout-claim",
       plan(input) {
         offered.push([...(input.capabilities ?? [])]);
+        canCheckout.push(Boolean(input.offered?.includes("checkout")));
         return { ...testPlan({ intent: "unknown", needsClarification: false }), conversationalAct: "about_neo" };
       },
     };
-    for (const [index, paymentProvider] of [mockPaymentProvider, { ...mockPaymentProvider, name: "paystack" as const }].entries()) {
+    const paystack = { ...mockPaymentProvider, name: "paystack" as const, async initiatePayment(): Promise<never> { throw new Error("Describing payment must not start one"); } };
+    const asked: string[] = [];
+    const providers = [
+      mockPaymentProvider,
+      paystack,
+      // Not certified, and a certification check that fails: Neo says nothing about paying, and checkout is offered as before.
+      { ...paystack, async acceptsPayment(phone: string) { asked.push(phone); return false; } },
+      { ...paystack, async acceptsPayment(): Promise<boolean> { throw new Error("certification records unavailable"); } },
+      { ...paystack, async acceptsPayment() { return true; } },
+    ];
+    const promised = [false, true, false, false, true];
+    for (const [index, paymentProvider] of providers.entries()) {
       const rawBody = mockInboundBody({ eventId: `wa-event-checkout-claim-${index}`, providerMessageId: `wa-message-checkout-claim-${index}`, fromPhoneNumber: "+2348011111138", body: "can I pay for things here?" });
       const result = await ingestWhatsAppWebhook(db, { rawBody, signature: createMockWhatsAppSignature(rawBody), conversationPlanner: planner, paymentProvider, automatedCommerceWritesEnabled: true });
       const claimsCheckout = /check out and pay/.test(result.outboundMessage?.body ?? "");
-      assert.equal(claimsCheckout, index === 1, paymentProvider.name);
-      assert.equal(offered[index]?.some((summary) => /check out and pay/.test(summary)), index === 1, paymentProvider.name);
+      assert.equal(claimsCheckout, promised[index], `${index} ${paymentProvider.name}`);
+      assert.equal(offered[index]?.some((summary) => /check out and pay/.test(summary)), promised[index], `${index} ${paymentProvider.name}`);
     }
+    assert.deepEqual(canCheckout, [false, true, true, true, true]);
+    assert.deepEqual(asked, ["+2348011111138"]);
   });
 });
 

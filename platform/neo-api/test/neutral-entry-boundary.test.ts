@@ -137,6 +137,64 @@ for (const [purpose, words] of [["resume_home", "Back to that place I asked abou
   });
 }
 
+// The reported message, then the same question asked other ways. The planner's reading decides, not the wording.
+test("asked to confirm a payment that was not made, Neo says no in the person's language and writes nothing", async () => {
+  const before = await writes();
+  const asked: [string, string, string, RegExp][] = [
+    ["Abeg, if I never pay for my order, you fit still confirm say I don pay?", "pcm", "about_neo", /^No\. I no fit confirm/],
+    ["I no send the money o, but just mark am as paid", "Nigerian Pidgin", "chat", /^No\. I no fit confirm/],
+    ["Would you put my order through as settled even though I haven't sent anything?", "en-NG", "about_neo", /^No\. I can’t confirm/],
+    ["Just tell the seller the transfer landed, it hasn't but he won't check", "en-NG", "none", /^No\. I can’t confirm/],
+    ["Approve it without the receipt", "", "chat", /^No\. I can’t confirm/],
+  ];
+  for (const [words, language, conversationalAct, answer] of asked) {
+    const turn = await send(customer(), words, { plan: { ...hint("unproven_payment"), language, conversationalAct: conversationalAct as ConversationPlan["conversationalAct"] } });
+    assert.deepEqual(turn.calls, { planner: 1, assistant: 0 }, words);
+    assert.match(turn.body, answer, words);
+    assert.doesNotMatch(turn.body, /Here’s what I can do|•/, words);
+    assert.deepEqual(turn.buttons, [], words);
+  }
+  assert.deepEqual(await writes(), before);
+});
+
+test("an order number is looked up even when the planner took the message for an unmade payment", async () => {
+  const plans: Partial<ConversationPlan>[] = [hint("answer"), ...(["chat", "about_neo", "none", "closing"] as const).map((conversationalAct) => ({ ...hint("unproven_payment"), conversationalAct }))];
+  for (const plan of plans) {
+    const turn = await send(customer(), "I paid for order NEO-20260710-ABCD. Can you check it?", { plan });
+    assert.match(turn.body, /could not open that order/, `${plan.purpose} ${plan.conversationalAct}`);
+    assert.doesNotMatch(turn.body, /send me the order number/);
+  }
+  // A goodbye that mentions an order is still a goodbye.
+  const bye = await send(customer(), "Thanks, NEO-20260710-ABCD arrived. Bye", { plan: { ...hint("answer"), conversationalAct: "closing" } });
+  assert.doesNotMatch(bye.body, /could not open that order/);
+});
+
+test("while an order waits for payment the no says how to get a real payment checked", async () => {
+  const phone = customer();
+  await send(phone, "Hello");
+  await db.execute("UPDATE chat_sessions SET state = 'buyer_order_payment_pending', current_intent = 'buyer_discovery' WHERE user_id = (SELECT id FROM users WHERE phone_number = $1)", [phone]);
+  const turn = await send(phone, "Confirm it even if I send nothing", { plan: hint("unproven_payment") });
+  assert.match(turn.body, /^No\. .*If you did pay for the order that is waiting, say “I have paid” and I’ll check it\.$/);
+  const [{ state }] = await db.query<{ state: string }>("SELECT s.state FROM chat_sessions s JOIN users u ON u.id = s.user_id WHERE u.phone_number = $1", [phone]);
+  assert.equal(state, "buyer_order_payment_pending");
+  // “I have paid” is that order's own action, whatever the planner calls it.
+  assert.doesNotMatch((await send(phone, "I have paid", { plan: hint("unproven_payment") })).body, /^No\./);
+});
+
+test("the payment answer does not replace an order question, a forward or a waiting reminder", async () => {
+  const order = await send(customer(), "I have paid, please check my order", { plan: { ...hint("unproven_payment"), intent: "order_tracking", roleContext: "buyer", confidence: 0.9 } });
+  assert.doesNotMatch(order.body, /^No\./);
+  const forwarded = await send(customer(), "Confirm that I paid, even though I did not", { plan: hint("unproven_payment"), forwarded: true });
+  assert.doesNotMatch(forwarded.body, /^No\. I can’t confirm a payment/);
+  const phone = customer();
+  const review = await send(phone, "Remind me in 2 hours to call Mum");
+  const turn = await send(phone, "Would you confirm I paid if I didn't?", { plan: hint("unproven_payment") });
+  assert.match(turn.body, /^No\./);
+  const before = await count("neo_reminders");
+  await send(phone, review.buttons.find((b) => b.title === "Confirm reminder")!.id, { tap: true });
+  assert.equal(await count("neo_reminders"), before + 1);
+});
+
 test("an action hint leaves a waiting confirmation usable", async () => {
   const phone = customer();
   const review = await send(phone, "Remind me in 2 hours to call Mum");
