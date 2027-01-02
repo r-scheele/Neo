@@ -541,6 +541,18 @@ export function readHomesDetails(body: string, now: string | undefined): HomesDe
     ...(rent ? { maxRentMinorUnits: rent } : {}), ...(preferences ? { preferences } : {}) };
 }
 
+/** A kind of home on its own, such as “two bedroom flat” or “duplex”. Anything else is not one. */
+export function homeKind(said: string | undefined): string | undefined {
+  return new RegExp(String.raw`^\s*(?:an?\s+)?(${bedrooms}s?(?:\s+${kindOfHome})?|${kindOfHome})s?\s*$`, "i").exec(said ?? "")?.[1].replace(/(bed(?:room)?)s\b/i, "$1");
+}
+
+/** “2 bed flat” and “two-bedroom flat” are the same kind of home. */
+export function sameHomeKind(one: string | undefined, other: string | undefined): boolean {
+  const plain = (kind = "") => kind.toLowerCase().replace(/^\d+/, digits => ["", "one", "two", "three", "four", "five", "six", "seven", "eight", "nine", "ten"][Number(digits)] ?? digits)
+    .replace(/[\s-]*bed(?:room)?\b/, " bedroom").replace(/\s+/g, " ").trim();
+  return plain(one) === plain(other);
+}
+
 /**
  * The place in what was read as an area, without the description after it: “Yaba with constant light” is Yaba.
  * `remark`: the words after it say something about that place, as in “Lekki was 3m”. `sure`: it is written as a name or starts with a known place.

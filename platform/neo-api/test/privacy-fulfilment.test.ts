@@ -83,10 +83,12 @@ test("local privacy handlers converge idempotently and prove every postcondition
       ["privacy-waitlist-local-complete", buyer.phoneNumber, "2026-07-28T00:00:00.000Z"],
     );
     const { propertyWatch } = await import("../../../whatsapp/neo-commerce/src/property-watch");
-    await propertyWatch(db, { tenantId: "neo", homesBrowseTenantId: "neo-homes", routeId: "commerce-primary",
-      userId: buyer.id, eventId: "privacy-property", text: "I'm looking for an apartment.", now: "2026-07-28T00:00:00.000Z" });
-    const prompts = () => db.query("SELECT id FROM platform_pending_confirmations WHERE actor_id=$1 AND action_type='property_kind'", [buyer.id]);
-    assert.equal((await prompts()).length, 1);
+    const home = { tenantId: "neo", homesBrowseTenantId: "neo-homes", routeId: "commerce-primary", userId: buyer.id, now: "2026-07-28T00:00:00.000Z" };
+    await propertyWatch(db, { ...home, eventId: "privacy-property-saved", text: "I’m looking for a two bedroom flat in Lekki. My budget is 900k per year." });
+    await propertyWatch(db, { ...home, eventId: "privacy-property", text: "I'm looking for an apartment." });
+    await propertyWatch(db, { ...home, eventId: "privacy-property-which", text: "Surulere, 2.5m", homeChange: { area: "Surulere", rent: 250_000_000 } });
+    const prompts = () => db.query<{ action_type: string }>("SELECT action_type FROM platform_pending_confirmations WHERE actor_id=$1 AND domain='homes' ORDER BY action_type", [buyer.id]);
+    assert.deepEqual((await prompts()).map(row => row.action_type), ["property_kind", "which_home"]);
     const enrolledFrom = await receiveInboxEvent(db, {
       provider: "meta",
       eventType: "whatsapp_message",

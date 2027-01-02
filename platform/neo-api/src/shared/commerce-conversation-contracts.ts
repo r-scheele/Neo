@@ -338,10 +338,12 @@ export type ConversationReplyMode = "text" | "button" | "list" | "cta_url";
 
 export type ConversationAction = "none" | "payment_mark_paid" | "share_group_deal";
 
-export const TURN_PURPOSES = ["answer", "resume_home", "leave_home", "request_home_alert", "request_reminder", "unclear_action", "unproven_payment"] as const;
+export const TURN_PURPOSES = ["answer", "resume_home", "leave_home", "change_home", "request_home_alert", "request_reminder", "unclear_action", "unproven_payment"] as const;
 
 export type ConversationPlan = {
   purpose?: typeof TURN_PURPOSES[number];
+  /** The `OpenItem.id` the message is about. A hint like the rest of the plan: an id that is not open counts as none. */
+  openItem?: string;
   /** Set locally when the unknown-intent rule alone supplied the question. */
   defaultedClarification?: true;
   intent: ChatIntent;

@@ -139,6 +139,8 @@ export type ConversationEntities = {
   minimumPriceNaira?: number;
   maximumPriceNaira?: number;
   orderReference?: string;
+  /** What else someone wants in a home, apart from its area, size and rent. */
+  otherWishes?: string;
   requestedVariants?: Array<{
     size?: string;
     colour?: string;
@@ -285,7 +287,7 @@ export type ConversationReviewCase = {
   createdAt: string;
 };
 
-export const COMMERCE_PLANNER_SCHEMA_VERSION = "neo-whatsapp-conversation-plan-v5" as const;
+export const COMMERCE_PLANNER_SCHEMA_VERSION = "neo-whatsapp-conversation-plan-v6" as const;
 
 export const COMMERCE_CONVERSATION_STATE_CONTRACT = defineDomainConversationContract<
   "commerce",

@@ -46,6 +46,22 @@ also fails when this table and the code differ.
   read the message as a goodbye. Neo says the search is still saved, says so when its alerts are still on, shows no buttons and
   changes nothing. It names the search only when there is exactly one it can mean, and not while Neo is asking about another home.
   This covers home searches only.
+- Changing an open home search, or answering Neo's question about a home, has the purpose `change_home`, whatever the wording: “Lekki is
+  too far from my office, try Yaba”. It applies when the fixed rules did not already answer the message and a home is open. The planner
+  gives what the person now wants (`extractedEntities`: `location`, `size`, the yearly `maximumPriceNaira`, and `otherWishes` for anything
+  else) and which open home they mean (`openItem`). `changeHome` in `property-watch.ts` checks them, shows the result and asks. The words
+  of the message are not read again there. A saved search changes only after a yes. A new home with a detail from the planner is shown
+  complete before it is saved, also when a fixed rule reads the last detail. Then a yes saves it, or a correction in the person's own words.
+  There are at most two homes: the saved search, and another home that Neo is asking about or that may replace the saved search. A saved
+  search gets “Confirm change” and “Keep old search”; the other home gets its next question, or “Should I look for this: …?” when it is
+  complete, and a no keeps what was given before. A second change, such as “and we can go up to 1.5m”, adds to the one that still waits.
+  “Keep old search” and “Keep old rent” both end every waiting change.
+  When both homes are open and the planner did not say which, Neo asks “Which home do you mean”, with the buttons “The new one” and “My
+  saved search”. The change waits with that question for 15 minutes. A typed answer counts only right after the question, so “The new one”
+  after another topic goes to the planner. A button counts for the full 15 minutes.
+  Neo checks one area at a time, cannot search by street address, does not know every kind of home and cannot take other wishes here, such
+  as a balcony. It leaves these out and says so, and a saved preference stays. A wrong reading by the planner is possible. The person sees it
+  before anything changes.
 - Most home messages are answered by fixed rules without the planner. When someone has a home search or an open home question and
   writes ordinary words about a home, without home details alone, an amount or a command, the planner is asked first. Only `leave_home`
   changes the answer. With any other plan, or if the planner fails, the fixed rules answer as before.
@@ -66,7 +82,7 @@ also fails when this table and the code differ.
 | `conversation` | Talk, answer a question, give advice, or explain Neo itself. | Always | Anyone. | None. It changes nothing. | A reply. | Say plainly that it could not answer. |
 | `human_support` | Hand over to a person on the Neo team. | Always | The verified sender, for their own conversation. | None. | An open support case. | Say the request was not sent. |
 | `privacy` | Take a request to delete the person's Neo data. | Always | The verified sender, for their own data. | A separate explicit confirmation. | A recorded request, never a claim that deletion is complete. | Say nothing was deleted. |
-| `homes` | Look for a home to rent, return to a rental search they already have, leave it for later, or be told when one turns up. | This number can search rentals | The verified sender, for their own searches. | Saving a search and turning alerts on are each confirmed. | Published listings that match, or that there are none. | Keep the search and say what is missing. |
+| `homes` | Look for a home to rent, return to a rental search they already have, change it, leave it for later, or be told when one turns up. | This number can search rentals | The verified sender, for their own searches. | Saving a search, changing it and turning alerts on are each confirmed. | Published listings that match, or that there are none. | Keep the search and say what is missing. |
 | `reminders` | Remind the person of something at a time. | Private turns are on for this number | The verified sender, for their own reminders. | The reminder is shown and confirmed before it is saved. | A saved reminder and whether it can be delivered. | Say nothing was saved and ask for the missing part. |
 | `activities` | Show or change something Neo is already keeping or doing for them. | Private turns are on for this number | The verified sender, for their own activities. | Each change is confirmed by the activity it belongs to. | The activities that exist, or one short question when two fit. | Say nothing changed. |
 | `shopping` | Find and compare products to buy, and keep a cart. | Commerce is on | Anyone may search. A cart belongs to the verified sender. | None to search or change a cart. Ordering is its own step. | Products that are listed now, with their real price and stock. | Say nothing matched and keep the request. |
