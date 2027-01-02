@@ -199,7 +199,8 @@ export async function isCanonicalParticipantTenant(db: AppDatabase, tenantId: st
 export async function resolveCanonicalParticipant(
   db: AppDatabase,
   input: CanonicalParticipantContext,
-  options: { existingOnly?: boolean } = {},
+  /** `now` is the time of the message that starts a new account, so that message counts as its own. */
+  options: { existingOnly?: boolean; now?: string } = {},
 ): Promise<CanonicalParticipant | undefined> {
   if (!isCanonicalParticipantContext(input) || !input.routeId.trim()) return undefined;
   const phone = await canonicalParticipantPhoneKey(db, input.phoneNumber);
@@ -244,7 +245,7 @@ export async function resolveCanonicalParticipant(
       return input.domain === "homes" && home ? { userId: user.id, canonicalPhone, participantId: home.id }
         : { userId: user.id, canonicalPhone };
     }
-    const canonicalUser = user ?? await insertCanonicalUser(transaction, canonicalPhone);
+    const canonicalUser = user ?? await insertCanonicalUser(transaction, canonicalPhone, options.now);
     if (!canonicalUser) return undefined;
     if (input.domain === "commerce") return { userId: canonicalUser.id, canonicalPhone };
 
@@ -332,8 +333,7 @@ export async function purgeExpiredCanonicalIdentityProofs(db: AppDatabase, now: 
   return { checkoutProofs, staffAuthorizations };
 }
 
-export async function insertCanonicalUser(db: AppDatabase, canonicalPhone: string): Promise<CanonicalUserRow | undefined> {
-  const now = new Date().toISOString();
+export async function insertCanonicalUser(db: AppDatabase, canonicalPhone: string, now = new Date().toISOString()): Promise<CanonicalUserRow | undefined> {
   const inserted = await db.queryOne<CanonicalUserRow>(
     `INSERT INTO users (id, phone_number, roles_json, created_at, updated_at)
      VALUES ($1, $2, '[]', $3, $3) ON CONFLICT (phone_number) DO NOTHING

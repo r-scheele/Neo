@@ -10465,6 +10465,8 @@ test("small talk receives this person's earlier messages, and nobody else's", as
 
     await send("wa-history-other", "My name is Bola", "+2348011111122");
     await send("wa-history-1", "My name is Ada", "+2348011111121");
+    // An account made before this rule was stamped a moment after its first message, which still counts as its own.
+    await db.execute("UPDATE users SET created_at = $1 WHERE phone_number = $2", [new Date(Date.now() + 2_000).toISOString(), "+2348011111121"]);
     await send("wa-history-2", "Do you remember my name?", "+2348011111121");
 
     assert.equal(seen[1]?.history, undefined);
@@ -10476,10 +10478,10 @@ test("small talk receives this person's earlier messages, and nobody else's", as
     assert.doesNotMatch(JSON.stringify(seen[2]), /Bola/);
     assert.deepEqual(checked[2], seen[2]?.history);
 
-    // Erasure under a legal hold keeps the messages; the number's next account must not see them.
+    // Erasure under a legal hold keeps the messages; the number's next account must not see them, even when they are seconds old.
     await db.execute("UPDATE users SET phone_number = 'deleted:held' WHERE phone_number = $1", ["+2348011111121"]);
-    const hourAgo = new Date(Date.now() - 3_600_000).toISOString();
-    await db.execute("UPDATE message_events SET created_at = $1 WHERE chat_session_id IN (SELECT chat_session_id FROM message_events WHERE body = $2)", [hourAgo, "My name is Ada"]);
+    const secondsAgo = new Date(Date.now() - 20_000).toISOString();
+    await db.execute("UPDATE message_events SET created_at = $1 WHERE chat_session_id IN (SELECT chat_session_id FROM message_events WHERE body = $2)", [secondsAgo, "My name is Ada"]);
     await send("wa-history-3", "Hello again, who am I?", "+2348011111121");
     assert.equal(seen[3]?.history, undefined);
     await send("wa-history-4", "Tell me my name", "+2348011111121");
