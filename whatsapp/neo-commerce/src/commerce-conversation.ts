@@ -1008,6 +1008,8 @@ export async function ingestWhatsAppWebhook(
   if (saleDraftOpen && privateReply?.prompt === "private" && !startSale) privateReply = undefined;
   const draftEntry = channel && (startSale || followSale || (cancelSale && currentSale?.draft && privateEnabled))
     ? await input.ownerEntry?.(channel) : undefined;
+  // “Find similar” searches from the photo alone, so a linked answer names no product.
+  let photoSearched = false;
   if (photoChoice === "Find similar" || photoChoice === "Identify item") {
     const pending = existingSession && readChatMetadata(existingSession).pendingItemPhoto;
     const allowed = pending && channel && pending.tenantId === channel.tenantId && pending.routeId === channel.routeId
@@ -1019,6 +1021,7 @@ export async function ingestWhatsAppWebhook(
       webLookupProvider: photoChoice === "Find similar" && webLookupLive ? input.webLookupProvider : undefined,
     });
     privateReply = { body: answer?.reply ?? "I can’t read that photo now. Send it again with your question." };
+    photoSearched = photoChoice === "Find similar" && Boolean(answer && answer.sourceUrls.length);
   }
   let plannerRecovery: { planner: string } | undefined;
   let planned: ConversationPlan;
@@ -3002,6 +3005,8 @@ export async function ingestWhatsAppWebhook(
         }
       }
       outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, content, now);
+      if (photoSearched) await transaction.execute(
+        "UPDATE message_events SET parsed_intent = concat_ws(' ', parsed_intent, $2::text) WHERE id = $1", [outboundMessage.id, SEARCHED]);
       conversationalReplySent = true;
     } else if (!commerceEnabled) {
       currentIntent = "unknown";
@@ -9856,13 +9861,15 @@ const SEARCHED = "searched:";
 async function linkedSearch(db: AppDatabase, session: ChatSessionRecord, event: WhatsAppInboundWebhookEvent, now: string) {
   if (!session.userId || session.phoneNumber !== event.fromPhoneNumber || session.automationStatus === "paused"
       || isInactiveConversation(session.lastMessageAt, now)) return;
-  const last = await db.queryOne<{ parsed_intent: string | null }>(
-    `SELECT m.parsed_intent FROM message_events m
+  const last = await db.queryOne<{ parsed_intent: string | null; provider_message_id: string }>(
+    `SELECT m.parsed_intent, m.provider_message_id FROM message_events m
      JOIN users u ON u.id = $2 AND u.phone_number = $3 AND u.identity_state = 'active'
      WHERE m.chat_session_id = $1 AND m.direction = 'outbound' AND m.created_at >= $4 AND m.created_at >= u.created_at
      ORDER BY m.created_at DESC, m.id DESC LIMIT 1`,
     [session.id, session.userId, event.fromPhoneNumber, new Date(Date.parse(now) - ACTIVE_CONVERSATION_TTL_MS).toISOString()]);
-  const mark = last?.parsed_intent?.split(" ").find((value) => value.startsWith(SEARCHED));
+  // An answer still queued, failed or replaced was never seen, so it offers nothing.
+  if (!last || /^(?:outbox|superseded):/.test(last.provider_message_id)) return;
+  const mark = last.parsed_intent?.split(" ").find((value) => value.startsWith(SEARCHED));
   return mark === undefined ? undefined : { product: decodeURIComponent(mark.slice(SEARCHED.length)) || undefined };
 }
 

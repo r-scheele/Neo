@@ -317,12 +317,13 @@ Neo does not check a shop page later, so it cannot watch the price behind a link
 search with web links and the person sends only “watch the price for me” (or “track the price”):
 
 - If the planner named a product for that search, Neo offers **Save request** for that product, for Neo listings only.
-- If it named none, Neo asks which item and shows the `Save request: …` form. Nothing is offered before that.
+- If it named none, including the photo **Find similar** button, Neo asks which item and shows the `Save request: …` form. Nothing is offered before that.
 - **Save request** opens the ordinary private review. Neo asks for what it still needs (condition, area and price), and
   saves only after **Confirm**. No price is filled in. A saved request is not price monitoring: nothing checks that page.
 - Match alerts stay a separate choice with its own consent, shown only where alerts are open.
 
-Home searches are not offered as items. A message the planner did not understand, a forwarded one, or any later reply
+Only an answer that was sent counts: one still queued, failed or replaced offers nothing. Home searches are not offered as
+items. A message the planner did not understand, a forwarded one, or any later reply
 from Neo leaves nothing to offer. The product comes from the planner reading already made for the search, so there is no
 extra model call. It is kept as a `searched:` mark on that reply in `message_events.parsed_intent`. Which product the
 live model names for a message like “cheaper ones” is not measured: the tests script the planner.
