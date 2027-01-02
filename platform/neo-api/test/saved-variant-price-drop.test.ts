@@ -211,6 +211,21 @@ test("a notice that was never sent does not use up the watch", async () => {
   assert.equal(await notices(from), 2);
 });
 
+test("a notice WhatsApp refused is not sent again", async () => {
+  const from = phone();
+  const variantId = await listed("Ofada Sneakers");
+  await watch(from, "Ofada Sneakers");
+  await openWindow(from);
+  await setPrice(variantId, 2_500_000);
+  await sweepPriceDrops(db, { route, covered });
+  const buyerId = await participant(from);
+  await db.execute("UPDATE neo_notification_deliveries SET state = 'failed', reason_code = 'provider_rejected' WHERE participant_id = $1", [buyerId]);
+  await delay(20);
+  await openWindow(from);
+  await sweepPriceDrops(db, { route, covered });
+  assert.equal(await notices(from), 1);
+});
+
 test("evidence that runs out stops the send at the last check", async () => {
   const runtime = composePriceDropDelivery(db, env, new Map([[route.routeId, route]]), new Map([[route.routeId, mockWhatsAppProvider]]),
     new Map([[route.routeId, propertyCertificationTarget(env, route, "mock")]]),

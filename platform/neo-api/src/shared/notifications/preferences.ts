@@ -150,11 +150,12 @@ async function writeConsent(db: AppDatabase, participantId: string, purpose: Not
   if (!granted && purpose === "price_drop_alerts") await withdrawPriceWatches(db, participantId);
 }
 
+// Only item rows are read as JSON: a saved search holds the person's own words, which a STOP must never choke on.
 // Each watched item was agreed to on its own. After a stop, a later tap for one item restores no other.
 async function withdrawPriceWatches(db: AppDatabase, participantId: string) {
   await db.execute(
     `UPDATE buyer_saved_intents SET snapshot_json = (snapshot_json::jsonb - 'priceWatch')::text
-     WHERE buyer_id = $1 AND snapshot_json::jsonb ->> 'priceWatch' = 'true'`, [participantId],
+     WHERE buyer_id = $1 AND CASE WHEN intent_type = 'product' THEN snapshot_json::jsonb ->> 'priceWatch' = 'true' END`, [participantId],
   );
 }
 

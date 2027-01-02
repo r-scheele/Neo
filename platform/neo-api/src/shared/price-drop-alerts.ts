@@ -14,9 +14,12 @@ export async function watchableVariant(db: AppDatabase, variantId: string): Prom
   return row && { variantId: row.id, productId: row.product_id, title: row.title, variant: row.name, price: Number(row.price) };
 }
 
-// A watch's notices are keyed `price:<watch>:<n>`. Only one that reached the provider uses the watch up.
+// A watch's notices are keyed `price:<watch>:<n>`. Only one that reached the provider uses the watch up,
+// whether it was accepted or refused there.
 const noticeOf = (intent: string) => `n.participant_id = i.buyer_id AND n.deduplication_key LIKE 'price:' || ${intent} || ':%'`;
-const SENT = `EXISTS (SELECT 1 FROM neo_notification_attempts a WHERE a.delivery_id = n.delivery_id AND a.state <> 'rejected')`;
+const SENT = `(EXISTS (SELECT 1 FROM neo_notification_attempts a WHERE a.delivery_id = n.delivery_id AND a.state <> 'rejected')
+  OR EXISTS (SELECT 1 FROM neo_notification_deliveries refused WHERE refused.id = n.delivery_id
+    AND refused.reason_code IN ('provider_rejected', 'provider_frequency_cap', 'provider_opt_out')))`;
 
 /**
  * The tap that agrees: saves today's price and records consent. A watch that already had its notice starts afresh.
