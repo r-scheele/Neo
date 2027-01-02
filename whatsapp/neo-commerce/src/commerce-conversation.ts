@@ -58,7 +58,7 @@ import { creatorForUser, type CreatorRecord } from "../../../platform/neo-api/sr
 import { nextSellerOrderAction, sellerOrderNoActionCopy, type SellerOrderActionIntent } from "../../../platform/neo-api/src/commerce/seller-orders";
 import { getSellerAttentionSummary } from "../../../platform/neo-api/src/commerce/seller-attention";
 import { latestPendingShipmentQuote, quotePendingOrderDelivery, shipmentBookingStateForQuote, shipmentForOrder, shipmentQuoteAddresses, type LogisticsProvider, type ShipmentQuoteRecord } from "../../../platform/neo-api/src/shared/shipments";
-import { isHumanSupportRequest, openSupportCase, openSupportCaseForSession, type SupportCaseRecord } from "../../../platform/neo-api/src/shared/support";
+import { isHumanSupportRequest, isPlainPersonRequest, openSupportCase, openSupportCaseForSession, type SupportCaseRecord } from "../../../platform/neo-api/src/shared/support";
 import { supportChannelAdapter, type SupportChannelAdapter, type SupportChannelOutcome } from "../../../platform/neo-api/src/shared/support-channel-adapter";
 import { productVariantIdForRetailerId, syncedMetaCatalogItems } from "../../../platform/neo-api/src/commerce/meta-commerce";
 import type { MerchantNinVerificationOutcome } from "../../../platform/neo-api/src/shared/nin-verification";
@@ -85,6 +85,7 @@ import { REMINDER_WAITING, reminderReviewCancel, reminderWaiting, taskConversati
 import { presentPrivateReply } from "./private-presentation";
 import { asksAboutPhoto, recentPhoto } from "./shopping-photo-reference";
 import { expired as expiredPrivateReply, openItemsFor, preparePrivateTurn, privateRouteAllowed, verifiedPrivateHomesRoute, type PrivateTurnOptions } from "./private-turn";
+import { splitPreferenceRequest } from "../../../platform/neo-api/src/neo-core/assistant-preferences";
 import { preparePreferenceTurn, replyPreferencesFor } from "./preference-turn";
 import { activityIntent, activityView } from "./activity-turn";
 import { loadSavedRecords, savedRecordReply, type SavedRecords } from "./saved-record-turn";
@@ -971,6 +972,54 @@ export async function ingestWhatsAppWebhook(
     });
   }
   const canStartPrivateTurn = canRoutePrivateTurn && privateEnabled;
+
+  // Neo reads a typed message before anything answers or acts on it. Only a whole-message command, a typed button label
+  // and the answer to a step that is waiting for one go on without a reading.
+  const preference = splitPreferenceRequest(event.body);
+  const isCommand = Boolean(command || shopCommand || activityTurn || interestTurn || deliveryTurn)
+    || Boolean(parseNotificationCommand(event.body) || ownListing || (preference && !preference.rest))
+    || boundChoice.kind !== "none" || categoryResolution.kind !== "none" || explicitSupportInteraction || supportContinueRequested
+    || pureGreetingRequested || returnLaterContinueRequested || returnLaterCloseRequested || categoryBrowseRequested
+    || sellerEntryRequested || sellerHandoffRequested || checkoutRetryRequested || Boolean(checkoutEditActionId || selectedCategory)
+    || isPlainPersonRequest(event.body) || isGeneralHelpRequest(event.body) || Boolean(savedRequestIntent({ body: event.body }))
+    || Boolean(commerceEnabled && (parsePendingActionConfirmation(event.body) || parsePendingGroupDealParticipationConfirmation(event.body)
+      || parsePendingOrderRemedyConfirmation(event.body)))
+    || Boolean(parsePendingPrivacyDeletionConfirmation(event.body) || parsePendingPrivacyDeletionCancellation(event.body))
+    || /^(?:yes|y|no|n|ok|okay|cancel|stop|save|discard|buy|sell|\d{1,3})[.!]*$/i.test(event.body?.trim() ?? "");
+  const readsFirst = event.messageType === "text" && Boolean(event.body?.trim()) && !isCommand && !event.forwarded && !input.lateEvent
+    && !conversationSupportHold && !hasSensitiveIdentityEvent(event) && !isWithheldMessage(event.body)
+    && (!existingUserIdentity || existingUserIdentity.identity_state === "active")
+    && !(existingSession && awaitsTypedStepAnswer(existingSession, readChatMetadata(existingSession), now));
+  let reading: ConversationPlan | undefined;
+  if (readsFirst) {
+    const startedAt = performance.now();
+    try {
+      reading = await conversationPlanner.plan(await inputForPlan());
+    } catch { /* No reading: nothing below may act on the words. */ }
+    const within = reading && withinCapabilities(reading, offered);
+    if (!within || within.unclear) {
+      const body = within ? await meaningQuestion(conversationPlanner, within, event.body ?? "", chatCapabilities) : COULD_NOT_READ;
+      console.info(JSON.stringify({ event: "conversation.not_read", outcome: within ? "unclear" : "unavailable", planner: conversationPlanner.name, latencyMs: elapsedMilliseconds(startedAt) }));
+      return answerTapWithoutTurn(db, {
+        event, provider, now, routeConversationIdentity, inboxEvent: input.inboxEvent,
+        respond: async (tx, session) => {
+          const user = await findOrCreateWhatsAppUser(tx, event.fromPhoneNumber, "assistant", now, event.channelRoute);
+          await tx.execute("UPDATE chat_sessions SET user_id = $1, last_message_at = $2 WHERE id = $3", [session.userId ?? user.id, now, session.id]);
+          // Native reads the next message in the light of this one, as it does after any other reply.
+          const turn = within?.plannerTurn;
+          if (turn) {
+            const remembered = rememberedTurns(readChatMetadata(session), now);
+            await tx.execute("UPDATE chat_sessions SET metadata_json = jsonb_set(COALESCE(NULLIF(metadata_json, ''), '{}')::jsonb, '{plannerTurns}', $1::jsonb)::text WHERE id = $2",
+              [JSON.stringify({ last: turn.last, at: now, lines: [...(remembered?.lines ?? []), turn.line].slice(-6) }), session.id]);
+          }
+          const outboundMessage = await insertOutboundWhatsAppMessage(tx, session, provider, textInputPrompt(body), now);
+          // The next reading is told what Neo asked.
+          if (within) await tx.execute("UPDATE message_events SET parsed_intent = concat_ws(' ', parsed_intent, $2::text) WHERE id = $1", [outboundMessage.id, ASKED_MEANING]);
+          return { outboundMessage, supersedes: true };
+        },
+      });
+    }
+  }
   let unreadHomeMessage: ConversationPlan | undefined;
   const ordinaryPrivateTurn = async (turn: WhatsAppInboundWebhookEvent) => {
     let unread = false;
@@ -980,7 +1029,8 @@ export async function ingestWhatsAppWebhook(
     setsHomeAside: async () => {
       if (conversationSupportHold || lexicalSupportRequested || input.lateEvent || event.forwarded || hasSensitiveIdentityEvent(event)) return;
       try {
-        const plan = withinCapabilities(await conversationPlanner.plan({ ...await inputForPlan(), body: turn.body }), offered);
+        const plan = withinCapabilities((turn.body === event.body ? reading : undefined)
+          ?? await conversationPlanner.plan({ ...await inputForPlan(), body: turn.body }), offered);
         unread = Boolean(plan.unclear);
         if (plan.unclear && turn.body === event.body) unreadHomeMessage = plan;
         return (plan.purpose === "leave_home" || plan.purpose === "stop_home") && choosesOnlyPurpose(plan) ? { purpose: plan.purpose, item: plan.openItem } : undefined;
@@ -1152,7 +1202,7 @@ export async function ingestWhatsAppWebhook(
   } else {
     try {
       // One reading per message: one already made for a home rule is used again.
-      const proposed = unreadHomeMessage ?? await conversationPlanner.plan(await inputForPlan());
+      const proposed = reading ?? unreadHomeMessage ?? await conversationPlanner.plan(await inputForPlan());
       proposedIntent = proposed.intent;
       // Owning a shop is not asking about it. A shop read the planner did not spell out is ordinary conversation too.
       const within = withinCapabilities(proposed, offered);
@@ -11776,6 +11826,7 @@ const INTENT_CLARIFICATION_QUESTIONS: Readonly<Record<ChatIntent, string>> = {
   unknown: "What would you like Neo to help you with?",
 };
 
+const COULD_NOT_READ = "Sorry, I couldn’t read that just now. Please send it again.\n\nTo reach a person on the team, reply “human”.";
 const SAY_IT_ANOTHER_WAY = "I’m not sure what you mean. Can you say it another way, or tell me what you want me to do?";
 /** Marks the reply that asked, so only that question is handed to the next reading. */
 const ASKED_MEANING = "asked_meaning";

@@ -38,7 +38,7 @@ test("signed Native turns resume the right rental after shopping and review a ch
             location: purpose === "change_home" ? "Yaba" : "", deliveryTiming: "", minimumPriceNaira: 0,
             maximumPriceNaira: 0, orderReference: "", otherWishes: "", requestedVariants: [] } } };
     if (request.tools) {
-      const record = request.tools[0].parameters.properties.record.enum.find((value: string) => value.startsWith("home search: "));
+      const record = request.tools[0].parameters.properties.record?.enum.find((value: string) => value.startsWith("home search: "));
       const [name, args] = purpose === "resume_home" || purpose === "change_home"
         ? ["use_saved_record", { record, words: "", operation: purpose === "resume_home" ? "show" : "revise" }]
         : purpose === "unclear" ? ["ask_which", { question: "Which one?" }] : ["talk", {}];

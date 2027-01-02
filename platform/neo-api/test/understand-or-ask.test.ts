@@ -156,7 +156,7 @@ test("a home rule gives up a message the planner could not read", async () => {
     const reply = await send(phone, body, { plan: UNCLEAR, seen });
     assert.equal(seen.length, 1, body);
     assert.doesNotMatch(reply.text, /rent, buy or book/, body);
-    assert.match(reply.text, body === LATER ? /change your price/ : /haven’t done the rest/, body);
+    assert.match(reply.text, /change your price/, body);
   }
 });
 

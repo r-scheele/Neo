@@ -359,7 +359,8 @@ test("signed planner hints can open a review but never grant consent", async t =
   handlers = runtime(true);
   failure = true;
   await send("+2348019700083", "How do I change settings?");
-  assert.deepEqual(generated, ["assist"]);
+  // Nothing answers a message that could not be read.
+  assert.deepEqual(generated, []);
   // The same sentence wherever the home search stands. Fixed rules cannot tell it from a request, so the planner is asked first.
   const later = "Let’s come back to this apartment search later";
   const nothing = "Okay, we can come back to it later. Nothing changed.";

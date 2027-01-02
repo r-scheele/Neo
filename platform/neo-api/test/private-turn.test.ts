@@ -19,7 +19,7 @@ const count = async () => (await db.query("SELECT task_id FROM neo_reminders")).
 async function send(body: string, messageType: "text" | "interactive" | "image" = "text", fromPhoneNumber = phone, eventId = randomUUID()) {
   const result = await ingestWhatsAppWebhook(db, {
     verifiedEvent: { eventId, providerMessageId: eventId, fromPhoneNumber, channelRoute: route, body, messageType, rawPayload: {} },
-    conversationPlanner: { ...mockConversationPlanner, plan() { throw new Error("unexpected planner"); } },
+    conversationPlanner: mockConversationPlanner,
     privateTurnsEnabled: true, homesBrowseTenantId: "neo-homes",
     reminderDeliveryAvailable: async (channel, sender, dueAt, tx) => {
       assert.equal(channel.routeId, route.routeId);
@@ -155,7 +155,7 @@ test("private football questions skip assistant guesses and suggest reminders on
       verifiedEvent: { eventId, providerMessageId: eventId, fromPhoneNumber: sender, channelRoute: route,
         body: "When is Arsenal playing?", messageType: "text", rawPayload: {} },
       privateTurnsEnabled: true, assistantToolsEnabled: true,
-      conversationPlanner: { ...mockConversationPlanner, plan() { throw new Error("unexpected planner"); },
+      conversationPlanner: { ...mockConversationPlanner,
         async assist() { throw new Error("unexpected assistant"); } },
       reminderDeliveryAvailable: async (channel, phone, at, tx) => {
         checked = channel.routeId === route.routeId && phone === sender && !!tx && Number.isFinite(Date.parse(at));
