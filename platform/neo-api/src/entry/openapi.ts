@@ -308,7 +308,7 @@ export function createOpenApiDocument(env: RuntimeEnv): OpenApiDocument {
           type: "object",
           additionalProperties: false,
           required: ["ok", "appEnv", "environment", "certificationEnvironment", "sharedWabaAcknowledged",
-            "applicationRelease", "applicationImageDigest", "providerEnvironment", "mockProvidersEnabled", "closedBeta", "publicTesting", "capabilityTruth"],
+            "applicationRelease", "applicationImageDigest", "providerEnvironment", "mockProvidersEnabled", "whatsappMocked", "closedBeta", "publicTesting", "capabilityTruth"],
           properties: {
             ok: { type: "boolean", const: true },
             appEnv: { type: "string", enum: ["local", "test", "staging", "production"] },
@@ -319,9 +319,10 @@ export function createOpenApiDocument(env: RuntimeEnv): OpenApiDocument {
             applicationImageDigest: { type: "string" },
             providerEnvironment: { type: "string", description: "Non-secret exact-target environment label used for provider evidence." },
             mockProvidersEnabled: { type: "boolean" },
+            whatsappMocked: { type: "boolean" },
             publicTesting: {
-              type: "object", additionalProperties: false, required: ["commerce", "homes"],
-              properties: { commerce: { type: "boolean" }, homes: { type: "boolean" } },
+              type: "object", additionalProperties: false, required: ["commerce", "homes", "stagingOpenAccess"],
+              properties: { commerce: { type: "boolean" }, homes: { type: "boolean" }, stagingOpenAccess: { type: "boolean" } },
             },
             capabilityTruth: { type: "object" },
             closedBeta: {

@@ -101,3 +101,31 @@ its official USD rate-card/volume-tier CSV links (downloaded 2026-12-24).
   call" by plan, not a NIN-specific rate -> null/unverified. **MinIO AIStor:** free single-node;
   paid Enterprise Lite/Enterprise are custom quotes -> null/unverified. **Sendbox/Kwik:** quote-based,
   no public list price; Kwik DNS failed and Sendbox `/pricing` returned 404.
+
+## Load WhatsApp costs on staging
+
+Use the migrated staging API container. First confirm that the checked-in Nigeria USD WhatsApp card
+still applies to the account. Stop if it has changed. Obtain `databaseTargetSha256` independently
+from the intended staging server’s `GET /health/providers`. Use the staging environment and its
+production exclusion lists. The command rejects test schema overrides and database URL parameters
+other than `sslmode`.
+
+Provide a JSON object in a private file with these fields. An operator must verify the quote against
+the cited source. The command checks the evidence fields offline and does not fetch or verify a feed.
+
+- Set `currency` to `USD` and `confidence` to `verified`.
+- Set `ngnPerUsd` to a positive decimal **string** in naira per US dollar, numerically equal to kobo per US cent.
+- Supply a public HTTPS `sourceUrl` without credentials and UTC dates `effectiveOn`, `verifiedOn` and
+  `expiresOn` in YYYY-MM-DD format. The quote must already apply and expiry is exclusive.
+
+From `platform/neo-api`, run:
+
+```sh
+node --import tsx scripts/import-staging-whatsapp-pricing.ts "$STAGING_TARGET_SHA256" "$VERIFIED_FX_FILE"
+```
+
+The command loads only verified Meta WhatsApp NG/USD records from the linked JSON and the supplied
+USD quote in one transaction. Repeating identical inputs adds nothing. A different existing NG WhatsApp
+card, a conflicting same-day quote or a newer active quote stops the import. No template approvals,
+sends or spending permissions are created. Check locally with an isolated PostgreSQL test database
+using `node --import tsx --test test/staging-whatsapp-pricing.test.ts`.

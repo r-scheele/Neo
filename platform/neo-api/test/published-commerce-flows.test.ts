@@ -1,3 +1,4 @@
+import "./support/block-network";
 import assert from "node:assert/strict";
 import { createHmac } from "node:crypto";
 import test from "node:test";
@@ -12,6 +13,7 @@ import { mockLogisticsProvider } from "../src/shared/shipments";
 import type { WhatsAppOutboundMessage } from "../src/shared/whatsapp-contracts";
 import { createMetaWhatsAppProvider, mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 import { whatsappRouteDirectoryFromEnv } from "../src/shared/whatsapp-routing";
+import { seedExistingSeller } from "./support/existing-seller";
 import { mockConversationPlanner } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
 
 const commerceRoute = (routeId: string, businessAccountId: string, phoneNumberId: string) => ({
@@ -79,6 +81,7 @@ for (const [accountId, phoneNumberId, expected] of [["waba-published", "phone-pu
     const secret = "flow-route-test-secret";
     const sent: WhatsAppOutboundMessage[] = [];
     try {
+      await seedExistingSeller(db, "+2348019191919");
       const rawBody = JSON.stringify({
         object: "whatsapp_business_account",
         entry: [{ id: accountId, changes: [{ field: "messages", value: {

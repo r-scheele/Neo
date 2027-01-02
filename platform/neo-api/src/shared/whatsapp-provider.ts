@@ -1,9 +1,12 @@
+import { isWithheldMessage, redactSecrets, redactSecretsDeep, WITHHELD_IDENTITY_MESSAGE, WITHHELD_MESSAGE } from "./secret-redaction";
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import { ProviderResponseError } from "./durable-queue";
 import type { RuntimeEnv } from "./env";
 import { isBuyerCheckoutFlowKey } from "./whatsapp-flow-contracts";
 import type { MessageType, WhatsAppProvider, WhatsAppInboundWebhookEvent, MetaWhatsAppProviderConfig, WhatsAppOutboundMessage, WhatsAppInteractiveMessage } from "./whatsapp-contracts";
 import type { OpenAiConversationPlannerConfig, ConversationPlannerInput, ConversationPlan, ConversationPlanner, ConversationPlannerCapture } from "./commerce-conversation-contracts";
+import { sensitiveCheckoutFields } from "./checkout-address-privacy";
+import { sendOnce } from "./send-once";
 
 export function isMetaWhatsAppNonMessageWebhook(rawBody: string): boolean {
   try {
@@ -172,6 +175,7 @@ export function createMetaWhatsAppProvider(config: MetaWhatsAppProviderConfig): 
           body,
         },
         message.commandContext?.timeoutMs ?? requestTimeoutMs,
+        sendOnce,
       );
       const payload = await responseJsonOrText(response);
       if (!response.ok) {
@@ -259,6 +263,22 @@ export function createNeoJsonPlannerTransportFromEnv(env: RuntimeEnv, requestTim
   });
 }
 
+// Every hosted planner, reply and check request passes here. Only what came from people is rewritten, not Neo's prompts.
+function redactUserInput(payload: unknown): unknown {
+  const root = recordValue(payload);
+  if (!root || !Array.isArray(root.input)) return payload;
+  return { ...root, input: root.input.map((entry) => {
+    const item = recordValue(entry);
+    if (item?.role !== "user") return entry;
+    if (typeof item.content !== "string") return { ...item, content: redactSecretsDeep(item.content) };
+    try {
+      return { ...item, content: JSON.stringify(redactSecretsDeep(JSON.parse(item.content))) };
+    } catch {
+      return { ...item, content: redactSecrets(item.content) };
+    }
+  }) };
+}
+
 export function createOpenAiJsonPlannerTransport(config: OpenAiConversationPlannerConfig) {
   const apiKey = required(config.apiKey, "OpenAI API key");
   const model = optional(config.model) ?? DEFAULT_OPENAI_CONVERSATION_MODEL;
@@ -279,7 +299,7 @@ export function createOpenAiJsonPlannerTransport(config: OpenAiConversationPlann
             authorization: `Bearer ${apiKey}`,
             "content-type": "application/json",
           },
-          body: JSON.stringify(buildPayload(model)),
+          body: JSON.stringify(redactUserInput(buildPayload(model))),
           signal,
         },
         requestTimeoutMs,
@@ -314,6 +334,12 @@ export function createOpenAiJsonPlannerTransport(config: OpenAiConversationPlann
 export function createOpenAiConversationPlannerProvider(config: OpenAiConversationPlannerConfig, bindings: { payload: (model: string, input: ConversationPlannerInput) => unknown; interpret: (output: Record<string, unknown>, input: ConversationPlannerInput) => ConversationPlan; promptVersion: string; schemaVersion: string }): ConversationPlanner {
   const { model, maximumAttempts, generate } = createOpenAiJsonPlannerTransport(config);
   const capturePlan = async (input: ConversationPlannerInput): Promise<ConversationPlannerCapture> => {
+    // Replay capture comes straight here with the stored body, so the webhook's own guard does not cover it.
+    if (isWithheldMessage(input.body)) {
+      const proposedOutput = { intent: "unknown", roleContext: "unknown", confidence: 1, replyMode: "text", action: "none", selectionIndex: 0,
+        needsClarification: false, clarificationQuestion: "", language: "en-NG", reason: "The message was withheld before planning" };
+      return { proposedOutput, effectiveOutput: bindings.interpret(proposedOutput, input) };
+    }
     const { proposedOutput, providerResponseId, providerUsage } = await generate((model) => bindings.payload(model, input));
     return {
       proposedOutput,
@@ -348,19 +374,69 @@ export function isSensitiveIdentityMessage(body: string | undefined): boolean {
   return /\b(?:nin|bvn|account\s*(?:number|no\.?|#)|otp|one[- ]time\s+(?:password|code)|provider\s+token|verification\s+token)\b/i.test(body ?? "");
 }
 
+// Neo's own button ids. “pw:” would otherwise read as “password”, and a generated UUID can hold four groups of
+// digits that look like a card number. Only an id the current reply really carries is kept.
+const UUID = "[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}";
+const DIGEST = "[0-9a-f]{64}";
+const CONSENT_ID = `confirm_order:${UUID}:${DIGEST}|(?:dismiss_checkout|(?:confirm|cancel)_(?:acceptance|dispatch)):${UUID}`;
+// Every shape Neo emits as a button or list id. Add a new one here; a UUID alone earns no exemption.
+const ACTION_ID = new RegExp(`^(?:${[
+  CONSENT_ID,
+  "pw:(?:(?:rent|edit|replace|activity|allow|which):)?[0-9a-f]{32}",
+  `rt:(?:due:(?:done|snooze|reschedule):)?${UUID}:\\d+`,
+  `neo-notification:${UUID}:\\d`,
+  `confirm_(?:cancel_order|refund_request|group_deal|privacy_request):${UUID}:${DIGEST}`,
+  `(?:cancel_privacy_request|edit_checkout|confirm_shop_name|continue_shop|listing):${UUID}`,
+  `(?:confirm|cancel)_publish:${UUID}`,
+  `(?:confirm|edit|cancel)_follow_up:${UUID}`,
+  `sale:(?:save|review|photo|discard|keep|cancel):(?:\\d+:)?${UUID}`,
+  `delivery:(?:status|cancel):${UUID}`,
+  `saved-request:(?:offer|confirm|discard|allow):${UUID}`,
+  `saved-request:(?:show|edit|pause|resume|fulfil|silence|cancel|each|daily|budget:\\d+):${UUID}:\\d+`,
+  `homes:(?:interest|decline|withdraw-interest|lister-decline|connection:not-now|lister-consent(?::${UUID})?):${UUID}`,
+  `homes:(?:actions|costs|detail|details|note|note:menu|note:view|save|remove|visit|question|support|visitstatus):${UUID}`,
+  `homes:visit:(?:cancel|reschedule|outcome):${UUID}:\\d+`,
+  `homes:outcome:${UUID}:\\d+:(?:interested|rejected|needs_answers|unavailable|found_home|no_show)`,
+  `homes:media:(?:(?:photos|resend):${UUID}:[a-z0-9_-]+|tour:${UUID}|replay:${UUID}:${UUID}:\\d+)`,
+  `homes:listing-relationship:${UUID}:[a-z_]+(?::confirmed)?`,
+  `homes:search:(?:confirm|keep):${UUID}(?::${DIGEST})?`,
+  `confirm:homes:(?:publish_listing|permit_matched_media|permit_matched_videos|accept_self_visit):${UUID}:${DIGEST}`,
+  `cancel:confirm:homes:publish_listing:${UUID}:${DIGEST}`,
+].join("|")})$`);
+// Handlers read some ids in any letter case, so anything being refused is matched that way too.
+const ANY_CASE_ACTION_ID = new RegExp(ACTION_ID.source, "i");
+// These act on their text alone. Reminder, property-watch and notification ids already need a tap.
+const TYPED_CONSENT_ID = new RegExp(`^(?:${CONSENT_ID})$`, "i");
+const REMOVED_BUTTON_CODE = "[BUTTON CODE REMOVED]";
+
 export function redactSensitiveIdentityEvent(event: WhatsAppInboundWebhookEvent): WhatsAppInboundWebhookEvent {
-  const redact = (value: string) => value
+  const isTap = event.messageType === "interactive" || event.messageType === "template";
+  const tappedField = isTap && event.body && ACTION_ID.test(event.body) ? currentReplyField(event.rawPayload, event.body) : undefined;
+  const tappedId = tappedField && event.body;
+  // A button id that was typed, or arrived without being the reply's own id, must not act.
+  const unboundId = !tappedId && event.body && (isTap ? ANY_CASE_ACTION_ID : TYPED_CONSENT_ID).test(event.body.trim()) ? event.body.trim() : undefined;
+  const dropUnbound = (value: string) => unboundId && value.trim() === unboundId ? REMOVED_BUTTON_CODE : value;
+  // Outside the reply's own id field, a string that is only a button id is removed from the stored payload.
+  const dropButtonId = (value: string) => ANY_CASE_ACTION_ID.test(value.trim()) ? REMOVED_BUTTON_CODE : value;
+  const redact = (value: string) => dropUnbound(redactSecrets(value)
     .replace(/(\b(?:provider\s+|verification\s+)?token\s*(?:is|:|=)?\s*)[A-Za-z0-9._-]{4,}/gi, "$1[REDACTED SECRET]")
     .replace(/\b(?:Bearer\s+)?(?:tok|sk|pk|access|refresh|provider|verification)[_-](?:live|test)?[_-]?[A-Za-z0-9._-]{4,}\b/gi, "[REDACTED SECRET]")
-    .replace(/\b\d{4,12}\b/g, "[REDACTED SECRET]");
+    .replace(/\b\d{4,12}\b/g, "[REDACTED SECRET]"));
+
+  const clean = (text: string | undefined) => text && (isSensitiveIdentityMessage(text)
+    ? redactSecrets(text) === WITHHELD_MESSAGE ? WITHHELD_IDENTITY_MESSAGE : redact(text)
+    : dropUnbound(redactSecrets(text)));
+  // A display label is never a choice, so one that is only a button id is removed like the raw copy of it.
+  const label = (text: string) => clean(dropButtonId(text));
 
   const buyerCheckoutFlowResponse = isBuyerCheckoutFlowKey(event.flowResponse?.flow_type)
     || isBuyerCheckoutFlowKey(event.flowResponse?.flow_key);
+  const blocked = buyerCheckoutFlowResponse && event.flowResponse ? sensitiveCheckoutFields(event.flowResponse) : [];
   const redactedFlowResponse = event.flowResponse
     ? buyerCheckoutFlowResponse
       ? Object.fromEntries(Object.entries(event.flowResponse).map(([key, value]) => [
         key,
-        isSensitiveStructuredKey(key) ? "[REDACTED SECRET]" : value,
+        isSensitiveStructuredKey(key) || blocked.includes(key) ? "[REDACTED SECRET]" : value,
       ])) as Record<string, string>
       : redactSensitivePayload(event.flowResponse, redact) as Record<string, string>
     : undefined;
@@ -370,10 +446,50 @@ export function redactSensitiveIdentityEvent(event: WhatsAppInboundWebhookEvent)
 
   return {
     ...event,
-    body: isSensitiveIdentityMessage(event.body) && event.body ? redact(event.body) : event.body,
+    body: event.body && (tappedId ?? clean(event.body)),
+    // The body can be a copy of any of these, and the whole event is stored.
+    ...(event.buttonText ? { buttonText: label(event.buttonText) } : {}),
+    ...(event.media?.fileName ? { media: { ...event.media, fileName: label(event.media.fileName) } } : {}),
+    ...(event.location ? { location: { ...event.location,
+      ...(event.location.name ? { name: label(event.location.name) } : {}),
+      ...(event.location.address ? { address: label(event.location.address) } : {}) } } : {}),
     flowResponse: redactedFlowResponse,
-    rawPayload: redactSensitivePayload(event.rawPayload, redact),
+    // The original nfm_reply also carries an encoded copy of the address.
+    rawPayload: blocked.length ? {} : keepTappedId(event.rawPayload,
+      redactSensitivePayload(event.rawPayload, (value) => dropButtonId(redact(value))), tappedField),
   };
+}
+
+// The one reply the message declares. Two replies, or a kind that disagrees with its type, is neither.
+function interactiveReply(interactive: Record<string, unknown> | undefined): Record<string, unknown> | undefined {
+  const button = recordValue(interactive?.button_reply), list = recordValue(interactive?.list_reply);
+  const type = stringValue(interactive?.type);
+  if ((button && list) || (type && type !== (button ? "button_reply" : "list_reply"))) return undefined;
+  return button ?? list;
+}
+
+type ReplyField = { holder: Record<string, unknown> | undefined; key: string; id: string };
+
+// The field that carries the current message's own id. Normalized events have no provider reply to compare with.
+function currentReplyField(raw: unknown, id: string): ReplyField | undefined {
+  const root = recordValue(raw);
+  const message = firstMetaMessage(raw) ?? root;
+  // A mock event is its own raw payload, so its tapped id sits in the top-level body.
+  if (!message?.interactive && !message?.button && !root?.entry) return { holder: root, key: "body", id };
+  const isTemplate = message?.type === "button" || !message?.interactive;
+  const holder = isTemplate ? recordValue(message?.button) : interactiveReply(recordValue(message?.interactive));
+  const key = isTemplate ? "payload" : "id";
+  return holder?.[key] === id ? { holder, key, id } : undefined;
+}
+
+// Puts the tapped id back in the one field that carried it.
+function keepTappedId(original: unknown, redacted: unknown, field: ReplyField | undefined): unknown {
+  if (!field) return redacted;
+  if (Array.isArray(original) && Array.isArray(redacted)) return original.map((item, index) => keepTappedId(item, redacted[index], field));
+  const from = recordValue(original), to = recordValue(redacted);
+  if (!from || !to) return redacted;
+  return Object.fromEntries(Object.entries(to).map(([key, item]) =>
+    [key, from === field.holder && key === field.key && from[key] === field.id ? from[key] : keepTappedId(from[key], item, field)]));
 }
 
 function redactSensitivePayload(value: unknown, redact: (value: string) => string, key?: string): unknown {
@@ -387,7 +503,7 @@ function redactSensitivePayload(value: unknown, redact: (value: string) => strin
 
 export function isSensitiveStructuredKey(key: string | undefined): boolean {
   const normalized = (key ?? "").toLowerCase().replace(/[^a-z0-9]/g, "");
-  return /^(?:nin|bvn|accountnumber|accountno|otp|onetimepassword|onetimecode|flowtoken|providertoken|verificationtoken|accesstoken|refreshtoken|authorization|secret|secretkey)$/.test(normalized);
+  return /^(?:nin|bvn|accountnumber|accountno|otp|onetimepassword|onetimecode|flowtoken|providertoken|verificationtoken|accesstoken|refreshtoken|authorization|secret|secretkey|pin|cardpin|password|passcode|cvv|cvc|securitycode)$/.test(normalized);
 }
 
 function openAiOutputText(payload: unknown): string {
@@ -571,6 +687,65 @@ export function metaWhatsAppStatusReceipts(rawBody: string) {
   return receipts;
 }
 
+// Short words only: no digits, so a number or reference can never pass as a pricing value.
+const pricingWord = (value: unknown) => {
+  const word = stringValue(value);
+  return word && /^[A-Za-z_-]{1,40}$/.test(word) ? word : undefined;
+};
+
+/**
+ * What a status receipt says about pricing, limited to known fields. Covers receipts with or without callback
+ * data. `providerReference` is for matching in memory only: it can encode the recipient's number, so store the
+ * hash in `pricing`. Evidence only: it states no amount, cost or permission to send.
+ * Call only on a signature-verified body.
+ */
+export function metaWhatsAppPricingEvidence(rawBody: string) {
+  const evidence: Array<{
+    address: NonNullable<ReturnType<typeof metaChannelAddress>>;
+    providerReference: string;
+    pricing: {
+      providerReferenceSha256: string; status: string; occurredAt?: string;
+      billable?: boolean; pricingModel?: string; category: string; type?: string; subtype?: string;
+    };
+  }> = [];
+  let payload: Record<string, unknown> | undefined;
+  try {
+    payload = recordValue(JSON.parse(rawBody) as unknown);
+  } catch {
+    return evidence;
+  }
+  if (payload?.object !== "whatsapp_business_account") return evidence;
+  for (const entry of arrayValue(payload.entry)) {
+    const account = recordValue(entry);
+    for (const change of arrayValue(account?.changes)) {
+      const value = recordValue(recordValue(change)?.value);
+      const address = metaChannelAddress(account, value);
+      if (!address) continue;
+      for (const item of arrayValue(value?.statuses)) {
+        const status = recordValue(item);
+        const pricing = recordValue(status?.pricing);
+        const category = pricingWord(pricing?.category);
+        const reference = stringValue(status?.id);
+        const state = status?.status;
+        if (!category || !reference || !/^[A-Za-z0-9._:=+-]{1,512}$/.test(reference)
+          || (state !== "sent" && state !== "delivered" && state !== "read" && state !== "failed")) continue;
+        const seconds = stringValue(status?.timestamp);
+        const billable = pricing?.billable;
+        const pricingModel = pricingWord(pricing?.pricing_model);
+        const type = pricingWord(pricing?.type);
+        const subtype = pricingWord(pricing?.subtype);
+        evidence.push({ address, providerReference: reference, pricing: {
+          providerReferenceSha256: createHash("sha256").update(reference).digest("hex"), status: state,
+          ...(seconds && /^\d{1,11}$/.test(seconds) && { occurredAt: new Date(Number(seconds) * 1000).toISOString() }),
+          ...(typeof billable === "boolean" && { billable }),
+          ...(pricingModel && { pricingModel }), category, ...(type && { type }), ...(subtype && { subtype }),
+        } });
+      }
+    }
+  }
+  return evidence;
+}
+
 function metaOccurredAt(message: Record<string, unknown>): string | undefined {
   const timestamp = stringValue(message.timestamp);
   if (!timestamp || !/^\d+$/.test(timestamp)) return undefined;
@@ -580,6 +755,15 @@ function metaOccurredAt(message: Record<string, unknown>): string | undefined {
 function metaForwarded(message: Record<string, unknown>): boolean {
   const context = recordValue(message.context);
   return context?.forwarded === true || context?.frequently_forwarded === true;
+}
+
+// Ordinary chat normalizes punctuation away. A sign-in must come from the exact signed sender.
+export function isDirectMetaText(event: WhatsAppInboundWebhookEvent): boolean {
+  const message = firstMetaMessage(event.rawPayload);
+  const from = stringValue(message?.from);
+  return message?.type === "text" && !!from && /^\+?[1-9]\d{6,14}$/.test(from)
+    && (from.startsWith("+") ? from : "+" + from) === event.fromPhoneNumber
+    && !event.forwarded && event.messageType === "text";
 }
 
 function firstMetaMessage(payload: unknown): Record<string, unknown> | undefined {
@@ -703,17 +887,15 @@ function metaMessageBody(message: Record<string, unknown>): string | undefined {
 
   if (messageType === "interactive") {
     const interactive = recordValue(message.interactive);
-    const buttonReply = recordValue(interactive?.button_reply);
-    const listReply = recordValue(interactive?.list_reply);
-
+    const reply = interactiveReply(interactive);
     const flow = recordValue(interactive?.nfm_reply);
-    return stringValue(buttonReply?.id) ?? stringValue(listReply?.id) ?? stringValue(buttonReply?.title) ?? stringValue(listReply?.title) ?? (flow ? "flow completed" : undefined);
+    return stringValue(reply?.id) ?? replyLabel(reply?.title) ?? (flow ? "flow completed" : undefined);
   }
 
   if (messageType === "button") {
     // Template quick reply: the control id arrives in button.payload; text is a display-only fallback.
     const button = recordValue(message.button);
-    return stringValue(button?.payload) ?? stringValue(button?.text);
+    return stringValue(button?.payload) ?? replyLabel(button?.text);
   }
 
   if (messageType === "order") {
@@ -721,6 +903,12 @@ function metaMessageBody(message: Record<string, unknown>): string | undefined {
   }
 
   return undefined;
+}
+
+// A label stands in for a missing id, but one shaped like a button id is not a choice.
+function replyLabel(value: unknown): string | undefined {
+  const label = stringValue(value);
+  return label && ANY_CASE_ACTION_ID.test(label.trim()) ? undefined : label;
 }
 
 /** The visible label of a tapped template quick reply or interactive reply title. */
@@ -1010,13 +1198,13 @@ function metaInteractivePayload(interactive: WhatsAppInteractiveMessage): Record
   return payload;
 }
 
-async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number): Promise<Response> {
+async function fetchWithTimeout(url: string, init: RequestInit, timeoutMs: number, send: (url: string, init: RequestInit) => Promise<Response> = fetch): Promise<Response> {
   const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), timeoutMs);
 
   try {
     const signal = init.signal ? AbortSignal.any([init.signal, controller.signal]) : controller.signal;
-    return await fetch(url, { ...init, signal });
+    return await send(url, { ...init, signal });
   } finally {
     clearTimeout(timeout);
   }
