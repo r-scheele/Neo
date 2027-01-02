@@ -280,6 +280,14 @@ const ASKS_FOR_A_PERSON = [
   "abeg give me una customer care number",
 ];
 const ONLY_MENTIONS_ONE = [
+  "I don't want you to transfer me to support",
+  "I don't want you to connect me to a human",
+  "I don't wish to speak to your staff",
+  "Do I need to talk to support?",
+  "Why would I want to talk to your manager?",
+  "I need a real agent for this property",
+  "I need a person for this job",
+  "I want to talk to someone about opening an account at GTBank",
   "In French, how do I ask to speak to a live agent?",
   "Write a short skit where a robot asks to speak to a human",
   "I want to join the Neo support team",
