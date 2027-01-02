@@ -1,12 +1,14 @@
+import { eraseParticipantDeliveries } from "../commerce/personal-delivery";
 import { eraseParticipantNotifications } from "./notifications/store";
-import { eraseLinkedHomesParticipant, HOMES_ERASURE_HOLD_DAYS, HOMES_STAFF_AUDIT_ENTITY_TYPES } from "../homes/homes-privacy";
+import { CHAT_HOME_PARTICIPANTS, eraseHomesParticipants, HOMES_ERASURE_HOLD_DAYS, HOMES_STAFF_AUDIT_ENTITY_TYPES } from "../homes/homes-privacy";
 import { randomUUID } from "node:crypto";
+import { eraseParticipantDemandRequests } from "../neo-core/demand-requests";
 import { eraseParticipantProfileMemory, hasParticipantProfileMemory } from "../neo-core/profile-memory";
 import { erasePersonalNeoTasks, hasPersonalNeoTasks, neoTaskPrivacyReference, stopPersonalNeoTasks } from "../neo-core/task-privacy";
 
 import { type AuditActor, insertAuditLogAsync } from "./audit";
 import type { AppDatabase } from "./db";
-import { canonicalParticipantPhoneKeyOf, isCanonicalHomesPhone, withCanonicalParticipantLock } from "./identity";
+import { canonicalParticipantPhoneKeyOf, homesErasurePhoneKey, withCanonicalParticipantLock } from "./identity";
 import { createPlatformLifecycleRecorder } from "./platform/domain-observability";
 import { fulfilRetentionPrivacyDeletion } from "./saved-intents";
 import type { UploadStorage } from "./uploads";
@@ -29,6 +31,7 @@ export type PrivacyFulfilmentReasonCode =
   | "provider_evidence_required"
   | "legal_hold_applied"
   | "dependency_pending"
+  | "homes_participant_shared"
   | "postcondition_failed"
   | "execution_failed"
   | "historical_completion_unassessed";
@@ -112,6 +115,13 @@ export type RunPrivacyFulfilmentInput = {
 };
 
 /**
+ * What Neo asked this person about their home search on WhatsApp, answered or not. These rows are kept under the canonical user,
+ * so Homes erasure, which looks for the participant, leaves them. Staff actions have other types and stay with Homes erasure.
+ */
+export const HOMES_CHAT_QUESTIONS = `(domain = 'homes' AND action_type IN ('property_kind', 'which_home', 'property_watch', 'replace_search',
+  'change_rent', 'change_search', 'activate_search', 'pause_search', 'resume_search', 'delete_search', 'complete_search'))`;
+
+/**
  * Audit rows a Homes erasure hold still keeps for staff ($4 is the erased number): the held report,
  * and the held listing when the number's participant listed it. Release erases them.
  */
@@ -160,7 +170,27 @@ const identityHandler = defineHandler({
         + (SELECT COUNT(*) FROM neo_notification_windows WHERE participant_id = $1)
         + (SELECT COUNT(*) FROM neo_notification_ingress WHERE phone = $4)
         + (SELECT COUNT(*) FROM neo_job_daily_reports WHERE participant_id = $1)
-        + (SELECT COUNT(*) FROM homes_participants WHERE user_id = $1) AS count`,
+        + (SELECT COUNT(*) FROM neo_demand_requests WHERE participant_id = $1)
+        + (SELECT COUNT(*) FROM neo_demand_reviews WHERE participant_id = $1)
+        + (SELECT COUNT(*) FROM personal_delivery_arrangements WHERE buyer_id = $1 OR owner_id = $1)
+        + (SELECT COUNT(*) FROM platform_pending_confirmations WHERE domain = 'personal-delivery' AND actor_id = $1)
+        + (SELECT COUNT(*) FROM platform_pending_confirmations WHERE actor_id = $1 AND (domain IN ('web-handoff', 'reminder-chat') OR ${HOMES_CHAT_QUESTIONS}))
+        + (SELECT COUNT(*) FROM item_interest_challenges WHERE user_id=$1)
+        + (SELECT COUNT(*) FROM item_interest_sessions WHERE user_id=$1)
+        + (SELECT COUNT(*) FROM item_interests WHERE $1 IN (buyer_id,owner_id))
+        + (SELECT COUNT(*) FROM item_blocks WHERE $1 IN (blocker_id,blocked_id))
+        + (SELECT COUNT(*) FROM item_reports WHERE $1 IN (reporter_id,subject_id))
+        + (SELECT COUNT(*) FROM platform_pending_confirmations WHERE domain='item-interest'
+          AND (actor_id=$1 OR canonical_payload_json::jsonb->>'recipient'=$1))
+        + (SELECT COUNT(*) FROM commerce_web_challenges WHERE user_id = $1)
+        + (SELECT COUNT(*) FROM commerce_web_sessions WHERE user_id = $1)
+        + (SELECT COUNT(*) FROM personal_item_links JOIN personal_web_submissions USING (reference) WHERE user_id = $1)
+        + (SELECT COUNT(*) FROM personal_web_submissions WHERE user_id = $1)
+        + (SELECT COUNT(*) FROM personal_web_decisions WHERE user_id = $1)
+        + (SELECT COUNT(*) FROM personal_review_grants WHERE user_id = $1)
+        + (SELECT COUNT(*) FROM personal_web_reviews WHERE reviewer_user_id = $1)
+        + (SELECT COUNT(*) FROM homes_participants WHERE user_id = $1)
+        + (SELECT COUNT(*) ${CHAT_HOME_PARTICIPANTS}) AS count`,
       [subject.userId, subject.requestId, deletedSubjectReference(subject), subject.phoneNumber],
     );
     return Number(row?.count ?? 0) > 0
@@ -176,6 +206,24 @@ const identityHandler = defineHandler({
     );
     await eraseParticipantNotifications(db, subject.userId, now);
     await db.execute("DELETE FROM neo_job_daily_reports WHERE participant_id = $1", [subject.userId]);
+    await eraseParticipantDemandRequests(db, subject.userId);
+    await eraseParticipantDeliveries(db, subject.userId);
+    await db.execute(`DELETE FROM platform_pending_confirmations WHERE actor_id = $1 AND (domain IN ('web-handoff', 'reminder-chat') OR ${HOMES_CHAT_QUESTIONS})`, [subject.userId]);
+    await db.execute("DELETE FROM item_interest_challenges WHERE user_id=$1", [subject.userId]);
+    await db.execute("DELETE FROM item_interest_sessions WHERE user_id=$1", [subject.userId]);
+    await db.execute("DELETE FROM item_interests WHERE $1 IN (buyer_id,owner_id)", [subject.userId]);
+    await db.execute("DELETE FROM item_blocks WHERE $1 IN (blocker_id,blocked_id)", [subject.userId]);
+    await db.execute("DELETE FROM item_reports WHERE NOT legal_hold AND $1 IN (reporter_id,subject_id)", [subject.userId]);
+    await db.execute("UPDATE item_reports SET reporter_id=NULL WHERE reporter_id=$1", [subject.userId]);
+    await db.execute("UPDATE item_reports SET subject_id=NULL WHERE subject_id=$1", [subject.userId]);
+    await db.execute(`DELETE FROM platform_pending_confirmations WHERE domain='item-interest'
+      AND (actor_id=$1 OR canonical_payload_json::jsonb->>'recipient'=$1)`, [subject.userId]);
+    await db.execute("DELETE FROM commerce_web_challenges WHERE user_id = $1", [subject.userId]);
+    await db.execute("DELETE FROM commerce_web_sessions WHERE user_id = $1", [subject.userId]);
+    await db.execute("DELETE FROM personal_web_submissions WHERE user_id = $1", [subject.userId]);
+    await db.execute("DELETE FROM personal_web_decisions WHERE user_id = $1", [subject.userId]);
+    await db.execute("DELETE FROM personal_review_grants WHERE user_id = $1", [subject.userId]);
+    await db.execute("UPDATE personal_web_reviews SET reviewer_user_id = NULL, reason = NULL WHERE reviewer_user_id = $1", [subject.userId]);
     await db.execute("DELETE FROM buyer_order_auth_challenges WHERE user_id = $1", [subject.userId]);
     await db.execute("DELETE FROM buyer_order_sessions WHERE user_id = $1", [subject.userId]);
     await db.execute("DELETE FROM seller_auth_challenges WHERE user_id = $1", [subject.userId]);
@@ -200,7 +248,7 @@ const identityHandler = defineHandler({
           OR ((position($4 in COALESCE(before_snapshot, '')) > 0
             OR position($4 in COALESCE(after_snapshot, '')) > 0) AND NOT ${HOMES_HELD_AUDIT_ROWS})`,
       [subject.userId, subject.requestId, deletedSubjectReference(subject), subject.phoneNumber, HOMES_STAFF_AUDIT_ENTITY_TYPES,
-        isCanonicalHomesPhone(subject.phoneNumber) ? subject.phoneNumber.slice(-10) : null],
+        canonicalParticipantPhoneKeyOf(subject.phoneNumber) ? homesErasurePhoneKey(subject.phoneNumber) : null],
     );
     await db.execute(
       `UPDATE users
@@ -240,7 +288,27 @@ const identityHandler = defineHandler({
         + (SELECT COUNT(*) FROM neo_notification_windows WHERE participant_id = $1)
         + (SELECT COUNT(*) FROM neo_notification_ingress WHERE phone = $4)
         + (SELECT COUNT(*) FROM neo_job_daily_reports WHERE participant_id = $1)
-        + (SELECT COUNT(*) FROM homes_participants WHERE user_id = $1) AS count`,
+        + (SELECT COUNT(*) FROM neo_demand_requests WHERE participant_id = $1)
+        + (SELECT COUNT(*) FROM neo_demand_reviews WHERE participant_id = $1)
+        + (SELECT COUNT(*) FROM personal_delivery_arrangements WHERE buyer_id = $1 OR owner_id = $1)
+        + (SELECT COUNT(*) FROM platform_pending_confirmations WHERE domain = 'personal-delivery' AND actor_id = $1)
+        + (SELECT COUNT(*) FROM platform_pending_confirmations WHERE actor_id = $1 AND (domain IN ('web-handoff', 'reminder-chat') OR ${HOMES_CHAT_QUESTIONS}))
+        + (SELECT COUNT(*) FROM item_interest_challenges WHERE user_id=$1)
+        + (SELECT COUNT(*) FROM item_interest_sessions WHERE user_id=$1)
+        + (SELECT COUNT(*) FROM item_interests WHERE $1 IN (buyer_id,owner_id))
+        + (SELECT COUNT(*) FROM item_blocks WHERE $1 IN (blocker_id,blocked_id))
+        + (SELECT COUNT(*) FROM item_reports WHERE $1 IN (reporter_id,subject_id))
+        + (SELECT COUNT(*) FROM platform_pending_confirmations WHERE domain='item-interest'
+          AND (actor_id=$1 OR canonical_payload_json::jsonb->>'recipient'=$1))
+        + (SELECT COUNT(*) FROM commerce_web_challenges WHERE user_id = $1)
+        + (SELECT COUNT(*) FROM commerce_web_sessions WHERE user_id = $1)
+        + (SELECT COUNT(*) FROM personal_item_links JOIN personal_web_submissions USING (reference) WHERE user_id = $1)
+        + (SELECT COUNT(*) FROM personal_web_submissions WHERE user_id = $1)
+        + (SELECT COUNT(*) FROM personal_web_decisions WHERE user_id = $1)
+        + (SELECT COUNT(*) FROM personal_review_grants WHERE user_id = $1)
+        + (SELECT COUNT(*) FROM personal_web_reviews WHERE reviewer_user_id = $1)
+        + (SELECT COUNT(*) FROM homes_participants WHERE user_id = $1)
+        + (SELECT COUNT(*) ${CHAT_HOME_PARTICIPANTS}) AS count`,
       [subject.userId, subject.requestId, deletedSubjectReference(subject), subject.phoneNumber],
     );
     return outcomeForCount(row?.count);
@@ -334,7 +402,8 @@ const uploadHandler = defineHandler({
   operation: "delete",
   async inventory(db, subject) {
     const rows = await db.query<{ id: string; storage_key: string }>(
-      "SELECT id, storage_key FROM private_uploads WHERE owner_user_id = $1 ORDER BY created_at, id",
+      `SELECT id, storage_key FROM private_uploads WHERE owner_user_id = $1
+       UNION ALL SELECT id, storage_key FROM personal_web_upload_intents WHERE user_id = $1 ORDER BY id`,
       [subject.userId],
     );
     return rows.map((row) => ({
@@ -353,9 +422,18 @@ const uploadHandler = defineHandler({
       await uploadStorage.remove(row.storage_key);
       await db.execute("DELETE FROM private_uploads WHERE id = $1", [row.id]);
     }
+    // Objects from personal photo uploads that never committed. FOR UPDATE waits for one in progress.
+    const unclaimed = await db.query<{ id: string; storage_key: string }>(
+      "SELECT id, storage_key FROM personal_web_upload_intents WHERE user_id = $1 ORDER BY id FOR UPDATE", [subject.userId],
+    );
+    for (const row of unclaimed) {
+      await uploadStorage.remove(row.storage_key);
+      await db.execute("DELETE FROM personal_web_upload_intents WHERE id = $1", [row.id]);
+    }
   },
   async postcondition(db, { subject }) {
-    const row = await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM private_uploads WHERE owner_user_id = $1", [subject.userId]);
+    const row = await db.queryOne<{ count: number }>(`SELECT (SELECT COUNT(*) FROM private_uploads WHERE owner_user_id = $1)
+      + (SELECT COUNT(*) FROM personal_web_upload_intents WHERE user_id = $1) AS count`, [subject.userId]);
     return outcomeForCount(row?.count);
   },
 });
@@ -794,21 +872,23 @@ async function fulfilPrivacyRequest(db: AppDatabase, input: RunPrivacyFulfilment
   });
   for (const handler of privacyFulfilmentRegistry) await handler.plan(db, input.subject, input.now);
 
-  // Loss of access comes before any category: the linked Homes participant is erased (its
+  // Loss of access comes before any category: the person's Homes participant is erased (its
   // sessions, proofs and queued work keyed by the number) while the number and the queue keys
   // are still intact, and a legal hold on a category never keeps that access alive.
+  let sharedHomes: string[] = [];
   if (input.executionEnabled) {
-    const homes = await eraseLinkedHomesParticipant(db, { userId: input.subject.userId, requestId: input.subject.requestId, now: input.now });
+    const { holds, shared } = await eraseHomesParticipants(db, { userId: input.subject.userId, requestId: input.subject.requestId, now: input.now });
+    sharedHomes = shared;
     // An open Homes safety report and its evidence stay with the safety team until it is closed,
     // at most HOMES_ERASURE_HOLD_DAYS. Recorded for the request's history; counts only.
-    if (homes?.holds) {
+    if (holds) {
       await lifecycle.record({
         eventKey: `${input.subject.requestId}:homes:safety_report_held`,
         stage: "action",
         outcome: "completed",
         code: "privacy.fulfilment.homes_safety_report_held",
         occurredAt: input.now,
-        metadata: { holds: homes.holds, maxDays: HOMES_ERASURE_HOLD_DAYS },
+        metadata: { holds, maxDays: HOMES_ERASURE_HOLD_DAYS },
       });
     }
   }
@@ -827,6 +907,12 @@ async function fulfilPrivacyRequest(db: AppDatabase, input: RunPrivacyFulfilment
       if (task.status === "completed" || task.status === "cancelled") continue;
       if (!input.executionEnabled) {
         await updateTask(db, task, "blocked", "execution_disabled", input.now, input.actor, {});
+        continue;
+      }
+      // A Homes participant was left because it may hold someone else's data. Neither a legal hold nor another open step hides that. The
+      // account keeps its number until staff have separated the two, so the next run can still find this person's participant.
+      if (category === "identity_profile" && sharedHomes.length) {
+        await updateTask(db, task, "blocked", "homes_participant_shared", input.now, input.actor, { homesParticipantIds: sharedHomes });
         continue;
       }
       const holdScope = task.provider ?? task.subjectReference;

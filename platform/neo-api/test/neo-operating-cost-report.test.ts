@@ -152,10 +152,11 @@ test("filters and cutoffs apply to the latest revision of a line, never to a sup
     provider: "report-latest", sourceOperationId: "latest", attemptId: "one", capability: "first", occurredAt: date, quantity: null,
     evidence: "pending", outcome: "unknown" };
   const pending = await recordCost(db, input);
-  // JavaScript drops the microseconds, so without this pause a row saved in the same millisecond counts as later than the cutoff.
-  await new Promise((resolve) => setTimeout(resolve, 5));
-  const cutoff = (await db.queryOne<{ at: Date }>("SELECT clock_timestamp() AS at"))!.at;
-  await new Promise((resolve) => setTimeout(resolve, 5));
+  // A report cuts off at a JavaScript Date, which holds milliseconds; records hold microseconds. Cut at the first whole
+  // millisecond after the pending revision, and record the next revision only once the database clock is past it.
+  const cutoff = (await db.queryOne<{ at: Date }>(
+    "SELECT date_trunc('milliseconds', recorded_at) + interval '1 millisecond' AS at FROM neo_cost_events WHERE id=$1", [pending.id]))!.at;
+  await db.execute("SELECT pg_sleep_until($1::timestamptz + interval '1 millisecond')", [new Date(cutoff).toISOString()]);
   await recordCost(db, { ...input, capability: "second", quantity: "1", evidence: "actual", outcome: "success",
     observed: { currency: "NGN", amountMinor: "7" } });
   const query = (capability: string, asOf = new Date("2040-01-01")) =>

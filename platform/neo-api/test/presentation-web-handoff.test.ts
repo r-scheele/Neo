@@ -113,3 +113,23 @@ test("a consumed token no longer loads", async () => {
   await planScopedWebHandoffSubmit(access);
   await assert.rejects(() => verifyScopedWebHandoff(access), code("replayed"));
 });
+
+test("a consumed token reports replayed to its owner even after it expires or its record moves on", async () => {
+  const { store } = memoryStore();
+  const token = await issueScopedWebHandoff({ store, claims, now });
+  const access = { token, store, expected, viewerActorId, isCurrent, now };
+  await planScopedWebHandoffSubmit(access);
+  await assert.rejects(() => verifyScopedWebHandoff({ ...access, now: new Date(claims.expiresAt) }), code("replayed"));
+  await assert.rejects(() => verifyScopedWebHandoff({ ...access, isCurrent: async () => false }), code("replayed"));
+  await assert.rejects(() => verifyScopedWebHandoff({ ...access, viewerActorId: "actor-2" }), code("token_binding_mismatch"));
+});
+
+test("a submit that lands during the ownership check is reported as replayed", async () => {
+  const { store } = memoryStore();
+  const token = await issueScopedWebHandoff({ store, claims, now });
+  const landsFirst = async () => {
+    await store.consume(digestScopedWebHandoff(token));
+    return false;
+  };
+  await assert.rejects(() => verifyScopedWebHandoff({ token, store, expected, viewerActorId, isCurrent: landsFirst, now }), code("replayed"));
+});
