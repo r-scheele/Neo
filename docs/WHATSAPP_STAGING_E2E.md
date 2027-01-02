@@ -369,6 +369,9 @@ After a saved search, send “Let’s come back to this apartment search later�
 It shows no “Check now” button and changes nothing. “Any updates on the apartment?” checks the listings again later. If alerts are on, Neo says so and how to pause them.
 Send it also while Neo is asking for home details, after “Edit search” and after “Replace search” or “Keep search” is offered. Neo does not repeat its question, and names no search while it is asking about another home.
 
+With a saved search, say what you want instead in your own words: “Lekki is too far from my office, try Yaba” or “I think 900k is too small, let's do 1.2 million”.
+Neo shows the changed search with **Confirm change** and **Keep old search**, and changes nothing before you choose. “Yaba or Surulere will do” gets “I can only check one area at a time”.
+
 Give the details of a home in any order and over several messages: “I need an apartment”, **Rent**, “Apartment for Ilorin, two bedroom, 500k per annum”.
 Neo asks only for what is missing, for example “So far I have: two bedroom flat, Abuja. What yearly rent limit should I check?”.
 The details wait with that question for a day. Nothing is saved until the area, type and rent are there, and the saved search starts as a draft with no alerts.
