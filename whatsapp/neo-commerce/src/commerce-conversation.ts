@@ -987,7 +987,7 @@ export async function ingestWhatsAppWebhook(
     || Boolean(commerceEnabled && (parsePendingActionConfirmation(event.body) || parsePendingGroupDealParticipationConfirmation(event.body)
       || parsePendingOrderRemedyConfirmation(event.body)))
     || Boolean(parsePendingPrivacyDeletionConfirmation(event.body) || parsePendingPrivacyDeletionCancellation(event.body))
-    || /^(?:yes|y|no|n|ok|okay|cancel|stop|save|discard|buy|sell|\d{1,3})[.!]*$/i.test(event.body?.trim() ?? "");
+    || /^(?:yes|y|no|n|ok|okay|confirm|cancel|stop|save|discard|buy|sell|\d{1,3})[.!]*$/i.test(event.body?.trim() ?? "");
   const readsFirst = event.messageType === "text" && Boolean(event.body?.trim()) && !isCommand && !event.forwarded && !input.lateEvent
     && !conversationSupportHold && !hasSensitiveIdentityEvent(event) && !isWithheldMessage(event.body)
     && (!existingUserIdentity || existingUserIdentity.identity_state === "active");

@@ -104,7 +104,8 @@ test("typed cancel is shown first, and follow-ups to an open prompt stay private
   assert.match(text(await send("and it should have a good camera")), /can’t save these conditions yet/);
   await db.execute("UPDATE neo_demand_reviews SET expires_at = now() - interval '1 second'");
   assert.match(text(await send("face unlock working")), /prompt has closed/);
-  assert.deepEqual(planned, []);
+  // Neo reads each answer before the open prompt takes it. The commands are not read.
+  assert.deepEqual(planned, ["under ₦400,000", "battery above 85%", "and it should have a good camera", "face unlock working"]);
   assert.ok(editing);
 });
 
@@ -172,7 +173,7 @@ test("the handler keeps limits on refinements and drops them on a new product wi
   assert.doesNotMatch(text(changed), /50,000|under|at most/i);
   const home = await send("I need a 2 bedroom apartment in Tanke", { from });
   assert.match(text(home), /home search/i);
-  assert.deepEqual(planned, []);
+  assert.deepEqual(planned, ["I need a 2 bedroom apartment in Tanke"]);
   assert.deepEqual(await rows(), []);
   const appliance = await send("Find home appliances", { from, product: "home appliances" });
   assert.match(text(appliance), /home appliances/i);
@@ -221,5 +222,5 @@ test("the Tanke sentence works through the signed webhook, and alerts are not pr
   assert.match(text(done), /not open yet/);
   assert.match(text(await send("Pause my alerts.")), /not on/);
   assert.match(text(await send("Show me what you're monitoring.")), /Status: active/);
-  assert.deepEqual(planned, []);
+  assert.deepEqual(planned, ["Tanke only"]);
 });
