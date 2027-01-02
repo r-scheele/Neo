@@ -62,6 +62,8 @@ const catalogue = /^are there any properties listed on neo(?: yet)?[?.!]*$/i;
 const updates = /^(?:any updates on (?:the |my )?apartment|show (?:my )?property watch)[?.!]?$/i;
 const pause = /^pause (?:my |the )?(?:property|apartment) alerts[.!]?$/i;
 const resume = /^resume (?:my |the )?(?:property|apartment) alerts[.!]?$/i;
+const noExactAddress = "I can’t search by exact address. ";
+const isExactAddress = (area: string | undefined) => !!area && !publicHomesAreaLabel(area);
 type HomeDetails = { areaLabel?: string; apartmentType?: string; maxRentMinorUnits?: number; preferences?: string };
 /**
  * `property_kind` version 0 asks “rent, buy or short stay?” and version 1 asks for the details of the home. Everything given so far waits in `given`,
@@ -931,7 +933,10 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
     const label = criteria.areaLabel && publicHomesAreaLabel(areaNamed(criteria.areaLabel.split(/,?\s+preferably\b/i)[0].trim()).place);
     const otherPrice = criteria.maxUpfrontMinorUnits || criteria.maxRentPeriod === "monthly" || criteria.unconfirmedBudgetPeriod === "monthly";
     const have = merged(given, { ...criteria, areaLabel: label, maxRentMinorUnits: otherPrice ? undefined : criteria.maxRentMinorUnits ?? criteria.unresolvedBudgetMinorUnits ?? undefined });
-    const note = (criteria.hardRequirements ? "I can’t save must-haves on this number yet. " : "") + (otherPrice || several === "rents" ? "I can only check one yearly rent limit. " : "")
+    // A home at a street address is not offered. What was given before stays, and Neo asks its question again.
+    const exact = isExactAddress(other?.areaLabel);
+    if (exact) other = undefined;
+    const note = (exact ? noExactAddress : "") + (criteria.hardRequirements ? "I can’t save must-haves on this number yet. " : "") + (otherPrice || several === "rents" ? "I can only check one yearly rent limit. " : "")
       + (several === "areas" ? "I can only check one area at a time. " : "");
     areaToConfirm = publicHomesAreaLabel(areaToConfirm);
     if (areaToConfirm || other || note || missingDetails(have).length) return askDetails(have, { area: areaToConfirm, other, note });
@@ -1282,13 +1287,15 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
   if (/^(rent|edit search)$/i.test(text)) return step("details", "Send the area, number of bedrooms and yearly rent limit together.");
   const area = publicHomesAreaLabel(c.areaLabel?.split(/,?\s+preferably\b/i)[0].trim());
   const amount = c.maxRentMinorUnits ?? c.unresolvedBudgetMinorUnits;
-  const edited = editsNow && read ? { areaLabel: details.areaLabel ?? areaToConfirm, apartmentType: details.apartmentType && changedHomeType(search.apartmentType, details.apartmentType),
+  const place = details.areaLabel ?? areaToConfirm;
+  const exact = editsNow && isExactAddress(place);
+  const edited = editsNow && read && !exact ? { areaLabel: place, apartmentType: details.apartmentType && changedHomeType(search.apartmentType, details.apartmentType),
     maxRentMinorUnits: details.maxRentMinorUnits, preferences: details.preferences } : {};
   // After “Edit search” one detail changes only that detail, and only after an answer.
   if (Object.values(edited).some(Boolean) && !(edited.areaLabel && edited.apartmentType && edited.maxRentMinorUnits)) return offerChange({ areaLabel: search.areaLabel!,
     ...Object.fromEntries(Object.entries(edited).filter(([, value]) => value)) });
   if (!area || !c.apartmentType || !amount || c.hardRequirements || c.maxUpfrontMinorUnits || c.maxRentPeriod === "monthly" || c.unconfirmedBudgetPeriod === "monthly") {
-    const body = "What area, apartment type and yearly rent limit should I check?";
+    const body = (exact ? noExactAddress : "") + "What area, apartment type and yearly rent limit should I check?";
     return search.maxRentMinorUnits ? { body: body + " Your search is unchanged." } : step("details", body);
   }
   if (row?.step === "results" && !replacement && search.areaLabel === area && search.apartmentType === c.apartmentType

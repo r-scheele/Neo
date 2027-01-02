@@ -920,6 +920,18 @@ test("a complete request keeps its city, its rent and every word of its area", a
   const phone = "+2348019700805";
   await send(phone, "I need an apartment"); await send(phone, "Rent");
   assert.match(await send(phone, "A furnished 2 bedroom flat in Yaba, 2m"), /2 bedroom flat in Yaba, up to ₦2,000,000 a year/);
+  // A home at a street address is not offered. Neo still replies, and what the person gave before stays and is saved only after a yes.
+  const address = "+2348019700807";
+  await send(address, "I need an apartment"); await send(address, "Rent");
+  assert.equal(await send(address, "The flat in No 5 Allen Avenue was 3m"), "I can’t search by exact address. What area, apartment type and yearly rent limit should I check?");
+  await send(address, "two bedroom flat in Ikeja");
+  assert.equal(await send(address, "My friend pays 2m a year for a flat at Plot 12 Lekki"), "So far I have: two bedroom flat, Ikeja. I can’t search by exact address. What yearly rent limit should I check?");
+  await send(address, "I need a two bedroom flat in Ikeja, 2m a year, must have parking");
+  assert.equal(await send(address, "The bedroom in No 5 Allen Avenue was tiny"), "So far I have: two bedroom flat, Ikeja, up to ₦2,000,000 a year. I can’t search by exact address. Should I search without that?");
+  assert.match(await send(address, "Yes"), /two bedroom flat in Ikeja, up to ₦2,000,000 a year/);
+  // After “Edit search” too.
+  await send(address, "Edit search");
+  assert.equal(await send(address, "duplex in Plot 7 Wuse"), "I can’t search by exact address. What area, apartment type and yearly rent limit should I check? Your search is unchanged.");
   const market = "+2348019700806";
   await send(market, "I need an apartment"); await send(market, "Rent");
   assert.match(await send(market, "2 bedroom flat with parking space, close to the market, 2m"), /^Should I look for this: 2 bedroom flat, up to ₦2,000,000 a year\?/);
