@@ -320,6 +320,10 @@ async function detailsAdded(db: AppDatabase, input: Intent, text: string, prompt
   // “The apartment I visited in Lekki was 3m” and a friend's flat in another area may not be what the person wants.
   if (found?.remark || another || (rent && !place))
     return { criteria: {}, areaToConfirm: area, other: merged(another ? {} : given, { areaLabel: place, apartmentType: criteria.apartmentType, maxRentMinorUnits: rent ?? undefined, preferences: criteria.preferences }) };
+  // These words may also be a question or about someone else. So when they would complete the home, it is only offered, with a notice for what Neo cannot save.
+  const { areaLabel: _area, apartmentType, maxRentMinorUnits: _rent, unresolvedBudgetMinorUnits: _unresolved, preferences, ...notice } = criteria;
+  const home = merged(given, { areaLabel: place, apartmentType, preferences, maxRentMinorUnits: rent ?? undefined });
+  if (!missingDetails(home).length) return { criteria: notice, other: home };
   return { criteria: { ...criteria, areaLabel: found?.sure ? place : undefined }, areaToConfirm: found?.sure ? undefined : place ?? area };
 }
 

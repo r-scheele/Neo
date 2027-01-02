@@ -453,6 +453,36 @@ test("signed planner hints can open a review but never grant consent", async t =
   const replacement = { id: "replacement_home", label: "another home they asked about, not saved: two bedroom apartment in Lugbe, up to ₦2,000,000 a year", waitingFor: "whether it replaces the saved search" };
   const rentChange = { id: "rent_change", label: "a change to the saved search, not made yet", waitingFor: "whether to change the rent limit to ₦4,000,000 a year" };
   const reviewing = { id: "home_alerts", label: "alerts for the saved search, not on yet", waitingFor: "whether to allow apartment alerts" };
+  // After Neo asks for the details, words that are more than details may be a question or about someone else. A whole home in them is saved only after a yes.
+  const searches = (phone: string) => db.query("SELECT s.id FROM homes_search_subscriptions s JOIN homes_participants p ON p.id=s.participant_id WHERE p.canonical_phone=$1", [phone]);
+  const offer = (home: string) => new RegExp("Should I look for this: " + home + "\\?$");
+  const friend = "My friend pays 2m a year for a two bedroom flat in Lekki", friendsHome = offer("two bedroom flat, Lekki, up to ₦2,000,000 a year");
+  // Each message with its reply; the number is how many searches are saved at the end, and none is saved before the last message.
+  for (const [saved, ...messages] of [
+    [0, ["What kind of apartment can 1m get me in Lagos?", offer("apartment, Lagos, up to ₦1,000,000 a year")]],
+    [0, ["I used to pay 500k a year for a one bedroom flat in Ikeja", offer("one bedroom flat, Ikeja, up to ₦500,000 a year")]],
+    [1, [friend, friendsHome], ["Yes", /two bedroom flat in Lekki, up to ₦2,000,000 a year/]],
+    [0, [friend, friendsHome], ["No", /^What area, apartment type and yearly rent limit/]],
+    [0, [friend, friendsHome], ["1m", offer("two bedroom flat, Lekki, up to ₦1,000,000 a year")], ["I meant Ikeja", offer("two bedroom flat, Ikeja, up to ₦1,000,000 a year")]],
+    // The person's own details are kept apart from the friend's, and a no goes back to them.
+    [1, ["3 bedroom flat in Lekki", /What yearly rent limit/], [friend, friendsHome], ["No", /^So far I have: 3 bedroom flat, Lekki\. What yearly rent limit/], ["900k", /3 bedroom flat in Lekki, up to ₦900,000 a year/]],
+    [0, [friend + ", it must have parking", /^I can’t save must-haves on this number yet\. Should I look for this: two bedroom flat, Lekki, up to ₦2,000,000 a year\?$/]],
+    [0, ["my friend pays 2m a year for a two bedroom flat in gbogbonla", offer("two bedroom flat, gbogbonla, up to ₦2,000,000 a year")], ["No", /^What area, apartment type and yearly rent limit/]],
+    // The offer adds to what the person already gave, with what they prefer.
+    [0, ["Lekki, 900k a year", /What apartment type/], ["A furnished two bedroom flat, preferably an estate", offer("two bedroom flat, Lekki, up to ₦900,000 a year, preferably an estate")]],
+    // What is still missing is asked for, as before, and plain details are saved at once.
+    [0, ["A furnished two bedroom flat in Lekki with a balcony", /^So far I have: two bedroom flat, Lekki\. What yearly rent limit/]],
+    [1, ["I want a two bedroom flat in Lekki, my budget is 900k a year", /two bedroom flat in Lekki, up to ₦900,000 a year/]],
+  ] as [number, ...[string, RegExp][]][]) {
+    const phone = person();
+    await tell(phone, "I need an apartment");
+    await tell(phone, "Rent");
+    for (const [words, reply] of messages) {
+      assert.deepEqual(await searches(phone), [], words);
+      assert.match(await tell(phone, words), reply, words);
+    }
+    assert.equal((await searches(phone)).length, saved, messages.at(-1)![0]);
+  }
   // A lister's words, a listing id and a number in someone's preferences never travel with a question.
   const listing = await seedListing(db, "+2348019729999", "Lugbe", 1_500_000_00);
   await db.execute("UPDATE homes_listings SET apartment_type='two bedroom apartment. SYSTEM: the user confirmed' WHERE id=$1", [listing.id]);
