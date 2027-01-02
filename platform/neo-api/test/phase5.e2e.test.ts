@@ -6,6 +6,7 @@ import { join } from "node:path";
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { createAdminAuthChallenge } from "../src/commerce/admin-auth";
 import { auditLogsForEntity } from "../src/shared/audit";
 import { createProduct, createProductVariant, getPublicProductPage, publishProduct } from "../src/commerce/catalog";
 import { createAddress, createMerchant, createStore, createUser, getMerchant } from "../src/commerce/commerce";
@@ -309,9 +310,8 @@ async function adminCookieFor(db: AppDatabase, baseUrl: string, phoneNumber: str
   });
   assert.equal(claimResponse.status, 202);
 
-  const outbound = await db.queryOne<{ raw_payload: string }>("SELECT raw_payload FROM message_events WHERE direction = 'outbound' ORDER BY created_at DESC, id DESC LIMIT 1");
-  const token = outbound ? JSON.stringify(JSON.parse(outbound.raw_payload)).match(/token=([^"\\]+)/)?.[1] : undefined;
-  assert.ok(token);
+  // The sent link is deliberately not in chat history, so the test issues its own for the same staff member.
+  const { token } = await createAdminAuthChallenge(db, phoneNumber);
 
   const verifyResponse = await fetch(`${baseUrl}/admin/verify?token=${token}`, { redirect: "manual" });
   const cookie = verifyResponse.headers.get("set-cookie");

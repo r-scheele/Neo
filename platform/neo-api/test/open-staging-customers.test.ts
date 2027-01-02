@@ -394,7 +394,9 @@ async function signInHarness(t: TestContext) {
     const { inboxEventId } = await response.json() as { inboxEventId: string };
     for (let i = 0; i < 150 && !await db.queryOne("SELECT id FROM inbox_events WHERE id=$1 AND status='completed'", [inboxEventId]); i++) await delay(100);
   }
-  const links = (phone: string, path: string) => sent.filter(m => m.toPhoneNumber === phone && m.interactive?.type === "cta_url" && m.interactive.url.includes(path));
+  // Staff links are plain text with the address on its own last line; the others are one button.
+  const linkOf = (m: WhatsAppOutboundMessage) => m.interactive?.type === "cta_url" ? m.interactive.url : /\nhttps?:\S+$/.exec(m.body ?? "")?.[0].slice(1);
+  const links = (phone: string, path: string) => sent.filter(m => m.toPhoneNumber === phone && linkOf(m)?.includes(path));
   async function ask(path: string, phone: string) {
     const response = await fetch(origin + path, { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ phoneNumber: phone }) });
     return { status: response.status, body: await response.text() };
@@ -416,11 +418,11 @@ async function signInHarness(t: TestContext) {
   const refused = async (message: WhatsAppOutboundMessage, why: string) =>
     await assert.rejects(async () => { await provider.sendMessage(message); }, /certification/, why);
   const url = (message: WhatsAppOutboundMessage, value: string) => ({ ...message, interactive: { ...message.interactive as { type: "cta_url"; body: string; buttonText: string; url: string }, url: value } });
-  return { env, db, worker, says, links, claim, ask, provider, refused, url };
+  return { env, db, worker, says, links, linkOf, claim, ask, provider, refused, url };
 }
 
 test("open staging sends a staff sign-in link only for a live challenge to an admin who just messaged", async t => {
-  const { env, db, worker, says, links: allLinks, claim: claimPath, provider, refused, url: withUrl } = await signInHarness(t);
+  const { env, db, worker, says, links: allLinks, linkOf, claim: claimPath, provider, refused } = await signInHarness(t);
   const links = (phone: string) => allLinks(phone, "/admin/verify");
   const claim = (phone: string) => claimPath("/admin/claim", phone, "admin-challenge:%");
   const suffix = String(Date.now()).slice(-6);
@@ -433,6 +435,7 @@ test("open staging sends a staff sign-in link only for a live challenge to an ad
   const before = await roles();
   assert.equal(await claim(admin), "completed");
   assert.equal(links(admin).length, 1);
+  assert.deepEqual(await db.query("SELECT id FROM message_events WHERE body LIKE '%/admin/verify%'"), [], "the link stays out of chat history");
   await claim(customer);
   // An admin who has not messaged gets no queued link, so there is nothing to dead letter.
   const queued = async () => (await db.query<{ status: string }>("SELECT status FROM outbox_commands WHERE idempotency_key LIKE 'admin-challenge:%'")).map(c => c.status);
@@ -457,15 +460,17 @@ test("open staging sends a staff sign-in link only for a live challenge to an ad
   await delay(1500);
   await db.execute("UPDATE outbox_commands SET status='processing' WHERE id=$1", [context.commandId]);
   await provider.sendMessage(real);
-  const link = (real.interactive as { url: string }).url;
-  await refused(withUrl(real, link + "&next=https://elsewhere.example.test"), "extra parameter");
-  await refused(withUrl(real, link.replace(env.APP_URL, "https://elsewhere.example.test")), "other origin");
-  await refused({ ...real, body: "Pay here" }, "other text");
+  const link = linkOf(real)!;
+  const saying = (body: string) => ({ ...real, body });
+  await refused(saying(real.body!.replace(link, link + "&next=https://elsewhere.example.test")), "extra parameter");
+  await refused(saying(real.body!.replace(env.APP_URL, "https://elsewhere.example.test")), "other origin");
+  await refused(saying("Pay here\n\n" + link), "other text");
+  await refused(saying("Pay here https://elsewhere.example.test\n" + real.body), "text before the link");
   await refused({ ...real, commandContext: undefined }, "not queued");
   await refused({ ...real, commandContext: { ...context, idempotencyKey: "admin-challenge:other:whatsapp_response:0" } }, "other challenge");
   await refused({ ...real, toPhoneNumber: silent }, "other admin");
   await refused({ ...real, channelAddress: { businessAccountId: "40001", phoneNumberId: "30001" } }, "addressed send");
-  await refused({ ...real, messageType: "text", interactive: undefined }, "plain message");
+  await refused({ ...real, messageType: "interactive", interactive: { type: "cta_url", body: real.body!, buttonText: "Continue securely", url: link } }, "button message");
   await db.execute("UPDATE outbox_commands SET status='pending' WHERE id=$1", [context.commandId]);
   await refused(real, "command not being dispatched");
   await db.execute("UPDATE outbox_commands SET status='processing' WHERE id=$1", [context.commandId]);
@@ -492,7 +497,7 @@ test("open staging sends a staff sign-in link only for a live challenge to an ad
 });
 
 test("an admin who messages admin login gets one sign-in link, and nobody else does", async t => {
-  const { db, says, links } = await signInHarness(t);
+  const { db, says, links, linkOf } = await signInHarness(t);
   const suffix = String(Date.now()).slice(-6);
   const admin = "+2348108" + suffix, customer = "+2348109" + suffix;
   await createUser(db, { phoneNumber: admin, roles: ["ops_admin"] });
@@ -513,7 +518,8 @@ test("an admin who messages admin login gets one sign-in link, and nobody else d
   assert.deepEqual(await challenges(), [admin]);
   assert.equal(links(admin, "/admin/verify").length, 1);
   assert.equal(links(customer, "/admin/verify").length, 0);
-  const url = new URL((link.interactive as { url: string }).url);
+  assert.equal(link.messageType, "text");
+  const url = new URL(linkOf(link)!);
   assert.ok((await verifyAdminAuthChallenge(db, url.searchParams.get("token")!)).id);
 
   // Running the same message again issues nothing, and another Neo number does not hear the command.

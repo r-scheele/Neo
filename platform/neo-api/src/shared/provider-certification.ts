@@ -405,21 +405,31 @@ async function isQueuedAnswer(db: AppDatabase, message: WhatsAppOutboundMessage)
 
 // Web sign-in links are queued by their claim pages, so they are not replies. Each owning auth module confirms its
 // own live challenge and exact link; no other command, template or text passes this way.
-const SIGN_IN_CHALLENGES = new Map([
-  ["admin-challenge", pendingAdminSignInChallengeId],
-  ["seller-challenge", pendingSellerSignInChallengeId],
-  ["buyer-order-challenge", pendingBuyerOrderSignInChallengeId],
-  ["creator-challenge", pendingCreatorSignInChallengeId],
+type SignInCheck = (db: AppDatabase, message: WhatsAppOutboundMessage, origin: string) => Promise<string | undefined>;
+
+/** A sign-in sent as one link button whose text matches the message. */
+const button = (pending: typeof pendingSellerSignInChallengeId): SignInCheck => async (db, message, origin) => {
+  const cta = message.interactive;
+  if (message.messageType !== "interactive" || cta?.type !== "cta_url" || message.body !== cta.body) return;
+  return await pending(db, cta, message.toPhoneNumber, origin);
+};
+
+const SIGN_IN_CHALLENGES = new Map<string, SignInCheck>([
+  // Staff get their link as plain text so they can copy it; the module checks the whole of that text.
+  ["admin-challenge", async (db, message, origin) => message.messageType === "text" && !message.interactive && message.body
+    ? await pendingAdminSignInChallengeId(db, message.body, message.toPhoneNumber, origin) : undefined],
+  ["seller-challenge", button(pendingSellerSignInChallengeId)],
+  ["buyer-order-challenge", button(pendingBuyerOrderSignInChallengeId)],
+  ["creator-challenge", button(pendingCreatorSignInChallengeId)],
 ]);
 
 async function isSignInDelivery(db: AppDatabase, message: WhatsAppOutboundMessage, signIn: { origin: string; phoneNumberId: string }) {
   const context = message.commandContext;
-  const cta = message.interactive;
-  if (!context || message.messageType !== "interactive" || cta?.type !== "cta_url" || message.channelAddress || message.template || message.mediaUrl) return false;
+  if (!context || message.channelAddress || message.template || message.mediaUrl) return false;
   const source = context.idempotencyKey.split(":")[0]!;
   const pending = SIGN_IN_CHALLENGES.get(source);
-  if (!pending || message.body !== cta.body) return false;
-  const challengeId = await pending(db, cta, message.toPhoneNumber, signIn.origin);
+  if (!pending) return false;
+  const challengeId = await pending(db, message, signIn.origin);
   if (!challengeId || context.idempotencyKey !== `${source}:${challengeId}:whatsapp_response:0`) return false;
   if (!await db.queryOne(
     "SELECT 1 FROM outbox_commands WHERE id = $1 AND idempotency_key = $2 AND status = 'processing' AND command_type = 'whatsapp_send' AND domain = 'commerce'",

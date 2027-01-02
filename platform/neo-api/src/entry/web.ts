@@ -63,7 +63,7 @@ import {
   adminVerifyPath,
   revokeAdminSession,
   sessionCsrfToken,
-  ADMIN_STEP_UP_CTA,
+  adminSignInText,
   createAdminAuthChallenge,
   verifyAdminAuthChallenge,
   type AdminSessionContext,
@@ -4729,11 +4729,9 @@ function parseAdminDisputeForm(rawBody: string): { merchantResponse?: string; re
 
 async function sendAdminStepUpLink(db: AppDatabase, env: RuntimeEnv, phoneNumber: string, verifyPath: string, challengeId: string, injected?: WhatsAppProvider): Promise<void> {
   const link = new URL(verifyPath, applicationUrl(env)).toString();
-  await sendWhatsAppMessage(db, {
-    toPhoneNumber: phoneNumber,
-    ...whatsAppCta(ADMIN_STEP_UP_CTA.body, ADMIN_STEP_UP_CTA.buttonText, link),
-    provider: notificationWhatsAppProvider(db, env, `admin-challenge:${challengeId}`, phoneNumber, injected),
-  });
+  // Sent without a chat-history entry: the text holds a live staff link, and support can read that history.
+  await notificationWhatsAppProvider(db, env, `admin-challenge:${challengeId}`, phoneNumber, injected)
+    .sendMessage({ toPhoneNumber: phoneNumber, messageType: "text", body: adminSignInText(link) });
 }
 
 function whatsAppCta(body: string, buttonText: string, url: string) {

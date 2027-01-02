@@ -254,6 +254,8 @@ To switch it off, stop supplying the composition. Keep the tables, the approval 
 - **Sign in from WhatsApp.** A staff member can message `admin login` (or `admin sign in`) to the default Neo number
   and receives their own single-use link, the same one the sign-in page sends. It must be the whole message, typed
   by them and under 10 minutes old. Anyone who is not staff gets an ordinary Neo reply.
+- **Staff links can be copied.** Both ways of asking send the link as plain text, not a button, so it can be
+  pressed, held, copied and opened in any browser. Opening it uses it up, so link previews stay off.
 - **Errors keep what was typed**, and a finished action redirects with a `done` code from a fixed list.
 - **Sign-in** returns to the page that was asked for when the WhatsApp link opens in the same browser.
   The link itself is unchanged, because delivery accepts only the exact link it issued. **Sign out** ends the
