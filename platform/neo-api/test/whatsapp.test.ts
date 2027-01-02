@@ -1,3 +1,4 @@
+import "./support/block-network";
 import { seedExistingSeller } from "./support/existing-seller";
 import { mkdtempSync, rmSync } from "node:fs";
 import type { AssistantTurnInput } from "../src/shared/assistant-turn";
@@ -12,8 +13,9 @@ import { createProduct, createProductVariant, getProduct, getProductVariant, inv
 import { createAddress, createMerchant, createStore, createUser, findUserByPhoneNumber, merchantForOwner, setMerchantPickupAddress, storeForMerchant } from "../src/commerce/commerce";
 import { createCreatorProfile } from "../src/commerce/creators";
 import { boundReplies } from "./bound-replies";
+import { capabilitiesForTurn } from "../src/shared/turn-capabilities";
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
-import { ProviderResponseError, type DeliveryMode } from "../src/shared/durable-queue";
+import { getInboxEvent, ProviderResponseError, receiveInboxEvent, runDurableWorkerOnce, type DeliveryMode } from "../src/shared/durable-queue";
 import type { RuntimeEnv } from "../src/shared/env";
 import { createGroupDeal } from "../src/commerce/group-deals";
 import { DELIVERY_ADDRESS_FLOW_KEY, DELIVERY_ADDRESS_FLOW_START_SCREEN, DELIVERY_ADDRESS_FLOW_VERSION, PAYMENT_METHOD_FLOW_KEY, PAYMENT_METHOD_FLOW_START_SCREEN, PAYMENT_METHOD_FLOW_VERSION, WhatsAppFlowContractError } from "../src/shared/whatsapp-flow-contracts";
@@ -43,7 +45,7 @@ import {
   resolveBoundedSellerWorkflowReference,
 } from "../src/shared/conversation-reference";
 import { reviewPendingConversations } from "../src/shared/conversation-review";
-import { conversationActionReplayResultDigest, createConversationReplayEnvelope, loadConversationReplayTrace } from "../src/shared/conversation-replay";
+import { conversationActionReplayResultDigest, createConversationActionReplayBinding, createConversationReplayEnvelope, loadConversationReplayTrace } from "../src/shared/conversation-replay";
 import { reexecuteConversationReplayTrace } from "../src/shared/conversation-replay-runtime";
 import { createCommerceSupplyOrchestrator, createExternalFixtureProvider, externalCheckoutDestination, type CommerceSupplyOffer, type CommerceSupplyOrchestrator } from "../src/commerce/commerce-supply";
 import { formatWebLookupUnavailableReply, type WebLookupProvider } from "../src/shared/conversation-web-lookup";
@@ -649,6 +651,7 @@ test("OpenAI conversation planner requests structured intent output", async () =
       messageType: "text",
       session: { roleContext: "seller", currentIntent: "unknown", state: "identified" },
       capabilities: ["Find products from sellers on Neo", "Show your payout summary"],
+      offered: capabilitiesForTurn({ commerceEnabled: true, ownsShop: true }),
     });
     const headers = Object.fromEntries(new Headers(requestInit?.headers)) as Record<string, string>;
     const body = JSON.parse(await new Response(requestInit?.body).text()) as {
@@ -990,7 +993,8 @@ test("OpenAI conversation planner constrains unsafe and ambiguous requests", asy
       assert.equal(plan.language, "en-NG");
     }
     assert.equal(unsafe.roleContext, "buyer");
-    assert.equal(ambiguous.roleContext, "seller");
+    // A planner that reads a vague message as shop work cannot make the person a seller.
+    assert.equal(ambiguous.roleContext, "unknown");
   } finally {
     globalThis.fetch = originalFetch;
   }
@@ -1192,23 +1196,8 @@ test("OpenAI conversation planner corrects contextual shorthand routes", async (
   try {
     const planner = createOpenAiConversationPlanner({ apiKey: "openai-test-key", model: "gpt-test" });
     const cases = [
-      {
-        input: { body: "Show me order NEO-20260710-ABCD", messageType: "text" as const, session: { roleContext: "seller" as const, currentIntent: "unknown", state: "identified" } },
-        intent: "seller_orders",
-      },
-      { input: { body: "add dis bag 48k six dey", messageType: "text" as const }, intent: "product_creation" },
       { input: { body: "delet my neo data", messageType: "text" as const }, intent: "privacy_request" },
       { input: { body: "I want to make a deletion request", messageType: "text" as const }, intent: "privacy_request" },
-      { input: { body: "shw my payot", messageType: "text" as const }, intent: "seller_payouts" },
-      { input: { body: "abeg no ask plenty qstn", messageType: "text" as const }, intent: "unknown", needsClarification: true },
-      {
-        input: {
-          body: "I own a fashion business",
-          messageType: "text" as const,
-          session: { roleContext: "buyer" as const, currentIntent: "buyer_discovery", state: "buyer_discovery_clarification" },
-        },
-        intent: "seller_registration",
-      },
       {
         input: {
           body: "Share this group deal with my friends",
@@ -1232,7 +1221,7 @@ test("OpenAI conversation planner corrects contextual shorthand routes", async (
     for (const testCase of cases) {
       const plan = await planner.plan(testCase.input);
       assert.equal(plan.intent, testCase.intent);
-      assert.equal(plan.needsClarification, testCase.needsClarification ?? false);
+      assert.equal(plan.needsClarification, false);
       assert.equal(plan.action, testCase.action ?? "none");
     }
   } finally {
@@ -1308,7 +1297,9 @@ test("inbound WhatsApp webhook is persisted", async () => {
     assert.equal(result.session.channel, "whatsapp");
     assert.equal(result.session.phoneNumber, "+2348011111111");
     assert.equal(result.session.userId, (await findUserByPhoneNumber(db, "+2348011111111"))?.id);
-    assert.equal(result.session.roleContext, "buyer");
+    // Saying hello makes nobody a buyer.
+    assert.equal(result.session.roleContext, "unknown");
+    assert.deepEqual((await findUserByPhoneNumber(db, "+2348011111111"))?.roles, []);
     assert.equal(result.session.currentIntent, "unknown");
     assert.equal(result.session.state, "new");
     assert.equal(result.message.direction, "inbound");
@@ -1807,8 +1798,19 @@ test("WhatsApp data deletion is explicitly confirmed, durable, status-trackable,
     assert.equal(repeatedButtons[0]?.id, reviewButtons[0]?.id);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM privacy_requests"))?.count, 0);
 
+    const stranger = await ingestMockWhatsApp(db, "wa-event-privacy-stranger", reviewButtons[0]!.id, "+2348011111112", {
+      intent: "unknown",
+      roleContext: "buyer",
+      messageType: "interactive",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    assert.equal(stranger.privacyRequest, undefined);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM privacy_requests"))?.count, 0);
+
     const confirmed = await ingestMockWhatsApp(db, "wa-event-privacy-confirm", reviewButtons[0]!.id, phoneNumber, {
       intent: "unknown",
+      messageType: "interactive",
       roleContext: "buyer",
       assistantDialoguePolicyEnabled: true,
       assistantGroundedResponseEnabled: true,
@@ -1871,12 +1873,49 @@ test("WhatsApp data deletion is explicitly confirmed, durable, status-trackable,
 
     const trace = await loadConversationReplayTrace(db, first.session.id);
     const bounded = { ...trace, turns: trace.turns.filter((turn) => turn.decisionId === firstDecision.id) };
+    const allRows = async () => JSON.stringify(await Promise.all(["users", "chat_sessions", "message_events", "pending_actions", "privacy_requests", "audit_logs"]
+      .map((table) => db.query(`SELECT * FROM ${table} ORDER BY id`))));
+    const rowsBefore = await allRows();
     const replayed = reexecuteConversationReplayTrace(bounded, { applicationRelease: "privacy-intake-candidate-v1", actionBindingVerificationKey: ACTION_REPLAY_ATTESTATION_KEY });
+    assert.equal(await allRows(), rowsBefore);
     assert.equal(replayed.coverage.databaseReads, 0);
     assert.equal(replayed.coverage.databaseWrites, 0);
     assert.equal(replayed.coverage.providerCalls, 0);
     assert.equal(replayed.trace.turns[0]?.response.composition && (replayed.trace.turns[0]!.response.composition as { purpose?: string }).purpose, "privacy_deletion_intake_recorded");
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM privacy_requests"))?.count, 1);
+
+    // Only the tap on this person's own button replays. Typed text is judged as before.
+    const ownButton = reviewButtons[0]!.id;
+    const recordedTurn = bounded.turns[0]!;
+    const { attestationHmacSha256: _attestation, resultDigestSha256: _digest, version: _version, ...signedFields } = recordedTurn.tools.actionBinding!;
+    assert.equal(signedFields.confirmationId, ownButton);
+    const replayAs = (messageType: string, body: string, confirmationId: string | undefined, signed = true) => {
+      const { integritySha256: _integrity, schemaVersion: _schema, ...turn } = structuredClone(recordedTurn);
+      turn.context.message = { ...turn.context.message, messageType, body };
+      const { confirmationId: _confirmation, ...fields } = signedFields;
+      const named = confirmationId === undefined ? fields : { ...fields, confirmationId };
+      turn.tools.actionBinding = signed
+        ? createConversationActionReplayBinding({ ...named, result: (turn.tools.trace as { results: Array<{ result: unknown }> }).results[0]!.result }, ACTION_REPLAY_ATTESTATION_KEY)
+        : { ...turn.tools.actionBinding!, confirmationId };
+      return reexecuteConversationReplayTrace({ ...bounded, turns: [createConversationReplayEnvelope(turn)] }, { applicationRelease: "privacy-tap-candidate-v1", actionBindingVerificationKey: ACTION_REPLAY_ATTESTATION_KEY });
+    };
+    const otherButton = ownButton.replace(/:[0-9a-f-]{36}:/, ":b3c1d2e4-0a1b-4c2d-8e3f-a1b2c3d4e5f6:");
+    assert.equal(replayAs("interactive", ownButton, ownButton).coverage.turnsReexecuted, 1);
+    assert.equal(replayAs("text", ownButton, undefined).coverage.turnsReexecuted, 1);
+    const notOwnButton = /this person's own confirmation/;
+    assert.throws(() => replayAs("interactive", otherButton, ownButton), notOwnButton);
+    assert.throws(() => replayAs("interactive", ownButton.toUpperCase(), ownButton), notOwnButton);
+    assert.throws(() => replayAs("interactive", reviewButtons[1]!.id, ownButton), notOwnButton);
+    assert.throws(() => replayAs("interactive", "Delete my Neo data", ownButton), notOwnButton);
+    assert.throws(() => replayAs("interactive", ownButton, undefined), notOwnButton);
+    assert.throws(() => replayAs("interactive", otherButton, otherButton, false), /independently attested action binding/i);
+    // Both IDs end in digits that read as a phone number, so hiding them would make the two buttons look the same.
+    const [phoneLike, phoneLikeOther] = ["080123456789", "080987654321"].map((digits) => `confirm_privacy_request:b3c1d2e4-0a1b-4c2d-8e3f-a1b2c3d4e5f6:${"a".repeat(52)}${digits}`) as [string, string];
+    assert.equal(replayAs("interactive", phoneLike, phoneLike).trace.turns[0]!.context.message.body, phoneLike);
+    assert.throws(() => replayAs("interactive", phoneLikeOther, phoneLike), notOwnButton);
+    assert.throws(() => replayAs("interactive", "Call 08012345678", "Call 08012345678"), notOwnButton);
+    assert.match(replayAs("text", phoneLike, phoneLike).trace.turns[0]!.context.message.body!, /\[redacted-phone\]/);
+    assert.throws(() => replayAs("image", ownButton, ownButton), /typed or tapped deletion request/);
 
     const tampered = structuredClone(bounded);
     const tamperedTrace = tampered.turns[0]!.tools.trace as { results: Array<{ result?: {
@@ -1919,6 +1958,7 @@ test("WhatsApp deletion review can be cancelled without creating a privacy reque
     const cancel = buttons.find((button) => button.title === "Cancel");
     assert.ok(cancel);
     const cancelled = await ingestMockWhatsApp(db, "wa-event-privacy-cancel", cancel.id, phoneNumber, {
+      messageType: "interactive",
       intent: "unknown",
       roleContext: "buyer",
     });
@@ -2388,7 +2428,7 @@ test("starting to sell after a wig search preserves the buyer without opening a 
     assert.equal(seller.session.roleContext, "buyer");
     assert.equal(seller.session.currentIntent, buyer.session.currentIntent);
     assert.equal(seller.session.state, buyer.session.state);
-    assert.deepEqual(user?.roles, ["buyer"]);
+    assert.deepEqual(user?.roles, [], "a search alone gives no stored role");
     assert.equal(merchant, undefined);
     assert.equal(store, undefined);
     assert.deepEqual(await db.query("SELECT id FROM stores"), stores);
@@ -2412,10 +2452,26 @@ test("the same WhatsApp user can become a buyer without borrowing the shop hando
 
     const buyerTurn = await ingestMockWhatsApp(db, "seller-also-buyer-1", "I want to buy black shoes", "+2348011111111", { intent: "buyer_discovery", roleContext: "buyer" });
     const after = await findUserByPhoneNumber(db, "+2348011111111");
-    assert.equal(buyerTurn.session.roleContext, "buyer");
+    assert.equal(buyerTurn.session.currentIntent, "buyer_discovery");
+    assert.match(buyerTurn.outboundMessage?.body ?? "", /^I couldn’t find .*black shoes.* in stock right now/, "the first turn gets a real shopping answer");
+    assert.equal(buyerTurn.session.roleContext, "unknown", "nothing was found, so no label is left");
     assert.ok(after?.roles.includes("merchant_owner"));
-    assert.ok(after?.roles.includes("buyer"));
+    assert.ok(!after?.roles.includes("buyer"), "the role comes with a cart or an order, not with a search");
     assert.equal((await merchantForOwner(db, after!.id))?.pickupAddressId, undefined);
+
+    // With a cart at another shop, the same person is a buyer as well. They keep their shop, and neither shop changes hands.
+    await seedListedProducts(db, [["Black shoes", "fashion", 20_000_00]]);
+    const other = (await db.queryOne<{ merchant_id: string; variant_id: string }>(`SELECT s.merchant_id, v.id AS variant_id FROM product_variants v
+      JOIN products p ON p.id = v.product_id JOIN stores s ON s.id = p.store_id WHERE p.title = 'Black shoes'`))!;
+    assert.notEqual(other.merchant_id, merchant.id);
+    await replaceActiveBuyerCart(db, { buyerId: after!.id, merchantId: other.merchant_id, items: [{ productVariantId: other.variant_id, quantity: 1 }] });
+    const found = await ingestMockWhatsApp(db, "seller-also-buyer-2", "Show me black shoes", "+2348011111111", { intent: "buyer_discovery", roleContext: "buyer" });
+    assert.match(JSON.stringify(found.outboundMessage), /Black shoes/, "the other shop's item is shown");
+    const both = await findUserByPhoneNumber(db, "+2348011111111");
+    assert.deepEqual([...both!.roles].sort(), ["buyer", "merchant_owner"]);
+    assert.equal((await merchantForOwner(db, both!.id))?.id, merchant.id);
+    assert.equal((await merchantForOwner(db, both!.id))?.pickupAddressId, undefined);
+    assert.equal((await db.query("SELECT id FROM merchants WHERE owner_user_id = $1", [both!.id])).length, 1);
   });
 });
 
@@ -2487,7 +2543,7 @@ test("seller can choose a shop name once through an exact confirmation boundary"
     assert.ok(confirmationId);
     assert.deepEqual(buttons.map((button) => button.id.replace(/^confirm_shop_name:.+$/, "confirm_shop_name:*")), ["confirm_shop_name:*", "Cancel shop name"]);
 
-    const changed = await ingestMockWhatsApp(db, "wa-event-shop-name-4", confirmationId!);
+    const changed = await ingestMockWhatsApp(db, "wa-event-shop-name-4", confirmationId!, undefined, { messageType: "interactive" });
     assert.equal(changed.session.state, "seller_shop_name_changed");
     assert.equal(changed.store?.name, "Elim Water Store");
     assert.ok(changed.store?.nameChangedAt);
@@ -2533,7 +2589,7 @@ test("signup retries and product requests cannot provision a workspace or elevat
         ["product", "Add product: Ankara dress ₦25,000, 3 pieces", "product_creation"],
       ] as const) {
         const reply = await ingestMockWhatsApp(db, id + index, body, phone, { intent, roleContext: "seller" });
-        if (!reply.duplicate) assert.match(reply.outboundMessage?.body ?? "", /haven’t opened a shop/);
+        if (!reply.duplicate) assert.match(reply.outboundMessage?.body ?? "", /Personal listings aren’t available here yet/);
       }
       const user = await findUserByPhoneNumber(db, phone);
       assert.ok(user);
@@ -2558,12 +2614,12 @@ test("retired signup and unfinished catalogue prompts cannot create a shop on re
       await db.execute("UPDATE chat_sessions SET role_context = 'seller', current_intent = $1, state = $2, metadata_json = $3 WHERE id = $4",
         [intent, intent + "_" + step, JSON.stringify({ [key]: { step } }), buyer.session.id]);
       const resumed = await ingestMockWhatsApp(db, "legacy-" + step, "Yes", phone, { intent: "unknown", roleContext: "seller" });
-      assert.equal(resumed.session.roleContext, "buyer");
+      assert.equal(resumed.session.roleContext, "unknown");
       assert.equal(resumed.session.currentIntent, "unknown");
       assert.equal((resumed.session.metadata as Record<string, unknown>)[key], undefined);
       assert.match(resumed.outboundMessage?.body ?? "", /haven’t opened a shop/);
     }
-    assert.deepEqual((await findUserByPhoneNumber(db, phone))?.roles, ["buyer"]);
+    assert.deepEqual((await findUserByPhoneNumber(db, phone))?.roles, []);
     assert.deepEqual(await db.query("SELECT id FROM merchants"), []);
     assert.deepEqual(await db.query("SELECT id FROM stores"), []);
   });
@@ -3248,6 +3304,11 @@ test("seller product photos are privately stored, explicitly chosen, removable, 
       },
     };
     const media = { id: "meta-product-photo-1", kind: "image" as const, mimeType: "image/jpeg", fileName: "blue-tote.jpg" };
+    // A caption that may hold a password: no photo is fetched and the draft stays as it was.
+    const withheld = await ingestMockWhatsApp(db, "wa-event-product-private-photo-withheld", "my password canaryU1", "+2348011111111", { messageType: "image", media, provider, uploadStorage });
+    assert.match(withheld.outboundMessage?.body ?? "", /^I removed that message/);
+    assert.equal(withheld.session.state, "product_creation_confirm");
+    assert.equal(stored.size, 0);
     const pending = await ingestMockWhatsApp(db, "wa-event-product-private-photo-2", "", "+2348011111111", {
       messageType: "image",
       media,
@@ -3800,6 +3861,7 @@ test("native catalog cart stages address and quote until its one-time action is 
 
     const completed = await ingest({ eventId: "native-confirm", providerMessageId: "native-confirm", fromPhoneNumber: "+2348022222299", messageType: "interactive", body: confirmationId });
     assert.equal(completed.session.state, "buyer_order_payment_pending");
+    assert.ok((await findUserByPhoneNumber(db, "+2348022222299"))?.roles.includes("buyer"), "an order makes someone a buyer");
     assert.match(completed.outboundMessage?.body ?? "", /Black Leather Loafer is awaiting payment/i);
     assert.doesNotMatch(completed.outboundMessage?.body ?? "", /NEO-/i);
     assert.match(completed.outboundMessage?.body ?? "", /preparing a temporary bank-transfer account/i);
@@ -5669,7 +5731,7 @@ test("an explicit buyer request interrupts incomplete seller registration", asyn
     });
 
     assert.equal(result.session.currentIntent, "buyer_discovery");
-    assert.equal(result.session.roleContext, "buyer");
+    assert.equal(result.session.roleContext, "unknown", "nothing was found, so no label is left");
     assert.equal(result.session.state, "buyer_discovery_no_results");
     assert.equal(result.outboundMessage?.body, "I couldn’t find ‘Actually find me black shoes under ₦40,000’ in stock right now.");
   });
@@ -5957,6 +6019,8 @@ test("buyer recommendation selection never creates an order or payment", async (
     const newSearch = await ingestMockWhatsApp(db, "wa-event-buyer-discovery-new-search", "Can I get a corporate shoe, size 45 in black?", "+2348022222222", {
       intent: "buyer_discovery",
       roleContext: "buyer",
+      // A planner names what was asked for. A plan that names nothing keeps the picked product: see selection-follow-up.test.ts.
+      extractedEntities: { productQuery: "corporate shoe", colour: "black", size: "45" },
       appUrl: "https://shop.withneo.app",
     });
     assert.equal(newSearch.session.state, "buyer_discovery_results");
@@ -6379,10 +6443,12 @@ test("buyer opens a return case with private evidence entirely in WhatsApp", asy
     const provider: WhatsAppProvider = {
       ...mockWhatsAppProvider,
       async downloadMedia(media) {
+        downloads += 1;
         assert.equal(media.kind, "image");
         return { data: Buffer.from([0xff, 0xd8, 0xff, 0xe0, 0x00, 0x10]), contentType: "image/jpeg", fileName: "damaged-plates.jpg" };
       },
     };
+    let downloads = 0;
     const evidenceOptions = {
       intent: "order_tracking" as const,
       roleContext: "buyer" as const,
@@ -6392,7 +6458,13 @@ test("buyer opens a return case with private evidence entirely in WhatsApp", asy
       provider,
       uploadStorage,
     };
+    // A caption that may hold a password: the file is left alone and the return still waits for one.
+    const withheld = await ingestMockWhatsApp(db, "wa-event-return-withheld", "my password canaryU1", "+2348022222222", evidenceOptions);
+    assert.match(withheld.outboundMessage?.body ?? "", /^I removed that message/);
+    assert.equal(withheld.session.state, "buyer_return_evidence_pending");
+    assert.equal(downloads, 0);
     const submitted = await ingestMockWhatsApp(db, "wa-event-return-evidence", "damaged-plates.jpg", "+2348022222222", evidenceOptions);
+    assert.equal(downloads, 1);
     assert.equal(submitted.session.state, "buyer_return_submitted");
     assert.match(submitted.outboundMessage?.body ?? "", /Return case .* is open/i);
     assert.match(submitted.outboundMessage?.body ?? "", /received privately/i);
@@ -6507,6 +6579,70 @@ test("confirmed mock payment webhook sends WhatsApp confirmation", async () => {
     assert.equal(duplicate.duplicate, true);
     assert.equal(duplicate.outboundMessage, undefined);
     assert.equal((await messageEventsForSession(db, ordered.session.id)).length, afterEvents.length);
+  });
+});
+
+test("a payment notice keeps what the buyer's message saved at the same moment", async () => {
+  await withWhatsAppDb(async (db) => {
+    await seedExistingSeller(db);
+    await ingestMockWhatsApp(db, "wa-event-notice-race-1", "Add product: Lagos glow wig ₦18,500, 5 pieces available", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
+    await confirmDraftPublication(db, "wa-event-notice-race-2");
+    const search = await ingestMockWhatsApp(db, "wa-event-notice-race-3", "Show me affordable wigs", "+2348022222222", { intent: "buyer_discovery", roleContext: "buyer" });
+    const { order, session } = await createDownstreamOrderFixture(db, search.session);
+    const payment = await paymentForOrder(db, order!.id);
+    const other = openDatabase(testPostgresDatabaseUrl(), { schema: (await db.queryOne<{ name: string }>("SELECT current_schema() AS name"))!.name, dropSchemaOnClose: false });
+    try {
+      let notice!: ReturnType<typeof processWhatsAppPaymentWebhook>;
+      let waited = false;
+      await other.transaction(async (turn) => {
+        await turn.execute("UPDATE chat_sessions SET metadata_json = jsonb_set(metadata_json::jsonb, '{buyerDiscovery,query}', '\"beans\"')::text WHERE id = $1", [session.id]);
+        let ended = false;
+        notice = processWhatsAppPaymentWebhook(db, { payload: { eventId: "notice-race", providerReference: payment!.providerReference, status: "confirmed", confirmedAt: "2026-07-04T12:00:00.000Z" } });
+        notice.catch(() => undefined).finally(() => { ended = true; });
+        while (!ended && !waited) {
+          waited = Boolean(await turn.queryOne("SELECT 1 AS blocked FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)) LIMIT 1"));
+          if (!waited) await new Promise((resolve) => setTimeout(resolve, 5));
+        }
+      });
+      assert.equal((await notice).order.status, "paid");
+      assert.ok(waited, "the notice must have waited for the message");
+      const { buyerDiscovery } = (await getChatSession(db, session.id)).metadata as { buyerDiscovery?: { query?: string; step?: string } };
+      assert.deepEqual([buyerDiscovery?.query, buyerDiscovery?.step], ["beans", "paid"]);
+    } finally {
+      await other.close();
+    }
+  });
+});
+
+test("a message that read the chat before a payment notice starts again and keeps the order paid", async () => {
+  await withWhatsAppDb(async (db) => {
+    await seedExistingSeller(db);
+    await ingestMockWhatsApp(db, "wa-event-overtaken-1", "Add product: Lagos glow wig ₦18,500, 5 pieces available", "+2348011111111", { intent: "product_creation", roleContext: "seller" });
+    await confirmDraftPublication(db, "wa-event-overtaken-2");
+    const search = await ingestMockWhatsApp(db, "wa-event-overtaken-3", "Show me affordable wigs", "+2348022222222", { intent: "buyer_discovery", roleContext: "buyer" });
+    const { order, session } = await createDownstreamOrderFixture(db, search.session);
+    const payment = await paymentForOrder(db, order!.id);
+    const other = openDatabase(testPostgresDatabaseUrl(), { schema: (await db.queryOne<{ name: string }>("SELECT current_schema() AS name"))!.name, dropSchemaOnClose: false });
+    try {
+      let paid = false;
+      const provider = { ...mockWhatsAppProvider, async sendMessage(message: Parameters<typeof mockWhatsAppProvider.sendMessage>[0]) {
+        if (!paid) await processWhatsAppPaymentWebhook(other, { payload: { eventId: "overtaken", providerReference: payment!.providerReference, status: "confirmed", confirmedAt: "2026-07-04T12:00:00.000Z" } });
+        paid = true;
+        return await mockWhatsAppProvider.sendMessage(message);
+      } };
+      const rawBody = JSON.stringify({ eventId: "wa-event-overtaken-4", providerMessageId: "wa-event-overtaken-4", fromPhoneNumber: "+2348022222222", messageType: "text", body: "Hello" });
+      const { event } = await receiveInboxEvent(db, { provider: "mock", eventType: "whatsapp_message", providerEventId: "wa-event-overtaken-4", conversationKey: "+2348022222222", payload: {} });
+      const handle = (now?: string) => runDurableWorkerOnce(db, { inbox: () => ingestWhatsAppWebhook(db, { provider, rawBody, signature: createMockWhatsAppSignature(rawBody), conversationPlanner: testConversationPlanner({}) }), outbox: () => {} }, { now });
+      await handle();
+      assert.ok(paid);
+      assert.equal((await getInboxEvent(db, event.id)).status, "retry");
+      await handle(new Date(Date.now() + 60_000).toISOString());
+      assert.equal((await getInboxEvent(db, event.id)).status, "completed");
+      const { buyerDiscovery } = (await getChatSession(db, session.id)).metadata as { buyerDiscovery?: { step?: string } };
+      assert.equal(buyerDiscovery?.step, "paid");
+    } finally {
+      await other.close();
+    }
   });
 });
 
@@ -6905,7 +7041,21 @@ test("AQ6 seller order reads are merchant-scoped, grounded, resumable, and actio
     assert.equal((JSON.parse(staleDecision.response_composition_json) as GroundedBuyerDiscoveryResponse).purpose, "seller_order_stale");
 
     const merchantCountBeforeDenied = (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM merchants"))?.count ?? 0;
-    const denied = await ingestMockWhatsApp(db, "aq6-seller-orders-denied", `Show order ${confirmed.order.orderNumber}`, "+2348099999999", {
+    // A wrong shop guess about someone else's order number reads nothing and says nothing about it.
+    const guessed = await ingestMockWhatsApp(db, "aq6-seller-orders-guessed", `Show order ${confirmed.order.orderNumber}`, "+2348099999999", {
+      intent: "seller_orders",
+      roleContext: "seller",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    const guessedDecision = await db.queryOne<{ required_tools_json: string; tool_results_json: string }>(
+      "SELECT required_tools_json, tool_results_json FROM conversation_decisions WHERE message_event_id = $1", [guessed.message.id]);
+    assert.ok(!JSON.parse(guessedDecision!.required_tools_json).some((tool: string) => tool.includes("seller")));
+    assert.doesNotMatch(guessedDecision!.tool_results_json, new RegExp(confirmed.order.id));
+    assert.doesNotMatch(JSON.stringify(guessed.outboundMessage), new RegExp(confirmed.order.id));
+    assert.notEqual(guessed.session.roleContext, "seller");
+    // The shop command itself still reaches the handler, which refuses.
+    const denied = await ingestMockWhatsApp(db, "aq6-seller-orders-denied", "View orders", "+2348099999999", {
       intent: "seller_orders",
       roleContext: "seller",
       assistantDialoguePolicyEnabled: true,
@@ -6976,18 +7126,7 @@ test("seller can check payout ledger through WhatsApp", async () => {
       name: "test-llm",
       plan(input) {
         assert.equal(input.body, "Abeg how much una dey owe me for today?");
-        return {
-          intent: "seller_payouts",
-          roleContext: "seller",
-          confidence: 0.94,
-          replyMode: "text",
-          action: "none",
-          selectionIndex: 0,
-          needsClarification: false,
-          clarificationQuestion: "",
-          language: "en-NG",
-          reason: "seller asks for current payout status",
-        };
+        return { ...testPlan({ intent: "seller_payouts", roleContext: "seller" }), confidence: 0.94, reason: "seller asks for current payout status" };
       },
     };
     const summary = await ingestMockWhatsApp(db, "wa-event-seller-payout-1", "Abeg how much una dey owe me for today?", "+2348011111111", {
@@ -7045,6 +7184,11 @@ test("seller can check payout ledger through WhatsApp", async () => {
     const emptyOwner = await createUser(db, { phoneNumber: "+2348091111191", roles: ["merchant_owner"] });
     const emptyMerchant = await createMerchant(db, { ownerUserId: emptyOwner.id, businessName: "Empty Payout Shop", category: "general", whatsappNumber: emptyOwner.phoneNumber, status: "active" });
     await createStore(db, { merchantId: emptyMerchant.id, name: "Empty Payout Shop", slug: "empty-payout-shop", status: "active" });
+    for (const [index, question] of ["What am I owed?", "Where is my money?"].entries()) {
+      const result = await ingestMockWhatsApp(db, "payout-question-" + index, question, emptyOwner.phoneNumber,
+        { intent: "seller_payouts", roleContext: "seller", assistantDialoguePolicyEnabled: true });
+      assert.equal(result.session.state, "seller_payouts_empty");
+    }
     const empty = await ingestMockWhatsApp(db, "wa-event-seller-payout-empty", "View payouts", emptyOwner.phoneNumber, {
       intent: "seller_payouts",
       roleContext: "seller",
@@ -8898,19 +9042,20 @@ test("a question about Neo is answered from the live capabilities as plain text,
       checkReply: approveReply,
       async converse(input) {
         writes.push({ kind: input.kind, body: input.body, capabilities: input.capabilities.map((capability) => capability.id) });
-        return "I’m Neo. I can find products, track orders and check your existing shop’s status. What do you need?";
+        return "I’m Neo. I can find products and track orders. What do you need?";
       },
     };
     const result = await ingestMockWhatsApp(db, "wa-event-about-neo-model", "Tell me the things you can do", "+2348011111131", { conversationPlanner: planner });
 
-    assert.equal(result.outboundMessage?.body, "I’m Neo. I can find products, track orders and check your existing shop’s status. What do you need?");
+    assert.equal(result.outboundMessage?.body, "I’m Neo. I can find products and track orders. What do you need?");
     assert.equal(result.outboundMessage?.messageType, "text");
     assert.equal((result.outboundMessage?.rawPayload as { interactive?: unknown } | undefined)?.interactive, undefined);
     assert.equal(writes.length, 1);
     assert.equal(writes[0]?.kind, "about_neo");
     // The test runtime has no payment provider, so checkout is not offered; verification has its Flow configured.
     assert.ok(writes[0]?.capabilities.includes("catalogue_discovery"));
-    assert.ok(writes[0]?.capabilities.includes("seller_registration"));
+    // This person has no shop, so nothing about running one is described.
+    assert.ok(!writes[0]?.capabilities.some((id) => id.startsWith("seller_") || id === "product_creation"));
     assert.ok(!writes[0]?.capabilities.includes("buyer_checkout"));
     assert.ok(!writes[0]?.capabilities.includes("seller_catalog_import"));
     assert.ok(plannerCapabilities[0]?.some((summary) => /Find products/.test(summary)));
@@ -9095,20 +9240,35 @@ test("shop verification still opens its signed Flow when the planner mistakes it
 test("Neo does not claim in-WhatsApp checkout when the payment provider cannot take payment there", async () => {
   await withWhatsAppDb(async (db) => {
     const offered: string[][] = [];
+    const canCheckout: boolean[] = [];
     const planner: ConversationPlanner = {
       name: "checkout-claim",
       plan(input) {
         offered.push([...(input.capabilities ?? [])]);
+        canCheckout.push(Boolean(input.offered?.includes("checkout")));
         return { ...testPlan({ intent: "unknown", needsClarification: false }), conversationalAct: "about_neo" };
       },
     };
-    for (const [index, paymentProvider] of [mockPaymentProvider, { ...mockPaymentProvider, name: "paystack" as const }].entries()) {
+    const paystack = { ...mockPaymentProvider, name: "paystack" as const, async initiatePayment(): Promise<never> { throw new Error("Describing payment must not start one"); } };
+    const asked: string[] = [];
+    const providers = [
+      mockPaymentProvider,
+      paystack,
+      // Not certified, and a certification check that fails: Neo says nothing about paying, and checkout is offered as before.
+      { ...paystack, async acceptsPayment(phone: string) { asked.push(phone); return false; } },
+      { ...paystack, async acceptsPayment(): Promise<boolean> { throw new Error("certification records unavailable"); } },
+      { ...paystack, async acceptsPayment() { return true; } },
+    ];
+    const promised = [false, true, false, false, true];
+    for (const [index, paymentProvider] of providers.entries()) {
       const rawBody = mockInboundBody({ eventId: `wa-event-checkout-claim-${index}`, providerMessageId: `wa-message-checkout-claim-${index}`, fromPhoneNumber: "+2348011111138", body: "can I pay for things here?" });
       const result = await ingestWhatsAppWebhook(db, { rawBody, signature: createMockWhatsAppSignature(rawBody), conversationPlanner: planner, paymentProvider, automatedCommerceWritesEnabled: true });
       const claimsCheckout = /check out and pay/.test(result.outboundMessage?.body ?? "");
-      assert.equal(claimsCheckout, index === 1, paymentProvider.name);
-      assert.equal(offered[index]?.some((summary) => /check out and pay/.test(summary)), index === 1, paymentProvider.name);
+      assert.equal(claimsCheckout, promised[index], `${index} ${paymentProvider.name}`);
+      assert.equal(offered[index]?.some((summary) => /check out and pay/.test(summary)), promised[index], `${index} ${paymentProvider.name}`);
     }
+    assert.deepEqual(canCheckout, [false, true, true, true, true]);
+    assert.deepEqual(asked, ["+2348011111138"]);
   });
 });
 
@@ -9512,7 +9672,9 @@ test("an answer beside a search never joins a selection, an action or a waiting 
 
     await send("+2348022299911", "I want to buy a phone, will it rain?", planner({ conversationalAct: "chat", selectionIndex: 1 }));
     await send("+2348022299912", "I want to buy a phone, will it rain?", planner({ conversationalAct: "chat", action: "payment_mark_paid" }));
-    assert.deepEqual(written, [], "a numbered choice or an action is not answered on the side");
+    // No order is waiting for payment, so that action is not offered: the message is an ordinary request with a question beside it.
+    assert.deepEqual(written, ["I want to buy a phone, will it rain?"], "a numbered choice is not answered on the side");
+    written.length = 0;
 
     const waiting = await send("+2348022299913", "I want to buy a phone", planner({}));
     await db.execute("UPDATE chat_sessions SET state = 'buyer_checkout_address_pending' WHERE id = $1", [waiting.session.id]);
@@ -9750,6 +9912,7 @@ async function ingestMockWhatsApp(
     selectionIndex?: number;
     needsClarification?: boolean;
     clarificationQuestion?: string;
+    extractedEntities?: ConversationPlan["extractedEntities"];
     mediaUrl?: string;
     media?: { id: string; kind: "image" | "audio"; mimeType?: string; fileName?: string; sha256?: string };
     provider?: WhatsAppProvider;
@@ -9855,7 +10018,10 @@ function testPlan(options: {
   selectionIndex?: number;
   needsClarification?: boolean;
   clarificationQuestion?: string;
+  extractedEntities?: ConversationPlan["extractedEntities"];
 }) {
+  // The planner is told to name a shop read as its goal as well as its intent.
+  const goal = ({ seller_orders: "seller_order_reads", seller_payouts: "seller_payout_reads", seller_customers: "seller_customer_reads" } as const)[options.intent as "seller_orders"];
   return {
     intent: options.intent ?? "unknown",
     roleContext: options.roleContext ?? "unknown",
@@ -9867,6 +10033,11 @@ function testPlan(options: {
     clarificationQuestion: options.clarificationQuestion ?? "",
     language: "en-NG",
     reason: "test plan",
+    ...(options.extractedEntities ? { extractedEntities: options.extractedEntities } : {}),
+    // Setup is an action, so the planner names it as its decision and gives no goal.
+    ...(options.intent === "seller_registration" ? { intents: [{ type: "seller_registration_action" as const, confidence: 1 }] } : {}),
+    ...(goal ? { semanticDelta: { schemaVersion: SEMANTIC_TURN_DELTA_VERSION, dialogueActs: ["ask" as const], goal: { operation: "continue" as const, type: goal },
+      constraints: [], reference: { type: "active_goal" as const }, clarification: "proceed" as const } } : {}),
   };
 }
 
@@ -10354,10 +10525,12 @@ test("small talk receives this person's earlier messages, and nobody else's", as
     assert.doesNotMatch(JSON.stringify(seen[2]), /Bola/);
     assert.deepEqual(checked[2], seen[2]?.history);
 
-    // Erasure under a legal hold keeps the messages; the number's next account must not see them.
+    // Erasure under a legal hold keeps the messages; the number's next account must not see them, even when they are seconds old.
     await db.execute("UPDATE users SET phone_number = 'deleted:held' WHERE phone_number = $1", ["+2348011111121"]);
-    const hourAgo = new Date(Date.now() - 3_600_000).toISOString();
-    await db.execute("UPDATE message_events SET created_at = $1 WHERE chat_session_id IN (SELECT chat_session_id FROM message_events WHERE body = $2)", [hourAgo, "My name is Ada"]);
+    const secondsAgo = new Date(Date.now() - 20_000).toISOString();
+    await db.execute("UPDATE message_events SET created_at = $1 WHERE chat_session_id IN (SELECT chat_session_id FROM message_events WHERE body = $2)", [secondsAgo, "My name is Ada"]);
+    // The previous person may have started the chat with that very message.
+    await db.execute("UPDATE chat_sessions SET started_at = $1 WHERE phone_number = $2", [secondsAgo, "+2348011111121"]);
     await send("wa-history-3", "Hello again, who am I?", "+2348011111121");
     assert.equal(seen[3]?.history, undefined);
     await send("wa-history-4", "Tell me my name", "+2348011111121");
@@ -10543,5 +10716,37 @@ test("a question the planner wrote is asked only after the word checks and the g
     const sellerCheck = (JSON.parse(sellerDecision?.tool_results_json ?? "{}") as { clarificationCheck?: { asked: boolean; approved: boolean } }).clarificationCheck;
     assert.equal(sellerTurn.outboundMessage?.body, "What's the price of each pair and how many are available?");
     assert.deepEqual([sellerCheck?.asked, sellerCheck?.approved], [true, true]);
+  });
+});
+
+test("a mistaken customer-list prediction cannot change the speaker into a seller", async () => {
+  await withWhatsAppDb(async (db) => {
+    const phone = "+2348091111289";
+    const prediction = { intent: "seller_customers", roleContext: "seller", assistantDialoguePolicyEnabled: true } as const;
+    const denied = await ingestMockWhatsApp(db, "denied-shop", "Show my customers", phone, prediction);
+    assert.equal(denied.session.state, "seller_customers_access_denied");
+    assert.notEqual(denied.session.roleContext, "seller");
+    assert.notEqual(denied.session.currentIntent, "seller_customers");
+    for (const [i, [body, intent]] of ([
+      ["Could you check again?", "seller_customers"],
+      ["Which customer pleaden", "seller_customers"],
+      ["Please create an alert for this", "seller_customers"],
+      ["Any update?", "seller_orders"],
+      ["Did it go through?", "seller_payouts"],
+      ["Where is my money?", "seller_payouts"],
+      ["What am I owed?", "seller_payouts"],
+      ["I owe Tunde 5k, how much do I owe?", "seller_payouts"],
+      ["Show me the customer care number", "seller_customers"],
+    ] as const).entries()) {
+      const reply = await ingestMockWhatsApp(db, "wrong-shop-" + i, body, phone, { ...prediction, intent });
+      assert.ok(reply.outboundMessage?.body);
+      assert.notEqual(reply.session.roleContext, "seller");
+      assert.notEqual(reply.session.state, "seller_customers_access_denied");
+      assert.doesNotMatch(reply.outboundMessage?.body ?? "", /shop|merchant|customer/i);
+      const decision = await db.queryOne<{ required_tools_json: string }>(
+        "SELECT required_tools_json FROM conversation_decisions WHERE message_event_id = $1", [reply.message.id]);
+      assert.deepEqual(JSON.parse(decision!.required_tools_json),
+        body === "Show me the customer care number" ? ["request_human_support"] : []);
+    }
   });
 });

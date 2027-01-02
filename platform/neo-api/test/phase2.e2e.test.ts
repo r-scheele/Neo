@@ -1,3 +1,4 @@
+import "./support/block-network";
 import { seedExistingSeller } from "./support/existing-seller";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -36,7 +37,7 @@ test("Phase 2 WhatsApp flow uses an existing seller, publishes product, creates 
     const publicationConfirmation = publicationButtons.find((button) => button.title === "Confirm publish");
     assert.ok(publicationConfirmation);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM products"))?.count, 0);
-    const published = await ingestMockWhatsApp(db, "phase2-product-2-confirm", publicationConfirmation.id, sellerPhone);
+    const published = await ingestMockWhatsApp(db, "phase2-product-2-confirm", publicationConfirmation.id, sellerPhone, {}, "interactive");
 
     assert.equal(drafted.session.state, "product_creation_confirm");
     assert.equal(published.product?.status, "published");
@@ -120,12 +121,12 @@ test("Phase 2 WhatsApp flow uses an existing seller, publishes product, creates 
   });
 });
 
-async function ingestMockWhatsApp(db: AppDatabase, eventId: string, body: string, fromPhoneNumber: string, plan: { intent?: ChatIntent; roleContext?: ChatRoleContext } = {}) {
+async function ingestMockWhatsApp(db: AppDatabase, eventId: string, body: string, fromPhoneNumber: string, plan: { intent?: ChatIntent; roleContext?: ChatRoleContext } = {}, messageType = "text") {
   const rawBody = JSON.stringify({
     eventId,
     providerMessageId: `${eventId}-message`,
     fromPhoneNumber,
-    messageType: "text",
+    messageType,
     body,
   });
 

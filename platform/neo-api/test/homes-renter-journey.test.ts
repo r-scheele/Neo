@@ -1,3 +1,4 @@
+import "./support/block-network";
 import { homesErasureAuthority, seedActiveErasureHolds } from "./homes-erasure-fixture";
 import { confirmFixtureRentalCosts } from "./homes-rental-cost-fixture";
 import assert from 'node:assert/strict';

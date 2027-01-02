@@ -1,3 +1,4 @@
+import { adminPage, type AdminViewer } from "./admin-shell";
 import { NeoTenantIsolationError, resolveNeoCoreTenantContext } from "../neo-core/tenant-isolation";
 import { readOperatingCostReport, type CustomerRevenue } from "../shared/costs/reports";
 import type { AppDatabase } from "../shared/db";
@@ -13,7 +14,7 @@ const LAGOS_UTC_OFFSET_MS = 3_600_000; // Africa/Lagos is UTC+1 with no daylight
 
 const headers = {
   "Cache-Control": "private, no-store",
-  "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
+  "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; img-src 'self'; form-action 'self'; base-uri 'none'; frame-ancestors 'none'",
   "Referrer-Policy": "no-referrer",
   "X-Content-Type-Options": "nosniff",
   "X-Robots-Tag": "noindex",
@@ -259,22 +260,24 @@ export function renderCostCsv(report: CostReport, revenue: CustomerRevenue | nul
 
 export function renderCostDashboardHtml(
   report: CostReport, revenue: CustomerRevenue | null, selection: CostSelection,
-  workspaces: WorkspaceOption[], completeness: string[],
+  workspaces: WorkspaceOption[], completeness: string[], viewer?: AdminViewer,
 ): string {
   const { totals, economics, reservations } = report;
   const { complete, contribution, margin } = headline(report, revenue);
   const warning = completeness.length
     ? `<div class="warning" role="alert"><strong>Completeness warning.</strong> Some figures are not available because the evidence is incomplete: ${completeness.map(escapeHtml).join(", ")}.</div>` : "";
   const body = `<h1>Operating costs</h1>${selectionForm(selection, workspaces)}${warning}
-    <section><h2>Window</h2><p>From <strong>${escapeHtml(report.from)}</strong> to <strong>${escapeHtml(report.until)}</strong> · snapshot ${escapeHtml(report.asOf)}</p></section>
+    <section><h2>Date range</h2><p>From <strong>${lagosTime(report.from)}</strong> to <strong>${lagosTime(report.until)}</strong> (Lagos time). Figures as of ${lagosTime(report.asOf)}.</p></section>
     ${totalsHtml(totals, reservations)}
     ${economicsHtml({ ...economics, contributionNgnMinor: contribution, marginPercent: margin })}
     ${groupSections(report.groups)}
     ${customerSection(report, revenue, complete, selection)}
     ${unpricedHtml(report)}
     ${budgetTargetsHtml(report)}`;
-  return htmlShell("Operating costs", body);
+  return htmlShell("Operating costs", body, viewer);
 }
+
+const lagosTime = (value: string) => escapeHtml(new Intl.DateTimeFormat("en-NG", { dateStyle: "medium", timeStyle: "short", timeZone: "Africa/Lagos" }).format(new Date(value)));
 
 function selectionForm(selection: CostSelection, workspaces: WorkspaceOption[]): string {
   const dateValue = (value: Date | undefined) => value ? value.toISOString().slice(0, 10) : "";
@@ -285,7 +288,7 @@ function selectionForm(selection: CostSelection, workspaces: WorkspaceOption[]):
     .map((ws) => `<option value="${escapeHtml(ws.id)}"${ws.id === selection.workspaceId ? " selected" : ""}>${escapeHtml(ws.name)}</option>`)
     .join("");
   return `<form method="get" action="/admin/operating-costs">
-    <fieldset><legend>Workspace</legend><select name="workspace">${workspaceOptions || `<option value="">No workspaces</option>`}</select></fieldset>
+    <fieldset><legend>Workspace</legend><select name="workspace" aria-label="Workspace">${workspaceOptions || `<option value="">No workspaces</option>`}</select></fieldset>
     <fieldset><legend>Period</legend>
       <label><input type="radio" name="period" value="today"${selection.period === "today" ? " checked" : ""}> Today</label>
       <label><input type="radio" name="period" value="month"${selection.period === "month" ? " checked" : ""}> This month</label>
@@ -295,7 +298,7 @@ function selectionForm(selection: CostSelection, workspaces: WorkspaceOption[]):
     </fieldset>
     <fieldset><legend>Optional filters</legend>
       <label>Capability <input type="text" name="capability" value="${escapeHtml(selection.capability ?? "")}"></label>
-      <label>Correlation <input type="text" name="correlationId" value="${escapeHtml(selection.correlationId ?? "")}"></label>
+      <label>Request reference <input type="text" name="correlationId" value="${escapeHtml(selection.correlationId ?? "")}"></label>
     </fieldset>
     <button type="submit">Run report</button> <a class="button" href="/admin/operating-costs?format=csv&amp;${escapedQuery(selection)}">Download CSV</a>
   </form>`;
@@ -329,7 +332,7 @@ function totalsHtml(totals: CostReport["totals"], reservations: CostReport["rese
   const unknown = [
     `${count(totals.missing)} missing price`,
     `${count(totals.pending)} pending`,
-    `${count(totals.missingFx)} missing FX`,
+    `${count(totals.missingFx)} missing exchange rate`,
     `${count(reservations.unpriced)} unpriced reservations`,
   ].join(" · ");
   return `<section><h2>Totals</h2><dl class="totals">${rows.map(([label, value]) =>
@@ -426,15 +429,19 @@ function budgetTargetsHtml(report: CostReport): string {
 }
 
 export async function neoCostAdminResponse(
-  db: AppDatabase, input: { method: string; search: URLSearchParams; actorUserId: string },
+  db: AppDatabase, input: { method: string; search: URLSearchParams; actorUserId: string; viewer?: AdminViewer },
 ): Promise<WebResponse> {
-  if (input.method !== "GET") return failure(405, "Only GET is supported.");
+  const { actorUserId } = input;
+  if (input.method !== "GET") return failure(405, "Only GET is supported.", input.viewer);
   const parsed = parseCostSelection(input.search);
-  if (!parsed.ok) return failure(400, parsed.error);
+  if (!parsed.ok) return failure(400, parsed.error, input.viewer);
   const { selection } = parsed;
-  const workspaces = await listCostWorkspaces(db, input.actorUserId);
+  const workspaces = await listCostWorkspaces(db, actorUserId);
   const workspaceId = selection.workspaceId || workspaces[0]?.id;
-  if (!workspaceId) return failure(404, "No workspaces are available to this admin.");
+  if (!workspaceId) {
+    return { status: 200, headers, contentType: "text/html; charset=utf-8", body: htmlShell("Operating costs",
+      `<h1>Operating costs</h1><p class="empty">Costs are shown for workspaces where you manage billing. There are none for your account.</p>`, input.viewer) };
+  }
   const resolved = { ...selection, workspaceId };
   const filtered = Boolean(resolved.capability || resolved.correlationId);
   const now = new Date();
@@ -442,11 +449,11 @@ export async function neoCostAdminResponse(
   try {
     // The report itself only needs view_audit; this money view also needs billing authority.
     await resolveNeoCoreTenantContext(db, {
-      actorUserId: input.actorUserId, workspaceId, permission: "workspace.manage_billing",
+      actorUserId: actorUserId, workspaceId, permission: "workspace.manage_billing",
       scope: { type: "workspace", ref: workspaceId },
     });
     const report = await readOperatingCostReport(db, {
-      actorUserId: input.actorUserId, workspaceId, period: "custom",
+      actorUserId: actorUserId, workspaceId, period: "custom",
       from: window.from, until: window.until, asOf: now,
       capability: resolved.capability, correlationId: resolved.correlationId,
     });
@@ -458,13 +465,13 @@ export async function neoCostAdminResponse(
         headers: { ...headers, "Content-Disposition": 'attachment; filename="operating-costs.csv"' } };
     }
     return { status: 200, compress: true, headers: { ...headers, "Content-Language": "en-NG" },
-      contentType: "text/html; charset=utf-8", body: renderCostDashboardHtml(report, revenue, resolved, workspaces, completeness) };
+      contentType: "text/html; charset=utf-8", body: renderCostDashboardHtml(report, revenue, resolved, workspaces, completeness, input.viewer) };
   } catch (error) {
     if (error instanceof NeoTenantIsolationError) {
-      if (error.code === "not_found" || error.code === "workspace_inactive") return failure(404, "That workspace is not available.");
-      return failure(403, "You are not authorised to view operating costs for this workspace.");
+      if (error.code === "not_found" || error.code === "workspace_inactive") return failure(404, "That workspace is not available.", input.viewer);
+      return failure(403, "You are not authorised to view operating costs for this workspace.", input.viewer);
     }
-    if (error instanceof Error && /Invalid operating cost report window/.test(error.message)) return failure(400, error.message);
+    if (error instanceof Error && /Invalid operating cost report window/.test(error.message)) return failure(400, error.message, input.viewer);
     throw error;
   }
 }
@@ -484,24 +491,11 @@ function completenessNotes(report: CostReport, revenue: CustomerRevenue | null):
   return notes;
 }
 
-function htmlShell(title: string, body: string): string {
-  return `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
-    <title>${escapeHtml(title)} · Neo</title><style>
-    *{box-sizing:border-box}body{overflow-wrap:anywhere;margin:0;background:#f4f6f8;color:#182730;font:1rem/1.5 system-ui,sans-serif}
-    main{max-width:78rem;margin:auto;padding:clamp(1rem,4vw,3rem)}a{color:#006a62}h1,h2{line-height:1.15}
-    form,section{background:white;border:1px solid #dce4e9;border-radius:.75rem;padding:1rem;margin:1rem 0}
-    fieldset{min-inline-size:0;margin:0 0 .75rem;border:1px solid #dce4e9}label{display:block;margin:.35rem 0}input,select,button{font:inherit}
-    button,a.button{background:#006a62;color:white;border:0;border-radius:.35rem;padding:.55rem .8rem;margin-top:.5rem;display:inline-block;text-decoration:none}
-    .totals{display:grid;grid-template-columns:repeat(auto-fill,minmax(15rem,1fr));gap:.5rem;margin:0;padding:0}
-    .totals div{background:#f4f6f8;border-radius:.5rem;padding:.6rem}.totals dt{color:#49626e;font-size:.85rem}.totals dd{margin:.2rem 0 0;font-size:1.05rem}
-    .table{overflow-x:auto}table{border-collapse:collapse;width:100%;min-width:44rem}td,th{padding:.5rem;border-bottom:1px solid #dce4e9;text-align:start;vertical-align:top}
-    code{font-family:ui-monospace,monospace;font-size:.9rem}.warning{background:#fff4e5;border:1px solid #e6a23c;border-radius:.5rem;padding:.75rem;margin:1rem 0}
-    tr.high-cost td{background:#fdf1f1}tr.negative td{color:#9e1b1b;font-weight:600}
-    @media(max-width:640px){main{padding:1rem}td,th{padding:.4rem}}
-    </style><main>${body}</main></html>`;
+function htmlShell(title: string, body: string, viewer?: AdminViewer): string {
+  return adminPage({ title, viewer, active: "costs", script: false, body: `<div class="costs">${body}</div>` });
 }
 
-function failure(status: number, message: string): WebResponse {
+function failure(status: number, message: string, viewer?: AdminViewer): WebResponse {
   return { status, headers, contentType: "text/html; charset=utf-8",
-    body: htmlShell("Operating costs", `<p class="warning" role="alert">${escapeHtml(message)}</p><p><a href="/admin/operating-costs">Back to operating costs</a></p>`) };
+    body: htmlShell("Operating costs", `<h1>Operating costs</h1><p class="warning" role="alert">${escapeHtml(message)}</p><p><a href="/admin">Back to overview</a></p>`, viewer) };
 }

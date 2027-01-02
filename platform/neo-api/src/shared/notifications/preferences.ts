@@ -1,4 +1,5 @@
 import type { AppDatabase } from "../db";
+import { withdrawDemandAlerts } from "../../neo-core/demand-requests";
 import { canonicalParticipantPhoneKeyOf, withCanonicalParticipantLock } from "../identity";
 import type { InboxEvent } from "../durable-queue";
 import type { ChannelRoute } from "../platform/channel-routing";
@@ -94,8 +95,35 @@ async function writePreferences(db: AppDatabase, participantId: string, patch: P
     await db.execute("UPDATE neo_notification_preferences SET opted_out_at = GREATEST(opted_out_at, $2) WHERE participant_id = $1", [participantId, at]);
     await db.execute("UPDATE neo_notification_permissions SET granted = FALSE WHERE participant_id = $1 AND scope = 'purpose'", [participantId]);
     await suppressOutstanding(db, participantId, "opted_out");
+    await withdrawDemandAlerts(db, participantId);
     await cancelLegacyRetentionNotifications(db, participantId);
   }
+}
+
+/**
+ * Records the permission given by confirming a reminder. Call inside the confirming transaction, naming the
+ * turn that carried the confirmation. False means a stop applies (STOP, or a stop of task updates received
+ * after that turn): nothing was granted, so delivery must not be promised.
+ */
+export async function grantReminderPermission(
+  tx: AppDatabase, participantId: string, confirmation: { routeId: string; eventId: string },
+): Promise<boolean> {
+  return await withNotificationChoice(tx, participantId, async (held) => {
+    if ((await getNotificationPreferences(held, participantId)).optedOut) return false;
+    // After a stop, only a stored turn received later may grant. A turn that cannot be found proves nothing.
+    const later = await held.queryOne(
+      `SELECT 1 FROM neo_notification_permissions permission
+       LEFT JOIN inbox_events event ON event.id = $2 OR event.provider_event_id IN ($2, $3)
+       WHERE permission.participant_id = $1 AND permission.scope = 'purpose' AND permission.scope_key = 'task_updates'
+         AND permission.stopped_receipt_order IS NOT NULL
+         AND (event.receipt_order IS NULL OR permission.stopped_receipt_order > event.receipt_order) LIMIT 1`,
+      [participantId, confirmation.eventId, `${confirmation.routeId}:${confirmation.eventId}`],
+    );
+    if (later) return false;
+    // Do not drain again after checking receipt order. A newer STOP must remain queued for the next sync.
+    await writeConsent(held, participantId, "task_updates", true);
+    return true;
+  });
 }
 
 export async function setNotificationPurposeConsent(
@@ -117,6 +145,7 @@ async function writeConsent(db: AppDatabase, participantId: string, purpose: Not
      ON CONFLICT (participant_id, scope, scope_key) DO UPDATE SET granted = EXCLUDED.granted`, [participantId, purpose, granted],
   );
   if (!granted) await suppressOutstanding(db, participantId, "consent_required", purpose);
+  if (!granted && purpose === "item_match_alerts") await withdrawDemandAlerts(db, participantId);
 }
 
 async function stopMarketing(db: AppDatabase, participantId: string) {
@@ -154,9 +183,27 @@ export async function setNotificationPause(
   });
 }
 
+/** A restriction only: it grants nothing, and STOP or a later opt-in leaves it as the participant set it. */
+export async function setNotificationWeekendsOnly(
+  db: AppDatabase, participantId: string, purpose: NotificationPurpose, weekendsOnly: boolean,
+) {
+  if (!isPurpose(purpose) || typeof weekendsOnly !== "boolean") throw new Error("Invalid notification days.");
+  await withNotificationChoice(db, participantId, async (tx) => {
+    await tx.execute(
+      `INSERT INTO neo_notification_permissions (participant_id, scope, scope_key, weekends_only) VALUES ($1, 'purpose', $2, $3)
+       ON CONFLICT (participant_id, scope, scope_key) DO UPDATE SET weekends_only = EXCLUDED.weekends_only`,
+      [participantId, purpose, weekendsOnly],
+    );
+    // A delivery held for Saturday is looked at again now rather than on Saturday.
+    if (!weekendsOnly) await tx.execute(
+      `UPDATE outbox_commands SET next_attempt_at = now() WHERE id IN (SELECT outbox_id FROM neo_notification_deliveries
+         WHERE participant_id = $1 AND state = 'deferred' AND reason_code = 'weekends_only')`, [participantId]);
+  });
+}
+
 export function getNotificationPermission(db: AppDatabase, participantId: string, scope: "purpose" | "task", key: string) {
-  return db.queryOne<{ granted: boolean; pausedUntil: Date | null }>(
-    `SELECT granted, paused_until AS "pausedUntil" FROM neo_notification_permissions
+  return db.queryOne<{ granted: boolean; pausedUntil: Date | null; weekendsOnly: boolean }>(
+    `SELECT granted, paused_until AS "pausedUntil", weekends_only AS "weekendsOnly" FROM neo_notification_permissions
      WHERE participant_id = $1 AND scope = $2 AND scope_key = $3`, [participantId, scope, key],
   ).then((row) => row && ({ ...row, pausedUntil: row.pausedUntil?.toISOString() }));
 }
@@ -284,6 +331,32 @@ export async function applyVerifiedNotificationIngress(db: AppDatabase, phone: s
   });
 }
 
+/**
+ * Whether this person ever stopped apartment alerts: STOP, "stop apartment alerts" or "stop promotions", applied or
+ * still waiting. One statement, so it can be the last read before a send. START does not undo it, and nothing does yet:
+ * Homes has no safe way to tell an agreement given after the stop from one given before it. Every version already saves
+ * what this reads.
+ */
+export async function apartmentAlertsStopped(db: AppDatabase, phone: string): Promise<boolean> {
+  return Boolean(await db.queryOne(
+    `SELECT 1 WHERE EXISTS (SELECT 1 FROM neo_notification_ingress WHERE phone = $1
+         AND (command IN ('stop_all', 'stop_marketing') OR command = 'stop_purpose' AND purpose = 'apartment_match_alerts'))
+       OR EXISTS (SELECT 1 FROM users person JOIN neo_notification_preferences choice ON choice.participant_id = person.id
+         WHERE person.phone_number = $1 AND (choice.opted_out OR choice.opted_out_at IS NOT NULL))
+       OR EXISTS (SELECT 1 FROM users person JOIN neo_notification_permissions permission ON permission.participant_id = person.id
+         WHERE person.phone_number = $1 AND permission.scope = 'purpose' AND permission.scope_key = 'apartment_match_alerts'
+           AND (NOT permission.granted OR permission.stopped_receipt_order IS NOT NULL))`, [phone]));
+}
+
+// A late turn may report the opt-out, but must never apply a pending command itself.
+export async function hasAppliedNotificationStop(db: AppDatabase, participantId: string, inboxEventId: string) {
+  return Boolean(await db.queryOne(
+    `SELECT 1 FROM neo_notification_preferences WHERE participant_id = $1 AND opted_out
+       AND NOT EXISTS (SELECT 1 FROM neo_notification_ingress WHERE inbox_event_id = $2)`,
+    [participantId, inboxEventId],
+  ));
+}
+
 export async function applyNotificationIngressForEvent(db: AppDatabase, inboxEventId: string) {
   const row = await db.queryOne<{ phone: string }>("SELECT phone FROM neo_notification_ingress WHERE inbox_event_id = $1", [inboxEventId]);
   if (row) await applyVerifiedNotificationIngress(db, row.phone);
@@ -293,13 +366,13 @@ export async function applyNotificationIngressForEvent(db: AppDatabase, inboxEve
 export async function syncNotificationInbox(tx: AppDatabase, participantId: string, phone: string) {
   const pending = await tx.query<{
     id: string; routeId: string; routeBinding: string; windowAt: Date | null;
-    command: IngressCommand["kind"] | null; purpose: NotificationPurpose | null;
+    command: IngressCommand["kind"] | null; purpose: NotificationPurpose | null; receiptOrder: string;
   }>(
-    `SELECT inbox_event_id AS id, route_id AS "routeId", route_binding AS "routeBinding", window_at AS "windowAt", command, purpose
+    `SELECT inbox_event_id AS id, route_id AS "routeId", route_binding AS "routeBinding", window_at AS "windowAt", command, purpose, receipt_order AS "receiptOrder"
      FROM neo_notification_ingress WHERE phone = $1 ORDER BY receipt_order LIMIT 101`, [phone],
   );
   const batch = pending.slice(0, 100);
-  for (const { routeId, routeBinding, windowAt, command, purpose } of batch) {
+  for (const { routeId, routeBinding, windowAt, command, purpose, receiptOrder } of batch) {
     if (windowAt) {
       await tx.execute(
         `INSERT INTO neo_notification_windows (participant_id, route_id, route_binding, last_inbound_at) VALUES ($1, $2, $3, $4)
@@ -318,6 +391,13 @@ export async function syncNotificationInbox(tx: AppDatabase, participantId: stri
     }
     if (command === "stop_marketing") await stopMarketing(tx, participantId);
     if (command === "stop_purpose" && purpose) await writeConsent(tx, participantId, purpose, false);
+    const stopped = command === "stop_all" ? "task_updates" : command === "stop_purpose" ? purpose : null;
+    if (stopped) await tx.execute(
+      `INSERT INTO neo_notification_permissions (participant_id, scope, scope_key, granted, stopped_receipt_order)
+       VALUES ($1, 'purpose', $2, FALSE, $3) ON CONFLICT (participant_id, scope, scope_key)
+       DO UPDATE SET stopped_receipt_order = GREATEST(neo_notification_permissions.stopped_receipt_order, EXCLUDED.stopped_receipt_order)`,
+      [participantId, stopped, receiptOrder],
+    );
   }
   if (batch.length) await tx.execute("DELETE FROM neo_notification_ingress WHERE inbox_event_id = ANY($1::text[])", [batch.map((row) => row.id)]);
   return pending.length <= 100;
@@ -335,6 +415,7 @@ export async function recordProviderMarketingOptOut(db: AppDatabase, participant
     );
     await suppressOutstanding(db, participantId, "provider_opt_out", purpose);
   }
+  await withdrawDemandAlerts(db, participantId);
 }
 
 async function cancelLegacyRetentionNotifications(db: AppDatabase, participantId: string) {
@@ -343,7 +424,10 @@ async function cancelLegacyRetentionNotifications(db: AppDatabase, participantId
     `UPDATE outbox_commands SET status = 'cancelled', lease_owner = NULL, lease_expires_at = NULL,
        error_type = 'NotificationOptOut', updated_at = $2
      WHERE aggregate_type = 'retention_notification' AND aggregate_id = $1
-       AND status IN ('pending', 'retry', 'processing')`, [participantId, now],
+       AND status IN ('pending', 'retry', 'processing')
+       -- A send already started keeps its command, so its outcome can be recorded. The claim refuses any repeat.
+       AND NOT EXISTS (SELECT 1 FROM buyer_notification_deliveries delivery
+         WHERE delivery.outbox_command_id = outbox_commands.id AND delivery.send_started_at IS NOT NULL)`, [participantId, now],
   );
   await db.execute(
     `UPDATE buyer_notification_deliveries SET status = 'cancelled', updated_at = $2

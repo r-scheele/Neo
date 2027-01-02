@@ -52,6 +52,14 @@ PostgreSQL provides:
 
 Late conversation events are preserved but write-ineligible. A fresh confirmation is required when old context may no longer be valid.
 
+## Owner page request limits
+
+The owner pages at `/sell` exist only in the local and test composition. A photo is read only after the owner's session and the form proof are checked, so a refused upload is never held in memory. An accepted read is bounded to 6,000,000 bytes and 120 seconds. Each owner has at most two photo reads in hand and 45 a minute, and the server at most eight; beyond that the answer is HTTP 429 with `Retry-After`. These limits are keyed by the signed-in owner, never by a shared address. Owner forms are bounded to 64 KiB and 10 seconds. A read that times out is answered with HTTP 408 and can be sent again with the same proof.
+
+Sign-in posts have no per-address limit, because without a verified proxy setting every customer behind the proxy would share it. A code request is still limited per phone number.
+
+`test/owner-upload-bounds.test.ts` checks these against a local server.
+
 ## Requests that are sent once
 
 Node's `fetch` sends a request a second time by itself when a server answers HTTP 421, unless the body can be read only once. `shared/send-once.ts` sends the body that way and reports a 421 as an unknown outcome, so it is reconciled and never read as a refusal. Use it for any new provider request that sends, charges, refunds, books or pays.
@@ -63,6 +71,7 @@ Node's `fetch` sends a request a second time by itself when a server answers HTT
 | Paystack transfer | `sendOnce` | One send, a stable transfer reference and reconciliation |
 | Kwik and Sendbox booking | `sendOnce` | One send per attempt. Whether either courier refuses a repeated booking is unverified |
 | WhatsApp message | `sendOnce` | One send; a queued send with an unknown outcome is reconciled. A direct send only reports the error |
+| Homes notice on WhatsApp: match alert, consent request, introduction, match photo, rental cost | `sendOnce` | A mark saved before the send. See [Homes notices are sent at most once](../RUNBOOK.md#homes-notices-are-sent-at-most-once) |
 | Application form submission | Browser runtime, same one-shot body | Attempt reservation in `neo_application_attempts` |
 | Paystack transfer recipient, courier sign-in and quotes, WhatsApp media upload | `fetch` | Nothing is charged, booked or delivered by these |
 | Meta catalogue batch and permission removal | `fetch` | Repeating it gives the same result (upsert by retailer ID, removal) |
@@ -142,6 +151,15 @@ then writes nothing. A listing's itemised cost breakdown (`rental_costs_json`), 
 lister's charge names, explanations and description, is cleared to NULL rather than parsed or
 stubbed; counterparties then see the rent and the fee rows without the itemised breakdown.
 
+Every 30 seconds each server running a worker can start a Homes media cleanup batch if its previous
+batch has finished. The batch runs beside the worker lanes, not inside one, so replies keep moving
+while storage is busy, including with the default single lane. It can use one database connection in
+addition to the lanes'. Database locks keep workers from claiming the same keys. Each batch checks up
+to three keys queued for at least a minute. A failed deletion or a three-second timeout leaves the key
+queued for retry. The worker reports idle and finishes shutdown only after both every lane and the
+cleanup batch finish. The other periodic sweeps still run inside one lane. Check it with
+`test/homes-media-cleanup-worker.test.ts`.
+
 Free text and JSON are covered by one registry, `HOMES_PARTICIPANT_ERASURE_CLASSIFICATION` in
 `src/neo-core/data-classification.ts`. Every text and JSON column of every `homes_*` table and of the
 shared queue, confirmation and audit tables, and every other column that can hold text (anything but
@@ -219,11 +237,24 @@ owns the schema, so the routine's `REVOKE ... FROM PUBLIC` only keeps other role
 check is what makes a call outside erasure harmless. The routines and the history, inspection-offer,
 inspection-event and staff-action trigger functions pin `search_path` to their schema with `pg_temp` last, so
 neither a temporary table nor a function planted earlier on the session path can fake that state. Canonical account erasure erases the linked
-Homes participant first, before any fulfilment category and while queue keys still hold the number
+Homes participant first. A home search started in the WhatsApp chat does not link its participant. Erasure
+finds that one from the search's first event, which names the user who sent the message, and never from a
+matching number alone. Erasure takes a whole participant, with everything recorded on it. So it leaves one on which another
+account that is not erased also started a search, or that is linked to someone else, or that is not linked and no longer holds the
+user's number. While it leaves the linked one, it also leaves the user's others, because erasure needs the one link a user can have.
+The identity step then stops, also under a legal hold. The privacy request in the admin shows the reason `homes_participant_shared`.
+The participant ids are only in the task's `evidence_json` in the database. The account is not anonymised, so it keeps its number,
+unless an older deletion already replaced it. Until this is finished, a shared linked participant also keeps its app sessions and alerts.
+To finish, staff move the search of the person who no longer holds the number to that person's own participant. When nobody else is on the
+participant, they link it to the account (`user_id`). Then they run the request again. There is no screen for these steps. Linking is not
+enough when the history of the participant names a number other than the request's: the run then fails with `Homes search events are immutable.`
+and changes nothing, and it needs an engineer. Records written under a
+phone number without an account cannot be told apart, so they go with the participant. All Homes erasure comes before any fulfilment category and while queue keys still hold the number
 (keys are read from `conversation_key` and `aggregate_id`, never from payloads), then deletes
 checkout identity proofs and sets `identity_state = 'erased'`. Expired
 proofs are purged hourly. The same identity step deletes the account's scoped web handoff records
-(`platform_pending_confirmations`, domain `web-handoff`), and its proof fails while one remains.
+(`platform_pending_confirmations`, domain `web-handoff`) and what Neo asked about their home search on WhatsApp, such as “Confirm change”
+(the same table, `HOMES_CHAT_QUESTIONS`). Its proof fails while one of these, or an unerased participant from their chat, remains.
 
 ### Ownership
 
@@ -250,6 +281,7 @@ Authenticated state-changing web requests use session-bound CSRF tokens. Sensiti
 - Seller NIN may enter only through the signed, encrypted, specifically approved Flow and is purged after terminal processing.
 - Private evidence remains in protected object storage and is never echoed into WhatsApp.
 - Replay, logs, health, and public docs are redacted.
+- The secret-redaction integration test scans model requests and stored rows for synthetic secrets. Its mock delivery IDs are deterministic so a random ID cannot match a short fixture PIN.
 
 ## Provider certification
 

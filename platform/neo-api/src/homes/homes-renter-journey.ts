@@ -38,6 +38,12 @@ export async function saveHomesProperty(db: AppDatabase, scope: HomesRenterScope
     await journeyEvent(tx,scope,matchId,scope.participantId,saved?'property_saved':'property_removed',sourceEventId,{digest:digest({saved,note})});
   });
 }
+/**
+ * The staff task Neo makes by itself when a photo fails as a person opens a home. They asked for nothing, and alerts tell it
+ * apart by this exact sentence. Tasks already saved have it too, so keep the old sentence as well if it ever changes.
+ */
+export const HOMES_PREVIEW_TASK = 'Approved photo for Home {home} could not be prepared. Staff should obtain a usable permitted replacement.';
+export const homesPreviewTask = (listingId: string) => HOMES_PREVIEW_TASK.replace('{home}', listingId.slice(0, 8));
 export async function requestHomesOperation(db: AppDatabase, scope: HomesRenterScope, input: { kind: 'support'|'question'|'visit'|'sourcing'; question: string; matchId?: string; sourceEventId: string }): Promise<HomesOperationTask> {
   if (!input.question.trim() || input.question.length>2000) throw new Error('Describe the request in 2,000 characters or fewer.');
   return await db.transaction(async tx=>{

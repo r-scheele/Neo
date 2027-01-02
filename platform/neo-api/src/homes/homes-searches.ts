@@ -16,6 +16,7 @@ import { formatNaira, rentalBudgetLimits } from "./homes-costs";
 
 export type HomesSearchStatus = "draft" | "active" | "paused" | "expired" | "deleted" | "completed";
 export type HomesSearchSubscription = {
+  flexibleMoveIn?: boolean;
   id: string;
   tenantId: string;
   participantId: string;
@@ -76,6 +77,7 @@ type HomesSearchActionPayload = {
 };
 
 type SearchRow = {
+  flexible_move_in?: boolean;
   id: string; tenant_id: string; participant_id: string; conversation_identity: string; source_route_id: string; source_event_id: string;
   hard_requirements: string | null; preferences: string | null; status: HomesSearchStatus; apartment_type: string | null; area_label: string | null; reference_latitude: string | number | null;
   reference_longitude: string | number | null; reference_location_source: HomesSearchSubscription["referenceLocationSource"] | null;
@@ -166,8 +168,10 @@ export async function updateHomesSearch(
   db: AppDatabase,
   input: HomesSearchScope & {
     expectedVersion: number; sourceEventId: string; traceId: string; allowIncompleteCosts?: boolean; hardRequirements?: string; preferences?: string; apartmentType?: string; areaLabel?: string;
-    maxRentMinorUnits?: number; maxRentPeriod?: "monthly" | "annual"; maxUpfrontMinorUnits?: number; unresolvedBudgetMinorUnits?: number | null; unconfirmedBudgetPeriod?: HomesPendingBudget["unconfirmedPeriod"]; feeTreatment?: HomesSearchSubscription["feeTreatment"]; moveInStart?: string; moveInEnd?: string;
+    maxRentMinorUnits?: number; maxRentPeriod?: "monthly" | "annual"; maxUpfrontMinorUnits?: number; unresolvedBudgetMinorUnits?: number | null; unconfirmedBudgetPeriod?: HomesPendingBudget["unconfirmedPeriod"]; feeTreatment?: HomesSearchSubscription["feeTreatment"]; moveInStart?: string; moveInEnd?: string | null;
     maxDistanceKm?: number; desiredTravelMinutes?: number; travelMode?: HomesSearchSubscription["travelMode"];
+    /** Matching ignores the named area while a pin is saved, so a search moved to a new area drops its old pin and the distance and travel limits measured from it. */
+    clearReferenceLocation?: boolean;
     mobilityPreferenceConfirmed?: boolean;
     notificationPreference?: HomesSearchSubscription["notificationPreference"]; notificationConsent?: boolean; expiresAt?: string; now?: string;
   },
@@ -200,15 +204,17 @@ export async function updateHomesSearch(
         fee_treatment = CASE WHEN $8 THEN $9 ELSE fee_treatment END,
         move_in_start = CASE WHEN $10 THEN $11 ELSE move_in_start END,
         move_in_end = CASE WHEN $12 THEN $13 ELSE move_in_end END,
-        max_distance_km = CASE WHEN $14 THEN $15 ELSE max_distance_km END,
-        desired_travel_minutes = CASE WHEN $16 THEN $17 ELSE desired_travel_minutes END,
-        travel_mode = CASE WHEN $16 THEN $18 ELSE travel_mode END,
+        max_distance_km = CASE WHEN $14 THEN $15 WHEN $41 THEN NULL ELSE max_distance_km END,
+        desired_travel_minutes = CASE WHEN $16 THEN $17 WHEN $41 THEN NULL ELSE desired_travel_minutes END,
+        travel_mode = CASE WHEN $16 THEN $18 WHEN $41 THEN NULL ELSE travel_mode END,
         mobility_preference_confirmed = CASE WHEN $19 THEN $20 ELSE mobility_preference_confirmed END,
         notification_preference = CASE WHEN $21 THEN $22 ELSE notification_preference END,
         notification_consent = CASE WHEN $23 THEN $24 ELSE notification_consent END,
         notification_consent_at = CASE WHEN $23 THEN CASE WHEN $24 THEN $25 ELSE NULL END ELSE notification_consent_at END,
         notification_consent_event_id = CASE WHEN $23 THEN CASE WHEN $24 THEN $26 ELSE NULL END ELSE notification_consent_event_id END,
         expires_at = CASE WHEN $27 THEN $28 ELSE expires_at END,
+        reference_latitude = CASE WHEN $41 THEN NULL ELSE reference_latitude END, reference_longitude = CASE WHEN $41 THEN NULL ELSE reference_longitude END,
+        reference_location_source = CASE WHEN $41 THEN NULL ELSE reference_location_source END, reference_location_event_id = CASE WHEN $41 THEN NULL ELSE reference_location_event_id END,
         review_digest = NULL, version = version + 1, updated_at = $29 WHERE id = $30`,
       [input.apartmentType !== undefined, input.apartmentType ?? null, input.areaLabel !== undefined, input.areaLabel ?? null,
         input.maxRentMinorUnits !== undefined, input.maxRentMinorUnits ?? null, input.maxRentPeriod ?? null, input.feeTreatment !== undefined, input.feeTreatment ?? null,
@@ -220,9 +226,9 @@ export async function updateHomesSearch(
         input.expiresAt !== undefined, input.expiresAt ?? null, now, current.id,
         input.maxUpfrontMinorUnits !== undefined, input.maxUpfrontMinorUnits ?? null,
         input.unresolvedBudgetMinorUnits !== undefined, input.unresolvedBudgetMinorUnits ?? null,
-        input.hardRequirements !== undefined, input.hardRequirements ?? null,input.preferences !== undefined,input.preferences ?? null,input.allowIncompleteCosts !== undefined,input.allowIncompleteCosts ?? false],
+        input.hardRequirements !== undefined, input.hardRequirements ?? null,input.preferences !== undefined,input.preferences ?? null,input.allowIncompleteCosts !== undefined,input.allowIncompleteCosts ?? false, input.clearReferenceLocation === true],
     );
-    return { fieldsUpdated: true, exactReferenceLocationChanged: false, ...(input.unresolvedBudgetMinorUnits ? { unconfirmedBudgetPeriod: input.unconfirmedBudgetPeriod ?? null } : {}) };
+    return { fieldsUpdated: true, exactReferenceLocationChanged: input.clearReferenceLocation === true && current.referenceLatitude !== undefined, ...(input.unresolvedBudgetMinorUnits ? { unconfirmedBudgetPeriod: input.unconfirmedBudgetPeriod ?? null } : {}) };
   });
 }
 
@@ -259,7 +265,7 @@ export async function homesSearchMissingFields(db: AppDatabase, scope: HomesSear
   if (!search.apartmentType) missing.push("apartment type");
   if (!search.areaLabel && (search.referenceLatitude === undefined || search.referenceLongitude === undefined)) missing.push("desired area or reference location");
   if (search.unresolvedBudgetMinorUnits || (!search.maxUpfrontMinorUnits && (!search.maxRentMinorUnits || !search.maxRentPeriod))) missing.push("maximum rent");
-  if (!search.moveInStart) missing.push("move-in date");
+  if (!search.moveInStart && !search.flexibleMoveIn) missing.push("move-in date");
   if (!search.notificationConsent) missing.push("notification consent");
   return missing;
 }
@@ -384,7 +390,7 @@ export function searchReviewSummary(search: HomesSearchSubscription, action: Hom
     ...(rentMaximum !== undefined ? [`Maximum rent: ${formatNaira(rentMaximum)} ${search.maxRentPeriod}`] : []),
     ...(packageLimit ? [`Maximum Total package: ${formatNaira(packageLimit)}`] : []),
     `Fees: ${search.maxUpfrontMinorUnits ? "rent and included charges must fit Maximum Total package; separately paid charges are excluded" : search.feeTreatment === "rent_plus_disclosed_fees" ? "rent and included charges must fit the Total package limit" : "disclosed separately; Total package limit not specified"}`,
-    `Move-in: ${search.moveInStart ?? "not set"}${search.moveInEnd ? ` to ${search.moveInEnd}` : ""}`,
+    `Move-in: ${search.moveInStart ?? (search.flexibleMoveIn ? "flexible" : "not set")}${search.moveInEnd ? ` to ${search.moveInEnd}` : ""}`,
     `Notifications: ${search.notificationPreference ?? "standard"}; consent ${search.notificationConsent ? "given" : "not given"}`,
     ...(search.maxDistanceKm ? [`Maximum distance: ${search.maxDistanceKm} km straight-line boundary`] : []),
     ...(search.desiredTravelMinutes ? [`Travel preference: ${search.desiredTravelMinutes} minutes ${search.travelMode}; used only with supported provider evidence`] : []),
@@ -444,6 +450,7 @@ function searchDigest(search: HomesSearchSubscription, targetStatus: string): st
 }
 function mapSearch(row: SearchRow): HomesSearchSubscription {
   return {
+    ...(row.flexible_move_in ? { flexibleMoveIn: true } : {}),
     allowIncompleteCosts: Boolean(row.allow_incomplete_costs),
     id: row.id, tenantId: row.tenant_id, participantId: row.participant_id, conversationIdentity: row.conversation_identity,
     sourceRouteId: row.source_route_id, sourceEventId: row.source_event_id, status: row.status,

@@ -1,3 +1,4 @@
+import "./support/block-network";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -41,6 +42,7 @@ import { setBuyerNotificationConsent } from "../src/shared/saved-intents";
 import { ingestWhatsAppWebhook } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
 import { mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 import { type WhatsAppInboundWebhookEvent } from "../src/shared/whatsapp-contracts";
+import type { ConversationPlanner } from "../src/shared/commerce-conversation-contracts";
 
 const NOW = "2026-08-31T10:00:00.000Z";
 const OBSERVED = "2026-08-31T09:59:00.000Z";
@@ -244,12 +246,16 @@ test("the WhatsApp facade routes all four seller questions through one provider-
     refreshState(state);
     const registry = createMerchantSystemConnectorRegistry([deterministicAdapter("first-system-test", state)]);
     await createConnection(db, registry, fixture, ALL_CAPABILITIES, true);
-    const ask = async (id: string, body: string) => await ingestWhatsAppWebhook(db, {
+    const ask = async (id: string, body: string, conversationPlanner?: ConversationPlanner) => await ingestWhatsAppWebhook(db, {
       verifiedEvent: inbound(id, fixture.owner.phoneNumber, body),
+      conversationPlanner,
       provider: mockWhatsAppProvider,
       merchantSystemConnectorRegistry: registry,
     });
 
+    // An exact shop question from the owner needs no model, even in a new chat with no shop task open.
+    const first = await ask("merchant-read-first", "Show me unpaid orders.", { name: "must not run", plan: () => assert.fail("the planner was called") });
+    assert.match(first.outboundMessage?.body ?? "", /order-unpaid-1.*Classic Shirt/i);
     const inventory = await ask("merchant-read-inventory", "How many AirPods do I have left?");
     assert.match(inventory.outboundMessage?.body ?? "", /AirPods Pro.*4 available/i);
     const sales = await ask("merchant-read-sales", "What did I sell today?");

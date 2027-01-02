@@ -1,3 +1,4 @@
+import "./support/block-network";
 import assert from "node:assert/strict";
 import type { Server } from "node:http";
 import test from "node:test";
@@ -8,6 +9,7 @@ import { createOrderFromVariant, getOrder } from "../src/commerce/orders";
 import { createSellerAuthChallenge, sellerVerifyPath } from "../src/commerce/seller-auth";
 import { issueSellerHandoffPath } from "../src/commerce/seller-handoff-link";
 import { createAppServer } from "../src/entry/dev-server";
+import { renderSellerHandoffUnusablePage } from "../src/entry/web";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 import type { RuntimeEnv } from "../src/shared/env";
 import { initiatePayment } from "../src/shared/payments";
@@ -56,7 +58,7 @@ async function fixture(db: AppDatabase) {
 
 /** Drives the seller to "Accept order", which is blocked on the handoff point, and returns the link sent. */
 async function requestLink(db: AppDatabase, prefix = "handoff") {
-  await say(db, `${prefix}-1`, "What orders do I have today?");
+  await say(db, `${prefix}-1`, "View orders");
   await say(db, `${prefix}-2`, "1");
   const blocked = await say(db, `${prefix}-3`, "Accept order");
   assert.equal(blocked.session.state, "seller_order_handoff_required");
@@ -220,7 +222,9 @@ test("expired, replaced and out-of-date handoff links write nothing", async () =
 test("the reply suggested on an unusable link reaches the order again with a new link", async () => {
   await withShop(async ({ db }) => {
     const first = (await requestLink(db)).searchParams.get("returnTo");
-    const list = await say(db, "again-0", "Show my orders");
+    const suggested = renderSellerHandoffUnusablePage().match(/send “([^”]+)”/)?.[1];
+    assert.ok(suggested, "the page says what to send");
+    const list = await say(db, "again-0", suggested);
     assert.equal(list.session.state, "seller_orders_list");
     await say(db, "again-1", "1");
     const blocked = await say(db, "again-2", "Accept order");
@@ -269,7 +273,7 @@ async function spentTaps(base: string, path: string) {
       const response = await tap(base, target, cookie);
       assert.deepEqual([response.status, response.location, response.cookie], [400, null, undefined]);
       assert.match(response.html, /already been used or has expired/);
-      assert.match(response.html, /Show my orders/);
+      assert.match(response.html, /View orders/);
     },
   };
 }

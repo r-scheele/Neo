@@ -30,6 +30,8 @@ export type CostInput = CostAttempt & RateKey & {
   evidence: "actual" | "estimated" | "pending" | "missing" | "non_billable";
   disposition?: "direct" | "overhead";
   observed?: { amountMinor: string; currency: string };
+  // The provider charged these units, so the free allowance Neo counts for itself does not apply to them.
+  billed?: boolean;
   receiptRef?: string;
   reconciliationRef?: string;
   // An internal, non-secret billing-account label. Customers must not supply it.
@@ -180,7 +182,7 @@ export function recordCost(db: AppDatabase, input: CostInput, resolveUnpriced = 
         ({ position, preceding } = await placeCostVolume(tx, volumeInput, rate, quantity, counted));
       }
       if (rate && preceding !== null) {
-        const priced = await priceCostQuantity(tx, rate, quantity, preceding);
+        const priced = await priceCostQuantity(tx, rate, quantity, input.billed ? pastAllowance(rate, preceding) : preceding);
         amount ??= priced.amount;
         free = priced.free;
       }
@@ -253,9 +255,13 @@ export function repriceCost(db: AppDatabase, input: CostInput, quantity: string)
         [placed.preceding, placed.returned, rate.monthly_free_units]))!.beyond)) return;
       preceding = placed.preceding;
     }
-    const price = await priceCostQuantity(tx, rate, quantity, preceding);
+    const price = await priceCostQuantity(tx, rate, quantity, input.billed ? pastAllowance(rate, preceding) : preceding);
     return { eventId: current.root_id, amountMinor: price.amount, currency: rate.currency };
   });
+}
+
+function pastAllowance(rate: CostRate, preceding: string) {
+  return Number(preceding) < Number(rate.monthly_free_units) ? rate.monthly_free_units : preceding;
 }
 
 function rateKey(input: CostInput) {

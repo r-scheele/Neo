@@ -1,3 +1,4 @@
+import "./support/block-network";
 import assert from "node:assert/strict";
 import dns from "node:dns/promises";
 import { once } from "node:events";
@@ -658,7 +659,9 @@ test("booked credit resets by UTC month, and cache hits are capped and expire fr
   await fake(t, (_call, res) => reply(res, { success: true, data: page() }));
   const settings = { ...policy, limits: { ...policy.limits, taskCredits: 1, workspaceCacheHits: 1 } };
   const instance = service(settings);
-  clock = Date.UTC(2026, 11, 31, 23, 30);
+  // PostgreSQL also checks real time before storing cache results. Keep the fixture ahead of it.
+  const newYear = Date.UTC(new Date().getUTCFullYear() + 2, 0, 1);
+  clock = newYear - 30 * 60_000;
   const initial = await instance.submit(workspace, "booked", scrape);
   await work(instance);
   assert.equal((await instance.submit(workspace, "cache-one", scrape)).cacheHit, true);
@@ -667,7 +670,7 @@ test("booked credit resets by UTC month, and cache hits are capped and expire fr
   clock += 16 * 60_000;
   assert.equal(await instance.get(workspace, initial.id), undefined);
   await assert.rejects(instance.submit(workspace, "expired-cache", scrape), { code: "budget" });
-  clock = Date.UTC(2027, 0, 1);
+  clock = newYear;
   assert.equal((await instance.submit(workspace, "new-month", scrape)).state, "queued");
 });
 

@@ -1,3 +1,4 @@
+import "./support/block-network";
 import assert from "node:assert/strict";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -15,6 +16,7 @@ const nonMessageCommands = new Set([
 const sendMethods = new Set(["sendMessage", "prepareMessageSend"]);
 const boundaries: Record<string, string> = {
   enqueueOutboxCommand: "/platform/neo-api/src/shared/durable-queue.ts",
+  enqueueOutboxCommands: "/platform/neo-api/src/shared/durable-queue.ts",
   enqueueTenantScopedOutboxCommand: "/platform/neo-api/src/neo-core/tenant-isolation.ts",
   sendWhatsAppMessage: "/whatsapp/neo-commerce/src/commerce-conversation.ts",
   notificationWhatsAppProvider: "/platform/neo-api/src/entry/web.ts",
@@ -205,19 +207,29 @@ test("outbound sender call sites match the guarded paths and reviewed legacy inv
   }
   for (const [path, call] of [
     ["platform/neo-api/src/shared/durable-queue.ts", "enqueueOutboxCommand outboxSql"],
+    ["platform/neo-api/src/shared/durable-queue.ts", "enqueueOutboxCommands outboxSql"],
     ["platform/neo-api/src/homes/homes-matching.ts", "enqueueHomesIntroductionNotifications enqueueOutboxCommand"],
     // Guarded by notifications/disclosure: typed values before this enqueue, and the exact body and
     // template parameters in dispatch before the adapter's send.
     ["platform/neo-api/src/shared/notifications/store.ts", "queueNotificationDelivery enqueueOutboxCommand"],
-    ["platform/neo-api/src/shared/notifications/whatsapp.ts", "createNotificationWhatsAppAdapter.prepare.send sendMessage"],
+    ["platform/neo-api/src/shared/notifications/whatsapp.ts", "createNotificationWhatsAppAdapter.prepare.dispatch sendMessage"],
+    ["platform/neo-api/src/shared/notifications/whatsapp.ts", "createNotificationWhatsAppAdapter.prepare.ready prepareMessageSend"],
     ["whatsapp/neo-homes/src/homes-notifications.ts", "deliverIntroductionNotification sendMessage"],
     // Replies to the person who tapped, with fixed wording. A registered notificationTapHandlers reply
     // that includes personal data must pass the disclosure guard itself.
     ["platform/neo-api/src/shared/provider-runtime.ts", "answerNotificationTap sendMessage"],
+    // Staff "admin login": fixed wording and a one-use link, only to the stored number of the admin who sent it.
+    ["platform/neo-api/src/shared/provider-runtime.ts", "createRuntimeWorkerHandlers.handleTurn.send sendMessage"],
+    // The signed inbound request and one-use browser challenge bind the reply to the sender and route.
+    ["platform/neo-api/src/entry/dev-server.ts", "createAppServer.receive sendMessage"],
+    // Restricted staging alone can use the older template delivery adapter.
+    ["platform/neo-api/src/entry/staging-personal-items.ts", "stagingPersonalItems.deliver sendMessage"],
     // The Firecrawl queue accepts only its read, expiry, and prune commands.
     ["platform/neo-api/src/neo-core/firecrawl-reads.ts", "enqueue enqueueOutboxCommand"],
     // Internal matching pages carry only a subject ID, version and cursor. They send no message.
     ["platform/neo-api/src/neo-core/item-match-jobs.ts", "enqueueMatch enqueueOutboxCommand"],
+    // Internal wake: local provider, opaque occurrence ID only, settled in the database.
+    ["platform/neo-api/src/neo-core/task-wakes.ts", "queueOccurrence enqueueOutboxCommand"],
     // The opportunity queue accepts only its source refresh command and sends no message.
     ["platform/neo-api/src/neo-core/opportunity-discovery.ts", "createOpportunityDiscovery.requestRefresh enqueueOutboxCommand"],
     // Guarded by outbound-disclosure. The text holds only amounts and the order number (and "refunded" or "cancelled"),

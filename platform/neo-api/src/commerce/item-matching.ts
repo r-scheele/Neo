@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { legacyAlertOverlap } from "../neo-core/demand-alerts";
 import { listDemandCandidates, lockCurrentDemand, withinPriceCeiling, type DemandRequirements } from "../neo-core/demand-requests";
 import { enqueueMatch, MATCH_CONTRACT, MATCH_DOMAIN, type MatchJob } from "../neo-core/item-match-jobs";
 import type { AppDatabase } from "../shared/db";
@@ -48,12 +49,50 @@ async function currentMatch(tx: AppDatabase, pair: Pair, approved: Approval) {
   const item = await lockCurrentPersonalItem(tx, reference, itemVersion, participantId);
   if (!item || !await approved(tx, reference, itemVersion)) return;
   const want = demand.requirements;
+  const reasons = await matchReasons(tx, participantId, want, item);
+  if (reasons) return { reasons, item, notify: want.notify };
+}
+
+async function matchReasons(tx: AppDatabase, participantId: string, want: DemandRequirements, item: PublicPersonalItem) {
+  if (await tx.queryOne(`SELECT 1 FROM personal_web_submissions s JOIN item_blocks b ON b.tenant_id=s.tenant_id
+    WHERE s.reference=$1 AND ((b.blocker_id=$2 AND b.blocked_id=s.user_id)
+      OR (b.blocked_id=$2 AND b.blocker_id=s.user_id))`, [item.reference, participantId])) return;
   const keys = await tx.queryOne<Keys>(`SELECT neo_match_key($1) AS product, neo_match_key($2) AS name,
     neo_match_key($3) AS model, neo_match_key($4) AS variant, neo_match_key($5) AS item_variant,
     neo_match_key($6) AS size, neo_match_key($7) AS item_size, neo_match_key($8) AS area, neo_match_key($9) AS item_area`,
   [want.product, item.name, item.model, want.variant, item.variant, want.size, item.size, want.location?.area, item.area]);
-  const reasons = evaluateMatch(want, item, keys!);
-  if (reasons) return { reasons, item, notify: want.notify };
+  return evaluateMatch(want, item, keys!);
+}
+
+// A one-off browse does not create a demand, a saved match or notification consent.
+export async function browsePersonalItem(tx: AppDatabase, tenantId: string, buyer: string, want: DemandRequirements,
+  resolve: PublicItemLink) {
+  // Page by the indexed product key and reference. One extra row distinguishes a partial scan.
+  const pageSize = 12;
+  let after = "";
+  for (let page = 0; page < 2; page++) {
+    const rows = await tx.query<{ reference: string; version: number; alias: string }>(
+      `SELECT i.reference, i.version, l.alias FROM neo_personal_items i
+       JOIN personal_item_links l ON l.reference=i.reference AND l.tenant_id=$1 AND l.revoked_at IS NULL
+       JOIN personal_web_submissions s ON s.reference=i.reference AND s.tenant_id=l.tenant_id AND s.user_id=i.participant_id
+       WHERE i.state='published' AND i.participant_id<>$2 AND i.expires_at>clock_timestamp() AND i.reference>$4
+         AND (neo_match_key(i.web_facts->>'name')=neo_match_key($3) OR neo_match_key(i.web_facts->>'model')=neo_match_key($3))
+         AND ($5::int IS NULL OR i.web_facts->'storageGB'=to_jsonb($5::int))
+         AND ($6='any' OR i.web_facts->>'condition'=$6)
+         AND ($7::text IS NULL OR neo_match_key(i.web_facts->>'area')=neo_match_key($7))
+         AND NOT EXISTS (SELECT 1 FROM neo_item_matches m WHERE m.participant_id=$2 AND m.reference=i.reference AND m.declined_at IS NOT NULL)
+       ORDER BY i.reference LIMIT $8`, [tenantId, buyer, want.product, after, want.storageGb, want.condition,
+        want.location?.flexibility === "this_area" ? want.location.area : null, pageSize + 1]);
+    for (const row of rows.slice(0, pageSize)) {
+      after = row.reference;
+      const item = await lockCurrentPersonalItem(tx, row.reference, row.version, buyer);
+      if (!item || !await matchReasons(tx, buyer, want, item) || await declined(tx, buyer, row.reference)) continue;
+      const url = await resolve(tx, row.reference, row.version);
+      if (url && URL.canParse(url) && new URL(url).pathname === `/i/${row.alias}/v/${row.version}`) return { item, url };
+    }
+    if (rows.length <= pageSize) return;
+  }
+  return "partial";
 }
 
 // A buyer may disappear between page selection and acquisition of the canonical lock.
@@ -71,7 +110,8 @@ async function withBuyer<T>(db: AppDatabase, participantId: string, action: (tx:
 async function storePair(db: AppDatabase, pair: Pair, approved: Approval, alerts: AlertOptions | undefined, digest: boolean) {
   return withBuyer(db, pair.participantId, async (tx, phone) => {
     // Commit one batch before taking any seller locks. The page retries after releasing the buyer.
-    if (alerts && !await syncNotificationInbox(tx, pair.participantId, phone)) return "inbox_pending";
+    const eligible = alerts && (!alerts.recipients || alerts.recipients.has(phone));
+    if (eligible && !await syncNotificationInbox(tx, pair.participantId, phone)) return "inbox_pending";
     const match = await currentMatch(tx, pair, approved);
     if (!match) return;
     await tx.execute(`INSERT INTO neo_item_matches
@@ -82,7 +122,7 @@ async function storePair(db: AppDatabase, pair: Pair, approved: Approval, alerts
       WHERE (neo_item_matches.request_version, neo_item_matches.item_version, neo_item_matches.rule_version)
         IS DISTINCT FROM (excluded.request_version, excluded.item_version, excluded.rule_version)`,
     [randomUUID(), pair.participantId, pair.requestId, pair.reference, pair.requestVersion, pair.itemVersion, JSON.stringify(match.reasons)]);
-    if (alerts && match.notify && match.notify !== "none") {
+    if (eligible && match.notify && match.notify !== "none") {
       await decideAlert(tx, pair.participantId, match.item, alerts, digest || match.notify === "daily_digest");
     }
   });
@@ -168,7 +208,7 @@ export function itemMatchingQueue(approved?: Approval, alerts?: AlertOptions) {
 }
 
 type PublicItemLink = (tx: AppDatabase, reference: string, version: number) => Promise<string | undefined>;
-type AlertOptions = { routes: ReadonlyMap<string, ChannelRoute>; environment: string; publicItemLink: PublicItemLink };
+type AlertOptions = { routes: ReadonlyMap<string, ChannelRoute>; environment: string; recipients?: ReadonlySet<string>; publicItemLink: PublicItemLink };
 
 async function currentLink(tx: AppDatabase, resolve: PublicItemLink, reference: string, version: number) {
   const value = await resolve(tx, reference, version);
@@ -229,6 +269,8 @@ export function itemMatchRelevance(approved: Approval, publicItemLink: PublicIte
         AND expires_at > clock_timestamp() AND requirements->>'notify' IN ('each_match','daily_digest') ORDER BY id`, [participantId]);
     for (const request of requests) {
       const pair = { participantId, reference, itemVersion, requestId: request.id, requestVersion: request.version };
+      // An older saved search for the same thing may have appeared since the choice. One alert route only.
+      if ((await legacyAlertOverlap(tx, participantId, request.id)).length) continue;
       if (await currentMatch(tx, pair, approved)) return (await currentLink(tx, publicItemLink, reference, itemVersion)) ?? null;
     }
   };

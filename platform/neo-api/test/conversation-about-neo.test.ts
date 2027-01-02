@@ -1,3 +1,4 @@
+import "./support/block-network";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -20,13 +21,14 @@ import {
   checkClarificationQuestion,
   type ConversationalReplyChecker,
   type NeoCapability,
+  maskLongNumbers,
+  redactedConversationHistory,
 } from "../src/shared/conversation-about-neo";
 import { commerceChatCapabilities, type CommerceCapabilitySwitches } from "../../../whatsapp/neo-commerce/src/commerce-capabilities";
 
 const allOff: CommerceCapabilitySwitches = {
-  automatedCommerceWritesEnabled: false,
-  inWhatsAppPaymentAvailable: false,
-  checkoutRefusedForSender: false,
+  ownsShop: true,
+  canPayInWhatsApp: false,
   appUrlConfigured: false,
   sellerVerificationConfigured: false,
   sellerCatalogImportEnabled: false,
@@ -54,10 +56,11 @@ test("the commerce chat describes only the abilities its switches leave reachabl
     "human_support",
     "privacy_request",
   ]);
+  // Someone without a shop is never told about shop work.
+  assert.deepEqual(ids({ ...allOff, ownsShop: false }), ["catalogue_discovery", "order_tracking", "order_remedies", "human_support", "privacy_request"]);
   const everything = ids({
-    automatedCommerceWritesEnabled: true,
-    inWhatsAppPaymentAvailable: true,
-    checkoutRefusedForSender: false,
+    ownsShop: true,
+    canPayInWhatsApp: true,
     appUrlConfigured: true,
     sellerVerificationConfigured: true,
     sellerCatalogImportEnabled: true,
@@ -70,12 +73,8 @@ test("the commerce chat describes only the abilities its switches leave reachabl
     assert.ok(everything.includes(id), id);
     assert.ok(!ids(allOff).includes(id), id);
   }
-  // Checkout needs the write switch, a provider that takes payment inside WhatsApp, and a sender staging would not refuse.
-  // An unset write switch keeps the conversation's own default (on).
-  assert.ok(!ids({ ...allOff, automatedCommerceWritesEnabled: true }).includes("buyer_checkout"));
-  assert.ok(!ids({ ...allOff, inWhatsAppPaymentAvailable: true }).includes("buyer_checkout"));
-  assert.ok(ids({ ...allOff, automatedCommerceWritesEnabled: undefined, inWhatsAppPaymentAvailable: true }).includes("buyer_checkout"));
-  assert.ok(!ids({ ...allOff, automatedCommerceWritesEnabled: true, inWhatsAppPaymentAvailable: true, checkoutRefusedForSender: true }).includes("buyer_checkout"));
+  // Paying is promised only when the turn found that a payment would be let through.
+  assert.ok(ids({ ...allOff, canPayInWhatsApp: true }).includes("buyer_checkout"));
   // Catalogue import hands off to the web page, so it needs the app URL too.
   assert.ok(!ids({ ...allOff, sellerCatalogImportEnabled: true }).includes("seller_catalog_import"));
   // Verification is mentioned only when its signed Flow is configured.
@@ -85,7 +84,7 @@ test("the commerce chat describes only the abilities its switches leave reachabl
 });
 
 test("no capability summary carries a number, price, link or an ability that is not wired at runtime", () => {
-  for (const capability of commerceChatCapabilities({ ...allOff, automatedCommerceWritesEnabled: true, inWhatsAppPaymentAvailable: true, appUrlConfigured: true, sellerVerificationConfigured: true, sellerCatalogImportEnabled: true, retentionSellerAttentionEnabled: true, retentionPostPurchaseEnabled: true, retentionReorderEnabled: true, externalSupplyConfigured: true })) {
+  for (const capability of commerceChatCapabilities({ ...allOff, canPayInWhatsApp: true, appUrlConfigured: true, sellerVerificationConfigured: true, sellerCatalogImportEnabled: true, retentionSellerAttentionEnabled: true, retentionPostPurchaseEnabled: true, retentionReorderEnabled: true, externalSupplyConfigured: true })) {
     assert.doesNotMatch(capability.summary, /\p{Nd}|[₦$%]|https?:/u, capability.id);
     // Availability alerts are never sent, chat cannot start a payout transfer and no path creates a group deal.
     assert.doesNotMatch(capability.summary, /\b(?:alert|notify|bank|transfer|create a group deal|start a group deal)\b/i, capability.id);
@@ -180,7 +179,7 @@ test("an about-Neo answer may say plainly what Neo cannot do, but never claims a
 });
 
 test("a faithful full capability list is never rejected for its length", () => {
-  const many = commerceChatCapabilities({ ...allOff, automatedCommerceWritesEnabled: true, inWhatsAppPaymentAvailable: true, appUrlConfigured: true, sellerVerificationConfigured: true, sellerCatalogImportEnabled: true, retentionSellerAttentionEnabled: true, retentionPostPurchaseEnabled: true, retentionReorderEnabled: true, externalSupplyConfigured: true });
+  const many = commerceChatCapabilities({ ...allOff, canPayInWhatsApp: true, appUrlConfigured: true, sellerVerificationConfigured: true, sellerCatalogImportEnabled: true, retentionSellerAttentionEnabled: true, retentionPostPurchaseEnabled: true, retentionReorderEnabled: true, externalSupplyConfigured: true });
   assert.ok(many.length >= 14);
   const context = { kind: "about_neo" as const, body: "what can you do", capabilities: many };
   const full = fallbackConversationalReply(context);
@@ -489,8 +488,7 @@ test("disabling Commerce strips all shopping, cart, order, seller, and payout ca
   const assistantOnly = commerceChatCapabilities({
     ...allOff,
     commerceEnabled: false,
-    automatedCommerceWritesEnabled: true,
-    inWhatsAppPaymentAvailable: true,
+    canPayInWhatsApp: true,
     appUrlConfigured: true,
     sellerVerificationConfigured: true,
     sellerCatalogImportEnabled: true,
@@ -604,6 +602,34 @@ test("chat prompts carry earlier messages without their links or long numbers", 
   }
   const closing = JSON.stringify(openAiConversationalReplyPayload("gpt-test", { kind: "closing", body: "bye", capabilities: [], history }));
   assert.doesNotMatch(closing, /Call me on/);
+});
+
+test("an earlier amount stays readable only with a currency sign joined to its front", () => {
+  const earlier = (text: string) => redactedConversationHistory({ recent: [{ from: "person", text }] }).recent[0]!.text;
+  for (const text of ["My budget for a phone is ₦150,000.", "Actually, increase it to ₦250,000.", "₦150,000-₦250,000", "*₦250,000*", "₦150000", "$1,500.00", "£25,000 or €30,000", "Total ₦185,500.00"]) assert.equal(earlier(text), text);
+  const changed: Array<[string, string]> = [
+    ["₦150,000, call 08031234567", "₦150,000, call [number]"], ["₦150,000\n0803 123 4567", "₦150,000\n[number]"], ["₦350,000, 2 bedrooms", "₦350,000, [number] bedrooms"],
+    ["Order #482913 Naira 500", "Order #[number] Naira 500"], ["5,000.00 NGN 482913", "[number] NGN [number]"], ["5,000₦482913", "5,000₦[number]"],
+    ...["₦ 150,000", "₦08031234567", "₦8031234567", "₦803 123 4567", "₦803,123 4567", "₦803,123,4567", "₦2,001,234,567"].map((text): [string, string] => [text, text.replace(/\d.*/, "[number]")]),
+    ...["NGN 150,000", "N150,000"].map((text): [string, string] => [text, text.replace("150,000", "[number]")]), ["150,000 naira", "[number] naira"], ["my budget is 150000", "my budget is [number]"],
+  ];
+  for (const [text, expected] of changed) assert.equal(earlier(text), expected);
+});
+
+test("no digit that used to be hidden is shown without a joined currency sign", () => {
+  const before = (text: string) => text.replace(/\p{Nd}(?:[\s.,:•*()+_\/\p{Pd}-]*\p{Nd}){5,}/gu, "[number]");
+  const joined = /[₦$£€](?:\[number\]|[1-9][\d,]*(?:\.\d{2})?)/gu;
+  const unmarked = (text: string) => text.replace(joined, "").replace(/\P{Nd}/gu, "");
+  const parts = ["₦", "NGN ", " naira", "$", " ", "\n", ", ", " - ", "-", " +", "*", "0", "08031234567", "0803 123 4567", "4567", "482913", "482,913", "150,000", "1,250,000.00", "2012345678", "2", "128GB", " order "];
+  let kept = 0;
+  for (const a of parts) for (const b of parts) for (const c of parts) for (const d of parts) {
+    const text = a + b + c + d;
+    const now = maskLongNumbers(text);
+    if (now === before(text)) continue;
+    kept += 1;
+    assert.equal(unmarked(now), unmarked(before(text)), JSON.stringify(text));
+  }
+  assert.ok(kept > 1_000);
 });
 
 test("questions about goods and services with web words are not questions about web access", () => {

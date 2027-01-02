@@ -87,6 +87,11 @@ holds only. The durable attempt and mock receipt provide replay protection. A cr
 or ambiguous reply keeps capacity counted. Reconcile by the original reference before any further action.
 Never retry a possibly accepted booking. A cancellation or sale after start requires reconciliation.
 
+**Built as of this change:** the booking record, approvals, capacity, guard and reconciliation are in
+`src/commerce/personal-delivery-booking.ts` with migration 210, not 204. `runDeliveryBooking` is the worker step, but
+no outbox command calls it. The local and test pages (`src/entry/personal-delivery.ts`) run it after the owner
+confirms, and the 30-second worker pass recovers unresolved attempts with the in-process test courier.
+
 ## 4. Phase C. Tracking, cancellation and return
 
 Use the existing shipment transition rules in src/shared/shipments.ts for physical status. Authenticate
@@ -101,6 +106,9 @@ After an introduction closes, authorise tracking, reporting, cancellation and re
 booking and each party's live identity. Never bypass an active block for contact disclosure. Limit proof
 to the authorised viewer with private, expiring access. Preserve support during a dispute or unknown result.
 No shipment status changes an order, releases funds or marks an item sold.
+
+**Built as of this change:** signed, deduplicated, forward-only tracking and cancellation before pickup. Return legs,
+private proof, quarantine of conflicting events and block-aware support access are not built.
 
 ## 5. Privacy, tests and rollback
 

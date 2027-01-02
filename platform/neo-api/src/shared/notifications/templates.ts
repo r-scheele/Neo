@@ -37,7 +37,10 @@ function validDefinition(definition: TemplateDefinition) {
       ? definition.eventTypes.length === 1 && definition.eventTypes[0] === "item_match"
         && definition.variables?.length === 1 && definition.variables[0]?.field === "count"
         && definition.variables[0].sensitivity === "public" && definition.quickReplies?.length === 0
-      : definition.eventTypes.every((event) => event === "task_progress" || event === "task_action_required"))
+      : definition.eventTypes.includes("reminder")
+        // A reminder template says only that one is due, so it takes no values.
+        ? definition.purpose === "task_updates" && definition.eventTypes.length === 1 && definition.variables?.length === 0
+        : definition.eventTypes.every((event) => event === "task_progress" || event === "task_action_required"))
     && new Set(definition.eventTypes).size === definition.eventTypes.length
     && Array.isArray(definition.variables) && definition.variables.length <= 10
     && definition.variables.every((variable) => hasOnlyKeys(variable, ["field", "maxLength", "sensitivity"])
@@ -123,21 +126,29 @@ function sameScope(left: TemplateScope, right: TemplateScope) {
   return left.provider === right.provider && left.accountId === right.accountId && left.environment === right.environment;
 }
 
+export function currentNotificationTemplates(
+  templates: readonly NotificationTemplate[], route: ChannelRoute, language: string, purpose: NotificationPurpose, now: string, maxAgeMs: number,
+) {
+  const scoped = templates.filter(candidate => sameScope(candidate, route) && candidate.language === language);
+  return scoped.filter(template => {
+    const age = Date.parse(now) - Date.parse(template.lastVerifiedAt ?? "");
+    return template.purpose === purpose && template.status === "approved" && validDefinition(template)
+      && age >= 0 && age < maxAgeMs
+      && !scoped.some(other => other.name === template.name && other.version > template.version);
+  });
+}
+
 export function selectNotificationTemplate(
   templates: readonly NotificationTemplate[], route: ChannelRoute, intents: readonly NotificationIntent[], now: string, maxAgeMs: number, report?: JobReportCopy,
 ): NotificationTemplateSelection | undefined {
   const [first] = intents;
-  if (!first || intents.some((intent) => intent.sensitivity !== "public")) return;
-  const scoped = templates.filter((candidate) => sameScope(candidate, route) && candidate.language === first.language);
+  if (!first || intents.some((intent) => intent.sensitivity !== "public" && intent.eventType !== "reminder")) return;
+  const scoped = currentNotificationTemplates(templates, route, first.language, first.purpose, now, maxAgeMs);
   for (const template of scoped.sort((a, b) => a.name.localeCompare(b.name, "en") || b.version - a.version)) {
-    const age = Date.parse(now) - Date.parse(template.lastVerifiedAt ?? "");
     // A job report is only ever told through its own template.
     // The template words counts, so an outage must never fill it with zeros.
     if (report && (report.outage || template.name !== JOB_REPORT_TEMPLATE_NAME)) continue;
-    if (template.purpose !== first.purpose || template.status !== "approved" || !validDefinition(template)
-      || intents.some((intent) => !template.eventTypes.includes(intent.eventType))
-      || !(age >= 0 && age < maxAgeMs)
-      || scoped.some((other) => other.name === template.name && other.version > template.version)) continue;
+    if (intents.some((intent) => !template.eventTypes.includes(intent.eventType))) continue;
     const digest = first.delivery.mode === "daily_digest" || first.delivery.mode === "weekly_digest";
     const values = report ? report.values : digest ? { count: intents.length } : first.data;
     const bodyParameters = template.variables.map((variable) => {

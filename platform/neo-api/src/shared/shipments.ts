@@ -1227,7 +1227,7 @@ function assertMinorUnits(value: number, label: string): void {
   }
 }
 
-function validateLogisticsQuote(quote: LogisticsQuote): LogisticsQuote {
+export function validateLogisticsQuote(quote: LogisticsQuote): LogisticsQuote {
   assertCurrency(quote.currency);
   assertMinorUnits(quote.fee, "Shipment quote fee");
   requireText(quote.providerReference, "Provider quote reference");

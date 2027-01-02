@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { AppDatabase } from "../db";
-import { enqueueOutboxCommand, NEO_NOTIFICATION } from "../durable-queue";
+import { enqueueOutboxCommand, NEO_NOTIFICATION, type ItemAlertScope } from "../durable-queue";
 import { instant, isInteger, validateNotificationIntent, type NotificationIntent } from "./contract";
 import { guardNotificationContent } from "./disclosure";
 import { getNotificationPreferences, notificationParticipant, withNotificationParticipant } from "./preferences";
@@ -87,7 +87,9 @@ async function queueNotificationDelivery(
     const { intent } = item;
     const disclosure = await guardNotificationContent(tx, {
       eventId: item.id, tenantId: intent.workspaceId ?? "neo", participantId: intent.participantId,
-      parameters: intent.eventType === "item_match" ? [String(intent.data.count)] : Object.values(intent.data).map(String),
+      parameters: intent.eventType === "item_match" ? [String(intent.data.count)]
+        // A reminder's words are checked against the body when the message is built.
+        : intent.eventType === "reminder" || intent.eventType === "property_match" ? [] : Object.values(intent.data).map(String),
     });
     if (disclosure.allowed) allowed.push(item);
     else await tx.execute("UPDATE neo_notification_intents SET suppressed_reason = 'disclosure_blocked' WHERE id = $1", [item.id]);
@@ -124,34 +126,38 @@ type DigestScope = {
   participant_id: string; task_id: string | null; purpose: string; language: string; delivery_mode: "daily_digest" | "weekly_digest";
 };
 
-export async function sweepNotificationDigests(db: AppDatabase, now: string, limit = 20) {
+export async function sweepNotificationDigests(db: AppDatabase, now: string, limit = 20, alerts?: ItemAlertScope) {
   if (!instant(now) || !isInteger(limit, 1, 100)) throw new Error("Invalid notification sweep.");
+  const filter = (param: number) => alerts ? `AND purpose = 'item_match_alerts' AND intent->>'eventType' = 'item_match'
+    AND route_id = $${param}` : "";
+  const audience = alerts ? [alerts.routeId] : [];
   await db.execute(
     `UPDATE neo_notification_intents SET suppressed_reason = 'expired'
-     WHERE delivery_id IS NULL AND suppressed_reason IS NULL AND expires_at <= $1`, [now],
+     WHERE delivery_id IS NULL AND suppressed_reason IS NULL AND expires_at <= $1 ${filter(2)}`, [now, ...audience],
   );
   const scopes = await db.query<DigestScope>(
     `SELECT participant_id, task_id, purpose, delivery_mode, language
      FROM (
        SELECT participant_id, task_id, purpose, delivery_mode, intent->>'language' AS language, digest_due_at
        FROM neo_notification_intents
-       WHERE delivery_id IS NULL AND suppressed_reason IS NULL AND digest_due_at IS NOT NULL AND digest_due_at <= $1
+       WHERE delivery_id IS NULL AND suppressed_reason IS NULL AND digest_due_at IS NOT NULL AND digest_due_at <= $1 ${filter(4)}
        ORDER BY digest_due_at, ordinal LIMIT $2
      ) due GROUP BY participant_id, task_id, purpose, delivery_mode, language
-     ORDER BY min(digest_due_at), participant_id, task_id, purpose, delivery_mode, language LIMIT $3`, [now, limit * 20, limit],
+     ORDER BY min(digest_due_at), participant_id, task_id, purpose, delivery_mode, language LIMIT $3`, [now, limit * 20, limit, ...audience],
   );
   let created = 0;
   for (const scope of scopes) {
     if (created >= limit) break;
-    if (await queueDueDigest(db, scope, now)) created += 1;
+    if (await queueDueDigest(db, scope, now, alerts)) created += 1;
   }
   return created;
 }
 
-async function queueDueDigest(db: AppDatabase, scope: DigestScope, now: string) {
+async function queueDueDigest(db: AppDatabase, scope: DigestScope, now: string, alerts?: ItemAlertScope) {
   const bucket = JSON.stringify([scope.task_id, scope.purpose, scope.delivery_mode, scope.language]);
   return await db.transaction(async (tx) => {
     const participant = await notificationParticipant(tx, scope.participant_id);
+    if (alerts && !participant) return false;
     if (!participant) {
       // Suspension can be lifted, so keep the items and look again tomorrow instead of on every sweep.
       await tx.execute(
@@ -164,16 +170,18 @@ async function queueDueDigest(db: AppDatabase, scope: DigestScope, now: string) 
     return await tx.withAdvisoryLock(`canonical-participant:${participant.phone}`, async () => {
       if ((await notificationParticipant(tx, scope.participant_id))?.phone !== participant.phone) return false;
       const bucketFilter = `participant_id = $1 AND task_id IS NOT DISTINCT FROM $2 AND purpose = $3 AND delivery_mode = $4
-           AND intent->>'language' = $5 AND delivery_id IS NULL AND suppressed_reason IS NULL`;
+           AND intent->>'language' = $5 AND delivery_id IS NULL AND suppressed_reason IS NULL
+           ${alerts ? "AND route_id = $7 AND intent->>'eventType' = 'item_match'" : ""}`;
       const args = [scope.participant_id, scope.task_id, scope.purpose, scope.delivery_mode, scope.language];
+      const route = alerts ? [alerts.routeId] : [];
       const movePendingTo = async (next: string) => await tx.execute(
-        `UPDATE neo_notification_intents SET digest_due_at = $7
-         WHERE ${bucketFilter} AND digest_due_at <= $6`, [...args, now, next],
+        `UPDATE neo_notification_intents SET digest_due_at = ${alerts ? "$8" : "$7"}
+         WHERE ${bucketFilter} AND digest_due_at <= $6`, [...args, now, ...route, next],
       );
       const items = await tx.query<StoredNotificationIntent & { created_at: Date }>(
         `SELECT id, intent, suppressed_reason, created_at FROM neo_notification_intents
          WHERE ${bucketFilter} AND expires_at > $6 AND digest_due_at <= $6
-         ORDER BY digest_due_at, ordinal LIMIT 100 FOR UPDATE`, [...args, now],
+         ORDER BY digest_due_at, ordinal LIMIT 100 FOR UPDATE`, [...args, now, ...route],
       );
       const first = items[0]?.intent;
       if (!first) return false;

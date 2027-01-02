@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID } from "node:crypto";
 import { confirmationWebHandoffStore } from "../shared/platform/web-handoff-store";
 import { planScopedWebHandoffSubmit } from "../shared/presentation/web-handoff";
 import { enqueueMatch } from "../neo-core/item-match-jobs";
@@ -30,7 +30,7 @@ export type PublicPersonalItem = Omit<PersonalItemFacts, "description" | "imageI
   reference: string; version: number; expiresAt: string; mediaReferences: string[];
 };
 type Action = "publish" | "pause" | "resume" | "withdraw" | "sold" | "price";
-type Review = { version: number; token: string; action: Action; publication?: PersonalItemFacts };
+type Review = { version: number; token: string; action: Action; publication?: PersonalItemFacts; allowStatus?: boolean };
 type Item = {
   reference: string; version: number; facts: Draft; review: Review | null;
   state: "draft" | "published" | "paused" | "withdrawn" | "sold" | "expired";
@@ -47,7 +47,7 @@ function label(value: string) {
     && value.replace(/\D/g, "").length < 7 && !/\b(street|st|road|rd|avenue|ave|close|lane|flat|house|plot|block|building|apartment|drive|call|phone number|whatsapp|email|telegram|contact|https?|www)\b/i.test(value);
 }
 
-function validate(f: Draft) {
+export function validatePersonalItemFacts(f: Draft) {
   const allowed = [...required, "model", "size", "variant", "storageGB", "batteryHealthPercent", "description", "imageIds"];
   if (Object.keys(f).some(key => !allowed.includes(key))
     || (f.name !== undefined && !label(f.name))
@@ -113,7 +113,7 @@ export function savePersonalItemDraft(db: AppDatabase, context: CanonicalPartici
     if (current && Boolean(await tx.queryOne("SELECT 1 AS web FROM personal_web_submissions WHERE reference=$1", [current.reference]))
       !== (origin === "web")) throw new Error("Stale draft.");
     const facts = { ...current?.facts, ...patch };
-    validate(facts);
+    validatePersonalItemFacts(facts);
     if (!await imagesEligible(tx, user, facts.imageIds)) throw new Error("Ineligible item image.");
     const reference = current?.reference ?? randomUUID();
     if (current) {
@@ -139,7 +139,7 @@ export function readPersonalItem(db: AppDatabase, context: CanonicalParticipantC
 
 // A separate authenticated web publisher issues this receipt after collecting its own facts
 // and fresh media. A chat draft, upload ID or client-supplied source label is never a receipt.
-type WebSubmission = { receipt: string; facts: PersonalItemFacts };
+type WebSubmission = { receipt: string; facts: PersonalItemFacts; allowStatus?: boolean };
 export const personalItemSubmissionDigest: (facts: PersonalItemFacts) => string = publicationDigest;
 
 export function reviewPersonalItem(db: AppDatabase, context: CanonicalParticipantContext, reference: string,
@@ -154,7 +154,7 @@ export function reviewPersonalItem(db: AppDatabase, context: CanonicalParticipan
     if (action === "publish" || action === "price") {
       if (!submission) throw new Error("Independent web submission required.");
       const facts = structuredClone(submission.facts);
-      validate(facts);
+      validatePersonalItemFacts(facts);
       if (missing(facts).length) throw new Error("Incomplete web submission.");
       if (action === "price" && personalItemSubmissionDigest(facts) !== personalItemSubmissionDigest({
         ...item.facts, priceKobo: facts.priceKobo,
@@ -172,6 +172,7 @@ export function reviewPersonalItem(db: AppDatabase, context: CanonicalParticipan
       });
       if (receipt.status !== "accepted") throw new Error("Invalid web submission.");
       review.publication = facts;
+      if (action === "publish" && submission.allowStatus === true) review.allowStatus = true;
     }
     if ((action === "publish" || action === "price" || action === "resume")
       && !await findApproval(tx, reference, review.publication ?? item.facts)) throw new Error("Staff approval required.");
@@ -199,6 +200,12 @@ export function confirmPersonalItem(db: AppDatabase, context: CanonicalParticipa
     if (!result.changes) throw new Error("Stale personal item review.");
     if ((action === "publish" || action === "price" || action === "resume") && !await bindApproval(tx, reference, facts, item.version + 1))
       throw new Error("Staff approval required.");
+    if (action === "publish") {
+      const issued = await tx.execute(`INSERT INTO personal_item_links(alias,tenant_id,reference,allow_status)
+        SELECT $1,tenant_id,reference,$5 FROM personal_web_submissions WHERE reference=$2 AND user_id=$3 AND tenant_id=$4`,
+      [randomBytes(16).toString("hex"), reference, user, context.tenantId, item.review.allowStatus === true]);
+      if (!issued.changes) throw new Error("Publication unavailable.");
+    }
     const saved = await owned(tx, user, reference);
     if (state === "published") await enqueueMatch(tx, { reference, version: saved.version, after: "" });
     return record(tx, user, saved, action);

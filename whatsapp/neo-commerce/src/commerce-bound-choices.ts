@@ -14,6 +14,9 @@ import type { WhatsAppOutboundMessage } from "../../../platform/neo-api/src/shar
  * already name their record (order numbers, confirmation tokens) and static navigation are left as they are.
  */
 const BOUND_REPLIES: ReadonlyArray<readonly [RegExp, CapabilityEffect]> = [
+  [/^photo:(?:Buy|Sell|Find similar|Identify item)$/, "read"],
+  [/^delivery:status:/, "read"],
+  [/^delivery:cancel:/, "consequential"],
   [/^saved-request:(?:page|pick):/, "read"],
   [/^saved-request:/, "consequential"],
   [/^\d{1,2}$/, "read"],
@@ -25,6 +28,9 @@ const BOUND_REPLIES: ReadonlyArray<readonly [RegExp, CapabilityEffect]> = [
 const ORDER_CARD_REPLY = /^(?:accept_order|mark_preparing|mark_ready|request_dispatch|confirm_dispatch|complete_order)$/i;
 const ORDER_CARD_TTL_MS = 24 * 60 * 60_000;
 const ORDER_VERSION = "order:";
+
+/** Delivery and saved request controls act on a tap only: their typed titles stay ordinary words. */
+export const TAP_ONLY_REPLY = /^(?:saved-request|delivery):/;
 
 const PURPOSE = "commerce:pick";
 const OFFER_ID_PREFIX = "cpick-";
@@ -131,6 +137,14 @@ export function tappedLabel(offers: readonly PresentationOffer[], controlId: str
     return choice.label.startsWith(UNTYPED_LABEL) ? String(choice.action.args.reply) : choice.label;
   }
   return undefined;
+}
+
+/** What a customer can type to choose this control, or undefined when only a tap can. */
+export function typedLabel(offer: PresentationOffer, controlId: string): string | undefined {
+  const control = offer.controls.find((item) => item.controlId === controlId);
+  if (control?.kind !== "choice") return undefined;
+  const choice = offer.interaction.choices[control.choiceIndex]!;
+  return choice.label.startsWith(UNTYPED_LABEL) || TAP_ONLY_REPLY.test(String(choice.action.args.reply)) ? undefined : choice.label;
 }
 
 export type BoundChoiceResolution =

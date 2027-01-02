@@ -1,7 +1,9 @@
 import { insertAuditLogAsync } from "../audit";
-import { boundOperatingCost } from "../costs/budgets";
+import { boundOperatingCost, reconcileOperatingReservation } from "../costs/budgets";
 import { findCurrentCost } from "../costs/events";
 import { observeOperatingCost, recordWhatsAppCost, type WhatsAppCostInput } from "../costs/metering";
+import { findCostRate } from "../costs/pricing";
+import { providerReferenceHash, statedCharge } from "../costs/whatsapp-pricing";
 import type { AppDatabase } from "../db";
 import type { AppEnv } from "../env";
 import { operationErrorMetadata } from "../../neo-core/operation-telemetry";
@@ -14,6 +16,7 @@ type SentAttempt = {
   state: "started" | "unknown" | "accepted" | "delivered" | "read" | "failed" | "rejected";
   mode: "in_session" | "template"; provider: string; accountId: string; addressId: string; environment: AppEnv;
   startedAt: Date; deliveryId: string; participantId: string; phone: string; intent: NotificationIntent;
+  routeId: string; reference: string | null;
 };
 
 /**
@@ -30,7 +33,8 @@ export async function recordNotificationCost(tx: AppDatabase, attemptId: string,
     const attempt = await tx.queryOne<SentAttempt>(
       `SELECT attempt.state, attempt.mode, attempt.provider, attempt.account_id AS "accountId", attempt.address_id AS "addressId",
          attempt.environment, attempt.started_at AS "startedAt", delivery.id AS "deliveryId",
-         delivery.participant_id AS "participantId", participant.phone_number AS phone, item.intent
+         delivery.participant_id AS "participantId", participant.phone_number AS phone, item.intent,
+         delivery.route_id AS "routeId", attempt.provider_reference AS reference
        FROM neo_notification_attempts attempt
        JOIN neo_notification_deliveries delivery ON delivery.id = attempt.delivery_id
        JOIN users participant ON participant.id = delivery.participant_id
@@ -53,17 +57,31 @@ async function record(tx: AppDatabase, attemptId: string, attempt: SentAttempt, 
   const category = attempt.mode === "in_session" ? "service" : notificationCategory(intent.purpose);
   const delivered = state === "delivered" || state === "read";
   const notCharged = state === "rejected" || state === "failed";
-  // A charged service message counts in the Meta account's billing month, which needs that account's time zone.
-  const billing = notCharged ? "free" : delivered && (category !== "service" || accountTimeZone) ? "billable" : "unknown";
+  // Delivery does not say whether Meta charged a service message: its free allowance is shared with traffic Neo does
+  // not count here. The line, and any budget held for it, stays open until Meta states the pricing. A template with
+  // nothing stated is priced on delivery. A charged service message also needs the Meta account's billing month.
+  const stated = delivered && attempt.reference ? (await statedCharge(tx, {
+    ...attempt, referenceHash: providerReferenceHash(attempt.reference), since: new Date(attempt.startedAt),
+  }, category)).charge : undefined;
+  const charge = stated ?? (category === "service" ? "unclear" : "billable");
+  const billing = notCharged || stated === "free" ? "free"
+    : delivered && charge === "billable" && (category !== "service" || accountTimeZone) ? "billable" : "unknown";
   // A task decides the tenant. Notification tasks are personal, so only untasked work names a workspace.
   const owner = intent.taskId ? { taskId: intent.taskId } : { workspaceId: intent.workspaceId };
+  // A held reservation names the payer and budget. Its cost line must use the same ones, or the hold never settles.
+  // It names no person either: the line must outlive the recipient's erasure, or the budget would be refunded.
+  const held = await tx.queryOne<{ workspaceId: string; budgetCategory: string }>(
+    `SELECT workspace_id AS "workspaceId", budget_category AS "budgetCategory" FROM neo_cost_reservations
+     WHERE environment=$1 AND source_operation_id=$2 AND attempt_id=$3 AND workspace_id IS NOT NULL`,
+    [attempt.environment, attempt.deliveryId, attemptId]);
   const scope = {
-    ...owner, environment: attempt.environment, participantId: attempt.participantId,
+    ...(held ? { workspaceId: held.workspaceId } : { ...owner, participantId: attempt.participantId }), environment: attempt.environment,
     sourceOperationId: attempt.deliveryId, attemptId,
   };
   const input: WhatsAppCostInput = {
     ...scope, category, billing, provider: attempt.provider, market: market(attempt.phone),
-    correlationId: intent.correlationId, occurredAt: new Date(attempt.startedAt), accountTimeZone,
+    correlationId: held ? undefined : intent.correlationId, occurredAt: new Date(attempt.startedAt), accountTimeZone,
+    ...(held && { budgetCategory: held.budgetCategory }),
     outcome: notCharged ? "failure" : delivered || state === "accepted" ? "success" : "unknown",
     // Service allowances belong to the business phone; template volume tiers to the business account.
     volumeAccount: category === "service" ? attempt.addressId : attempt.accountId,
@@ -77,12 +95,14 @@ async function record(tx: AppDatabase, attemptId: string, attempt: SentAttempt, 
        WHERE event.environment = $1 AND event.source_operation_id = $2 AND earlier.started_at < $3 LIMIT 1`,
       [attempt.environment, attempt.deliveryId, input.occurredAt.toISOString()]));
     await recordWhatsAppCost(tx, input);
+    // Settles a delivered or failed send. An accepted or unknown one stays held until a receipt or an operator.
+    if (held) await reconcileOperatingReservation(tx, { ...scope, category });
   };
   if (input.workspaceId) {
     await observeOperatingCost(tx, {
-      workspaceId: input.workspaceId, participantId: attempt.participantId, source: "notification_send",
-      sourceOperationId: attemptId, capability: "notifications", correlationId: intent.correlationId,
-      occurredAt: input.occurredAt, provider: attempt.provider, category,
+      workspaceId: input.workspaceId, participantId: input.participantId, source: "notification_send",
+      sourceOperationId: attemptId, capability: "notifications", correlationId: input.correlationId,
+      occurredAt: input.occurredAt, provider: attempt.provider, category, budgetCategory: input.budgetCategory,
     }, write);
     return;
   }
@@ -128,4 +148,17 @@ export async function estimateNotificationCost(tx: AppDatabase, input: {
   } finally {
     await tx.execute("RELEASE SAVEPOINT neo_notification_estimate");
   }
+}
+
+/**
+ * False when a free-form service message to this phone could be charged by the rate records at `at`. No current rate
+ * record leaves verified evidence to decide. A record must come to zero: positive or unconvertible does not.
+ * It adds to that evidence and to provider certification, and replaces neither.
+ */
+export async function serviceMessageUnchargeable(tx: AppDatabase, provider: string, phone: string, at: Date) {
+  // Nigeria is the only market with sourced rates.
+  if (!phone.startsWith("+234")) return false;
+  const price = { provider, category: "service" as const };
+  return !await findCostRate(tx, { ...price, product: "whatsapp", operation: "send", market: "NG", unit: "message" }, at)
+    || await estimateNotificationCost(tx, { ...price, phone, occurredAt: at }) === 0;
 }

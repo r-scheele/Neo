@@ -1,3 +1,4 @@
+import "./support/block-network";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
@@ -6,7 +7,7 @@ import { join } from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { readEnv, validateEnvironmentIsolation, type AppEnv, type RuntimeEnv } from "../src/shared/env";
+import { privateHomesRoute, readEnv, stagingPropertyAlertEvidence, stagingReminderPermission, validateEnvironmentIsolation, type AppEnv, type RuntimeEnv } from "../src/shared/env";
 
 const mocks = [
   "MOCK_WHATSAPP_PROVIDER", "MOCK_PAYMENT_PROVIDER", "MOCK_LOGISTICS_PROVIDER",
@@ -25,6 +26,14 @@ const source = {
   PRODUCTION_FORBIDDEN_WABA_IDS: "10001",
   PRODUCTION_FORBIDDEN_PHONE_NUMBER_IDS: "20001",
   STAGING_ALLOWED_RECIPIENT_PHONES: "+2348000000001",
+};
+
+// Commands started here hold a made-up Meta token, so each one gets the network guard too.
+const networkGuard = new URL("./support/block-network.ts", import.meta.url).href;
+/** A refusal also exits with 1, so a command that is expected to fail must not have failed because of one. */
+const offline = <T extends { stderr: string }>(result: T) => {
+  assert.doesNotMatch(result.stderr, /network guard refused/);
+  return result;
 };
 
 test("staging configuration is explicit and staging markers cannot fall through to local", () => {
@@ -133,13 +142,13 @@ test("staging mutation commands and production-only canaries refuse before provi
   const cwd = mkdtempSync(join(tmpdir(), "neo-stage-commands-"));
   const noNetwork = 'data:text/javascript,globalThis.fetch=()=>{process.stderr.write("UNEXPECTED_PROVIDER_CALL");process.exit(93)}';
   function run(script: string, args: string[], APP_ENV?: string) {
-    return spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), "--import", noNetwork,
+    return offline(spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), "--import", networkGuard, "--import", noNetwork,
       fileURLToPath(new URL(`../scripts/${script}.ts`, import.meta.url)), ...args], {
       cwd, encoding: "utf8", timeout: 8_000,
       env: { ...source, ...(APP_ENV !== undefined ? { APP_ENV } : {}), META_WHATSAPP_BUSINESS_ACCOUNT_ID: "10001",
         META_WHATSAPP_PHONE_NUMBER_ID: "20002", META_WHATSAPP_ACCESS_TOKEN: "synthetic-unused-token",
         STAGING_ACKNOWLEDGED_SHARED_WABA_ID: "10001" },
-    });
+    }));
   }
   try {
     for (const APP_ENV of ["staging", "", undefined]) {
@@ -172,7 +181,7 @@ test("staging mutation commands and production-only canaries refuse before provi
 });
 
 
-test("staging startup refuses a missing enabled route token before PostgreSQL opens", () => {
+function stagingRoutes() {
   const routes = [
     { routeId: "commerce-primary", domain: "commerce", businessAccountId: "10002", phoneNumberId: "20002",
       displayPhoneNumber: "+2348000000010", credentialProfileId: "commerce-fixture",
@@ -190,6 +199,72 @@ test("staging startup refuses a missing enabled route token before PostgreSQL op
     WHATSAPP_NUMBER_ROUTES: JSON.stringify(routes),
   };
   const withToken = { ...staging, WHATSAPP_ROUTE_ACCESS_TOKENS: JSON.stringify({ "homes-fixture": "synthetic-homes-route-token" }) };
+  return { routes, staging, withToken };
+}
+
+test("staging reminders require a private route and exact no-charge evidence", () => {
+  const { withToken } = stagingRoutes();
+  const settings = { ...withToken, STAGING_PRIVATE_TURNS_ENABLED: "true", CLOSED_BETA_PHONE_NUMBERS: source.STAGING_ALLOWED_RECIPIENT_PHONES };
+  const evidence = { routeId: "commerce-primary", accountId: "10002", phoneNumberId: "20002",
+    verifiedAt: "2026-12-31T09:00:00Z", expiresAt: "2026-12-31T12:00:00Z" };
+  const configured = { ...settings, STAGING_REMINDER_ZERO_CHARGE: JSON.stringify(evidence) };
+  for (const change of [{ routeId: "homes-primary" }, { accountId: "other" }, { phoneNumberId: "other" },
+    { verifiedAt: "yesterday" }, { verifiedAt: "2026-02-30T09:00:00Z" }, { verifiedAt: "2026-12-31Z" }, { expiresAt: evidence.verifiedAt }, { recipients: ["+2348000000002"] }]) {
+    assert.throws(() => readEnv({ ...settings, STAGING_REMINDER_ZERO_CHARGE: JSON.stringify({ ...evidence, ...change }) }),
+      /STAGING_REMINDER_ZERO_CHARGE/);
+  }
+  assert.throws(() => readEnv({ ...configured, STAGING_PRIVATE_TURNS_ENABLED: "false" }), /STAGING_REMINDER_ZERO_CHARGE/);
+  const open = { ...configured, STAGING_OPEN_ACCESS_ENABLED: "true", STAGING_ALLOWED_RECIPIENT_PHONES: "", CLOSED_BETA_PHONE_NUMBERS: "" };
+  assert.deepEqual(stagingReminderPermission(readEnv(open)), stagingReminderPermission(readEnv(configured)));
+  assert.deepEqual(stagingReminderPermission(readEnv(configured))?.zeroCharge, {
+    use: "due_reminder_service_message", routeId: evidence.routeId, addressId: evidence.phoneNumberId,
+    accountId: evidence.accountId, verifiedAt: evidence.verifiedAt, expiresAt: evidence.expiresAt,
+  });
+});
+
+test("apartment alert evidence names the exact private route and Homes tenant, and grants nothing else", () => {
+  const { routes, withToken } = stagingRoutes();
+  const mapping = { routeId: "commerce-primary", tenantId: "neo", homesTenantId: "homes-test", accountId: "10002", addressId: "20002" };
+  const base = { ...withToken, STAGING_PRIVATE_TURNS_ENABLED: "true", CLOSED_BETA_PHONE_NUMBERS: source.STAGING_ALLOWED_RECIPIENT_PHONES,
+    WHATSAPP_NUMBER_ROUTES: JSON.stringify([routes[0], { ...routes[1], tenantId: mapping.homesTenantId }]),
+    STAGING_PRIVATE_HOMES_ROUTE: JSON.stringify(mapping) };
+  const evidence = { routeId: "commerce-primary", accountId: "10002", phoneNumberId: "20002", homesTenantId: "homes-test",
+    verifiedAt: "2026-12-31T09:00:00Z", expiresAt: "2026-12-31T12:00:00Z" };
+  const configured = readEnv({ ...base, STAGING_PROPERTY_ALERT_ZERO_CHARGE: JSON.stringify(evidence) });
+  assert.equal(stagingPropertyAlertEvidence(configured)?.homesTenantId, "homes-test");
+  assert.equal(stagingReminderPermission(configured), undefined);
+  assert.equal(stagingPropertyAlertEvidence(readEnv(base)), undefined);
+  for (const change of [{ routeId: "homes-primary" }, { accountId: "other" }, { phoneNumberId: "other" }, { homesTenantId: "other" },
+    { verifiedAt: "yesterday" }, { expiresAt: evidence.verifiedAt }, { expiresAt: "2027-01-07T09:00:01Z" }, { extra: true }]) {
+    assert.throws(() => readEnv({ ...base, STAGING_PROPERTY_ALERT_ZERO_CHARGE: JSON.stringify({ ...evidence, ...change }) }),
+      /STAGING_PROPERTY_ALERT_ZERO_CHARGE/);
+  }
+  assert.throws(() => readEnv({ ...base, STAGING_PRIVATE_HOMES_ROUTE: "", STAGING_PROPERTY_ALERT_ZERO_CHARGE: JSON.stringify(evidence) }),
+    /STAGING_PROPERTY_ALERT_ZERO_CHARGE/);
+});
+
+test("private Homes watches require the approved staging pair", () => {
+  const { routes, withToken } = stagingRoutes();
+  const mapping = { routeId: "commerce-primary", tenantId: "neo", homesTenantId: "homes-test", accountId: "10002", addressId: "20002" };
+  const privateEnv = { ...withToken, STAGING_PRIVATE_TURNS_ENABLED: "true", CLOSED_BETA_PHONE_NUMBERS: source.STAGING_ALLOWED_RECIPIENT_PHONES,
+    WHATSAPP_NUMBER_ROUTES: JSON.stringify([routes[0], { ...routes[1], tenantId: mapping.homesTenantId }]) };
+  const open = { ...privateEnv, STAGING_PRIVATE_HOMES_ROUTE: JSON.stringify(mapping), STAGING_OPEN_ACCESS_ENABLED: "true", STAGING_ALLOWED_RECIPIENT_PHONES: "", CLOSED_BETA_PHONE_NUMBERS: "" };
+  assert.deepEqual(privateHomesRoute(readEnv(open)), privateHomesRoute(readEnv({ ...privateEnv, STAGING_PRIVATE_HOMES_ROUTE: JSON.stringify(mapping) })));
+  assert.deepEqual(privateHomesRoute(readEnv({ ...privateEnv, STAGING_PRIVATE_HOMES_ROUTE: JSON.stringify(mapping) })),
+    { ...mapping, provider: "meta" });
+  for (const invalid of ["bad", "null", ...[{ ...mapping, routeId: "homes-primary" }, { ...mapping, tenantId: "other" },
+    { ...mapping, accountId: "other" }, { ...mapping, addressId: "other" }, { ...mapping, homesTenantId: "other" }, { ...mapping, extra: true }].map(value => JSON.stringify(value))]) {
+    assert.throws(() => readEnv({ ...privateEnv, STAGING_PRIVATE_HOMES_ROUTE: invalid }), /STAGING_PRIVATE_HOMES_ROUTE/);
+  }
+  assert.throws(() => readEnv({ ...privateEnv, STAGING_PRIVATE_TURNS_ENABLED: "false",
+    STAGING_PRIVATE_HOMES_ROUTE: JSON.stringify(mapping) }), /STAGING_PRIVATE_HOMES_ROUTE/);
+  assert.throws(() => readEnv({ ...privateEnv, STAGING_PRIVATE_HOMES_ROUTE: JSON.stringify(mapping),
+    WHATSAPP_NUMBER_ROUTES: JSON.stringify([routes[0], { ...routes[1], tenantId: mapping.homesTenantId, enabled: false }]) }),
+    /STAGING_PRIVATE_HOMES_ROUTE/);
+});
+
+test("staging startup refuses a missing enabled route token before PostgreSQL opens", () => {
+  const { routes, staging, withToken } = stagingRoutes();
   assert.doesNotThrow(() => readEnv(withToken));
   assert.throws(() => readEnv({ ...withToken, WHATSAPP_NUMBER_ROUTES: JSON.stringify(
     routes.map((route) => ({ ...route, credentialVersion: "sk_test_synthetic_version" })),
@@ -202,8 +277,8 @@ test("staging startup refuses a missing enabled route token before PostgreSQL op
     'import {Worker} from "node:worker_threads"; const post = Worker.prototype.postMessage; Worker.prototype.postMessage = function(message, ...args) { if (message?.operation === "init" && message.databaseUrl) { process.stderr.write("UNEXPECTED_POSTGRES"); process.exit(93); } return post.call(this, message, ...args); };',
   );
   try {
-    const start = (env: typeof staging) => spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), "--import", postgresTrap,
-      fileURLToPath(new URL("../src/entry/dev-server.ts", import.meta.url))], { cwd, env, encoding: "utf8", timeout: 8_000 });
+    const start = (env: typeof staging) => offline(spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), "--import", networkGuard, "--import", postgresTrap,
+      fileURLToPath(new URL("../src/entry/dev-server.ts", import.meta.url))], { cwd, env, encoding: "utf8", timeout: 8_000 }));
     const invalid = start(staging);
     assert.equal(invalid.status, 1, invalid.stderr);
     assert.match(invalid.stderr, /WHATSAPP_ROUTE_ACCESS_TOKENS/);
@@ -220,4 +295,55 @@ test("staging startup refuses a missing enabled route token before PostgreSQL op
   } finally {
     rmSync(cwd, { recursive: true, force: true });
   }
+});
+
+test("private turns reject staging opt-ins even when APP_ENV is missing", () => {
+  for (const value of ["1", " YES "]) {
+    assert.throws(() => readEnv({ STAGING_PRIVATE_TURNS_ENABLED: value }), /APP_ENV must be explicitly set to staging/);
+  }
+});
+
+for (const flag of ["STAGING_SAVED_REQUESTS_ENABLED", "STAGING_PRIVATE_TURNS_ENABLED"] as const) {
+  test(`${flag} requires an explicit staging opt-in and supports open access`, () => {
+    const stage = { ...source, APP_ENV: "staging", CLOSED_BETA_PHONE_NUMBERS: "+2348000000001" };
+    assert.equal(readEnv(stage)[flag], false);
+    const enabled = { ...stage, [flag]: "true" };
+    assert.equal(readEnv(enabled)[flag], true);
+    assert.equal(readEnv({ ...enabled, STAGING_OPEN_ACCESS_ENABLED: "true", CLOSED_BETA_PHONE_NUMBERS: "", STAGING_ALLOWED_RECIPIENT_PHONES: "" })[flag], true);
+    assert.throws(() => readEnv({ ...enabled, CLOSED_BETA_PHONE_NUMBERS: "+2348000000002" }), new RegExp(flag));
+    for (const APP_ENV of ["local", "test", "production"]) {
+      assert.throws(() => readEnv({ APP_ENV, [flag]: "true" }), /staging/i);
+    }
+  });
+}
+
+test("only the approved staging buyer can use private saves on an enabled commerce route", async () => {
+  const { stagingSaveAllowed } = await import("../src/shared/provider-runtime");
+  const env = readEnv({ ...source, APP_ENV: "staging", STAGING_SAVED_REQUESTS_ENABLED: "true",
+    CLOSED_BETA_PHONE_NUMBERS: "+2348000000001,+2348000000002",
+    STAGING_ALLOWED_RECIPIENT_PHONES: "+2348000000001,+2348000000003" });
+  const route = { environment: "staging", domain: "commerce", enabled: true };
+  assert.equal(stagingSaveAllowed(env, route, "2348000000001"), true);
+  for (const phone of ["+2348000000002", "+2348000000003", "invalid"]) {
+    assert.equal(stagingSaveAllowed(env, route, phone), false);
+  }
+  for (const other of [undefined, { ...route, environment: "production" }, { ...route, domain: "homes" }, { ...route, enabled: false }]) {
+    assert.equal(stagingSaveAllowed(env, other, "+2348000000001"), false);
+  }
+});
+
+test("open staging combines shopping and sandbox writes without enrolment", () => {
+  const open = { ...source, APP_ENV: "staging", STAGING_OPEN_ACCESS_ENABLED: "true",
+    STAGING_SAVED_REQUESTS_ENABLED: "true", STAGING_ALLOWED_RECIPIENT_PHONES: undefined,
+    AUTOMATED_COMMERCE_WRITES_ENABLED: "true", CLOSED_BETA_PROVIDER_WRITES_ENABLED: "true",
+    PAYSTACK_SECRET_KEY: "sk_test_synthetic" };
+  assert.equal(readEnv(open).WHATSAPP_DELIVERY_MODE, "outbox");
+  const selling = { ...open, STAGING_PERSONAL_ITEMS_ENABLED: "true", PUBLIC_WHATSAPP_PHONE_NUMBER: "+2348000000011" };
+  assert.equal(readEnv(selling).STAGING_PERSONAL_ITEMS_ENABLED, true);
+  assert.throws(() => readEnv({ ...selling, PUBLIC_WHATSAPP_PHONE_NUMBER: "" }), /PUBLIC_WHATSAPP_PHONE_NUMBER/);
+  assert.throws(() => readEnv({ ...open, AUTOMATED_COMMERCE_WRITES_ENABLED: "false", CLOSED_BETA_PROVIDER_WRITES_ENABLED: "false", WHATSAPP_DELIVERY_MODE: "direct" }), /WHATSAPP_DELIVERY_MODE/);
+  assert.equal(readEnv({ ...open, STAGING_ALLOWED_RECIPIENT_PHONES: "" }).STAGING_SAVED_REQUESTS_ENABLED, true);
+  assert.throws(() => readEnv({ ...open, APP_ENV: "production" }), /staging/i);
+  assert.throws(() => readEnv({ ...open, STAGING_ALLOWED_RECIPIENT_PHONES: "bad" }), /STAGING_ALLOWED_RECIPIENT_PHONES/);
+  assert.throws(() => readEnv({ ...open, CLOSED_BETA_REAL_MONEY_ENABLED: "true" }), /REAL_MONEY/);
 });

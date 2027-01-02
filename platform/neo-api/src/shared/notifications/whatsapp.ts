@@ -5,19 +5,32 @@ import type { ChannelRouteDirectory } from "../platform/channel-routing";
 import type { WhatsAppOutboundMessage, WhatsAppProvider } from "../whatsapp-contracts";
 import type { MetaWhatsAppStatusReceipt } from "../whatsapp-provider";
 import { recordNotificationCost } from "./cost";
-import { notificationBody } from "./disclosure";
+import { reminderId } from "./contract";
+import { notificationBody, REMINDER_DUE } from "./disclosure";
 import { NotificationRejectedError, updateDelivery, type NotificationAdapter } from "./dispatch";
 import { notificationParticipant, recordProviderMarketingOptOut } from "./preferences";
 
 const callbackPrefix = "neo-notification:";
 
+/** Handled by the reminder conversation, which checks the owner and the version again. Titles fit WhatsApp's 20 characters. */
+const REMINDER_ACTIONS = [["done", "Done"], ["snooze", "Snooze 15 mins"], ["reschedule", "Reschedule"]] as const;
+
 export function createNotificationWhatsAppAdapter(provider: WhatsAppProvider): NotificationAdapter {
   return {
     prepare({ attemptId, deliveryId, toPhoneNumber, route, intents, eligibility, report, itemLink }) {
       const [first] = intents;
-      const body = notificationBody(intents, report);
       const template = eligibility.mode === "template" ? eligibility.template : undefined;
-      const choices = template?.quickReplies.map((reply) => ({ ...reply, id: `${callbackPrefix}${attemptId}:${reply.index}` })) ?? [];
+      const body = template && first?.eventType === "reminder" ? REMINDER_DUE : notificationBody(intents, report);
+      const reminder = first?.eventType === "reminder" && intents.length === 1 ? { id: reminderId(first), version: first.data.version } : undefined;
+      const action = (key: string) => reminder && REMINDER_ACTIONS.some(([name]) => name === key)
+        ? `rt:due:${key}:${reminder.id}:${reminder.version}` : undefined;
+      const choices = template?.quickReplies.map((reply) => ({
+        ...reply, id: action(reply.choiceKey) ?? `${callbackPrefix}${attemptId}:${reply.index}`,
+      })) ?? [];
+      const interactive = reminder && !template ? {
+        type: "button" as const, body,
+        buttons: REMINDER_ACTIONS.map(([name, title]) => ({ id: action(name)!, title })),
+      } : undefined;
       const components: Array<Record<string, unknown>> = [];
       if (template?.bodyParameters.length) {
         components.push({ type: "body", parameters: template.bodyParameters.map((text) => ({ type: "text", text })) });
@@ -32,7 +45,10 @@ export function createNotificationWhatsAppAdapter(provider: WhatsAppProvider): N
         });
       }
       const message: WhatsAppOutboundMessage = {
-        toPhoneNumber, messageType: template ? "template" : "text", body,
+        toPhoneNumber, messageType: template ? "template" : interactive ? "interactive" : "text",
+        // A free-form item alert has no button, so its public link goes in the text.
+        body: !template && itemLink && first?.eventType === "item_match" ? `${body}\n${itemLink}` : body,
+        ...(interactive && { interactive }),
         channelAddress: { routeId: route.routeId, businessAccountId: route.accountId, phoneNumberId: route.addressId },
         commandContext: {
           commandId: attemptId, idempotencyKey: attemptId, attempt: 1, timeoutMs: 10_000,
@@ -40,12 +56,16 @@ export function createNotificationWhatsAppAdapter(provider: WhatsAppProvider): N
         },
         ...(template && { template: { name: template.name, languageCode: template.languageCode, components } }),
       };
+      let dispatch: () => ReturnType<WhatsAppProvider["sendMessage"]> = () => provider.sendMessage(message);
       return {
         content: { body, parameters: template?.bodyParameters ?? [] },
         offer: choices.length ? { id: deliveryId, choices } : undefined,
+        async ready() {
+          dispatch = await provider.prepareMessageSend?.(message) ?? dispatch;
+        },
         async send() {
           try {
-            return { providerReference: (await provider.sendMessage(message)).providerMessageId };
+            return { providerReference: (await dispatch()).providerMessageId };
           } catch (error) {
             if (error instanceof ProviderResponseError) {
               const response = error.response as { error?: { code?: number } } | undefined;

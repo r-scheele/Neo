@@ -1,3 +1,4 @@
+import "./support/block-network";
 import assert from "node:assert/strict";
 import type { Server } from "node:http";
 import test from "node:test";
@@ -30,7 +31,7 @@ const OTHER = "+2348000000602";
 const actor = (phone: string) => canonicalEntryFromVerifiedRoute({ tenantId: "neo", domain: "commerce", routeId: "commerce-primary" }, phone)!;
 const basics: Partial<PersonalItemFacts> = {
   name: "Trainers", condition: "used", area: "Tanke", priceKobo: 2500000, quantity: 1, acceptsOffers: false,
-  fulfilment: "pickup", durationDays: 30,
+  fulfilment: "pickup", durationDays: 30, faults: [],
 };
 const code = (expected: PublicationError["code"]) => (error: unknown) => error instanceof PublicationError && error.code === expected;
 const PHOTO = Buffer.from("89504e470d0a1a0a-original-with-location", "utf8");
@@ -142,7 +143,7 @@ test("an approval of an earlier revision or policy, or older than a withdrawal, 
     await decideReview(db, reviewer.operator, { reviewId, decision: "approved" });
     return reviewId;
   };
-  const fault = async (change: { add: string } | { remove: number }) => {
+  const fault = async (change: { add: string } | { remove: number } | { none: true }) => {
     const { revision } = await item.read();
     await db.transaction(tx => changeFaults(tx, actor(OWNER), item.user, item.reference, revision, change));
   };
@@ -152,6 +153,8 @@ test("an approval of an earlier revision or policy, or older than a withdrawal, 
   const facts = (await item.read()).facts;
   await fault({ add: "Loose sole" });
   await fault({ remove: 0 });
+  assert.equal((await item.read()).facts.faults, undefined);
+  await fault({ none: true });
   assert.deepEqual((await item.read()).facts, facts);
   assert.equal((await item.read()).review?.current, false);
   await assert.rejects(publish(db, item), /approval/);
@@ -278,7 +281,7 @@ test("staff reviewing each other's items get an answer without a deadlock", asyn
   const first = await submit(db, OWNER, "a");
   const second = await submit(db, OTHER, "b");
   const reviews = [await ask(db, first), await ask(db, second)];
-  const operators = [];
+  const operators: Parameters<typeof decideReview>[1][] = [];
   for (const [index, phone] of [OWNER, OTHER].entries()) {
     await db.execute("UPDATE users SET roles_json = '[\"super_admin\"]' WHERE phone_number = $1", [phone]);
     const session = await verifyAdminAuthChallenge(db, (await createAdminAuthChallenge(db, phone)).token);
@@ -286,14 +289,14 @@ test("staff reviewing each other's items get an answer without a deadlock", asyn
       [index ? second.user : first.user]);
     operators.push({ cookie: adminSessionCookie(session, SECRET).split(";")[0]!, secret: SECRET });
   }
-  for (let round = 0; round < 3; round += 1) {
-    const results: PromiseSettledResult<void>[] = await Promise.allSettled([
-      decideReview(db, operators[0]!, { reviewId: reviews[1]!, decision: "approved" }),
-      decideReview(db, operators[1]!, { reviewId: reviews[0]!, decision: "approved" }),
-    ]);
-    for (const result of results) {
-      if (result.status === "rejected") assert.ok(code("busy")(result.reason) || code("stale")(result.reason), String(result.reason));
-    }
+  const approve = (index: number) =>
+    decideReview(db, operators[index]!, { reviewId: reviews[1 - index]!, decision: "approved" });
+  const results = await Promise.allSettled([approve(0), approve(1)]);
+  // Both reviewers can meet a busy row. Retry only unfinished reviews after the competing locks are released.
+  for (const [index, result] of results.entries()) {
+    if (result.status === "fulfilled") continue;
+    assert.ok(code("busy")(result.reason), String(result.reason));
+    await approve(index);
   }
   assert.equal((await db.queryOne<{ count: number }>("SELECT count(*)::int AS count FROM personal_web_reviews WHERE decision='approved'"))?.count, 2);
 });
