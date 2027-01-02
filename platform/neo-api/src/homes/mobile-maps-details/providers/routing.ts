@@ -3,7 +3,8 @@ import type {
   HomesRoutingProviderAdapter,
   HomesTravelMode,
 } from "../types";
-import { homesProviderFetchJson, type HomesProviderHttpOptions } from "./http";
+import { homesCoordinateIsValid, homesGreatCircleDistanceMeters } from "../geo";
+import { homesProviderFailure, homesProviderFetchJson, type HomesProviderHttpOptions } from "./http";
 
 const OSRM_ATTRIBUTION = "Routing by OSRM, map data © OpenStreetMap contributors";
 const OSRM_UNAVAILABLE = "No route was available from the routing provider for this pair of points.";
@@ -15,6 +16,8 @@ export type HomesOsrmRoutingOptions = HomesProviderHttpOptions & {
   profileByMode?: Partial<Record<HomesTravelMode, string>>;
   providerName?: string;
   freshnessSeconds?: number;
+  /** Modes whose server is our own, where one `table` request may ask about many homes. */
+  tableModes?: readonly HomesTravelMode[];
 };
 
 /**
@@ -32,6 +35,45 @@ export function createOsrmRoutingAdapter(options: HomesOsrmRoutingOptions): Home
     provider,
     attribution: OSRM_ATTRIBUTION,
     supportedTravelModes,
+    batchTravelModes: supportedTravelModes.filter((mode) => options.tableModes?.includes(mode)),
+    async computeRoutes(input): Promise<HomesRawRouteProviderResult[]> {
+      const { travelMode, destinations } = input;
+      const profile = profileByMode[travelMode] ?? travelMode;
+      const points = [`${input.originLongitude},${input.originLatitude}`, ...destinations.map((home) => `${home.longitude},${home.latitude}`)].join(";");
+      const url = `${(options.baseUrlByMode[travelMode] ?? "").replace(/\/$/, "")}/table/v1/${profile}/${points}?sources=0&destinations=${destinations.map((_, index) => index + 1).join(";")}&annotations=duration,distance`;
+      const outcome = await homesProviderFetchJson(url, undefined, options);
+      const observedAt = input.now ?? new Date().toISOString();
+      const unanswered = (status: "unavailable" | "provider_error", kind: string, reason: string): HomesRawRouteProviderResult => ({
+        status, provider, attribution: OSRM_ATTRIBUTION, travelMode, observedAt, freshUntil: observedAt,
+        providerReference: `${provider}:${kind}:${travelMode}`, reason,
+      });
+      if (!outcome.ok) {
+        const failed = { ...unanswered(outcome.kind === "http" ? "provider_error" : "unavailable", "error", outcome.message), failure: homesProviderFailure(outcome).failure ?? "down" as const };
+        return destinations.map(() => failed);
+      }
+      const body = outcome.body as { code?: string; durations?: unknown[][]; distances?: unknown[][]; destinations?: Array<{ location?: unknown; distance?: unknown } | null>; fallback_speed_cells?: unknown };
+      const durations = body.durations?.[0];
+      const distances = body.distances?.[0];
+      // A table that is short, long or partly estimated cannot be tied to the homes, so none of it is used.
+      if (body.code !== "Ok" || body.fallback_speed_cells !== undefined
+        || ![durations, distances, body.destinations].every((row) => Array.isArray(row) && row.length === destinations.length)) {
+        return destinations.map(() => ({ ...unanswered("provider_error", "error", "The routing provider could not return a route."), failure: "down" as const }));
+      }
+      return destinations.map((home, index) => {
+        const durationSeconds = durations![index];
+        const distanceMeters = distances![index];
+        if (!osrmAnsweredFor(home, body.destinations![index])) return unanswered("provider_error", "invalid", "The routing provider answered for a different place.");
+        if (durationSeconds === null || distanceMeters === null) return unanswered("unavailable", "error", OSRM_UNAVAILABLE);
+        if (typeof distanceMeters !== "number" || typeof durationSeconds !== "number" || !Number.isFinite(distanceMeters) || distanceMeters < 0 || !Number.isFinite(durationSeconds) || durationSeconds < 0) {
+          return unanswered("provider_error", "invalid", "The routing provider returned a distance or duration that could not be read.");
+        }
+        return {
+          status: "ok", provider, attribution: OSRM_ATTRIBUTION, travelMode, distanceMeters, durationSeconds, observedAt,
+          freshUntil: new Date(Date.parse(observedAt) + (options.freshnessSeconds ?? 900) * 1000).toISOString(),
+          providerReference: `${provider}:${travelMode}:${Math.round(distanceMeters)}:${Math.round(durationSeconds)}`,
+        };
+      });
+    },
     async computeRoute(input): Promise<HomesRawRouteProviderResult> {
       const baseUrl = options.baseUrlByMode[input.travelMode];
       if (!baseUrl) {
@@ -49,7 +91,7 @@ export function createOsrmRoutingAdapter(options: HomesOsrmRoutingOptions): Home
       const profile = profileByMode[input.travelMode] ?? input.travelMode;
       const coordinates = `${input.originLongitude},${input.originLatitude};${input.destinationLongitude},${input.destinationLatitude}`;
       const url = `${baseUrl.replace(/\/$/, "")}/route/v1/${profile}/${coordinates}?overview=false&alternatives=false&steps=false`;
-      const outcome = await homesProviderFetchJson(url, undefined, options);
+      const outcome = await homesProviderFetchJson(url, undefined, { ...options, ...(input.priority ? { priority: input.priority } : {}) });
       const observedAt = input.now ?? new Date().toISOString();
       if (!outcome.ok) {
         return {
@@ -61,6 +103,7 @@ export function createOsrmRoutingAdapter(options: HomesOsrmRoutingOptions): Home
           freshUntil: observedAt,
           providerReference: `${provider}:error:${input.travelMode}`,
           reason: outcome.message,
+          ...homesProviderFailure(outcome),
         };
       }
       const body = outcome.body as { code?: string; routes?: Array<{ distance?: number; duration?: number }> };
@@ -74,6 +117,7 @@ export function createOsrmRoutingAdapter(options: HomesOsrmRoutingOptions): Home
           freshUntil: observedAt,
           providerReference: `${provider}:error:${input.travelMode}`,
           reason: body.code === "NoRoute" ? OSRM_UNAVAILABLE : "The routing provider could not return a route.",
+          ...(["Ok", "NoRoute", "NoSegment"].includes(body.code ?? "") ? {} : { failure: "down" as const }),
         };
       }
       const route = body.routes[0]!;
@@ -105,6 +149,17 @@ export function createOsrmRoutingAdapter(options: HomesOsrmRoutingOptions): Home
       };
     },
   };
+}
+
+/**
+ * OSRM says which road point it used for each destination and how far that is
+ * from the point it was given. If that does not fit the home, the rows are out
+ * of order and the time belongs to another home.
+ */
+function osrmAnsweredFor(home: { latitude: number; longitude: number }, waypoint: { location?: unknown; distance?: unknown } | null | undefined): boolean {
+  const [longitude, latitude] = Array.isArray(waypoint?.location) ? waypoint.location as unknown[] : [];
+  if (typeof longitude !== "number" || typeof latitude !== "number" || typeof waypoint?.distance !== "number" || !homesCoordinateIsValid({ latitude, longitude })) return false;
+  return Math.abs(homesGreatCircleDistanceMeters(home, { latitude, longitude }) - waypoint.distance) <= 10 + waypoint.distance * 0.01;
 }
 
 const GOOGLE_ATTRIBUTION = "Route data by Google Maps Platform";
@@ -167,6 +222,7 @@ export function createGoogleRoutingAdapter(options: HomesGoogleRoutingOptions): 
           freshUntil: observedAt,
           providerReference: `${provider}:error:${input.travelMode}`,
           reason: outcome.message,
+          ...homesProviderFailure(outcome),
         };
       }
       const payload = outcome.body as { routes?: Array<{ distanceMeters?: string | number; duration?: string; durationInTraffic?: string }>; error?: { message?: string } };
@@ -180,6 +236,7 @@ export function createGoogleRoutingAdapter(options: HomesGoogleRoutingOptions): 
           freshUntil: observedAt,
           providerReference: `${provider}:error:${input.travelMode}`,
           reason: "The routing provider could not answer this request.",
+          failure: "down",
         };
       }
       const route = payload.routes?.[0];
@@ -276,6 +333,7 @@ export function createOpenRouteServiceRoutingAdapter(options: HomesOpenRouteServ
           freshUntil: observedAt,
           providerReference: `${provider}:error:${input.travelMode}`,
           reason: outcome.message,
+          ...homesProviderFailure(outcome, true),
         };
       }
       const payload = outcome.body as { features?: Array<{ properties?: { summary?: { distance?: number; duration?: number } } }> };

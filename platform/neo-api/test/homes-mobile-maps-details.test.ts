@@ -379,7 +379,7 @@ test("MD-43 fresh provider travel evidence is recorded and the matcher can then 
 
     const refreshed = await homesRefreshSearchTravelEvidence(db, { tenantId: TENANT, participantId: search.participantId, subscriptionId: search.id }, { routing: stubRouting }, { now: "2026-08-03T12:01:00.000Z" });
     assert.equal(refreshed.recorded, 1);
-    assert.equal(refreshed.nextListingId, null);
+    assert.equal(refreshed.unavailable, 0);
     const evidence = await db.queryOne<{ provider: string; travel_mode: string; duration_minutes: number; evidence_type: string }>(
       "SELECT provider, travel_mode, duration_minutes, evidence_type FROM homes_travel_evidence WHERE listing_id = $1 AND subscription_id = $2",
       [listing.id, search.id],

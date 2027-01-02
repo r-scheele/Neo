@@ -96,6 +96,12 @@ its official USD rate-card/volume-tier CSV links (downloaded 2026-12-24).
   `places.location`); Routes Compute Routes Essentials `$5`/1,000 (10,000 free); Pro `$10`/1,000
   (5,000 free; `TRAFFIC_AWARE`). Transit SKU mapping is not explicit on the page, so that row is
   null/unverified. [Pricing](https://developers.google.com/maps/billing-and-pricing/pricing).
+- **Public OSRM server (`routing.openstreetmap.de`, the default):** free, but limited. Read 2026-12-26: at most
+  one request a second; requests started by people up to an average of 10 a minute for the whole application;
+  commercial use only when it is not a substantial part of the offering; "If in doubt, please use a commercial
+  provider." The pages do not mention the `table` service, so Neo does not use it there.
+  [About](https://routing.openstreetmap.de/about.html),
+  [terms](https://www.fossgis.de/arbeitsgruppen/osm-server/nutzungsbedingungen/).
 - **openrouteservice:** Standard plan `0 EUR`, 2,000 directions/day (40/min); official account plan
   page is JS-rendered. **Dojah:** official page advertises "as low as `$0.06`" / "`$0.04` per API
   call" by plan, not a NIN-specific rate -> null/unverified. **MinIO AIStor:** free single-node;

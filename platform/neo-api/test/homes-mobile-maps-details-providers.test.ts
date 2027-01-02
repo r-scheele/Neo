@@ -10,6 +10,7 @@ import { homesRouteEstimate } from "../src/homes/mobile-maps-details/distance";
 import { homesGreatCircleDistanceKm, homesCoordinateInTile, homesLooksLikeExactStreetAddress, homesTileCoordinateAt } from "../src/homes/mobile-maps-details/geo";
 import { createGoogleRoutingAdapter, createOsrmRoutingAdapter, createOpenRouteServiceRoutingAdapter } from "../src/homes/mobile-maps-details/providers/routing";
 import { createGooglePlacesAmenitiesAdapter, createOverpassAmenitiesAdapter } from "../src/homes/mobile-maps-details/providers/amenities";
+import { homesProviderFetchJson } from "../src/homes/mobile-maps-details/providers/http";
 import { homesMapsProvidersFromEnv } from "../src/homes/mobile-maps-details/providers/registry";
 import { homesMapTile } from "../src/homes/mobile-maps-details/tiles";
 import { homesMapsProviders } from "../src/homes/mobile-maps-details/providers/instance";
@@ -71,6 +72,84 @@ test("MD-43 the OSRM adapter reads a real route answer and asks for no geometry"
   } finally {
     await stub.close();
   }
+});
+
+test("many homes in one request is off by default and never used on a shared public OSRM server", () => {
+  const batched = (env: Record<string, string>) => homesMapsProvidersFromEnv(env).routing?.batchTravelModes ?? [];
+  const own = { HOMES_MAPS_OSRM_DRIVING_URL: "http://osrm.internal:5000/car" };
+  assert.deepEqual(batched(own), []);
+  assert.deepEqual(batched({ HOMES_MAPS_OSRM_TABLE_ENABLED: "true" }), []);
+  assert.deepEqual(batched({ HOMES_MAPS_OSRM_TABLE_ENABLED: "true", ...own }), ["driving"], "walking still uses the public server");
+  for (const host of ["routing.openstreetmap.de", "ROUTING.openstreetmap.de:443", "router.project-osrm.org", "map.project-osrm.org", "routing.openstreetmap.de.", "router.project-osrm.org.:443"]) {
+    assert.deepEqual(batched({ HOMES_MAPS_OSRM_TABLE_ENABLED: "true", HOMES_MAPS_OSRM_DRIVING_URL: `https://${host}/routed-car`, HOMES_MAPS_OSRM_WALKING_URL: `https://${host}/routed-foot` }), [], host);
+  }
+  assert.deepEqual(batched({ HOMES_MAPS_OSRM_TABLE_ENABLED: "true", HOMES_MAPS_GOOGLE_API_KEY: "server-side-test-key" }), []);
+});
+
+test("the shared public OSRM server is still asked at most once in 1.1 seconds", async () => {
+  const askedAt: number[] = [];
+  const adapter = createOsrmRoutingAdapter({ baseUrlByMode: { driving: "https://routing.openstreetmap.de/routed-car" }, userAgent: "NeoHomesMobile/1.0 (test)",
+    fetchImpl: async () => { askedAt.push(Date.now()); return new Response(JSON.stringify({ code: "Ok", routes: [{ distance: 1000, duration: 120 }] })); } });
+  const ask = () => adapter.computeRoute({ originLatitude: 9, originLongitude: 7, destinationLatitude: 9.1, destinationLongitude: 7.1, travelMode: "driving" });
+  await Promise.all([ask(), ask(), ask()]);
+  // A timer may fire a few milliseconds early by the wall clock.
+  assert.ok(askedAt[1]! - askedAt[0]! >= 1_080 && askedAt[2]! - askedAt[1]! >= 1_080, askedAt.join(", "));
+});
+
+test("in the line for the shared public server a page goes before a refresh, and a refresh before background measuring", async () => {
+  const asked: string[] = [];
+  const askedAt: number[] = [];
+  const options = (name: string) => ({ userAgent: "NeoHomesMobile/1.0 (test)", fetchImpl: async () => { asked.push(name); askedAt.push(Date.now()); return new Response(JSON.stringify({ code: "Ok", routes: [{ distance: 1000, duration: 120 }] })); } });
+  const osrm = "routing.openstreetmap.de";
+  const ask = async (name: string, host: string, priority?: "refresh" | "background") => ({ ok: (await createOsrmRoutingAdapter({ baseUrlByMode: { driving: `https://${host}/routed-car` }, ...options(name) })
+    .computeRoute({ originLatitude: 9, originLongitude: 7, destinationLatitude: 9.1, destinationLongitude: 7.1, travelMode: "driving", ...(priority ? { priority } : {}) })).status === "ok" });
+  // Ten searches measuring in the background used to fill the line for eleven seconds, so a page failed at once.
+  const background = Array.from({ length: 10 }, (_, index) => ask(`background-${index}`, osrm, "background"));
+  const refresh = ask("refresh", `${osrm}.`, "refresh");
+  const pages = [homesProviderFetchJson("https://nominatim.openstreetmap.org/search", undefined, options("page-1")), ask("page-2", `${osrm}.`)];
+  assert.deepEqual((await Promise.all([...pages, refresh])).map((outcome) => outcome.ok), [true, true, true]);
+  assert.deepEqual(asked.filter((name) => !name.startsWith("background-0")).slice(0, 3), ["page-1", "page-2", "refresh"]);
+  assert.ok((await Promise.all(background)).every((outcome) => outcome.ok), "background requests wait, they do not fail");
+  assert.deepEqual(asked.filter((name) => name.startsWith("background")), background.map((_, index) => `background-${index}`));
+  for (let index = 1; index < askedAt.length; index += 1) assert.ok(askedAt[index]! - askedAt[index - 1]! >= 1_080, "a trailing dot in the host name does not get past the spacing");
+});
+
+test("a clock that is set back does not stop the line for the shared public server", async () => {
+  const ask = () => homesProviderFetchJson("https://nominatim.openstreetmap.org/x", undefined, { userAgent: "NeoHomesMobile/1.0 (test)", fetchImpl: async () => new Response("{}") });
+  assert.ok((await ask()).ok);
+  const real = Date.now;
+  const started = performance.now();
+  Date.now = () => real() - 6_000;
+  try { assert.ok((await ask()).ok); } finally { Date.now = real; }
+  assert.ok(performance.now() - started < 3_000, "the wait for one turn is 1.1 seconds, not the size of the jump");
+});
+
+test("the services tell a refusal from a fault, and a fault from a home without a road", async () => {
+  const from = { originLatitude: 9, originLongitude: 7, destinationLatitude: 9.1, destinationLongitude: 7.1, travelMode: "driving" as const };
+  const ask = async (status: number, body: unknown) => {
+    const options = { userAgent: "NeoHomesMobile/1.0 (test)", apiKey: "server-side-test-key", fetchImpl: async () => new Response(JSON.stringify(body), { status }) };
+    const osrm = createOsrmRoutingAdapter({ ...options, baseUrlByMode: { driving: "https://osrm.internal/car" }, tableModes: ["driving"] });
+    const [table] = await osrm.computeRoutes!({ ...from, destinations: [{ latitude: 9.1, longitude: 7.1 }] });
+    return [await osrm.computeRoute(from), table!, await createGoogleRoutingAdapter(options).computeRoute(from), await createOpenRouteServiceRoutingAdapter(options).computeRoute(from)].map((answer) => answer.failure);
+  };
+  for (const status of [401, 403, 429]) assert.deepEqual(await ask(status, {}), ["busy", "busy", "busy", "busy"], String(status));
+  assert.deepEqual(await ask(503, {}), ["down", "down", "down", "down"]);
+  // openrouteservice answers 404 when there is no road near a home. For the others it means a wrong address.
+  assert.deepEqual(await ask(404, {}), ["down", "down", "down", undefined]);
+  // For one home a 400 says that this home has no road. For a batch it says nothing about the single homes, so they are asked one by one.
+  assert.deepEqual(await ask(400, { code: "NoRoute" }), [undefined, "down", undefined, undefined]);
+  assert.deepEqual((await ask(200, { code: "InvalidUrl", error: { message: "no" } })).slice(0, 3), ["down", "down", "down"]);
+  assert.equal((await ask(200, { code: "NoRoute", routes: [] }))[0], undefined);
+  assert.equal((await ask(200, { code: "NoSegment", routes: [] }))[0], undefined);
+});
+
+test("a page still gets an answer at once when the line of pages is too long", async () => {
+  const ask = () => homesProviderFetchJson("https://nominatim.openstreetmap.org/x", undefined, { userAgent: "NeoHomesMobile/1.0 (test)", fetchImpl: async () => new Response("{}") });
+  const pages = Array.from({ length: 10 }, ask);
+  const started = Date.now();
+  const last = await pages[9]!;
+  assert.ok(!last.ok && /busy/.test(last.message) && Date.now() - started < 500);
+  await Promise.all(pages);
 });
 
 test("MD-43 the OSRM adapter reports a missing route as unavailable and never invents a distance", async () => {
