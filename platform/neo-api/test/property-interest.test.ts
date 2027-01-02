@@ -920,6 +920,14 @@ test("a complete request keeps its city, its rent and every word of its area", a
   const phone = "+2348019700805";
   await send(phone, "I need an apartment"); await send(phone, "Rent");
   assert.match(await send(phone, "A furnished 2 bedroom flat in Yaba, 2m"), /2 bedroom flat in Yaba, up to ₦2,000,000 a year/);
+  // A street address is never kept, so the home on offer goes without its area and Neo still replies.
+  const address = "+2348019700807";
+  await send(address, "I need an apartment"); await send(address, "Rent");
+  assert.equal(await send(address, "The flat in No 5 Allen Avenue was 3m"), "Should I look for this: flat?");
+  assert.match(await send(address, "No"), /^What area, apartment type and yearly rent limit/);
+  await send(address, "3 bedroom flat in Ikeja");
+  assert.match(await send(address, "My friend pays 2m a year for a flat at Plot 12 Lekki"), /Should I look for this: flat, up to ₦2,000,000 a year\?$/);
+  assert.equal(await send(address, "Yes"), "So far I have: flat, up to ₦2,000,000 a year. What area should I check?");
   const market = "+2348019700806";
   await send(market, "I need an apartment"); await send(market, "Rent");
   assert.match(await send(market, "2 bedroom flat with parking space, close to the market, 2m"), /^Should I look for this: 2 bedroom flat, up to ₦2,000,000 a year\?/);

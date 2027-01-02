@@ -934,6 +934,8 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
     const note = (criteria.hardRequirements ? "I can’t save must-haves on this number yet. " : "") + (otherPrice || several === "rents" ? "I can only check one yearly rent limit. " : "")
       + (several === "areas" ? "I can only check one area at a time. " : "");
     areaToConfirm = publicHomesAreaLabel(areaToConfirm);
+    // A street address is never kept, so the home on offer goes without its area.
+    if (other) other = { ...other, areaLabel: publicHomesAreaLabel(other.areaLabel) };
     if (areaToConfirm || other || note || missingDetails(have).length) return askDetails(have, { area: areaToConfirm, other, note });
     if (prompt) await cancelDomainConfirmation(db, prompts, { ...kind, token: prompt.token, now: input.now });
     criteria = { ...have, maxRentPeriod: "annual" };
