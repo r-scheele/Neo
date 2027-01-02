@@ -355,6 +355,7 @@ function newDetails(known: HomeDetails, wanted: HomeDetails): HomeDetails {
 /** What a yes to Neo's question adds. */
 const confirmedBy = ({ area, other }: PromptPayload): Added => other ? { criteria: other, fresh: true, areaToConfirm: other.areaLabel ? undefined : area } : { criteria: area ? { areaLabel: area } : {} };
 
+const asksOrTells = /\?|(?<!\b(?:area|location|type|budget|rent|limit|price|it)\s+)\b(?:is|costs?)\b/i;
 /**
  * What a message adds to the home Neo is asking about. Undefined when it is about something else.
  * After another topic only a message made of home details counts, and it must name the home.
@@ -374,13 +375,15 @@ async function detailsAdded(db: AppDatabase, input: Intent, text: string, prompt
   const more = asked && (area || other) && /^(?:yes|yeah|yep)[\s,.!]+(\S.*)$/is.exec(text)?.[1];
   const read = readHomesDetails(more || text, now), known = given.areaLabel ?? area;
   if (read && (asked || read.specific)) {
-    const { namesHome: home, plainBeds: _beds, specific: _specific, unsure, areaToConfirm, several, ...criteria } = read, place = criteria.areaLabel ?? areaToConfirm;
+    const { namesHome: home, plainBeds: _beds, specific: _specific, unsure: statesRent, areaToConfirm, several, ...criteria } = read, place = criteria.areaLabel ?? areaToConfirm;
+    // A question, or what a home costs (“Two bedroom in Lekki is 3m”), is not yet what they want, so the planner is asked and the home is only offered.
+    const unsure = statesRent || asksOrTells.test(text);
     if (more && (other || !place)) { const agreed = confirmedBy(prompt.confirmation.payload); return { ...agreed, criteria: merged(agreed.criteria, criteria), areaToConfirm: areaToConfirm ?? (place ? undefined : agreed.areaToConfirm), several }; }
     const another = !!place && !!known && !sameArea(place, known);
     // So does a detail, unless it names the area given before.
     if (asked && other && !(home && place) && !unsure && !areaToConfirm && !several && !(place && sameArea(place, given.areaLabel))) return { criteria: {}, areaToConfirm: area, other: merged(other, criteria) };
     // “My rent is 500k” and “Ojo 50k” may be about something else once the home has an area.
-    if (unsure || (another && !home && criteria.maxRentMinorUnits)) return { criteria: {}, areaToConfirm: area, other: merged(given, { ...criteria, areaLabel: place }) };
+    if (unsure || (another && !home && criteria.maxRentMinorUnits)) return { ...(unsure ? { loose: true } : {}), criteria: {}, areaToConfirm: area, other: merged(given, { ...criteria, areaLabel: place }) };
     return { criteria, areaToConfirm: place ? areaToConfirm : area, several, fresh: another && home };
   }
   if (!asked || !(detailsAnswer(text) || /\b(?:flat|studio)\b/i.test(text))) return;
@@ -953,7 +956,8 @@ async function changeHome(db: AppDatabase, input: Turn & { phone: string }, chos
   const { row, search: owned, live, prompt, other, replaces, dropOther, askAgain } = await homesOpen(db, input, item, answer && which?.confirmation.payload.about);
   if (row?.ambiguous) return severalSearches;
   const search = row?.complete ? owned : undefined, scope = search && savedScope(input, search);
-  const starts = input.homeChange?.starts, aboutSaved = !starts && savedItems.includes(item), aboutOther = starts || otherItems.includes(item);
+  // The open home they mean gets the new details, also when the planner calls it a start. Without one they start another home.
+  const aboutSaved = savedItems.includes(item), wantsToRent = input.homeChange?.starts, starts = wantsToRent && !(aboutSaved ? search : otherItems.includes(item) && other), aboutOther = starts || otherItems.includes(item);
 
   const { wanted: saidNow, note } = checkedChange(input.homeChange ?? {});
   // A change that waited for “Which home do you mean?” is not for a home they start now.
@@ -971,14 +975,17 @@ async function changeHome(db: AppDatabase, input: Turn & { phone: string }, chos
 
   if (other && !(search && aboutSaved)) {
     const { given: before = {}, area, other: offered } = other.confirmation.payload, question = other.confirmation;
+    // “To rent please, my lease is ending” answers whether they want to rent, buy or book a short stay.
+    if (wantsToRent && question.payload.version === 0 && !Object.keys(wanted).length) return askHome(db, input, row, {}, { note });
     // A complete home is only offered, so a correction changes the offer and a no keeps the details given before.
-    const offering = offered ?? (missingDetails(before).length ? undefined : before), known = (offering ?? before).areaLabel ?? area;
-    // A home in another area is another home: it takes nothing from this one, and is only offered.
-    const second = starts && !!wanted.areaLabel && !!known && !sameArea(wanted.areaLabel, known), from = second ? {} : offering ?? before;
+    const offering = offered ?? (missingDetails(before).length ? undefined : before);
+    // Another home takes nothing from this one and is only offered, so a no keeps this one.
+    const second = starts && !!(area || homeLimits(offering ?? before)), from = second ? {} : offering ?? before;
     const said = newDetails(from, wanted), home = merged(from, said);
+    const kept = second && offering ? { ...(homeLimits(before) ? before : offering), unconfirmed: true as const } : before;
     // From here this home has one question, like any other home that is not saved.
     if (replaces) await dropOther();
-    if (Object.keys(said).length) return second || offering || !missingDetails(home).length ? askHome(db, input, row, before, { area, other: home, note })
+    if (Object.keys(said).length) return second || offering || !missingDetails(home).length ? askHome(db, input, row, kept, { area, other: home, note })
       : askHome(db, input, row, { ...home, unconfirmed: true }, { area: said.areaLabel ? undefined : area, note });
     if (replaces) return askHome(db, input, row, before, { note });
     const again = askAgain();

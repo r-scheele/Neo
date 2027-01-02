@@ -45,6 +45,16 @@ export function privateRouteAllowed(route: ChannelRoute, phone: string, staging?
   return staging.STAGING_ALLOWED_RECIPIENT_PHONES?.includes(phone) === true && staging.CLOSED_BETA_PHONE_NUMBERS?.includes(phone) === true;
 }
 
+/** The same connection, which refuses another query after this time. Several slow queries together would otherwise keep a reply waiting. */
+function until(db: AppDatabase, milliseconds: number): AppDatabase {
+  const end = performance.now() + milliseconds;
+  return new Proxy(db, { get(target, key) {
+    if (performance.now() > end) throw new Error("Reading the open items took too long.");
+    const value = Reflect.get(target, key) as unknown;
+    return typeof value === "function" ? value.bind(target) : value;
+  } });
+}
+
 /**
  * What the verified sender has open on this number. The planner works without it, so a failed or slow read never stops a turn.
  * PostgreSQL ends a slow query itself: a turn holds one connection, so a query left running would keep the reply waiting.
@@ -57,8 +67,9 @@ export async function openItemsFor(db: AppDatabase, event: WhatsAppInboundWebhoo
   try {
     let items: OpenItem[] | undefined;
     const done = new Error("Open items were read.");
-    await db.transaction(async tx => {
-      await tx.execute("SET LOCAL statement_timeout = '1s'");
+    await db.transaction(async connection => {
+      await connection.execute("SET LOCAL statement_timeout = '1s'");
+      const tx = until(connection, 1_500);
       const user = await tx.queryOne<{ id: string }>("SELECT id FROM users WHERE phone_number=$1 AND identity_state='active'", [phone]);
       items = user && await openHomes(tx, { tenantId: route.tenantId, routeId: route.routeId, phone, userId: user.id, homesBrowseTenantId, now,
         focus: chat.sessionId ? { sessionId: chat.sessionId } : undefined, inboundEventId: chat.inboundEventId });

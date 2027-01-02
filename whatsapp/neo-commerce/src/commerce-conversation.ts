@@ -87,6 +87,7 @@ import { preparePreferenceTurn, replyPreferencesFor } from "./preference-turn";
 import { activityIntent, activityView } from "./activity-turn";
 import { itemDeliveryIntent, itemDeliveryTurn } from "./item-delivery-turn";
 import { itemInterestIntent, itemInterestReply, type InterestDestination } from "./item-interest-turn";
+import { homeKind } from "../../../platform/neo-api/src/homes/homes-language";
 import { publicHousingSearch } from "../../../platform/neo-api/src/homes/public-housing-search";
 import { browsePersonalItem } from "../../../platform/neo-api/src/commerce/item-matching";
 import { buyerWant, handleSavedRequestTurn, priceTrackOffer, savedRequestIntent, savedRequestProduct } from "./saved-requests";
@@ -907,10 +908,8 @@ export async function ingestWhatsAppWebhook(
         unread = Boolean(plan.unclear);
         if (plan.unclear && turn.body === event.body) unreadHomeMessage = plan;
         if (!purpose) return;
-        const only = choosesOnlyPurpose(plan), home = homeWanted(plan);
-        // Words about the home they want stay that, also when the plan asks for more. Neo shows the home and says that it left the rest out.
-        if (purpose === "start_home" || purpose === "change_home") return { purpose, home: only ? home : { ...home, others: "more" } };
-        return (purpose === "leave_home" || purpose === "stop_home") && only ? { purpose, home } : {};
+        if (wantsHome(plan)) return { purpose: wantsHome(plan), home: homeWanted(plan) };
+        return (purpose === "leave_home" || purpose === "stop_home") && choosesOnlyPurpose(plan) ? { purpose, home: homeWanted(plan) } : {};
       } catch { return; }
     },
     });
@@ -1182,7 +1181,7 @@ export async function ingestWhatsAppWebhook(
     && plan.intent === "unknown" && plan.action === "none" && plan.selectionIndex === 0 && !plan.semanticDelta && !plannerRecovery
     && !savedRequestOwned && !privateReply && !jobTurn && !sellerContact && !explicitOrderTracking;
   if (purpose && purpose !== "answer" && purpose !== "unproven_payment" && openTurn && canStartPrivateTurn && !navigation && !itemSearch
-      && choosesOnlyPurpose(plan)
+      && (wantsHome(plan) || choosesOnlyPurpose(plan))
       && !savedRequestOwned && !privateReply && !jobTurn && !sellerContact && !priceSearch && !savedRequestPrompt
       && !requestedOrderRemedy && !nativeReturnContinuation && !nativePaymentReceipt && !explicitOrderTracking
       && !plannerRecovery) {
@@ -10054,18 +10053,28 @@ function buyerReturnLaterRecapMessage(session: ChatSessionRecord, metadata: Chat
   ]);
 }
 
-/** What the plan says about a home: which open one it means, and what they want. */
-function homeWanted({ openItem: item, extractedEntities: { location: area, size: kind, maximumPriceNaira, otherWishes, deliveryTiming, productQuery } = {} }: ConversationPlan) {
-  return { item, area, kind, others: otherWishes?.trim() || deliveryTiming?.trim() || productQuery, rent: maximumPriceNaira && maximumPriceNaira * 100 };
+/** Words about a home they want stay that, also when the plan asks for more: Neo shows the home and says that it left the rest out. */
+function wantsHome(plan: ConversationPlan) {
+  return (plan.purpose === "start_home" || plan.purpose === "change_home") && !plan.confirmationProvided && plan.selectionIndex === 0 ? plan.purpose : undefined;
 }
+/** The planner may also note a home's details as buyer details. */
+const HOME_DETAIL_PATHS = new Set<ConversationStatePath>(["buyer.location", "buyer.size", "buyer.maximumPriceNaira", "unresolvedQuestions"]);
 
-/** The planner may also note a home's details as buyer details. Neo shows the home and asks, and the rest of the plan is dropped. */
-const HOME_DETAIL_PATHS = new Set<ConversationStatePath>(["buyer.location", "buyer.size", "buyer.deliveryTiming", "buyer.minimumPriceNaira", "buyer.maximumPriceNaira", "unresolvedQuestions"]);
+/** What the plan says about a home: which open one it means, what they want, and in `others` anything Neo cannot use there. */
+function homeWanted(plan: ConversationPlan) {
+  const { location: area, size: kind, maximumPriceNaira, minimumPriceNaira, otherWishes, deliveryTiming, productQuery } = plan.extractedEntities ?? {};
+  // “One bedroom flat” as a product is the home itself.
+  const besides = (product: unknown) => typeof product === "string" && !!product.trim() && !homeKind(product.replace(/\s+(?:in|around|for|to)\s.*$/i, ""));
+  const others = otherWishes?.trim() || deliveryTiming?.trim() || besides(productQuery) || (minimumPriceNaira && minimumPriceNaira !== maximumPriceNaira)
+    || plan.semanticDelta || plan.requiredTools?.length || plan.intents?.some(intent => intent.type !== "unknown" && intent.type !== "general_conversation")
+    || plan.proposedStateChanges?.some(change => change.path === "buyer.productQuery" ? besides(change.value) : !HOME_DETAIL_PATHS.has(change.path)) ? "more" : undefined;
+  return { item: plan.openItem, area, kind, others, rent: maximumPriceNaira && maximumPriceNaira * 100 };
+}
 
 /** The plan names a purpose and asks for nothing else: no task, tool, change, choice or question. */
 function choosesOnlyPurpose(plan: ConversationPlan): boolean {
   // Neo answers this one with its own question, so the planner may also say that something is missing or needs a yes.
-  const asksAnyway = plan.purpose === "start_home" || plan.purpose === "change_home" || plan.purpose === "stop_home";
+  const asksAnyway = plan.purpose === "stop_home";
   return plan.intent === "unknown" && !plan.semanticDelta && !plan.requiredTools?.length
     && !plan.intents?.some(intent => intent.type !== "unknown" && intent.type !== "general_conversation")
     && (!plan.conversationalAct || plan.conversationalAct === "none" || plan.conversationalAct === "chat"
@@ -13113,7 +13122,7 @@ function conversationPlannerMessages(input: ConversationPlannerInput): Array<{ r
           confirmationProvided: "boolean; true only when the latest user message explicitly confirms the consequential action",
           responsePlan: "short factual reply plan after tool results",
           purpose: "Use start_home when they want to find a home to rent, for themselves or someone they help, and openItems does not show that home yet, however they put it, and with or without an area, size or rent (buying, selling, a short stay, a question about prices and a remark about a home someone else has are not start_home), resume_home only to explicitly return to a rental search now, leave_home when they want to leave a rental search for another time and ask for nothing else, such as a reminder (stopping or pausing alerts is not leave_home), change_home when openItems shows a home and they say what area, size or rent they want for it now, however they put it, including as an answer to what Neo is waiting for (ending the search is not change_home), stop_home when openItems shows a home and they no longer want Neo to look for it or message them about it, whatever the reason, such as having found a place or staying where they are (leaving it for another time is leave_home, and taking back only a change they asked for is not stop_home), request_home_alert to ask for future rental matches, request_reminder for a timed reminder, unclear_action for an unresolved request to change a saved activity or arrange future contact, unproven_payment when they ask Neo to confirm, approve, mark or record a payment or order that they say did not happen or cannot show, or ask whether Neo would. Someone who says they paid and wants it checked is not unproven_payment. Use answer for advice, status, quoted text and all other turns. Never infer confirmation from a purpose.",
-          openItem: "id of the openItems entry the message is about, or an empty string when it is about none of them or you cannot tell. When Neo waits to hear which home a change is for, the id of the home they choose",
+          openItem: "id of the openItems entry the message is about, or an empty string when it is about none of them or you cannot tell. Words about another home than the ones openItems shows, such as one for their mother as well, are about none of them. When Neo waits to hear which home a change is for, the id of the home they choose",
           conversationalAct: "about_neo for questions about Neo itself, chat for any other conversation that is not a task (including questions about the user themself), closing when the user is wrapping up, otherwise none; with buyer_discovery, about_neo or chat when the buying message also asks a question the search will not answer",
           catalogueOverview: "true when a buyer wants to see what is on Neo in general without naming a product or category",
         },

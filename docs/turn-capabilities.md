@@ -50,8 +50,11 @@ also fails when this table and the code differ.
   parents’ house by March, maybe a one bedroom in Yaba”. It applies when the fixed rules did not already answer the message. The planner
   gives the area, size and yearly rent as it does for `change_home`. Neo asks for what is missing, then shows the whole home: “Should I
   look for this: …?”. It is saved after a yes. A saved search stays as it is until the person chooses “Replace search”.
-  Neo holds the details of one unsaved home at a time. A home in another area takes nothing from the first one and is only offered:
-  a no keeps the first home, a yes starts the other one instead. Anything Neo cannot use, such as a move-in date, is named as left out.
+  The open home the plan names in `openItem` gets the new details and keeps its others, also when the planner calls it a start: “Yaba
+  would be better”. Without one it is another home, such as one for their mother. Neo holds the details of one unsaved home at a time,
+  so another home takes nothing from the first one and is only offered: a no keeps the first home, a yes starts the other one instead.
+  When the message also asks for something Neo cannot use here, such as a move-in date, a lowest rent or a fridge, Neo still takes the
+  home and says that it left the rest out, without naming it.
 - Changing an open home search, or answering Neo's question about a home, has the purpose `change_home`, whatever the wording: “Lekki is
   too far from my office, try Yaba”. It applies when the fixed rules did not already answer the message and a home is open. The planner
   gives what the person now wants (`extractedEntities`: `location`, `size`, the yearly `maximumPriceNaira`, and `otherWishes` for anything
@@ -84,7 +87,7 @@ also fails when this table and the code differ.
   writes ordinary words about a home, without home details alone, an amount or a command, the planner is asked first. Only `leave_home`
   and `stop_home` change the answer. With any other plan, or if the planner fails, the fixed rules answer as before.
 - The planner is also asked first right after Neo asked for the details of a home, when the message is more than those details: “My friend pays
-  2m a year for a two bedroom flat in Yaba”. If it is about the home they want, the planner's values are shown. If not, it gets an ordinary
+  2m a year for a two bedroom flat in Yaba”, or when they are a question or a price: “Two bedroom flat in Yaba for 2m?”, “Two bedroom in Lekki is 3m”. If it is about the home they want, the planner's values are shown. If not, it gets an ordinary
   answer and Neo's question stays open. If the planner fails, a fixed rule offers what it read: “Should I look for this: …?”. Such words never
   save a search without a yes, also when a later message adds the last detail. A message with a request verb, such as “looking for” or
   “find”, is still read by the fixed rules alone, and can save a draft even when it is about someone else. Details alone, such as “Yaba, 2 bedroom, 1.5m”, need no planner. The turn uses this same reading, so there is one planner call.
