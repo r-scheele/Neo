@@ -422,10 +422,38 @@ only when tapped, never when typed. A photo sent before a search counts for it o
 
 A typed shopping request can be about the person's own recent photo: same person, business and number, not expired, and not a
 forwarded message. The planner decides that from the meaning, in any wording: “can you find similar black sneakers?”, then “any
-cheaper ones?”. It also judges when the photo is not wanted, such as “leave my picture out of it”, a sale or a question about a link. No word
-list overrules it, so a misread refusal can send that person's own photo to the assistant's model provider again. That can happen on
-every misread message until 30 minutes after the photo was sent. Neo itself stores no new copy. What the provider keeps was not checked.
-The planner isn't told about a photo when code already knows the message can't use it: a greeting, a help request, a step waiting for an
+cheaper ones?”. It also judges when the photo is not wanted, such as a sale or a question about a link.
+
+Whether Neo may use the photo at all doesn't depend on the planner. Before any model is called, code (`readPhotoWords` in
+`photo-permission.ts`) reads each typed message and photo caption as one of three things:
+
+| Reading | Examples | What happens |
+| --- | --- | --- |
+| Clear | “use my photo”, “any cheaper ones?”, “use my photo to find the black one, not the red one in my photo”, “I no fit find the bag for the photo” | The turn goes on as usual. |
+| Refused | “don't use my photo”, “don't download it”, “no download am”, “leave my photo out”. Any verb counts, even “don't crop my photo”. | Neo clears its reference to the photo and adds “I left your photo out. If you want me to use it, send it again.” |
+| Unclear | “don't find anything like my photo”, “that is not yours to use”, “my photo is private”, “use my photo but don't share it” | Neo keeps the photo back and asks “Should I use your photo for this?”, with **Use my photo** and **Leave it out**. |
+
+For the last two, no model is offered the photo, nothing downloads it, and the earlier photo buttons stop working. While a question is open the
+photo sits in `heldItemPhoto`, which only a yes to that question reads. The planner is never given a photo's ID or stored details, on any
+message. It learns only that a photo can be used, and a refused or unclear caption goes to it without the photo's link.
+
+- **Yes.** Neo answers the message it asked about, with the photo, once. A typed “yes” or “use my photo” works while the question is the last
+  thing Neo said. The whole message must be one of a few complete phrases, kept apart from the rules that read refusals. “Ok”, “use the”,
+  “no, use my photo” and “yes, but don't keep it” release nothing.
+- **No.** Neo clears the photo and answers the message without it.
+- **Anything else** ends the question, and the photo is cleared. If that message mentions the photo again, Neo asks again.
+- **Binding.** The buttons are ordinary bound choices (`commerce-bound-choices.ts`), tied to this chat, this person, this number, this photo and
+  the photo's own 30-minute limit. A tap that is old, repeated, forwarded, from someone else or sent during a support hold never releases it.
+- **When Neo can't ask.** Neo asks only where the planner would have read the message. A cart reply, a form, a command or a late message keeps its
+  own answer. The photo is still cleared and the reply says it was left out, unless the reply has no room or Neo sends none.
+- **Captions** are read the same way. A step that asked for a photo, such as a payment receipt, return evidence or a seller's product photo,
+  still takes the photo sent for it.
+- **Limits.** It reads English and some Nigerian Pidgin. A photo named in a way the code doesn't know makes Neo ask, so some ordinary messages
+  with a “not” near the photo get a question they didn't need. A few lose the photo instead, such as “don't send it to Lagos” or “don't crop my
+  photo”, because any order not to do something to the photo counts as a refusal. The person can send it again. It is still a word check, so some refusals can be missed, most likely ones
+  with no “no” word, no “photo” and no “it” or “that”. The planner then decides. Neo stores no new copy of the photo. What the model provider keeps was not checked.
+
+The planner isn't offered the photo when code already knows the message can't use it: a greeting, a help request, a step waiting for an
 answer, a support case or a deletion status check. Short requests such as “shoes like this on Jumia”, “how much is this” or “find similar ones”
 count even when the planner misses them or fails. `shopping-photo-reference.ts` holds that fallback, where the whole message has to be one such
 request. An unrelated message in between ends the photo. This works only while private turns are on, for a
@@ -433,7 +461,7 @@ request that goes to the assistant, which gets the photo with it. If the photo c
 and the photo can be tried again until it expires. Neo keeps the photo only across turns that
 use it or try to, or that the cart reply answers for a search that itself points at the photo. A cart or price request
 about another item forgets it. A photo button, a sale, “my listings”, a cancel or any other message forgets it.
-To check this, run `test/shopping-photo-reference.test.ts` and `test/shopping-photo-route.test.ts`.
+To check this, run `test/shopping-photo-reference.test.ts`, `test/shopping-photo-route.test.ts` and `test/shopping-photo-permission.test.ts`.
 
 The router registers it through `outsideShopIntent` and `outsideShopTurn`. To check it, send “Find black shoes on
 Jumia” and then “Please add two to my cart” on a test number, or run `test/outside-shop-turn.test.ts`.

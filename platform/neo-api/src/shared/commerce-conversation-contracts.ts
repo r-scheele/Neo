@@ -247,6 +247,8 @@ export type ChatMetadata = {
     };
   };
   pendingItemPhoto?: { mediaId: string; userId: string; tenantId: string; routeId: string; expiresAt: number };
+  /** A photo kept back while Neo asks whether to use it for the message `messageId`. Only a yes to that question reads it. */
+  heldItemPhoto?: NonNullable<ChatMetadata["pendingItemPhoto"]> & { messageId: string };
   /** The next typed message may add details to a saved request under review. */
   savedRequestPrompt?: string;
   sellerRegistration?: SellerRegistrationMetadata;
