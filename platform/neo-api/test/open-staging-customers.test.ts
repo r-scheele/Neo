@@ -8,6 +8,8 @@ import { setTimeout as delay } from "node:timers/promises";
 import { createAppServer } from "../src/entry/dev-server";
 import { createMerchant, createStore, createUser, findUserByPhoneNumber } from "../src/commerce/commerce";
 import { createProduct, createProductVariant, getPublicProductPage, publishProduct } from "../src/commerce/catalog";
+import { verifyAdminAuthChallenge } from "../src/commerce/admin-auth";
+import { answerAdminSignIn } from "../src/commerce/admin-chat-sign-in";
 import { createSubmission } from "../src/commerce/owner-publication";
 import { canonicalEntryFromVerifiedRoute } from "../src/shared/identity";
 import { createCreatorProfile } from "../src/commerce/creators";
@@ -382,10 +384,10 @@ async function signInHarness(t: TestContext) {
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   t.after(async () => { await new Promise<void>(resolve => server.close(() => resolve())); await db.close(); });
   const origin = "http://127.0.0.1:" + (server.address() as { port: number }).port;
-  async function says(phone: string) {
+  async function says(phone: string, text = "Hello") {
     const body = JSON.stringify({ object: "whatsapp_business_account", entry: [{ id: source.META_WHATSAPP_BUSINESS_ACCOUNT_ID,
       changes: [{ field: "messages", value: { messaging_product: "whatsapp", metadata: { phone_number_id: source.META_WHATSAPP_PHONE_NUMBER_ID },
-        messages: [{ id: "wamid." + randomUUID(), timestamp: String(Math.floor(Date.now() / 1000)), from: phone.slice(1), type: "text", text: { body: "Hello" } }] } }] }] });
+        messages: [{ id: "wamid." + randomUUID(), timestamp: String(Math.floor(Date.now() / 1000)), from: phone.slice(1), type: "text", text: { body: text } }] } }] }] });
     const signature = "sha256=" + createHmac("sha256", source.META_APP_SECRET).update(body).digest("hex");
     const response = await fetch(origin + "/webhooks/whatsapp", { method: "POST", headers: { "content-type": "application/json", "x-hub-signature-256": signature }, body });
     assert.equal(response.status, 200);
@@ -487,6 +489,44 @@ test("open staging sends a staff sign-in link only for a live challenge to an ad
   await db.execute("UPDATE users SET roles_json=$1 WHERE id=$2", [roles_json, user_id]);
   await db.execute("UPDATE admin_auth_challenges SET expires_at=created_at WHERE user_id=$1", [user_id]);
   await refused(real, "expired link");
+});
+
+test("an admin who messages admin login gets one sign-in link, and nobody else does", async t => {
+  const { db, says, links } = await signInHarness(t);
+  const suffix = String(Date.now()).slice(-6);
+  const admin = "+2348108" + suffix, customer = "+2348109" + suffix;
+  await createUser(db, { phoneNumber: admin, roles: ["ops_admin"] });
+  const challenges = async () => (await db.query<{ phone_number: string }>("SELECT phone_number FROM admin_auth_challenges")).map(row => row.phone_number);
+  const sent = async (phone: string) => {
+    for (let i = 0; i < 100 && !links(phone, "/admin/verify").length; i++) await delay(100);
+    return links(phone, "/admin/verify");
+  };
+
+  // The words alone give nothing to someone who is not staff, and staff must say exactly this.
+  await says(customer, "admin login");
+  await says(admin, "how do I do an admin login?");
+  assert.deepEqual(await challenges(), []);
+
+  await says(admin, " Admin Login ");
+  const [link] = await sent(admin);
+  assert.ok(link, "the link reaches the admin");
+  assert.deepEqual(await challenges(), [admin]);
+  assert.equal(links(admin, "/admin/verify").length, 1);
+  assert.equal(links(customer, "/admin/verify").length, 0);
+  const url = new URL((link.interactive as { url: string }).url);
+  assert.ok((await verifyAdminAuthChallenge(db, url.searchParams.get("token")!)).id);
+
+  // Running the same message again issues nothing, and another Neo number does not hear the command.
+  const message = { eventId: "e", providerMessageId: "m", fromPhoneNumber: admin, messageType: "text" as const, body: "admin sign in", rawPayload: {},
+    channelAddress: { businessAccountId: "40001", phoneNumberId: "30001" } };
+  let sends = 0;
+  const ask = (eventId: string, phoneNumberId: string) => answerAdminSignIn(db, { message, eventId, receivedAt: new Date().toISOString(),
+    appUrl: "https://stage.example.test", phoneNumberId, send: async () => { sends += 1; } });
+  assert.equal(await ask("again-" + suffix, "30001"), true);
+  assert.equal(await ask("again-" + suffix, "30001"), true);
+  assert.equal(sends, 1);
+  assert.equal(await ask("elsewhere-" + suffix, "30002"), false);
+  assert.equal(sends, 1);
 });
 
 test("open staging sends shop, order and creator sign-in links only to their live owners", async t => {

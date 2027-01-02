@@ -473,6 +473,7 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
     paymentDeliveryMode: effectivePaymentDeliveryMode(env),
     logisticsDeliveryMode: effectiveLogisticsDeliveryMode(env),
     appUrl: applicationUrl(env),
+    signInPhoneNumberId: env.META_WHATSAPP_PHONE_NUMBER_ID,
     homesBrowseTenantId: input.homesBrowseTenantId,
     publicItemLink: fixtures ? input.publicItemLink : destination && site ? publicItemLink(site) : undefined,
     interestSite: fixtures ? input.interestSite : destination,

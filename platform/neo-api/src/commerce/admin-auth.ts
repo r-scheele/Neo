@@ -80,7 +80,7 @@ export function isAdminUser(user: UserRecord): boolean {
   return Boolean(adminRoleForUser(user));
 }
 
-export async function createAdminAuthChallenge(db: AppDatabase, phoneNumber: string): Promise<AdminAuthChallenge> {
+export async function createAdminAuthChallenge(db: AppDatabase, phoneNumber: string, challengeId: string = randomUUID()): Promise<AdminAuthChallenge> {
   const user = await findUserByPhoneNumber(db, required(phoneNumber, "Admin phone"));
 
   if (!user || !isAdminUser(user)) {
@@ -89,7 +89,7 @@ export async function createAdminAuthChallenge(db: AppDatabase, phoneNumber: str
 
   const now = new Date();
   const token = randomBytes(32).toString("base64url");
-  const id = randomUUID();
+  const id = challengeId;
   const expiresAt = new Date(now.getTime() + CHALLENGE_TTL_MS).toISOString();
 
   await db.execute(

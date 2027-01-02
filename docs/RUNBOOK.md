@@ -251,6 +251,9 @@ To switch it off, stop supplying the composition. Keep the tables, the approval 
   confirmation is signed with `AUTH_SESSION_SECRET` for that admin session, the exact fields shown and the
   record's state, and lasts 10 minutes. A changed, expired or already used one shows the review again.
   Service checks still run on the confirmed request.
+- **Sign in from WhatsApp.** A staff member can message `admin login` (or `admin sign in`) to the default Neo number
+  and receives their own single-use link, the same one the sign-in page sends. It must be the whole message, typed
+  by them and under 10 minutes old. Anyone who is not staff gets an ordinary Neo reply.
 - **Errors keep what was typed**, and a finished action redirects with a `done` code from a fixed list.
 - **Sign-in** returns to the page that was asked for when the WhatsApp link opens in the same browser.
   The link itself is unchanged, because delivery accepts only the exact link it issued. **Sign out** ends the
