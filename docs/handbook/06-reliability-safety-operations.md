@@ -237,11 +237,24 @@ owns the schema, so the routine's `REVOKE ... FROM PUBLIC` only keeps other role
 check is what makes a call outside erasure harmless. The routines and the history, inspection-offer,
 inspection-event and staff-action trigger functions pin `search_path` to their schema with `pg_temp` last, so
 neither a temporary table nor a function planted earlier on the session path can fake that state. Canonical account erasure erases the linked
-Homes participant first, before any fulfilment category and while queue keys still hold the number
+Homes participant first. A home search started in the WhatsApp chat does not link its participant. Erasure
+finds that one from the search's first event, which names the user who sent the message, and never from a
+matching number alone. Erasure takes a whole participant, with everything recorded on it. So it leaves one on which another
+account that is not erased also started a search, or that is linked to someone else, or that is not linked and no longer holds the
+user's number. While it leaves the linked one, it also leaves the user's others, because erasure needs the one link a user can have.
+The identity step then stops, also under a legal hold. The privacy request in the admin shows the reason `homes_participant_shared`.
+The participant ids are only in the task's `evidence_json` in the database. The account is not anonymised, so it keeps its number,
+unless an older deletion already replaced it. Until this is finished, a shared linked participant also keeps its app sessions and alerts.
+To finish, staff move the search of the person who no longer holds the number to that person's own participant. When nobody else is on the
+participant, they link it to the account (`user_id`). Then they run the request again. There is no screen for these steps. Linking is not
+enough when the history of the participant names a number other than the request's: the run then fails with `Homes search events are immutable.`
+and changes nothing, and it needs an engineer. Records written under a
+phone number without an account cannot be told apart, so they go with the participant. All Homes erasure comes before any fulfilment category and while queue keys still hold the number
 (keys are read from `conversation_key` and `aggregate_id`, never from payloads), then deletes
 checkout identity proofs and sets `identity_state = 'erased'`. Expired
 proofs are purged hourly. The same identity step deletes the account's scoped web handoff records
-(`platform_pending_confirmations`, domain `web-handoff`), and its proof fails while one remains.
+(`platform_pending_confirmations`, domain `web-handoff`) and what Neo asked about their home search on WhatsApp, such as “Confirm change”
+(the same table, `HOMES_CHAT_QUESTIONS`). Its proof fails while one of these, or an unerased participant from their chat, remains.
 
 ### Ownership
 
