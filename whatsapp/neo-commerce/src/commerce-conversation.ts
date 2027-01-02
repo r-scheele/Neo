@@ -1122,8 +1122,8 @@ export async function ingestWhatsAppWebhook(
   const pendingPrivacyDeletionConfirmation = parsePendingPrivacyDeletionConfirmation(event.body);
   const pendingPrivacyDeletionCancellation = parsePendingPrivacyDeletionCancellation(event.body);
   // “My landlord won’t refund my deposit” in a request for a home is not about an order. A plan that is about an order too keeps the rule.
-  const homePlanned = !planned.unclear && planned.intent === "unknown" && Boolean(homePurpose(planned, plannerInput.openItems))
-    && !planned.intents?.some(({ type }) => TURN_CAPABILITIES.orders.decisions?.includes(type));
+  const homePlanned = !planned.unclear && Boolean(homePurpose(planned, plannerInput.openItems))
+    && ![decisionIntentForPlan(planned), ...(planned.intents ?? []).map(({ type }) => type)].some(type => TURN_CAPABILITIES.orders.decisions?.includes(type));
   const requestedOrderRemedy = commerceEnabled && !homePlanned ? buyerOrderRemedyRequest(event.body) : undefined;
   const nativePaymentReceipt = commerceEnabled && existingSession?.state === "buyer_order_payment_pending" && Boolean(event.media) && (event.messageType === "image" || event.messageType === "document");
   const nativeCheckoutLocation = commerceEnabled && existingSession?.state === "buyer_order_address_pending" && event.messageType === "location" && Boolean(event.location);
@@ -1245,13 +1245,15 @@ export async function ingestWhatsAppWebhook(
     plan = { ...groundGreetingPlan(undefined), reason: "Review a requested activity without taking action" };
   }
   // “Don’t save it. What does agreement fee mean?” gets its answer, and the home Neo has open still keeps the wish.
-  const wish = planned.unclear || home ? undefined : planned.extractedEntities?.saveHome;
-  const noteWish = wish && plannerMayRead && openTurn && plannerInput.openItems?.length
-    ? await preparePrivateTurn(db, event, now, privateTurnOptions, "note_saving", { save: wish }) : undefined;
+  const wish = home ? undefined : planned.unclear ? firstReading && "no" as const : planned.extractedEntities?.saveHome;
+  // A refusal also holds for the next home, when Neo has none open yet. A message about a home that the planner did not understand may hold one, so Neo then asks before it saves.
+  const noteWish = wish && plannerMayRead && openTurn && (wish === "no" || plannerInput.openItems?.length)
+    ? await preparePrivateTurn(db, event, now, privateTurnOptions, "note_saving", { save: wish, item: planned.openItem, unclear: planned.unclear }) : undefined;
   // No reading, no guess: Neo asks its open question about a home again, or asks for the message again.
   if (plannerRecovery && openTurn && plannerMayRead && !navigation && !itemSearch && !savedRequestOwned && !privateReply && !priceSearch
       && !jobTurn && !sellerContact && !explicitOrderTracking && !requestedOrderRemedy) {
-    privateTurn = await preparePrivateTurn(db, event, now, privateTurnOptions, "unread_home", { mentioned: isHomesDemandIntent(event.body ?? "") || Boolean(readHomesDetails(event.body ?? "", now)?.namesHome) });
+    privateTurn = await preparePrivateTurn(db, event, now, privateTurnOptions, "unread_home", { mentioned: isHomesDemandIntent(event.body ?? "")
+      || Boolean(readHomesDetails(event.body ?? "", now)?.namesHome) || (event.body ?? "").split(/[,.;!?\n]|\bbut\b/i).some(part => readHomesDetails(part, now)?.specific) });
     if (privateTurn) {
       navigation = true;
       plan = { ...groundGreetingPlan(undefined), reason: "The planner could not read a message about a home" };

@@ -60,7 +60,11 @@ also fails when this table and the code differ.
 - Only the planner reads whether someone wants a home saved: `saveHome` is `no`, `yes` or empty, with any purpose. No list of words decides it. A refusal that the
   planner missed is a leftover word, so Neo asks before it saves. A home that takes several messages is saved without a yes only while each of them was plain and nothing came in between: the question
   keeps the message it answers (`plain`), and `allPlain` in `property-watch.ts` checks that it was the last one. A no stays with that home, also when the message is mostly about something else, until they say yes.
-  It never moves to another home. Once the home is complete, Neo shows what it found, says “Nothing was saved.” and ends the question. A later yes to that home saves nothing either.
+  It never moves to another home: a wish about the saved search (`openItem`) leaves the home Neo is asking about alone, and the other way round.
+  Once the home is complete, Neo shows what it found, says “Nothing was saved.” and ends the question. A later yes to that home saves nothing either.
+  For a day after a refusal, no home is saved without a yes, also not the same one typed again: Neo asks “Should I look for this: …?”. The same holds after a message about a home
+  that the planner could not read or understand, because it may have held a refusal. The confirmation `ask_before_saving` keeps that, without details or words of the person. A yes to a home
+  ends it, and an erasure deletes it.
   A no also ends the offer to replace or change the saved search, and the search stays as it is. About the saved search itself, Neo asks whether to stop looking.
   “Yes, save it” right after “Should I look for this: …?” is a yes.
 - “Rent”, “Buy” and “Short stay” answer Neo's question only right after it. Later the planner reads them like any other message.
@@ -110,7 +114,7 @@ also fails when this table and the code differ.
   one question. A message it reads as something else gets an ordinary answer, and nothing stops.
 - Asking to hear about a home, in any words, has the purpose `request_home_alert`, and asking for news has `resume_home`. Both show the one saved
   search and its alerts, also after another topic. They never press a button: alerts start only after “Notify me”, a move-in date and “Allow alerts”.
-  With nothing saved yet, asking for news repeats Neo's open question about the home.
+  With nothing saved yet, or when they mean the home Neo is asking about, asking for news repeats Neo's open question about that home.
 - Checkout, a payment claim and the shop attention list are offered only when they can be used: checkout is available, an
   order is waiting for payment, or the attention list is switched on.
 - Exact shop commands such as "View orders" go straight to their handler without a model call. The handler refuses anyone who

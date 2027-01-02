@@ -106,6 +106,22 @@ const whichHome = defineDomainConfirmationRegistration<"homes", "which_home", Ho
 });
 const whichScope = (input: Intent | Turn, userId: string) => ({ ...kindScope(input, userId), actionType: "which_home" as const });
 const whichButtons = (token: string) => ["The new one", "My saved search"].map(title => ({ title, id: "pw:which:" + hash(token, title).slice(0, 32) }));
+// While this is open, for a day, no home is saved without a yes: they said not to save one, or Neo could not read what they said about one. It holds no details.
+const askFirst = defineDomainConfirmationRegistration<"homes", "ask_before_saving", { version: 1 }>({
+  schemaVersion: "neo-domain-confirmation-registration-v1", domain: "homes", actionContractVersion: "property-ask-first-v1",
+  codecs: { ask_before_saving: { payloadSchemaVersion: "property-ask-first-v1", validate({ version }) { if (version !== 1) throw new Error("Invalid property note."); } } },
+});
+const askFirstScope = (input: Intent | Turn, userId: string) => ({ ...kindScope(input, userId), actionType: "ask_before_saving" as const });
+const mustAskFirst = async (db: AppDatabase, input: Person) => {
+  const open = await findOpenDomainConfirmation(db, askFirst, askFirstScope(input, input.userId));
+  return open && open.confirmation.expiresAt > input.now ? open : undefined;
+};
+async function setAskFirst(db: AppDatabase, input: Person, ask: boolean) {
+  const scope = askFirstScope(input, input.userId), open = ask ? undefined : await mustAskFirst(db, input);
+  if (ask) await createDomainConfirmation(db, askFirst, { ...scope, payload: { version: 1 }, displayedSummary: "Ask before a home is saved.", expiresAt: inMinutes(input.now, 24 * 60), now: input.now,
+    idempotencyKey: "property-ask-first:" + scope.sessionId + ":" + (input.inboundEventId ?? input.context?.inboundEventId ?? input.now) });
+  else if (open) await cancelDomainConfirmation(db, askFirst, { ...scope, token: open.token, now: input.now });
+}
 // Neo asks this before it stops looking, whatever words the person used. `pause`: alerts are on, so they can be paused instead.
 const stopHome = defineDomainConfirmationRegistration<"homes", "stop_home", ShownHomes & { pause?: true }>({
   schemaVersion: "neo-domain-confirmation-registration-v1", domain: "homes", actionContractVersion: "property-stop-home-v1",
@@ -463,14 +479,14 @@ function asksAboutHome(db: AppDatabase, input: Intent, userId: string, now: stri
 
 // A planner hint can display the existing versioned control, never press it or advance a step.
 export async function reviewHomeFocus(db: AppDatabase, input: Intent & { userId: string; now: string },
-  purpose: "resume_home" | "leave_home" | "request_home_alert", available: boolean, target?: HomeTarget & { check?: boolean }): Promise<Reply> {
+  purpose: "resume_home" | "leave_home" | "request_home_alert", available: boolean, target?: HomeTarget & { check?: boolean }, item = ""): Promise<Reply> {
   const { focus, homesBrowseTenantId: tenantId, userId, now } = input;
   const leaving = purpose === "leave_home";
   const clarify = { body: leaving ? "Okay, we can come back to it later. Nothing changed." : "Which home search do you mean? Nothing changed." };
   if (!focus || !tenantId || (target && (purpose !== "resume_home" || !target.id || !Number.isSafeInteger(target.version)))) return clarify;
   const row = await current(db, input, target);
-  // Nothing is saved yet, so the home they come back to, or want alerts for, is the one Neo was asking about.
-  const waiting = !row && !target && !leaving ? await homesOpen(db, input) : undefined;
+  // The home they come back to, or want alerts for, is the one Neo was asking about when they mean that one or when nothing is saved yet.
+  const waiting = (!row || otherItems.includes(item)) && !target && !leaving ? await homesOpen(db, input) : undefined;
   if (waiting?.other) {
     focus.shows = [questionMark(waiting.other.confirmation.id)];
     return waiting.askAgain();
@@ -603,10 +619,14 @@ async function showHome(db: AppDatabase, tenantId: string, home: HomeDetails, no
 }
 /**
  * They say whether to save a home in a message that is about something else as well: “Don’t save it, I’ll come back to it later”.
- * The home Neo is asking about keeps that wish. A no also ends the offer to change or replace the saved search.
+ * The home Neo is asking about keeps that wish, unless they mean the saved search (`item`). A no also ends the offer to change or replace the saved search.
  */
-export async function noteSaving(db: AppDatabase, input: Person, save: "yes" | "no") {
+export async function noteSaving(db: AppDatabase, input: Person, save: "yes" | "no", item = "", unclear = false) {
+  if (unclear) return setAskFirst(db, input, true);
   const { search, prompt, replaces, dropOther } = await homesOpen(db, input);
+  // “You can forget my Lekki one” says nothing about the other home.
+  if (search && savedItems.includes(item)) return save === "no" ? dropChanges(db, savedScope(input, search)) : undefined;
+  await setAskFirst(db, input, save === "no");
   if (prompt) {
     const { payload, displayedSummary, expiresAt } = prompt.confirmation;
     await createDomainConfirmation(db, prompts, { ...kindScope(input, input.userId), payload: { ...payload, ...(payload.other ? { other: wishing(payload.other, save) } : {}), ...(payload.another ? {} : { given: wishing(payload.given ?? {}, save) }) },
@@ -735,6 +755,7 @@ async function changeHome(db: AppDatabase, input: Turn & { phone: string }, chos
   // The planner says whether they want this home saved. It stays with that home until they say otherwise, and never moves to another one.
   const save = input.homeChange?.save ?? (waits.unsaved ? "no" : undefined);
   const marked = (home: HomeDetails) => wishing(home, save);
+  if (save && !(search && aboutSaved)) await setAskFirst(db, input, save === "no");
   const showUnsaved = (home: HomeDetails) => showHome(db, tenantId, home, now, search?.areaLabel, note);
   /** “A flat in Yaba” is enough of a kind when the person wrote it so. “I need an apartment” alone leaves the bedrooms open. */
   const details = (known: HomeDetails) => ({ ...(written && !known.apartmentType && wanted.apartmentType && (wanted.areaLabel || wanted.maxRentMinorUnits) ? { apartmentType: wanted.apartmentType } : {}), ...newDetails(known, wanted) });
@@ -742,7 +763,7 @@ async function changeHome(db: AppDatabase, input: Turn & { phone: string }, chos
   // Words that Neo cannot account for may be a wish or a period it missed. Everything about this home must be plain before it is saved without a yes.
   const plain = (typed || (!saysDetails && !note && !quote && !/\d/.test(text) && isPlainRequest(text, { apartmentType: "apartment flat house place accommodation" })))
     && (!prompt || await allPlain(db, input, prompt));
-  const turn = { ...input, plain };
+  const turn = { ...input, plain }, free = typed && plain && !await mustAskFirst(db, input);
   // A detail after “Replace your search?” may be for either home. Only “don’t save it” plainly answers that question.
   if (search && other && !aboutSaved && !aboutOther && !((prompt || (save && !saysDetails)) && await justAsked(db, input, questionMark(other.confirmation.id)))) {
     const { given, other: offered } = other.confirmation.payload, place = offered?.areaLabel ?? given?.areaLabel;
@@ -785,7 +806,7 @@ async function changeHome(db: AppDatabase, input: Turn & { phone: string }, chos
     if (complete && typed && second && replaces) return { save: home };
     // The home Neo offered, written out again in full, is a yes to it. Replacing the saved search still has its own question.
     if (starts && typed && !second && offering && !Object.keys(said).length && !missingDetails(saidNow).length && (replaces || await justAsked(db, input, questionMark(question.id)))) return { save: home };
-    if (complete && typed && plain && !replacesDetail && !second && !offering && !replaces) return { save: home };
+    if (complete && free && !replacesDetail && !second && !offering && !replaces) return { save: home };
     // “Yes, Lekki” repeats what Neo offered and “Yes, save it” asks for it, so each is a yes to it.
     if (offering && (typed || save === "yes") && !note && !replaces && agrees.test(text) && !Object.keys(said).length && await justAsked(db, input, questionMark(question.id)))
       return missingDetails(offering).length ? askHome(db, turn, row, marked(offering)) : { save: marked(offering) };
@@ -799,7 +820,8 @@ async function changeHome(db: AppDatabase, input: Turn & { phone: string }, chos
   if (starts) {
     const home = marked(details({})), given = Object.keys(details({})).length > 0, complete = !missingDetails(home).length;
     if (complete && home.unsaved) return showUnsaved(home);
-    if (complete && typed) return { save: home };
+    // With a saved search, Neo asks whether this home replaces it.
+    if (complete && (row?.complete ? typed : free)) return { save: home };
     // “I’m looking for an apartment” does not say whether they want to rent.
     if (!given && !note && isHousing(text) && !/\b(?:rent|lease)/i.test(text)) return askKind(db, turn, home);
     return askHome(db, turn, row, complete ? {} : home, { note, ...(complete ? { other: home } : {}) });
@@ -881,6 +903,8 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
   if (!person) return;
   const owner = { ...input, phone: person.phone };
   if (input.unread) {
+    // What they said may have been “don’t save it”.
+    await setAskFirst(db, owner, true);
     const question = await homeQuestion(db, owner, input.userId);
     return { body: "I couldn’t read that just now, so nothing changed. " + (question ?? "Please send it again.") };
   }
@@ -949,6 +973,7 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
     }
   }
   if (have && prompt) await endPrompt();
+  if (have && !row?.complete) await setAskFirst(db, owner, false);
   if (!row && input.choiceId && !have) return stale;
   if (!replacing && !have && !input.choiceId && !stopping && (!row || !follows(row.step, text))) return;
   const conversationIdentity = propertyWatchIdentity(input, input.userId);
