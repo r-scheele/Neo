@@ -909,6 +909,12 @@ async function fulfilPrivacyRequest(db: AppDatabase, input: RunPrivacyFulfilment
         await updateTask(db, task, "blocked", "execution_disabled", input.now, input.actor, {});
         continue;
       }
+      // A Homes participant was left because it may hold someone else's data. Neither a legal hold nor another open step hides that. The
+      // account keeps its number until staff have separated the two, so the next run can still find this person's participant.
+      if (category === "identity_profile" && sharedHomes.length) {
+        await updateTask(db, task, "blocked", "homes_participant_shared", input.now, input.actor, { homesParticipantIds: sharedHomes });
+        continue;
+      }
       const holdScope = task.provider ?? task.subjectReference;
       if (await activeLegalHold(db, input.subject.requestId, category, holdScope, input.now)) {
         await updateTask(db, task, "completed", "legal_hold_applied", input.now, input.actor, { holdScope });
@@ -919,12 +925,6 @@ async function fulfilPrivacyRequest(db: AppDatabase, input: RunPrivacyFulfilment
           .some((candidate) => candidate.category !== category && candidate.status !== "completed" && candidate.status !== "cancelled");
         if (otherIncomplete) {
           await updateTask(db, task, "blocked", "dependency_pending", input.now, input.actor, {});
-          continue;
-        }
-        // Another person's home search is on the same Homes participant. The account keeps its number until staff have
-        // separated them, so the next run can still find this person's participant.
-        if (sharedHomes.length) {
-          await updateTask(db, task, "blocked", "homes_participant_shared", input.now, input.actor, { homesParticipantIds: sharedHomes });
           continue;
         }
       }

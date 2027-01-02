@@ -241,9 +241,12 @@ Homes participant first. A home search started in the WhatsApp chat does not lin
 finds that one from the search's first event, which names the user who sent the message, and never from a
 matching number alone. Erasure takes a whole participant, with everything recorded on it. So it leaves one on which another
 account that is not erased also started a search, or that is linked to someone else, or that is not linked and no longer holds the
-user's number. The identity step then stops with the reason `homes_participant_shared` and the participant ids, and the account
-keeps its number. Staff move the other person's search to their own participant and run the request again. Records written under a
-phone number without an account cannot be told apart, so they go with the participant. This comes before any fulfilment category and while queue keys still hold the number
+user's number. While it leaves the linked one, it also leaves the user's others, because erasure needs the one link a user can have.
+The identity step then stops, also under a legal hold. The privacy request in the admin shows the reason `homes_participant_shared`.
+The participant ids are only in the task's `evidence_json` in the database. The account is not anonymised, so it keeps its number,
+unless an older deletion already replaced it. To finish, staff move the other person's search to that person's own participant. When nobody else
+is on the participant, they link it to the account (`user_id`). Then they run the request again. There is no screen for these steps. Records written under a
+phone number without an account cannot be told apart, so they go with the participant. All Homes erasure comes before any fulfilment category and while queue keys still hold the number
 (keys are read from `conversation_key` and `aggregate_id`, never from payloads), then deletes
 checkout identity proofs and sets `identity_state = 'erased'`. Expired
 proofs are purged hourly. The same identity step deletes the account's scoped web handoff records

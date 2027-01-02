@@ -92,14 +92,16 @@ test("deletion reaches a WhatsApp home search through who started it, never thro
       assert.deepEqual([left?.area, left?.phone === number], erased ? [null, false] : ["Lekki", true], state);
     }
     const person = (phoneNumber: string, name: string) => createUser(db, { phoneNumber, roles: ["buyer"], name });
+    const review = (requestId: string) => reviewPrivacyRequest(db, { actor: { actorType: "admin", actorId: admin.id }, requestId, status: "completed",
+      notes: "Delete the account.", executionEnabled: true, uploadStorage: memoryStorage() });
+    const identity = async (requestId: string) => (await privacyFulfilmentTasksForRequest(db, requestId)).find(({ category }) => category === "identity_profile")!;
     const search = async (userId: string, area: string, homes = "neo-homes") => {
       await propertyWatch(db, { tenantId: "neo", homesBrowseTenantId: homes, routeId: "commerce-primary", userId, eventId: [homes, userId].join("-"),
         now: "2026-07-28T00:00:00.000Z", text: `I’m looking for a two bedroom flat in ${area}. My budget is 900k per year.` });
     };
     const remove = async (user: { id: string; phoneNumber: string }) => {
       const { request } = await createPrivacyDeletionRequest(db, { userId: user.id, phoneNumber: user.phoneNumber });
-      return async () => (await reviewPrivacyRequest(db, { actor: { actorType: "admin", actorId: admin.id }, requestId: request.id, status: "completed",
-        notes: "Delete the account.", executionEnabled: true, uploadStorage: memoryStorage() })).status;
+      return async () => (await review(request.id)).status;
     };
     const areas = async (number: string) => (await db.query<{ area: string }>(`SELECT s.area_label AS area FROM homes_search_subscriptions s
       JOIN homes_participants p ON p.id=s.participant_id WHERE p.canonical_phone=$1 ORDER BY 1`, [number])).map(row => row.area);
@@ -124,25 +126,34 @@ test("deletion reaches a WhatsApp home search through who started it, never thro
       const shared = (await db.queryOne<{ id: string }>("SELECT id FROM homes_participants WHERE canonical_phone=$1", [moved]))!.id;
       if (link !== "nobody") await db.execute("UPDATE homes_participants SET user_id=$1 WHERE id=$2", [link === "first" ? first.id : second.id, shared]);
       assert.deepEqual(await areas(moved), ["Lekki", "Yaba"]);
+      // This one is only theirs. It waits while the shared participant holds the account's one link, and goes in the run that finishes.
+      await search(first.id, "Ikoyi", "second-homes");
       const runs = [await remove(second), await remove({ ...first, phoneNumber: own })];
       for (const run of runs) assert.equal(await run(), "fulfilment_blocked", link);
       assert.deepEqual([await areas(moved), (await getUser(db, first.id)).phoneNumber, (await getUser(db, second.id)).phoneNumber], [["Lekki", "Yaba"], own, moved], link);
+      assert.deepEqual(await areas(own), link === "first" ? ["Ikoyi"] : [], link);
       const reasons = await db.query<{ reason_code: string; evidence_json: string }>("SELECT reason_code, evidence_json FROM privacy_fulfilment_tasks WHERE category='identity_profile' AND status='blocked'");
       assert.deepEqual(reasons.map(row => [row.reason_code, JSON.parse(row.evidence_json).homesParticipantIds]), [["homes_participant_shared", [shared]], ["homes_participant_shared", [shared]]], link);
       await db.execute("INSERT INTO homes_participants (id, tenant_id, canonical_phone, source_channel, created_at, updated_at) SELECT $1, tenant_id, $2, source_channel, created_at, updated_at FROM homes_participants WHERE id=$3", ["own-" + link, own, shared]);
       await db.execute("UPDATE homes_search_subscriptions SET participant_id=$1 WHERE participant_id=$2 AND area_label='Lekki'", ["own-" + link, shared]);
       if (link === "first") await db.execute("UPDATE homes_participants SET user_id=NULL WHERE id=$1", [shared]);
       assert.equal(await runs[0]!(), "completed", link);
-      assert.deepEqual([await areas(moved), await areas(own)], [[], ["Lekki"]], link);
+      assert.deepEqual([await areas(moved), await areas(own)], [[], link === "first" ? ["Ikoyi", "Lekki"] : ["Lekki"]], link);
       assert.equal(await runs[1]!(), "completed", link);
       assert.deepEqual(await areas(own), [], link);
     }
-    // A search left on a number its owner no longer has may be on someone else's participant by now, so staff look at that one too.
+    // A search left on a number its owner no longer has may be on someone else's participant by now, so staff look at that one too. A legal
+    // hold on the account does not hide it. Nobody else is on this one, so staff link it to the account and run the deletion again.
     const left = "+2348011100019", mover = await person(left, "Moved on");
     await search(mover.id, "Lekki");
     await db.execute("UPDATE users SET phone_number='+2348011100040' WHERE id=$1", [mover.id]);
-    assert.equal(await (await remove({ ...mover, phoneNumber: "+2348011100040" }))(), "fulfilment_blocked");
-    assert.deepEqual(await areas(left), ["Lekki"]);
+    const moving = (await createPrivacyDeletionRequest(db, { userId: mover.id, phoneNumber: "+2348011100040" })).request.id;
+    assert.equal((await review(moving)).status, "fulfilment_blocked");
+    await applyPrivacyLegalHold(db, { actor: { actorType: "admin", actorId: admin.id }, requestId: moving, category: "identity_profile", legalBasis: "court_order",
+      scopeReference: (await identity(moving)).subjectReference, notes: "Keep the account record.", expiresAt: new Date(Date.now() + 86_400_000).toISOString() });
+    assert.deepEqual([(await review(moving)).status, (await identity(moving)).reasonCode, await areas(left)], ["fulfilment_blocked", "homes_participant_shared", ["Lekki"]]);
+    await db.execute("UPDATE homes_participants SET user_id=$1 WHERE canonical_phone=$2", [mover.id, left]);
+    assert.deepEqual([(await review(moving)).status, (await identity(moving)).reasonCode, await areas(left)], ["completed", "legal_hold_applied", []]);
     // A deletion completed under an older plan left the search behind: here the participant is out of sight while it runs.
     const reused = "+2348011100018", gone = await person(reused, "Deleted before");
     await search(gone.id, "Lekki");

@@ -228,9 +228,9 @@ export const CHAT_HOME_PARTICIPANTS = `FROM homes_participants p WHERE p.erased_
  * whole participant, so `erasable` is false when another account that is not erased started a search on it, or when it is not linked to
  * this user and is linked to someone else or no longer holds the user's number. Staff separate those first.
  */
-export async function homesParticipantsOf(db: AppDatabase, userId: string): Promise<{ id: string; tenant_id: string; erasable: boolean }[]> {
-  return await db.query<{ id: string; tenant_id: string; erasable: boolean }>(
-    `SELECT p.id, p.tenant_id, NOT EXISTS (${chatSearch("u.id <> $1 AND u.identity_state <> 'erased'")}) AND (p.user_id IS NOT DISTINCT FROM $1
+export async function homesParticipantsOf(db: AppDatabase, userId: string): Promise<{ id: string; tenant_id: string; linked: boolean; erasable: boolean }[]> {
+  return await db.query<{ id: string; tenant_id: string; linked: boolean; erasable: boolean }>(
+    `SELECT p.id, p.tenant_id, p.user_id IS NOT DISTINCT FROM $1 AS linked, NOT EXISTS (${chatSearch("u.id <> $1 AND u.identity_state <> 'erased'")}) AND (p.user_id IS NOT DISTINCT FROM $1
        OR (p.user_id IS NULL AND p.canonical_phone = (SELECT phone_number FROM users WHERE id = $1))) AS erasable
      FROM homes_participants p WHERE p.erased_at IS NULL AND (p.user_id = $1 OR p.id IN (SELECT p.id ${CHAT_HOME_PARTICIPANTS}))
      ORDER BY p.user_id NULLS LAST, p.tenant_id, p.id`,
@@ -238,15 +238,18 @@ export async function homesParticipantsOf(db: AppDatabase, userId: string): Prom
   );
 }
 
-/** Erases the Homes participants of a canonical user that are only theirs. `shared` are those left for staff. `holds` counts held safety reports. */
+/**
+ * Erases the Homes participants of a canonical user that are only theirs. `shared` are those left for staff. `holds` counts held safety reports.
+ * Erasure needs the user's link and ends it, and a user has one link at a time. So while the linked participant is shared, the others wait too.
+ */
 export async function eraseHomesParticipants(
   db: AppDatabase,
   input: { userId: string; requestId: string; now: string },
 ): Promise<{ holds: number; shared: string[] }> {
   const participants = await homesParticipantsOf(db, input.userId);
+  const linkTaken = participants.some(({ linked, erasable }) => linked && !erasable);
   let holds = 0;
-  // A user has one linked participant at a time. Erasure removes the link, so the next one can take it.
-  for (const participant of participants.filter(({ erasable }) => erasable)) {
+  for (const participant of participants.filter(({ erasable }) => erasable && !linkTaken)) {
     await db.execute("UPDATE homes_participants SET user_id = $1 WHERE id = $2 AND user_id IS NULL AND erased_at IS NULL", [input.userId, participant.id]);
     holds += (await deleteHomesParticipantData(db, {
       tenantId: participant.tenant_id, participantId: participant.id, actorId: "privacy-fulfilment", sourceEventId: `privacy:${input.requestId}`,
