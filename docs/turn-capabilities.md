@@ -49,7 +49,8 @@ also fails when this table and the code differ.
 - Wanting a home to rent has the purpose `start_home`, whatever the wording and with or without details: “I want to move out of my
   parents’ house by March, maybe a one bedroom in Yaba”. It applies when the fixed rules did not already answer the message. The planner
   gives the area, size and yearly rent as it does for `change_home`. Neo asks for what is missing, then shows the whole home: “Should I
-  look for this: …?”. It is saved after a yes. “Ok thanks” may only be polite, so it is not a yes. A saved search stays as it is until the person chooses “Replace search”.
+  look for this: …?”. It is saved after a yes. “Ok thanks” may only be polite, so it is not a yes. “Yes, 900k” is a yes with a
+  correction, and saves the home with that rent. “Yes, is 2m okay?” is not, so the planner reads it. A saved search stays as it is until the person chooses “Replace search”.
   The open home the plan names in `openItem` gets the new details and keeps its others, also when the planner calls it a start: “Yaba
   would be better”. Without one it is another home, such as one for their mother. Neo holds the details of one unsaved home at a time,
   so another home takes nothing from the first one and is only offered: a no keeps the first home, a yes starts the other one instead.

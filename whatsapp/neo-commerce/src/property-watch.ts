@@ -383,12 +383,14 @@ async function detailsAdded(db: AppDatabase, input: Intent, text: string, prompt
     const { namesHome: home, plainBeds: _beds, specific: _specific, unsure: statesRent, areaToConfirm, several, ...criteria } = read, place = criteria.areaLabel ?? areaToConfirm;
     // A question, or what a home costs (“Two bedroom in Lekki is 3m”), is not yet what they want, so the planner is asked and the home is only offered.
     const unsure = statesRent || asksOrTells.test(text);
-    if (more && (other || !place)) { const agreed = confirmedBy(prompt.confirmation.payload); return { ...agreed, criteria: merged(agreed.criteria, criteria), areaToConfirm: areaToConfirm ?? (place ? undefined : agreed.areaToConfirm), several }; }
+    if (more && !unsure && (other || !place)) { const agreed = confirmedBy(prompt.confirmation.payload); return { ...agreed, criteria: merged(agreed.criteria, criteria), areaToConfirm: areaToConfirm ?? (place ? undefined : agreed.areaToConfirm), several }; }
+    // “Yes, the rent is 500k” confirms the area, and the home is shown with that rent.
+    if (more && !other && !place) return { criteria: {}, other: merged({ ...given, areaLabel: area }, criteria), several };
     const another = !!place && !!known && !sameArea(place, known);
     // So does a detail, unless it names the area given before.
     if (asked && other && !(home && place) && !unsure && !areaToConfirm && !several && !(place && sameArea(place, given.areaLabel))) return { criteria: {}, areaToConfirm: area, other: merged(other, criteria) };
-    // “My rent is 500k” and “Ojo 50k” may be about something else once the home has an area.
-    if (unsure || (another && !home && criteria.maxRentMinorUnits)) return { ...(unsure ? { loose: true } : {}), criteria: {}, areaToConfirm: area, other: merged(given, { ...criteria, areaLabel: place }) };
+    // “My rent is 500k” and “Ojo 50k” may be about something else once the home has an area. “It's three bedroom” is about the home on offer.
+    if (unsure || (another && !home && criteria.maxRentMinorUnits)) return { ...(unsure ? { loose: true } : {}), criteria: {}, areaToConfirm: area, other: merged(unsure && other && !(home && place) ? other : given, { ...criteria, areaLabel: place }) };
     return { criteria, areaToConfirm: place ? areaToConfirm : area, several, fresh: another && home };
   }
   if (!asked || !(detailsAnswer(text) || /\b(?:flat|studio)\b/i.test(text))) return;

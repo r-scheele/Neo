@@ -10065,7 +10065,7 @@ function homeWanted(plan: ConversationPlan) {
   const { location: area, size: kind, maximumPriceNaira, minimumPriceNaira, otherWishes, deliveryTiming, productQuery } = plan.extractedEntities ?? {};
   // A product that is a kind of home, such as “furnished one bedroom flat in Yaba”, is the home itself. “Curtains for my flat” are not.
   const besides = (product: unknown) => typeof product === "string" && !!product.trim()
-    && !/(?:\b(?:flat|apartment|studio|duplex|bungalow|house|home|accommodation|self[- ]?con(?:tain)?)|bed(?:room)?)s?$/i.test(product.trim().replace(/\s+(?:in|around|near|close|at|for|to|with)\s.*$/i, ""));
+    && !/(?:\b(?:flat|apartment|studio|duplex|bungalow|house|home|accommodation|self[- ]?con(?:tain(?:ed)?)?)|bedroom)s?$/i.test(product.trim().replace(/\s+(?:in|around|near|close|at|for|to|with)\s.*$/i, ""));
   const others = otherWishes?.trim() || deliveryTiming?.trim() || besides(productQuery) || (minimumPriceNaira && minimumPriceNaira !== maximumPriceNaira)
     || plan.semanticDelta || plan.requiredTools?.length || plan.intents?.some(intent => intent.type !== "unknown" && intent.type !== "general_conversation")
     || plan.proposedStateChanges?.some(change => change.path === "buyer.productQuery" ? besides(change.value) : !HOME_DETAIL_PATHS.has(change.path)) ? "more" : undefined;
