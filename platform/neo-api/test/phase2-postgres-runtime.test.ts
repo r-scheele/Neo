@@ -1168,8 +1168,11 @@ test("seller waitlist intake and lookup use the async-only database contract", a
     const created = concurrent.find((result) => !result.duplicate)?.lead;
     assert.ok(created);
     assert.equal(created.phoneNumber, "+2348012345678");
-    assert.equal(created.source, "seller_waitlist");
-    assert.equal(created.consentText, "Seller requested early access and consented to WhatsApp updates.");
+    // Either request can acquire the lock first. Promise.all keeps the input order.
+    assert.equal(concurrent[0].lead.source, "seller_waitlist");
+    assert.equal(concurrent[0].lead.consentText, "Seller requested early access and consented to WhatsApp updates.");
+    assert.equal(concurrent[1].lead.source, "partner_referral");
+    assert.equal(concurrent[1].lead.consentText, "Partner waitlist consent.");
 
     const originalCreatedAt = "2026-07-15T08:00:00.000Z";
     await asyncOnly.execute(
