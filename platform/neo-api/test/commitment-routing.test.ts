@@ -1022,6 +1022,10 @@ test("signed planner hints can open a review but never grant consent", async t =
   assert.deepEqual(await areas(partly), []);
   await tell(partly, "yes");
   assert.deepEqual(await stored(partly), [{ area: "Yaba", type: "two bedroom flat", rent: "160000000" }]);
+  // A request to delete their data is not about the home, whatever purpose the plan also gives.
+  const leaves = await askedHome();
+  assert.doesNotMatch(await wants(leaves, "My friend rents a two bedroom flat in Yaba. Delete my data", "new_home", yaba, "change_home", { intent: "privacy_request" }), /So far I have|Should I look for/);
+  assert.deepEqual(await areas(leaves), []);
   // What someone wants, as a statement, is saved as before without the planner.
   const stated = await askedHome();
   started = calls;
