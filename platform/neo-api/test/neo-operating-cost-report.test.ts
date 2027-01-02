@@ -196,6 +196,7 @@ test("only unresolved gaps leave margin unknown, while the gap count keeps them 
   const query = (asOf = new Date("2040-01-01")) =>
     readOperatingCostReport(db, { ...owner, period: "custom", from: date, until: next, asOf });
   assert.equal((await query()).economics.contributionNgnMinor, null);
+  await new Promise((resolve) => setTimeout(resolve, 5));
   const unresolved = (await db.queryOne<{ at: Date }>("SELECT clock_timestamp() AS at"))!.at;
   await new Promise((resolve) => setTimeout(resolve, 5));
   await resolveMeteringGap(db, { ...owner, source: "fixture", sourceOperationId: "gap-margin", reason: "invoice_applied" });

@@ -2,6 +2,8 @@
 
 ## Backend (port 9090)
 
+When checking concurrent queue activity, refresh the PostgreSQL statistics snapshot inside the test transaction before reading it again.
+
 Run from `platform/neo-api`. Neo uses PostgreSQL 17 locally (user `neo`, password `neo`):
 
 - **Default Docker container (`127.0.0.1:5432`):** `npm run db:start` starts `neo-postgres-test`
