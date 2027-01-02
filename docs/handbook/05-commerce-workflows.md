@@ -420,20 +420,26 @@ kept, and then the size list for footwear. Nothing is added to a cart.
 A new search, another item or a new photo retires the earlier item and size choices and follow-ups. A button ID counts
 only when tapped, never when typed. A photo sent before a search counts for it only if the search points at it.
 
-A typed shopping request can be about the person's own recent photo: same person, business and number, not expired, and not a
-forwarded message. The planner decides that from the meaning, in any wording: “can you find similar black sneakers?”, then “any
-cheaper ones?”. It also judges when the photo is not wanted, such as “leave my picture out of it”, a sale or a question about a link. No word
-list overrules it, so a misread refusal can send that person's own photo to the assistant's model provider again. That can happen on
-every misread message until 30 minutes after the photo was sent. Neo itself stores no new copy. What the provider keeps was not checked.
-The planner isn't told about a photo when code already knows the message can't use it: a greeting, a help request, a step waiting for an
-answer, a support case or a deletion status check. Short requests such as “shoes like this on Jumia”, “how much is this” or “find similar ones”
-count even when the planner misses them or fails. `shopping-photo-reference.ts` holds that fallback, where the whole message has to be one such
-request. An unrelated message in between ends the photo. This works only while private turns are on, for a
-request that goes to the assistant, which gets the photo with it. If the photo can't be downloaded, the words are answered alone
-and the photo can be tried again until it expires. Neo keeps the photo only across turns that
-use it or try to, or that the cart reply answers for a search that itself points at the photo. A cart or price request
-about another item forgets it. A photo button, a sale, “my listings”, a cancel or any other message forgets it.
-To check this, run `test/shopping-photo-reference.test.ts` and `test/shopping-photo-route.test.ts`.
+An earlier photo is used again in two cases only, and always for the same person, business and number, until 30 minutes after it was sent:
+
+- they tap a button under it, such as **Find similar**;
+- they type one short request and nothing else, such as “shoes like this on Jumia”, “how much is this” or “find similar ones”.
+  `shopping-photo-reference.ts` holds that rule. A “no”, a link, another named thing or a second sentence makes it something else.
+
+**Any other typed message ends the photo**, whatever it says: “I do not want that used”, “use my photo? no, use my description”, “any cheaper
+ones?”, a reminder or STOP. The photo is not downloaded, its reference is removed in the same transaction as the reply (`forgetPhoto`), and its old buttons stop
+working. Nothing has to recognise a refusal. The cost is that “any cheaper ones?” or “do they have it in red” no longer looks at the photo,
+and they have to send it again. “Find similar ones” does look at it. One exception: a cart reply that holds only cart words and the
+searched item, such as “please add two to my cart”, keeps the photo for the next short request.
+
+No planner decides this. `shown_photo`, which let the planner pick the photo from the meaning (#1097), is switched off in
+`commerce-conversation.ts`, because it could read a refusal as a request. #1121 holds the work on asking first, for when it is taken up again.
+The planner also never gets a photo's ID or link, on any message, including one it reads early for a rental follow-up.
+
+A short request works only while private turns are on, for a request that goes to the assistant, which gets the photo with it. If the photo
+can't be downloaded, the words are answered alone and the photo can be tried again until it expires.
+A caption sent with a photo is answered with that photo, as before; this rule is about earlier photos only.
+To check this, run `test/shopping-photo-privacy.test.ts`, `test/shopping-photo-reference.test.ts` and `test/shopping-photo-route.test.ts`.
 
 The router registers it through `outsideShopIntent` and `outsideShopTurn`. To check it, send “Find black shoes on
 Jumia” and then “Please add two to my cart” on a test number, or run `test/outside-shop-turn.test.ts`.

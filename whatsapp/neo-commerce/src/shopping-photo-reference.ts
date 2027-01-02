@@ -22,6 +22,9 @@ const REQUEST = new RegExp([
 const SHOPPING = /\b(?:find|search|looking for|check for|buy|order|show me|get me|price|how much|jumia|konga|jiji|temu|aliexpress|amazon|shein)\b|\b(?:want|need)\s+(?:the one|this|these|that|those|something)\b/i;
 const NOT_SHOPPING = /\b(?:sell|selling|sale|don['’]?t|not|no|without|stop|cancel|ignore|instead)\b/i;
 
+/** A reply about a cart that could be turning something down. */
+export const turnsDown = (body: string) => NOT_SHOPPING.test(body);
+
 /** The words ask to shop for something the person is showing. */
 export const pointsAtPhoto = (body: string) => REQUEST.test(body) && SHOPPING.test(body) && !NOT_SHOPPING.test(body);
 
@@ -36,9 +39,9 @@ export function recentPhoto(
 }
 
 /**
- * Whether a typed message is about that photo: the planner understood it so, or the words plainly say so. What a refusal, a sale or
- * a link means is the planner's to judge, not a word list's. The caller downloads the photo again; nothing is copied or stored here.
+ * Whether a typed message is about that photo: the whole message is one short request for it. Anything else, a refusal included, is not.
+ * The caller downloads the photo again; nothing is copied or stored here.
  */
-export function asksAboutPhoto(event: Pick<WhatsAppInboundWebhookEvent, "messageType" | "body" | "forwarded">, aboutPhoto?: boolean): boolean {
-  return event.messageType === "text" && !event.forwarded && (Boolean(aboutPhoto) || pointsAtPhoto(event.body ?? ""));
+export function asksAboutPhoto(event: Pick<WhatsAppInboundWebhookEvent, "messageType" | "body" | "forwarded">): boolean {
+  return event.messageType === "text" && !event.forwarded && pointsAtPhoto(event.body ?? "");
 }

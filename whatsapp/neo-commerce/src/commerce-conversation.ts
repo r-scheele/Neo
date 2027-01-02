@@ -816,7 +816,8 @@ export async function ingestWhatsAppWebhook(
     savedItems: Boolean(input.retentionSavedIntentsEnabled),
     shopAttention: Boolean(input.retentionSellerAttentionEnabled),
     paymentPending: existingSession?.state === "buyer_order_payment_pending",
-    shownPhoto: Boolean(ownPhoto),
+    // `shown_photo` is switched off (#953): only a photo button or a short request such as “shoes like this on Jumia” uses an earlier photo.
+    shownPhoto: false,
   });
   // A shop command typed or tapped by name needs no model. The handler checks ownership and refuses everyone else.
   const shopCommand = commerceEnabled && !event.forwarded && (event.messageType === "text" || event.messageType === "interactive")
@@ -825,7 +826,6 @@ export async function ingestWhatsAppWebhook(
   const plannerInput: ConversationPlannerInput = {
     body: event.body,
     messageType: event.messageType,
-    mediaUrl: event.mediaUrl,
     // What someone is on record is not what they are doing now: a shop owner who is just talking has no seller task open.
     session: !commerceEnabled || !planningSession ? undefined
       : chatIntentValue(planningSession.currentIntent) && planningSession.currentIntent !== "unknown" ? planningSession
@@ -1230,8 +1230,8 @@ export async function ingestWhatsAppWebhook(
   // Exact commands, taps, waiting steps, support and protected requests are already decided above and stay as they are.
   const notUnderstood = openTurn && (Boolean(unreadHomeMessage) || (Boolean(planned.unclear) && !navigation && !itemSearch && !explicitOrderTracking));
   const directReply = withheld || notUnderstood || Boolean(navigation || itemSearch) || jobTurn || sellerContact || unprovenPayment || savedRequestOwned || Boolean(privateReply);
-  // “Shoes like this on Jumia”, or “any cheaper ones?” after it, means the photo this person sent on this number a little earlier.
-  const shownPhoto = ownPhoto && asksAboutPhoto(event, plan.intent === "buyer_discovery" && plan.aboutPhoto) ? ownPhoto : undefined;
+  // “Shoes like this on Jumia” means the photo this person sent on this number a little earlier. No planner decides it.
+  const shownPhoto = ownPhoto && asksAboutPhoto(event) ? ownPhoto : undefined;
   const assistantTurn = !directReply && openTurn && assistantMayAnswer && conversationPlanner.assist
     && plan.action === "none" && plan.selectionIndex === 0
     && (Boolean(plannerRecovery)
@@ -1400,7 +1400,8 @@ export async function ingestWhatsAppWebhook(
       return { session, message, duplicate: true };
     }
 
-    const session = recoverSession(await getOrCreateWhatsAppSession(transaction, event.fromPhoneNumber, now, routeConversationIdentity));
+    const opened = recoverSession(await getOrCreateWhatsAppSession(transaction, event.fromPhoneNumber, now, routeConversationIdentity));
+    const session = endsPhoto(event) && !shopKeepsPhoto ? await forgetPhoto(transaction, opened) : opened;
     // The reply was resolved before this transaction; retry if the conversation moved on since then.
     if (categoryResolution.kind === "matched" && !(await isCategoryBrowsePromptCurrent(transaction, session))) {
       throw new Error("Conversation state conflict; retry this inbox event.");
@@ -9986,7 +9987,7 @@ function conversationSessionForPlanning(
       roleContext: "unknown",
       currentIntent: "unknown",
       state: "identified",
-      metadata: withoutBoundChoiceState(resetEphemeralConversationMetadata(readChatMetadata(session))),
+      metadata: metadataForPlanning(resetEphemeralConversationMetadata(readChatMetadata(session))),
     };
   }
 
@@ -9994,7 +9995,7 @@ function conversationSessionForPlanning(
     roleContext: session.roleContext,
     currentIntent: session.currentIntent,
     state: session.state,
-    metadata: withoutBoundChoiceState(readChatMetadata(session)),
+    metadata: metadataForPlanning(readChatMetadata(session)),
   };
 }
 
@@ -10006,6 +10007,12 @@ function isInactiveConversation(lastMessageAt: string, now: string): boolean {
   const last = Date.parse(lastMessageAt);
   const current = Date.parse(now);
   return Number.isFinite(last) && Number.isFinite(current) && current - last > ACTIVE_CONVERSATION_TTL_MS;
+}
+
+/** What the planner may see of the stored chat: never which photo the person sent. */
+function metadataForPlanning(metadata: ChatMetadata): ChatMetadata {
+  const { pendingItemPhoto, ...rest } = withoutBoundChoiceState(metadata);
+  return rest;
 }
 
 function resetEphemeralConversationMetadata(metadata: ChatMetadata): ChatMetadata {
@@ -13861,6 +13868,17 @@ async function isCategoryBrowsePromptCurrent(db: AppDatabase, session: ChatSessi
     [session.id],
   );
   return latest !== undefined && latest !== null && latest.id === metadata.presentation?.categoryBrowseMessageId;
+}
+
+/** Whatever a typed message says, it ends an earlier photo unless all of it is a short request to shop for what the photo shows. */
+const endsPhoto = (event: WhatsAppInboundWebhookEvent) => event.messageType === "text" && !asksAboutPhoto(event);
+
+/** At the start of the turn that answers the message, so no branch of it leaves the photo, or a button that reads it, usable. */
+async function forgetPhoto(db: AppDatabase, session: ChatSessionRecord): Promise<ChatSessionRecord> {
+  const { pendingItemPhoto, ...metadata } = readChatMetadata(session);
+  if (!pendingItemPhoto) return session;
+  await db.execute("UPDATE chat_sessions SET metadata_json = (metadata_json::jsonb - 'pendingItemPhoto')::text WHERE id = $1", [session.id]);
+  return { ...session, metadata };
 }
 
 /** Records the inbound tap (for redelivery dedupe) and replies, leaving the conversation state untouched. */

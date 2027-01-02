@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
 import type { WhatsAppInboundWebhookEvent } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
-import { pointsAtPhoto } from "./shopping-photo-reference";
+import { pointsAtPhoto, turnsDown } from "./shopping-photo-reference";
 
 /**
  * "Add it to my cart" about another shop's item. Neo has no cart at any other shop, so the reply says
@@ -256,7 +256,9 @@ export async function outsideShopTurn(
   const said = current.rows.filter(row => row.direction === "inbound");
   const texts = [request.text, current.search, ...said.map(row => row.body ?? "")];
   const named = current.search;
-  const photoLinked = pointsAtPhoto(named);
+  // The photo outlives a cart reply only when the reply holds nothing but cart words and the searched item, so “and leave my photo out” ends it.
+  const photoLinked = pointsAtPhoto(named) && (event.messageType !== "text"
+    || (!turnsDown(typed) && otherWords(typed, [named]).every(word => DESCRIBES.has(word))));
   const shop = SHOPS[SHOP.exec(named)![1].toLowerCase()];
 
   const price = texts.map(text => PRICE_LIMIT.exec(text)?.[0]).find(Boolean);
