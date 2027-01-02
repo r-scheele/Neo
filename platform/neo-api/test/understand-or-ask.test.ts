@@ -225,3 +225,16 @@ test("dates, phone numbers and prices beside the word passport are kept; command
     assert.doesNotMatch((await send(person(), body, { fails: true })).text, /couldn’t read that/, body);
   }
 });
+
+test("a price in dollars is read first, and more ways of naming an ID are withheld", async () => {
+  const down = await send(person(), "I'm looking for a 3 bedroom apartment in Ikoyi, budget $20,000", { fails: true });
+  assert.match(down.text, /couldn’t read that/);
+  for (const body of ["Remind me to send my driver's licence number ABC12345AB12 to Ada", "Remind me to submit my ID 12345678901", "Remind me: my ID card 12345678901"]) {
+    const seen: ConversationPlannerInput[] = [];
+    await send(person(), body, { seen });
+    assert.doesNotMatch(JSON.stringify(seen), /12345/, body);
+  }
+  const seen: ConversationPlannerInput[] = [];
+  await send(person(), "Remind me to verify the seller's identity, phone 08012345678", { seen });
+  assert.doesNotMatch(JSON.stringify(seen), /REDACTED/);
+});

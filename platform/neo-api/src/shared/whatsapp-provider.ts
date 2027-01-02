@@ -430,10 +430,12 @@ export function isSensitiveIdentityMessage(body: string | undefined): boolean {
 
 // A national ID or passport number, in the message beside the words that name it. Dates and order numbers are not one.
 const NOT_A_DATE = "(?!(?:19|20)\\d\\d-\\d\\d-\\d\\d|\\d\\d-\\d\\d-(?:19|20)\\d\\d)";
-const ID_NAME = "(?<!(?:order|tracking|item) )\\b(?:national\\s+id(?:entity|entification)?|identity|id\\s+(?:number|no\\.?)|passport\\s+(?:number|no\\.?))\\b(?:\\s+(?:card|number|no\\.?))*";
+const ID_NAME = "(?<!(?:order|tracking|item) )\\b(?:national\\s+id(?:entity|entification)?|identity\\s+(?:number|card)|id\\s+card|my\\s+id|id\\s+(?:number|no\\.?)|passport\\s+(?:number|no\\.?))\\b(?:\\s+(?:card|number|no\\.?))*";
 const IDENTITY_NUMBERS = [
   new RegExp(ID_NAME + "[^\\d\\n]{0,25}?\\b" + NOT_A_DATE + "[a-z]?\\d(?:[ -]?\\d){7,}", "i"),
   new RegExp("\\b[a-z]?\\d{8,}\\b[^\\d\\n]{0,25}?" + ID_NAME, "i"),
+  /(?<!(?:order|tracking|item) )\bid(?:\s+is)?[\s:#-]*\d{9,}/i,
+  /\b(?:driver[’']?s?\s+licen[cs]e|voter[’']?s?\s+card)\b[^\n]{0,30}?\b[a-z]{0,3}\d{5,}[a-z0-9]*/i,
   /\bpassport\b[^\n]{0,30}?\b[a-z]\d{7,9}\b|\b[a-z]\d{7,9}\b[^\n]{0,30}?\bpassport\b/i,
 ];
 function carriesIdentityNumber(body: string): boolean {
@@ -488,7 +490,7 @@ export function redactSensitiveIdentityEvent(event: WhatsAppInboundWebhookEvent)
   const dropButtonId = (value: string) => ANY_CASE_ACTION_ID.test(value.trim()) ? REMOVED_BUTTON_CODE : value;
   // A passport's leading letter and the spaces inside a long number belong to it, in a message that names one.
   const wholeNumbers = (value: string) => carriesIdentityNumber(value)
-    ? value.replace(/\b[a-z]\d{7,9}\b/gi, "[REDACTED SECRET]").replace(/\b\d{3,6}(?:[ -]\d{3,6}){1,3}\b/g, "[REDACTED SECRET]") : value;
+    ? value.replace(/\b[a-z]{1,3}\d{5,}[a-z0-9]*\b/gi, "[REDACTED SECRET]").replace(/\b\d{3,6}(?:[ -]\d{3,6}){1,3}\b/g, "[REDACTED SECRET]") : value;
   const redact = (value: string) => dropUnbound(wholeNumbers(redactSecrets(value))
     .replace(/(\b(?:provider\s+|verification\s+)?token\s*(?:(?:is|:|=)\s*)?)[A-Za-z0-9._-]{4,}/gi, "$1[REDACTED SECRET]")
     .replace(/\b(?:Bearer\s+)?(?:tok|sk|pk|access|refresh|provider|verification)[_-](?:live|test)?[_-]?[A-Za-z0-9._-]{4,}\b/gi, "[REDACTED SECRET]")

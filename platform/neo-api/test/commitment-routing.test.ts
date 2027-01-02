@@ -394,7 +394,7 @@ test("signed planner hints can open a review but never grant consent", async t =
   for (const words of ["Pause apartment alerts", "Any updates on the apartment?", "Change the apartment area to Jabi"]) {
     started = calls;
     assert.doesNotMatch(await tell(steps, words, "leave_home"), /come back to it later/, words);
-    assert.equal(calls, started + (words === "Pause apartment alerts" ? 0 : 1), words);
+    assert.equal(calls, started + (words === "Change the apartment area to Jabi" ? 1 : 0), words);
   }
   // Neo asked whether another home replaces the saved one. Neither is named, and the question stays open.
   const replacing = "+2348019700063";
@@ -956,10 +956,10 @@ test("signed planner hints can open a review but never grant consent", async t =
     return query.call(db, sql, values);
   }) as typeof db.query;
   for (const words of ["Hi", "My activity", "Any updates on the apartment?", "Remind me tomorrow at 9am to call Ada"]) await tell(left, words, "answer");
-  // “Hi” and “My activity” are whole commands. The other two are read once each, with the list.
-  assert.equal(reads, 2);
+  // The other three are whole commands. The reminder sentence is read once, with the list.
+  assert.equal(reads, 1);
   const usual = await tell(left, "What would you suggest?", "answer");
-  assert.equal(reads, 3);
+  assert.equal(reads, 2);
   // Through the worker, because a turn there has one database connection: a query left running would hold the reply.
   worker = true;
   for (const fault of [async () => { throw new Error("offline"); }, async () => { await query.call(db, "SELECT pg_sleep(3)"); }]) {

@@ -985,7 +985,9 @@ export async function ingestWhatsAppWebhook(
     || sellerEntryRequested || sellerHandoffRequested || checkoutRetryRequested || Boolean(checkoutEditActionId || selectedCategory)
     || isPlainPersonRequest(event.body) || isGeneralHelpRequest(event.body)
     // “Tell me when you find one” at the end of a sentence is a wish in free text, not a command.
-    || Boolean(savedRequestIntent({ body: event.body }) && !buyerWant(event.body ?? "")?.notify)
+    || (Boolean(savedRequestIntent({ body: event.body })) && !buyerWant(event.body ?? "")?.notify
+      // A price in another currency, or a budget with words after it, is a sentence to read.
+      && !["foreign-price", "budget"].includes(savedRequestIntent({ body: event.body }) ?? ""))
     || Boolean(commerceEnabled && (parsePendingActionConfirmation(event.body) || parsePendingGroupDealParticipationConfirmation(event.body)
       || parsePendingOrderRemedyConfirmation(event.body)))
     || Boolean(parsePendingPrivacyDeletionConfirmation(event.body) || parsePendingPrivacyDeletionCancellation(event.body))
@@ -1148,7 +1150,7 @@ export async function ingestWhatsAppWebhook(
       && !sellerEntryRequested && !sellerHandoffRequested && !checkoutRetryRequested && !buyerItemTrackingRequested
       && !listingIntent && !leavesSavedRequestPrompt(event.body) ? savedRequestPrompt : undefined,
   };
-  // A saved request turn is private: it never reaches the planner or a model, even when it cannot be acted on now.
+  // A saved request turn is answered by fixed rules, not by the planner. Free text is still read first, above.
   const savedRequestOwned = !navigation && !saleTurn && Boolean(input.savedRequestsEnabled) && commerceEnabled && !savedIntentChoice
     && Boolean(savedRequestIntent(savedRequestTurn));
   const savedRequest = savedRequestsOpen && savedRequestOwned;
