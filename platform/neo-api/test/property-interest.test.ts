@@ -1229,6 +1229,19 @@ test("a wish not to save belongs to one home, can be taken back, and is never re
   understood.set("Don’t save his", { purpose: "change_home", openItem: "new_home", extractedEntities: { saveHome: "no" } });
   for (const text of ["I need a two bedroom flat", brother, "Don’t save his", "No", "Yaba, 2m a year", "Yes"]) await send(fourth, text);
   assert.partialDeepStrictEqual(await state(fourth), { area: "Yaba", rent: 2_000_000 });
+  // The same when the brother's home is complete: it is shown, and the first home keeps its question and its details.
+  const whole = "My brother wants a one bedroom flat in Ikeja for 1m a year", sixth = "+2348019706505", seventh = "+2348019706506";
+  understood.set(whole, { purpose: "start_home", extractedEntities: { location: "Ikeja", size: "one bedroom flat", maximumPriceNaira: 1_000_000 } });
+  await send(sixth, "I need a two bedroom flat"); await send(sixth, whole);
+  assert.match(await send(sixth, "Don’t save his"), /one bedroom flat in Ikeja.*Nothing was saved\.\nSo far I have: two bedroom flat\. What area/s);
+  understood.set("Don’t save his, what is agreement fee?", { purpose: "answer", extractedEntities: { saveHome: "no" } });
+  for (const text of ["I need a two bedroom flat", whole, "Don’t save his, what is agreement fee?", "Any updates on the apartment?"]) await send(seventh, text);
+  assert.match(await send(seventh, "Yes"), /one bedroom flat in Ikeja.*Nothing was saved\.\nSo far I have: two bedroom flat\. What area/s);
+  for (const phone of [sixth, seventh]) {
+    assert.match(await send(phone, "Yaba, 2m a year"), /two bedroom flat.*Yaba, up to ₦2,000,000/s);
+    await send(phone, "Yes");
+    assert.partialDeepStrictEqual(await state(phone), { area: "Yaba", rent: 2_000_000 });
+  }
   // A question about saving is not a yes, whatever the planner makes of it.
   understood.set("Would it be okay to save it?", { purpose: "change_home", openItem: "new_home", extractedEntities: { saveHome: "yes" } });
   understood.set("Somewhere in Yaba for us, 2 bed, 2m tops", { purpose: "start_home", extractedEntities: inYaba });

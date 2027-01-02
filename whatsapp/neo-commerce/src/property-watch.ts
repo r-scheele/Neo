@@ -637,6 +637,8 @@ async function askHome(db: AppDatabase, input: Turn, row: Row | undefined, given
   return { body: body + (row?.complete ? " Your " + row.area + " search is unchanged." : ""), choices: confirms ? [yesButton(pending.token)] : undefined };
 }
 
+const thenAsk = (result: Reply, next: Reply): Reply => ({ ...next, body: result.body + "\n" + next.body });
+
 async function askKind(db: AppDatabase, input: Turn, given?: HomeDetails): Promise<Reply> {
   const body = "Are you looking to rent, buy or book a short stay?", kind = kindScope(input, input.userId);
   const pending = await createDomainConfirmation(db, prompts, { ...kind, payload: { version: 0, ...(given ? { given } : {}), ...(input.plain ? { plain: input.eventId } : {}) }, displayedSummary: body, expiresAt: inMinutes(input.now, 15), now: input.now, idempotencyKey: kind.sessionId + ":" + input.eventId });
@@ -772,8 +774,10 @@ async function changeHome(db: AppDatabase, input: Turn & { phone: string }, chos
     const complete = !missingDetails(home).length, replacesDetail = Object.keys(newDetails(home, before)).length > 0;
     // Shown and not saved, so there is nothing left to ask about it. A first home keeps its own question.
     if (complete && home.unsaved) {
+      const result = await showUnsaved(home);
+      if (another && !second) return thenAsk(result, await askHome(db, turn, row, before));
       if (!second) await dropOther();
-      return showUnsaved(home);
+      return result;
     }
     // From here this home has one question, like any other home that is not saved.
     if (replaces) await dropOther();
@@ -937,6 +941,7 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
       const home = offered ?? before;
       if (missingDetails(home).length) return askHome(db, turn, row, home);
       if (home.unsaved) {
+        if (another) return thenAsk(await showHome(db, tenantId, home, input.now), await askHome(db, turn, row, before));
         await endPrompt();
         return showHome(db, tenantId, home, input.now, row?.complete ? row.area : undefined);
       }
