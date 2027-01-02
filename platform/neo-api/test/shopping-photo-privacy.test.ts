@@ -39,11 +39,11 @@ function chat(homes = false, native?: ConversationPlanner) {
       async downloadMedia(media) { downloads.push(media.id); return { data: Buffer.from("x"), contentType: "image/jpeg", fileName: "photo.jpg" }; } },
     paymentProvider: mockPaymentProvider, logisticsProvider: mockLogisticsProvider, conversationPlanner, whatsappDeliveryMode: "direct", paymentDeliveryMode: "outbox", logisticsDeliveryMode: "outbox",
     automatedCommerceWritesEnabled: true, commerceEnabled: true, privateTurnsEnabled: true, assistantToolsEnabled: true, ...(homes ? { homesBrowseTenantId: "neo-homes" } : {}) });
-  async function send(body: string, change: { messageType?: string; mediaId?: string; from?: string; forwarded?: boolean; eventId?: string } = {}) {
+  async function send(body: string, change: { messageType?: string; mediaId?: string; kind?: string; from?: string; forwarded?: boolean; eventId?: string } = {}) {
     const eventId = change.eventId ?? randomUUID();
     const rawBody = JSON.stringify({ eventId, providerMessageId: eventId, fromPhoneNumber: change.from ?? phone, messageType: change.messageType ?? "text", body, forwarded: change.forwarded, occurredAt: new Date().toISOString(),
       // Meta's callbacks carry the photo's ID twice: as media and as a link.
-      media: change.mediaId ? { kind: "image", id: change.mediaId } : undefined, mediaUrl: change.mediaId ? `meta:image:${change.mediaId}` : undefined, channelAddress: { businessAccountId: alertRoute.accountId, phoneNumberId: alertRoute.addressId } });
+      media: change.mediaId ? { kind: change.kind ?? "image", id: change.mediaId } : undefined, mediaUrl: change.mediaId ? `meta:image:${change.mediaId}` : undefined, channelAddress: { businessAccountId: alertRoute.accountId, phoneNumberId: alertRoute.addressId } });
     const receipt = await receiveWhatsAppCallback(db, { provider: mockWhatsAppProvider, rawBody, environment: "test", allowMockNotificationRoute: true, channelRoutes: createChannelRouteDirectory(alertRoute),
       signature: "sha256=" + createHmac("sha256", "mock-whatsapp-webhook-secret").update(rawBody).digest("hex") });
     replies.length = 0;
@@ -79,6 +79,19 @@ test("after a refusal, a mixed message or any other words, nothing reads the pho
     await tap(similar);
     await send("Find shoes like this on Jumia");
     assert.deepEqual([downloads, images(), offered.includes(true)], [[], 0, false], words);
+  }
+});
+
+test("a caption that gets a quick “out of date” reply ends the earlier photo too, whatever it is sent on", async () => {
+  for (const kind of ["image", "video", "document"]) for (const caption of ["listing: leave my earlier photo out", "sale: leave my earlier photo out", "listing: red bag 20k", "sale: red bag 20k"]) for (const next of ["typed", "tap"]) {
+    const { send, tap, photo, stored, downloads, images } = chat();
+    await send("Hi Neo");
+    const similar = (await photo()).button("Find similar");
+    const words = `${kind} ${caption} ${next}`;
+    assert.match((await send(caption, { messageType: kind, mediaId: "second-file", kind })).text, /out of date/, words);
+    assert.doesNotMatch(await stored(), /shoe-photo/, words);
+    await (next === "tap" ? tap(similar) : send("Find a bag like this on Jumia"));
+    assert.deepEqual([downloads, images()], [[], 0], words);
   }
 });
 

@@ -13872,8 +13872,8 @@ async function isCategoryBrowsePromptCurrent(db: AppDatabase, session: ChatSessi
   return latest !== undefined && latest !== null && latest.id === metadata.presentation?.categoryBrowseMessageId;
 }
 
-/** Whatever a typed message says, it ends an earlier photo unless all of it is a short request to shop for what the photo shows. */
-const endsPhoto = (event: WhatsAppInboundWebhookEvent) => event.messageType === "text" && !asksAboutPhoto(event);
+/** Anything sent but a button tap ends an earlier photo, a caption on another photo or file included, unless it is a typed short request to shop for what the photo shows. */
+const endsPhoto = (event: WhatsAppInboundWebhookEvent) => event.messageType !== "interactive" && !asksAboutPhoto(event);
 
 /** Before the message is answered, with or without a turn, so no branch of it leaves the photo, or a button that reads it, usable. */
 async function forgetPhoto(db: AppDatabase, session: ChatSessionRecord): Promise<ChatSessionRecord> {

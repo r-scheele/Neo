@@ -428,7 +428,7 @@ An earlier photo is used again in two cases only, and always for the same person
   and item words, and none of those can turn a photo down, so “never find shoes like this” or “buy different from my photo” is not a request. An item
   that is not listed counts as other words too, and they send the photo again. To support another item, add its word to `ITEMS`.
 
-**Any other typed message ends the photo**, whatever it says: “I do not want that used”, “use my photo? no, use my description”, “any cheaper
+**Any other message ends the photo**, whatever it says, a caption on another photo, video or file included. Only a button tap does not: “I do not want that used”, “use my photo? no, use my description”, “any cheaper
 ones?”, a reminder, STOP, “listing: …”, or a button's label typed instead of tapped, such as “Identify item”. The photo is not downloaded, its reference is removed in the same transaction as the reply (`forgetPhoto`), and its old buttons stop
 working. Nothing has to recognise a refusal. The cost is that “any cheaper ones?” or “do they have it in red” no longer looks at the photo,
 and they have to send it again. “Find similar ones” does look at it. One exception: a cart reply that is a single
@@ -437,7 +437,8 @@ sneakers?”, keeps the photo for the next short request. “Please add two to m
 
 No planner decides this. `shown_photo`, which let the planner pick the photo from the meaning (#1097), is switched off in
 `commerce-conversation.ts`, because it could read a refusal as a request. #1121 holds the work on asking first, for when it is taken up again.
-The planner also never gets a photo's ID or link, on any message, including one it reads early for a rental follow-up.
+The planner also never gets the shopping photo's ID or link, on any message, including one it reads early for a rental follow-up. This is about the photo
+a customer sends while shopping. A shop owner's unfinished listing is separate: the usual planner can still get its image path, and Native does not.
 
 A short request works only while private turns are on, for a request that goes to the assistant, which gets the photo with it. If the photo
 can't be downloaded, the words are answered alone and the photo can be tried again until it expires.
