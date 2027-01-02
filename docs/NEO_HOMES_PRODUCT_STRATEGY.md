@@ -58,6 +58,8 @@ Web surfaces are reserved for protected operations or evidence that WhatsApp can
 
 Every consequential step is reviewable and resumable. Publishing a listing, activating a paid urgency benefit, sending a targeted alert, reporting abuse, and sharing contact details require the current actor, subject, state, and versioned action boundary.
 
+A notification setting save waits if account erasure has locked that person’s record. If erasure completes, the app receives HTTP 401 and asks the person to sign in again. The save cannot recreate a deleted setting. The privacy and notifications test checks both first-time saves and changes to existing settings, and verifies that another person can still save.
+
 ### Connected app discovery and forwarded listings
 
 The app can browse current published apartments independently of saved requests, using the same listing records and rental budget meanings. Browsing is available to guests and never enables WhatsApp alerts. Saving a request and consenting to alerts are explicit actions. Direct WhatsApp searches can return suitable apartments before alert consent; automatic listing alerts require a current active matching request and enabled preferences at delivery time.

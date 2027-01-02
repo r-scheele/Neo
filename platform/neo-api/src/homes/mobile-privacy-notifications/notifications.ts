@@ -74,12 +74,15 @@ export async function updateHomesNotificationPreference(
   return db.withAdvisoryLock(preferenceLock(input.tenantId,input.participantId,input.kind), async () => {
   const kind = await homesNotificationKind(db, input.kind);
   const now = input.now ?? new Date().toISOString();
-  await db.execute(
-    `INSERT INTO homes_mobile_notification_preferences (tenant_id, participant_id, kind, enabled, updated_at)
-     VALUES ($1, $2, $3, $4, $5)
+  // The session was read earlier: wait for an erasure in progress, and save no setting for an erased person.
+  const saved = await db.execute(
+    `WITH person AS (SELECT id FROM homes_participants WHERE id = $2 AND tenant_id = $1 AND erased_at IS NULL FOR KEY SHARE)
+     INSERT INTO homes_mobile_notification_preferences (tenant_id, participant_id, kind, enabled, updated_at)
+     SELECT $1, person.id, $3, $4::boolean, $5 FROM person
      ON CONFLICT (tenant_id, participant_id, kind) DO UPDATE SET enabled = EXCLUDED.enabled, updated_at = EXCLUDED.updated_at`,
     [input.tenantId, input.participantId, kind, input.enabled, now],
   );
+  if (Number(saved.changes) === 0) throw new Error("Sign in with your WhatsApp number to continue.");
   if (kind === "inspection_opportunity") await db.execute("UPDATE homes_inspection_provider_preferences SET alerts=$1,version=version+1,updated_at=$2 WHERE tenant_id=$3 AND participant_id=$4 AND alerts<>$1", [input.enabled,now,input.tenantId,input.participantId]);
   return { kind, enabled: input.enabled };
   });

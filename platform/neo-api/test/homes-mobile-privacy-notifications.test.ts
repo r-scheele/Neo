@@ -882,6 +882,47 @@ test("token handover and revoke wait for already-admitted sends and prevent late
  }finally{await db.close();}
 });
 
+test("a notification setting saved during an erasure is refused and leaves no row", async () => {
+  const db = openTestDatabase();
+  try {
+    await runMigrations(db);
+    const { deleteHomesParticipantData } = await import("../src/homes/homes-privacy");
+    const { homesErasureAuthority } = await import("./homes-erasure-fixture");
+    const save = (participantId: string, enabled: boolean) =>
+      updateHomesNotificationPreference(db, { tenantId: TENANT, participantId, kind: "match_alert", enabled, now: NOW });
+    for (const [index, existing] of [false, true].entries()) {
+      const person = await seedParticipant(db, `+234800000089${index + 1}`);
+      if (existing) await save(person, true);
+      const authority = await homesErasureAuthority(db, TENANT, person);
+      // Start the save outside the erasure transaction, on a separate connection.
+      const start = AsyncLocalStorage.bind(() => assert.rejects(save(person, false), {
+        message: "Sign in with your WhatsApp number to continue.",
+      }));
+      let refused!: Promise<void>;
+      await db.transaction(async tx => {
+        await tx.query("SELECT id FROM homes_participants WHERE id=$1 FOR UPDATE", [person]);
+        refused = start();
+        for (let attempt = 0; ; attempt++) {
+          const blocked = await tx.queryOne(
+            "SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid)) LIMIT 1",
+          );
+          if (blocked) break;
+          assert.ok(attempt < 200, "the save waits for this erasure");
+          await new Promise(resolve => setTimeout(resolve, 25));
+        }
+        await deleteHomesParticipantData(tx, {
+          tenantId: TENANT, participantId: person, actorId: "fixture", sourceEventId: `erase-${index}`, traceId: "test", authority, now: NOW,
+        });
+      });
+      await refused;
+      assert.deepEqual(await db.query("SELECT kind FROM homes_mobile_notification_preferences WHERE participant_id=$1", [person]), []);
+    }
+    const other = await seedParticipant(db, "+2348000000890");
+    assert.deepEqual(await save(other, false), { kind: "match_alert", enabled: false });
+    assert.deepEqual(await save(other, true), { kind: "match_alert", enabled: true });
+  } finally { await db.close(); }
+});
+
 test("kind opt-out shares admission locking for absent and existing preference rows",async()=>{
  const db=openTestDatabase();await runMigrations(db);
  try{
