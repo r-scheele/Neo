@@ -42,6 +42,9 @@ also fails when this table and the code differ.
   paid and wants it checked goes to their order or pending payment as before. If they typed an order number, that order is looked up instead of saying "No",
   even when the planner also read the message as a goodbye. This holds while shopping is available and no order is waiting for
   payment or for a typed step, such as the delivery address; those come first. A forwarded message is not read as the person's own question.
+- Leaving a home search for another time is not returning to it. The planner names it with the purpose `leave_home`, whatever the
+  wording, and also when it read the message as a goodbye. Neo says the search is still saved, shows no buttons and changes
+  nothing. It names the search only when there is exactly one it can mean. This covers home searches only.
 - Checkout, a payment claim and the shop attention list are offered only when they can be used: checkout is available, an
   order is waiting for payment, or the attention list is switched on.
 - Exact shop commands such as "View orders" go straight to their handler without a model call. The handler refuses anyone who
@@ -59,7 +62,7 @@ also fails when this table and the code differ.
 | `conversation` | Talk, answer a question, give advice, or explain Neo itself. | Always | Anyone. | None. It changes nothing. | A reply. | Say plainly that it could not answer. |
 | `human_support` | Hand over to a person on the Neo team. | Always | The verified sender, for their own conversation. | None. | An open support case. | Say the request was not sent. |
 | `privacy` | Take a request to delete the person's Neo data. | Always | The verified sender, for their own data. | A separate explicit confirmation. | A recorded request, never a claim that deletion is complete. | Say nothing was deleted. |
-| `homes` | Look for a home to rent, return to a rental search they already have, or be told when one turns up. | This number can search rentals | The verified sender, for their own searches. | Saving a search and turning alerts on are each confirmed. | Published listings that match, or that there are none. | Keep the search and say what is missing. |
+| `homes` | Look for a home to rent, return to a rental search they already have, leave it for later, or be told when one turns up. | This number can search rentals | The verified sender, for their own searches. | Saving a search and turning alerts on are each confirmed. | Published listings that match, or that there are none. | Keep the search and say what is missing. |
 | `reminders` | Remind the person of something at a time. | Private turns are on for this number | The verified sender, for their own reminders. | The reminder is shown and confirmed before it is saved. | A saved reminder and whether it can be delivered. | Say nothing was saved and ask for the missing part. |
 | `activities` | Show or change something Neo is already keeping or doing for them. | Private turns are on for this number | The verified sender, for their own activities. | Each change is confirmed by the activity it belongs to. | The activities that exist, or one short question when two fit. | Say nothing changed. |
 | `shopping` | Find and compare products to buy, and keep a cart. | Commerce is on | Anyone may search. A cart belongs to the verified sender. | None to search or change a cart. Ordering is its own step. | Products that are listed now, with their real price and stock. | Say nothing matched and keep the request. |

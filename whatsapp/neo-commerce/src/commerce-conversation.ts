@@ -89,7 +89,7 @@ import { bindChoices, choiceSubjectVersion, isBoundControlId, resolveBoundChoice
 import { AsyncLocalStorage } from "node:async_hooks";
 
 const CONVERSATION_HISTORY_MAX_AGE_MS = 90 * 86_400_000;
-export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v11" as const;
+export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v16" as const;
 
 const SHOP_PRODUCTS_CHOICE: FeatureChoice = { feature: "shopping", id: "Shop products", title: "Shop products" };
 
@@ -1111,14 +1111,15 @@ export async function ingestWhatsAppWebhook(
   if (purpose && purpose !== "answer" && purpose !== "unproven_payment" && openTurn && canStartPrivateTurn && !navigation && !itemSearch
       && plan.intent === "unknown" && !plan.semanticDelta && !plan.requiredTools?.length
       && !plan.intents?.some(intent => intent.type !== "unknown" && intent.type !== "general_conversation")
-      && (!plan.conversationalAct || plan.conversationalAct === "none" || plan.conversationalAct === "chat")
+      && (!plan.conversationalAct || plan.conversationalAct === "none" || plan.conversationalAct === "chat"
+        || (purpose === "leave_home" && plan.conversationalAct === "closing"))
       && (plan.defaultedClarification || (!plan.needsClarification && !plan.clarificationQuestion?.trim()))
       && !plan.missingInformation?.length
       && !plan.requiresConfirmation && !plan.confirmationProvided && !plan.proposedStateChanges?.length
       && !savedRequestOwned && !privateReply && !jobTurn && !sellerContact && !priceSearch && !savedRequestPrompt
       && !requestedOrderRemedy && !nativeReturnContinuation && !nativePaymentReceipt && !explicitOrderTracking
       && plan.action === "none" && plan.selectionIndex === 0 && !plannerRecovery) {
-    if (purpose === "resume_home" || purpose === "request_home_alert") {
+    if (purpose === "resume_home" || purpose === "leave_home" || purpose === "request_home_alert") {
       privateTurn = await preparePrivateTurn(db, event, now, input, purpose);
     }
     privateTurn ??= async () => ({ messageType: "text", body: purpose === "request_reminder"
@@ -13010,7 +13011,7 @@ function conversationPlannerMessages(input: ConversationPlannerInput): Array<{ r
           requiresConfirmation: "boolean for consequential actions",
           confirmationProvided: "boolean; true only when the latest user message explicitly confirms the consequential action",
           responsePlan: "short factual reply plan after tool results",
-          purpose: "Use resume_home only to explicitly return to a rental search, request_home_alert to ask for future rental matches, request_reminder for a timed reminder, unclear_action for an unresolved request to change a saved activity or arrange future contact, unproven_payment when they ask Neo to confirm, approve, mark or record a payment or order that they say did not happen or cannot show, or ask whether Neo would. Someone who says they paid and wants it checked is not unproven_payment. Use answer for advice, status, quoted text and all other turns. Never infer confirmation from a purpose.",
+          purpose: "Use resume_home only to explicitly return to a rental search now, leave_home when they want to leave a rental search for another time and need nothing done now, request_home_alert to ask for future rental matches, request_reminder for a timed reminder, unclear_action for an unresolved request to change a saved activity or arrange future contact, unproven_payment when they ask Neo to confirm, approve, mark or record a payment or order that they say did not happen or cannot show, or ask whether Neo would. Someone who says they paid and wants it checked is not unproven_payment. Use answer for advice, status, quoted text and all other turns. Never infer confirmation from a purpose.",
           conversationalAct: "about_neo for questions about Neo itself, chat for any other conversation that is not a task (including questions about the user themself), closing when the user is wrapping up, otherwise none; with buyer_discovery, about_neo or chat when the buying message also asks a question the search will not answer",
           catalogueOverview: "true when a buyer wants to see what is on Neo in general without naming a product or category",
         },

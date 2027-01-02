@@ -365,6 +365,9 @@ Run `node --import tsx --test test/property-interest.test.ts` to check these cas
 Asking about interest does not grant permission. Test this locally with
 `node --import tsx --test --test-name-pattern='signed rental interest' test/open-staging-customers.test.ts` from `platform/neo-api`.
 
+After a saved search, send “Let’s come back to this apartment search later”, or the same thing in your own words. Neo says the search is still saved and names it.
+It shows no “Check now” button and changes nothing. “Any updates on the apartment?” opens the search again later.
+
 Give the details of a home in any order and over several messages: “I need an apartment”, **Rent**, “Apartment for Ilorin, two bedroom, 500k per annum”.
 Neo asks only for what is missing, for example “So far I have: two bedroom flat, Abuja. What yearly rent limit should I check?”.
 The details wait with that question for a day. Nothing is saved until the area, type and rent are there, and the saved search starts as a draft with no alerts.

@@ -562,12 +562,15 @@ export async function propertyAlertsPaused(db: AppDatabase, userId: string, now:
 
 // A planner hint can display the existing versioned control, never press it or advance a step.
 export async function reviewHomeFocus(db: AppDatabase, input: Intent & { userId: string; now: string },
-  purpose: "resume_home" | "request_home_alert", available: boolean, target?: HomeTarget & { check?: boolean }): Promise<Reply> {
+  purpose: "resume_home" | "leave_home" | "request_home_alert", available: boolean, target?: HomeTarget & { check?: boolean }): Promise<Reply> {
   const { focus, homesBrowseTenantId: tenantId, userId, now } = input;
-  const clarify = { body: "Which home search do you mean? Nothing changed." };
+  const leaving = purpose === "leave_home";
+  const clarify = { body: leaving ? "Okay, we can come back to it later. Nothing changed." : "Which home search do you mean? Nothing changed." };
   if (!focus || !tenantId || (target && (purpose !== "resume_home" || !target.id || !Number.isSafeInteger(target.version)))) return clarify;
   const row = await current(db, input, target);
   if (!row || row.ambiguous || (!target && await otherHomeSearch(db, userId, now))) return clarify;
+  // A home Neo is still asking about may be the one they mean, so the saved one is not named.
+  if (leaving && await openPrompt(db, input, userId)) return clarify;
   const scope = { actorUserId: userId, chatSessionId: focus.sessionId, tenantId, routeId: input.routeId };
   const reference = { kind: "home", id: row.id, version: row.version };
   if (purpose === "request_home_alert" && resolveFocus({ scope, now, focus: focus.current,
@@ -585,6 +588,7 @@ export async function reviewHomeFocus(db: AppDatabase, input: Intent & { userId:
     return target ? { body } : { body, choices: propertyActivityChoices(row) };
   }
   focus.next = focus.current;
+  if (leaving) return { body: `Okay, we can come back to it later. Your search is still saved: ${homeNamed(search)}. Ask “Any updates on the apartment?” to check again.` };
   if (row.status !== "draft" || row.step !== "results") return { body: body + " Nothing changed." };
   if (!available || await propertyAlertsPaused(db, userId, now))
     return { body: body + " WhatsApp alerts are unavailable right now. Nothing changed." };
@@ -592,9 +596,13 @@ export async function reviewHomeFocus(db: AppDatabase, input: Intent & { userId:
     choices: buttons(search, "results").filter(b => b.title === "Notify me") };
 }
 
-function summary(search: Partial<HomesSearchSubscription>) {
+function homeNamed(search: Partial<HomesSearchSubscription>) {
   return `${search.apartmentType} in ${search.areaLabel}, up to ${formatNaira(search.maxRentMinorUnits!)} a year`
-    + (search.preferences ? `, preferably ${search.preferences}` : "") + ". Extra fees aren’t included.";
+    + (search.preferences ? `, preferably ${search.preferences}` : "");
+}
+
+function summary(search: Partial<HomesSearchSubscription>) {
+  return homeNamed(search) + ". Extra fees aren’t included.";
 }
 
 async function hasPublishedRentals(db: AppDatabase, tenantId: string, now: string) {
