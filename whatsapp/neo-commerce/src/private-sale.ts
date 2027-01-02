@@ -78,23 +78,30 @@ export function saleDescription(body: string) {
   if (fields?.condition && fields.priceKobo && valid(fields)) return fields;
 }
 
-const NEGATIVE = /\b(?:not|never|avoid|refrain|stop|without|no be|no (?:make|set|change|put))\b|n['’]t\b|\bdont\b/i;
-
 /** Sent instead of a written reply that sounds as if an item for sale was changed. */
 export const SALE_UNCHANGED = "I haven’t changed anything on your item for sale. To change a detail, send it on its own, for example “Price 330k”. If you meant something else, please ask me again.";
+const AMOUNT = "(?:₦\\s*\\d|\\d[\\d,.]*\\s*(?:k|m|naira)\\b|\\d{1,3}(?:,\\d{3})+)", CHANGED = "(?:updated|changed|adjusted|revised|corrected|edited|renamed|replaced|reduced|lowered|increased|raised)";
 /**
- * Whether a written reply, sent to someone with an item for sale, says or suggests that the item was changed. Only code changes an
- * item, so no such reply is true. A reply that looked something up may quote a price and say “now”; one that did not has no source for it.
+ * Whether a written reply says that an item for sale was changed. Only code changes one, so no such reply is true. It has to be about the
+ * item: one of `names`, or its listing, price or another detail. `lookedUp`: the reply read something up, so it may quote a price.
  */
-export function claimsSaleChange(reply: string, message: string, lookedUp: boolean): boolean {
-  const said = (reply.match(/[^.!?\n]+(?:[.!?](?!\s|$)[^.!?\n]*)*/g) ?? []).filter(part => !NEGATIVE.test(part) && !/\bcannot\b/i.test(part)).join(". ");
-  const finished = /\b(?:done|sorted|updated|changed|adjusted|revised|corrected|edited|renamed|replaced)\b/i;
-  if (lookedUp) return /^\W*(?:done|sorted|updated|changed)\b/i.test(said) || /\byour\b[^.!?]*\b(?:(?:is|are) now|(?:has|have) been)\b/i.test(said);
-  const money = /₦\s*\d|\d\s*(?:k|m|naira)\b|\d{1,3}(?:,\d{3})+/i;
-  if (finished.test(said) && (money.test(said) || /\b(?:price|listing|draft|item|phone|storage|battery|condition|area|location|faults?)\b/i.test(said))) return true;
-  if (/\b(?:price|storage|battery|condition|area|location)\b[^.!?]{0,40}\b(?:now|set)\b|\bnow\s+(?:at\s+|for\s+)?₦/i.test(said)) return true;
-  // They gave a figure, and the reply answers with an amount nobody looked up.
-  return money.test(said) && /\d/.test(message) && !/\?|^\s*(?:what|how|is|are|do|does|should|which|why|when|where|who)\b/i.test(message);
+export function claimsSaleChange(reply: string, names: string[], lookedUp: boolean): boolean {
+  const words = names.flatMap(name => name.match(/\p{L}[\p{L}\d]{2,}/gu) ?? []);
+  const item = `(?:${["listing", "draft", "advert", "item", "price", ...words].join("|")})(?:['’]s)?\\b`, detail = `(?:condition|storage|battery|area|location|faults?|${item})`;
+  const claims = [
+    // “I’ve updated the price”, “I don change am to ₦330,000”.
+    `\\bI(?:['’]ve| have| don)?(?: just| now| already| also)* (?:${CHANGED}|set|update|change|adjust|reduce|increase) (?:(?:the |your |its |this )?(?:[\\w-]+ ){0,2}${detail}|(?:it|am) (?:to|at) ${AMOUNT})`,
+    // “Your iPhone is now ₦330,000”, “your listing has been updated”.
+    `\\byour (?:[\\w-]+ ){0,2}${item}(?: [\\w-]+){0,3} (?:(?:is|are) now (?:set |listed |priced |going )?(?:to |at |for )?${AMOUNT}|(?:is|are|has been|have been|don)(?: now| just| already)* ${CHANGED}\\b)`,
+    `\\bthe (?:new |asking )?(?:listing|draft|price) has been(?: now| just| already)* ${CHANGED}\\b`,
+    ...(lookedUp ? [] : [`\\b(?:the (?:new |asking )?)?price (?:is|don be) now (?:set )?(?:to |at )?${AMOUNT}`]),
+  ].map(claim => new RegExp(claim, "iu"));
+  // “Done! The price is ₦330,000.”
+  if (new RegExp(`^\\W*(?:all )?(?:done|sorted|updated|changed|set)\\b[^]*\\b(?:your |the )(?:[\\w-]+ ){0,2}${item}`, "iu").test(reply)) return true;
+  return (reply.match(/[^.!?\n]+(?:[.!?](?!\s|$)[^.!?\n]*)*/g) ?? []).some(sentence => claims.some(claim => {
+    const at = sentence.search(claim);
+    return at >= 0 && !/\b(?:if|once|when|after|until|unless)\b/i.test(sentence.slice(0, at));
+  }));
 }
 
 const names = { name: "Name", priceKobo: "Price", condition: "Condition", storageGB: "Storage", batteryHealthPercent: "Battery", faults: "Faults", area: "Area" };
@@ -172,20 +179,22 @@ export const leftOut = (refused: string[]) => refused.length ? " I couldn’t us
 
 /**
  * What they are selling in this chat that can still be changed, for the planner to read: the item not saved yet and their private drafts.
- * `references` is filled with the saved draft each id stands for, so the planner never sees a database id.
+ * `opened` is the saved draft this chat has open, which the planner is told. `found` is filled with what each id stands for, so the planner
+ * never sees a database id.
  */
 export async function openSales(tx: AppDatabase, input: { userId: string; tenantId: string; routeId: string; sessionId?: string; now: string;
-  control?: Control; references: Map<string, string> }): Promise<OpenItem[]> {
-  const { userId, tenantId, routeId, sessionId, control, references } = input, draft = control?.draft, items: OpenItem[] = [];
+  control?: Control; opened?: string; found: Map<string, { name: string; reference?: string }> }): Promise<OpenItem[]> {
+  const { userId, tenantId, routeId, sessionId, control, found } = input, draft = control?.draft, items: OpenItem[] = [];
   if (draft && sessionId && !draft.reference && control.expiresAt > Date.parse(input.now) && draft.userId === userId && draft.tenantId === tenantId && draft.routeId === routeId) {
     const fields = await unsavedItem(tx, sessionId, draft);
+    if (fields?.name) found.set(UNSAVED_SALE, { name: fields.name });
     if (fields?.name) items.push({ id: UNSAVED_SALE, kind: "item_for_sale", label: "an item they are selling, not saved yet: " + preview(fields, 0), waitingFor: "whether to save it as a private draft" });
   }
   for (const [index, { reference }] of (await listChatDrafts(tx, userId, tenantId)).entries()) {
     const saved = await readChatDraft(tx, userId, reference), id = "sale_draft_" + (index + 1);
     if (!saved) continue;
-    references.set(id, reference);
-    items.push({ id, kind: "item_for_sale", label: "a private draft of an item they are selling: " + preview(saved.fields, saved.photoCount) });
+    found.set(id, { reference, name: saved.fields.name ?? "" });
+    items.push({ id, kind: "item_for_sale", label: "a private draft of an item they are selling" + (reference === input.opened ? ", open in this chat now: " : ": ") + preview(saved.fields, saved.photoCount) });
   }
   return items;
 }

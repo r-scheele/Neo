@@ -52,9 +52,9 @@ export function privateRouteAllowed(route: ChannelRoute, phone: string, staging?
  * The read is rolled back, never committed: after a lost connection the worker retries a message only while its turn has saved nothing.
  */
 export async function openItemsFor(db: AppDatabase, event: WhatsAppInboundWebhookEvent, now: string, homesBrowseTenantId: string | undefined,
-  chat: { sessionId?: string; inboundEventId?: string; sales?: Pick<Parameters<typeof openSales>[1], "control" | "references"> } = {}): Promise<OpenItem[] | undefined> {
+  chat: { sessionId?: string; inboundEventId?: string; sales?: Pick<Parameters<typeof openSales>[1], "control" | "opened" | "found"> } = {}): Promise<OpenItem[] | undefined> {
   const route = event.channelRoute, phone = canonicalParticipantPhoneKeyOf(event.fromPhoneNumber);
-  if (!route || !phone || event.messageType !== "text") return;
+  if (!route || !phone) return;
   const read = async (open: (tx: AppDatabase, userId: string) => Promise<OpenItem[]>): Promise<OpenItem[]> => {
     try {
       let items: OpenItem[] = [];

@@ -19,7 +19,7 @@ const ALL = /^(?:(?:please|abeg)[, ]+)?(?:(?:can you |could you )?(?:show|see|vi
 const NUMBER = /^(?:(?:show|open)(?: me)? )?(?:listing|draft) #?([1-9]\d{0,2})$/i;
 const REFERENCE = /^listing:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/;
 const back = { id: "listing:all", title: "My listings" };
-/** A change for an item that was not among the ones for sale this turn. No other item is offered in its place. */
+/** A change for an item that was not among the ones for sale this turn, or is no longer a draft. No other item is offered in its place. */
 export const ITEM_NOT_FOUND: PrivateReply = { body: "I couldn’t find the item you mean among the ones you can change here, so nothing was changed. Open it from My listings, then send the change again.", choices: [back] };
 const unavailable = "I can’t show your listings here. Nothing was changed.";
 
@@ -29,8 +29,8 @@ const keepPrice = "Keep old price";
 const confirmChange = "Confirm change";
 const keepDetails = "Keep old details";
 const onlyPrice = (fields: SaleValues) => Object.keys(fields).join() === "priceKobo";
-/** A change to a saved draft that the planner read. `reference`: the draft it named. `open`: the one this chat saved last. */
-export type AskedChange = { change?: SaleChange; reference?: string; open?: string };
+/** A change to a saved draft that the planner read. `reference`: the draft it named. `open`: the one this chat saved last. `unsaved`: an item not saved yet is open too. */
+export type AskedChange = { change?: SaleChange; reference?: string; open?: string; unsaved?: boolean };
 export type ListingIntent = { view: "price"; amount: string } | { view: "confirm" | "keep"; id?: string } | { view: "all" } | { view: "item"; reference: string } | { view: "number"; number: number; title?: string };
 
 export function listingIntent(event: WhatsAppInboundWebhookEvent, previous?: PriceState): ListingIntent | undefined {
@@ -162,18 +162,21 @@ export async function listingView(tx: AppDatabase, event: WhatsAppInboundWebhook
     if (!turn) return stale;
     const mine = previous && previous.userId === userId && previous.tenantId === route.tenantId && previous.routeId === route.routeId && previous.expiresAt > now ? previous : undefined;
     const drafts = rows.filter(row => row.state === "draft" && row.revision != null);
-    const other = drafts.find(row => row.reference === asked!.reference);
-    // The draft they opened, then the one this chat saved last unless they named another, then their only one. With several, they choose.
-    const last = drafts.find(row => row.reference === asked!.open && (!other || other === row))?.reference;
-    const opened = mine?.target?.reference ?? last ?? (drafts.length === 1 ? drafts[0].reference : undefined);
-    const row = drafts.find(row => row.reference === opened);
-    if (!opened || (other && other !== row)) {
+    // Read again here, because an item can be listed or removed while the planner is answering. Only the item it named can change.
+    const row = drafts.find(row => row.reference === asked!.reference);
+    if (asked!.reference ? !row : !drafts.length && !asked!.unsaved) return ITEM_NOT_FOUND;
+    // The draft they opened, or else the one this chat saved last, or their only one. If that one is no longer a draft, no other one is open.
+    const open = mine ? mine.target?.reference : asked!.open ?? (drafts.length === 1 ? drafts[0].reference : undefined);
+    if (!row || row.reference !== open) {
       turn.next = mine && { ...mine, review: undefined };
-      return { body: "I haven’t changed anything. " + (row ? `The item open here is ${nameOf(row)}. Open the other one first, then send the change again:` : "Which one? Open it first, then send the change again:")
-        + "\n" + drafts.filter(item => item !== row).slice(0, 10).map(item => `Listing ${item.number} · ${nameOf(item)}`).join("\n"), choices: [back] };
+      const shown = row && mine?.target && drafts.find(item => item.reference === open), others = drafts.filter(item => item !== shown).slice(0, 10);
+      return { body: "I haven’t changed anything. " + (shown ? `The item open here is ${nameOf(shown)}. Open the other one first, then send the change again:`
+        : "Which one?" + (others.length ? " Open it first, then send the change again:" : ""))
+        + others.map(item => `\nListing ${item.number} · ${nameOf(item)}`).join("")
+        + (!row && asked!.unsaved ? "\nFor the item you haven’t saved yet, send its name with the change." : ""), choices: [back] };
     }
-    const draft = row && await readChatDraft(tx, userId, row.reference);
-    if (!row || !draft || draft.version !== row.revision || (mine?.target && mine.target.version !== row.revision)) return stale;
+    const draft = await readChatDraft(tx, userId, row.reference);
+    if (!draft || draft.version !== row.revision || (mine?.target && mine.target.version !== row.revision)) return stale;
     const state = { userId, tenantId: route.tenantId, routeId: route.routeId, expiresAt: now + 15 * 60_000, target: { reference: row.reference, version: draft.version } };
     const { fields, refused } = saleDetails(asked!.change, draft.fields);
     if (Object.keys(fields).length) return ask(row, state, draft.fields, fields, leftOut(refused));

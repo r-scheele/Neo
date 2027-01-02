@@ -75,7 +75,7 @@ test("a saved draft changes only after its owner confirms what the planner read"
   await send("yes");
   assert.equal((await drafts())[0].priceKobo, 35_000_000);
 
-  const mixed = await change({ priceNaira: 340_000, storageGB: 256, condition: "refurbished" });
+  const mixed = await change({ priceNaira: 340_000, storageGB: 256, condition: "refurbished" }, "sale_draft_1");
   assert.match(mixed.text, /Price: ₦350,000\.00 to ₦340,000\.00\nCondition: used to refurbished\nStorage: 128GB to 256GB/);
   assert.deepEqual(mixed.buttons.map(button => button.title), ["Confirm change", "Keep old details"]);
   const confirm = mixed.buttons[0].id;
@@ -87,7 +87,7 @@ test("a saved draft changes only after its owner confirms what the planner read"
   // The same tap again writes nothing, and this chat still holds the draft's current version.
   await send(confirm, undefined, { messageType: "interactive" });
   assert.equal((await drafts())[0].priceKobo, 34_000_000);
-  assert.match((await change({ area: "Basin" })).text, /Area: Tanke to Basin/);
+  assert.match((await change({ area: "Basin" }, "sale_draft_1")).text, /Area: Tanke to Basin/);
 });
 
 test("with several drafts the owner opens one first, and a change for another one is not made", async () => {
@@ -122,15 +122,15 @@ test("nothing is written or claimed when there is no new value, a value cannot b
   }
   await send("Save private draft");
   for (const value of [undefined, { priceNaira: 350_000 }, { priceNaira: -5 }, { name: "call 08031234567" }]) {
-    assert.match((await change(value)).text, /haven’t changed anything.*iPhone 13.*350,000/s);
+    assert.match((await change(value, "sale_draft_1")).text, /haven’t changed anything.*iPhone 13.*350,000/s);
   }
   // Part of it can be used: that part is shown, and the other is named.
-  assert.match((await change({ priceNaira: 340_000, batteryPercent: 400 })).text, /350,000.*340,000.*couldn’t use the new battery/s);
+  assert.match((await change({ priceNaira: 340_000, batteryPercent: 400 }, "sale_draft_1")).text, /350,000.*340,000.*couldn’t use the new battery/s);
   await db.execute("UPDATE personal_web_submissions SET revision=revision+1 WHERE user_id=(SELECT id FROM users WHERE phone_number=$1)", ["+2348011119005"]);
   assert.match((await send("yes")).text, /open My listings again\. Nothing was changed/);
   assert.equal((await drafts())[0].priceKobo, 35_000_000);
   // A review answered after it ran out.
-  assert.match((await change({ priceNaira: 340_000 })).text, /350,000.*340,000/s);
+  assert.match((await change({ priceNaira: 340_000 }, "sale_draft_1")).text, /350,000.*340,000/s);
   t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 16 * 60_000 });
   assert.match((await send("Confirm price")).text, /open My listings again\. Nothing was changed/);
   assert.equal((await drafts())[0].priceKobo, 35_000_000);
@@ -140,17 +140,30 @@ test("values nobody confirmed stay out of the replay record and the planner's se
   const { send, change, seen } = chat("+2348011119006");
   await send(START);
   const { result } = await change({ area: "Zangwell" }, "sale_item");
-  const [kept] = await db.query<{ envelope: string }>("SELECT row_to_json(e)::text AS envelope FROM conversation_replay_envelopes e WHERE message_event_id=(SELECT id FROM message_events WHERE chat_session_id=$1 AND direction='inbound' ORDER BY created_at DESC LIMIT 1)", [result.session.id]);
-  assert.ok(kept);
-  const planner = JSON.parse(kept.envelope);
-  assert.doesNotMatch(JSON.stringify(planner.planner_json ?? planner.planner ?? planner), /"area":\s*"Zangwell"/);
+  const [kept] = await db.query<{ envelope_json: string }>("SELECT envelope_json FROM conversation_replay_envelopes WHERE message_event_id=(SELECT id FROM message_events WHERE chat_session_id=$1 AND direction='inbound' ORDER BY created_at DESC LIMIT 1)", [result.session.id]);
+  const envelope = JSON.parse(kept.envelope_json);
+  // Every place that holds it, by name. Only the reply they were sent may.
+  const places: string[] = [];
+  const look = (value: unknown, path: string) => {
+    if (typeof value === "string" && value.includes("Zangwell")) places.push(path);
+    else if (value && typeof value === "object") for (const [key, part] of Object.entries(value)) look(part, path + "." + key);
+  };
+  look(envelope, "");
+  assert.equal(envelope.planner.proposedOutput.purpose, "change_sale");
+  assert.ok(places.length && places.every(place => place.startsWith(".response")), places.join());
   await send("what is the weather like", { conversationalAct: "chat" });
   assert.doesNotMatch(JSON.stringify(seen.at(-1)?.session), /Zangwell/);
   assert.match(JSON.stringify(seen.at(-1)?.openItems), /Zangwell/);
 });
 
 test("a written reply never says an item was changed", async () => {
-  for (const claim of ["Done! Your iPhone is now ₦330,000.", "I’ve updated the price to ₦330,000."]) assert.ok(claimsSaleChange(claim, "make am 330", false), claim);
+  for (const claim of ["Done! Your iPhone is now ₦330,000.", "I’ve updated the price to ₦330,000.", "I have changed your iPhone 13's price.", "I don change am to ₦330,000.", "Your listing has been updated.",
+    "All set, your iPhone goes for 330.", "The price is now ₦330,000.", "No wahala. I've just lowered the asking price, don't worry.", "Sorted! The price is 330k."]) assert.ok(claimsSaleChange(claim, ["iPhone 13"], false), claim);
+  for (const answer of ["Keep the software updated and lower the brightness. If the battery is old, get it replaced.", "Try ₦100,000 for needs, ₦60,000 for wants and ₦40,000 in savings.", "Each person pays ₦15,000.",
+    "The area is now very busy.", "Your battery is now 5 years old, so it drains fast.", "I haven’t changed the price.", "Your price has not been changed.", "Once I’ve updated the price, I’ll tell you.", "Done! Your budget is ₦200,000.",
+    "The price of fuel is now ₦1,000.", "Your iPhone is a good phone. Prices have changed this year.", "To change the price, send “Price 330k”."]) assert.ok(!claimsSaleChange(answer, ["iPhone 13"], false), answer);
+  assert.ok(!claimsSaleChange("The price is now ₦1,200,000 on Jumia.", ["iPhone 13"], true), "an answer that looked something up may quote a price");
+  assert.ok(claimsSaleChange("I’ve updated your listing.", ["iPhone 13"], true));
   const { send, drafts } = chat("+2348011119007", "Done! I’ve updated the price of your iPhone to ₦330,000.");
   await send(START);
   await send("Save private draft");

@@ -131,7 +131,7 @@ Offering a capability is not permission to act. Each handler checks ownership, v
 
 The planner also gets `openItems`: what this person has open with Neo on this number, read from their own records, and what Neo is
 waiting for. For now that is the home search they saved in this chat, each question about a home while Neo still takes its answer, the item
-they are selling that is not saved yet, and up to five private drafts saved from chat.
+they are selling that is not saved yet, and up to five private drafts saved from chat. The draft open in this chat is marked as open.
 A search made only in the app is not listed.
 
 - **Written from the record's own fields**: a home's type, area and rent limit, or an item's name, storage, condition, price, area, battery
@@ -239,7 +239,7 @@ activate alerts or send reminders by itself.
 
 Native can choose `change_sale` only while `openItems` shows an item for sale. It can still start another sale then. As with the other planner, a message
 it did not understand drops `saleChange`, so nothing is changed or shown for confirmation. Both planners are told to answer `not_listed` for an
-item that `openItems` does not show. Code refuses that, and any other ID not shown this turn.
+item that `openItems` does not show. Code refuses that, any other ID not shown this turn, and a draft listed or removed since. With no ID it asks which item.
 
 Check for `neo-native-router-v2` and `neo-native-decision-v1` in planner records. Run
 `node --import tsx --test test/native-*.test.ts` from the API with an isolated test database.
