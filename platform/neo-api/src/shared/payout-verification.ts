@@ -274,12 +274,23 @@ export async function activePayoutRecipientForOwner(db: AppDatabase, ownerType: 
 }
 
 export async function payoutVerificationQueue(db: AppDatabase): Promise<Array<{ attempt: PayoutVerificationAttempt; recipient: PayoutRecipientRecord; eligibility: PayoutEligibilityRecord }>> {
-  const rows = await db.query<AttemptRow>("SELECT * FROM payout_verification_attempts WHERE status IN ('pending_review', 'approved') ORDER BY updated_at ASC, id ASC");
+  const rows = await db.query<{ attempt: AttemptRow; recipient: RecipientRow; eligibility: EligibilityRow }>(
+    `SELECT row_to_json(a) AS attempt, row_to_json(r) AS recipient, row_to_json(e) AS eligibility
+     FROM payout_verification_attempts a
+     JOIN payout_eligibilities e ON e.owner_type = a.owner_type AND e.owner_id = a.owner_id AND e.verification_attempt_id = a.id
+     JOIN payout_recipients r ON r.verification_attempt_id = a.id
+     WHERE a.status IN ('pending_review', 'approved') AND e.status IN ('pending_review', 'cooling', 'eligible')
+     ORDER BY a.updated_at ASC, a.id ASC`,
+  );
   const result: Array<{ attempt: PayoutVerificationAttempt; recipient: PayoutRecipientRecord; eligibility: PayoutEligibilityRecord }> = [];
-  for (const attempt of rows) {
-    const recipient = await db.queryOne<RecipientRow>("SELECT * FROM payout_recipients WHERE verification_attempt_id = $1", [attempt.id]);
-    const eligibility = await db.queryOne<EligibilityRow>("SELECT * FROM payout_eligibilities WHERE owner_type = $1 AND owner_id = $2", [attempt.owner_type, attempt.owner_id]);
-    if (recipient && eligibility && eligibility.verification_attempt_id === attempt.id && ["pending_review", "cooling", "eligible"].includes(eligibility.status)) result.push({ attempt: mapAttempt(attempt), recipient: mapRecipient(recipient), eligibility: mapEligibility(eligibility) });
+  for (const [index, row] of rows.entries()) {
+    const { attempt, eligibility } = row;
+    if (rows[index - 1]?.attempt.id === attempt.id) continue;
+    // Several recipients can share an attempt. Keep the original lookup's choice in that case.
+    const recipient = rows[index + 1]?.attempt.id === attempt.id
+      ? await db.queryOne<RecipientRow>("SELECT * FROM payout_recipients WHERE verification_attempt_id = $1", [attempt.id])
+      : row.recipient;
+    if (recipient) result.push({ attempt: mapAttempt(attempt), recipient: mapRecipient(recipient), eligibility: mapEligibility(eligibility) });
   }
   return result;
 }
