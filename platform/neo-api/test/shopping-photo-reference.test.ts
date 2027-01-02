@@ -73,6 +73,15 @@ test("a rejection, a competing link or anything said after the pointer gives no 
   }
 });
 
+test("every word of a short request is a listed one, so no refusal is, and an unlisted item only means sending the photo again", () => {
+  for (const body of ["Never find shoes like this", "Avoid shoes like this on Jumia", "Skip shoes like this on Konga", "Find nothing like this", "Find anything but shoes like this",
+    "Show me anything except shoes like this on Jumia", "help me avoid shoes like this on Jumia", "Avoid this kind of shoes on Jumia", "Find this kind never", "I want this kind deleted",
+    "I want this type removed on Jumia", "Buy nothing in my photo", "Delete shoes in my photo on Jumia", "Buy them away from my photo", "Who would buy shoes like this", "Nobody like this on Jumia", "Identify item",
+    "Buy different from my photo", "Find the opposite like this", "Avoid like this on Jumia", "Get me this type removed", "Find the person in my photo", "Find a zorb like this"]) assert.equal(ask(body), undefined, body);
+  for (const body of ["shoes like this on Jumia", "find red leather shoes like this", "running shoes like this on Jumia", "looking for a phone case like this", "find men's shoes like this", "find this kind of shoe",
+    "the shoes in my photo on Jumia", "find shoes in my photo", "price of this on Jumia", "find a dress like this under 20k"]) assert.equal(ask(body), "media-1", body);
+});
+
 test("only a whole short request counts, for this person's own recent photo and a typed message", () => {
   for (const body of ["Can you find similar black sneakers?", "Can you find cheaper ones?", "abeg which shop get am for 20k", "Does Jumia sell these in red?", "the same without laces",
     "I do not want that used", "Use my photo? No, use my description", "No. Use the words I sent.", "use my photo", "Find shoes like this, but leave my photo out.", "I want to sell it"]) assert.equal(ask(body), undefined, body);

@@ -607,7 +607,7 @@ export async function ingestWhatsAppWebhook(
     : { kind: "none" as const };
   if (boundChoice.kind === "stale_tap" || boundChoice.kind === "repeat_tap" || boundChoice.kind === "repeat_publication" || boundChoice.kind === "stale_publication" || boundChoice.kind === "expired_order_card") {
     return answerTapWithoutTurn(db, {
-      event: { ...event, body: boundChoice.label },
+      event: { ...event, body: boundChoice.label }, controlId: isBoundControlId(event.body?.trim() ?? ""),
       provider, now, routeConversationIdentity, inboxEvent: input.lateEvent ? undefined : input.inboxEvent,
       respond: boundChoice.kind === "repeat_tap"
         ? (transaction, session) => repeatLastChoiceReplies(transaction, session, { provider, appUrl: input.appUrl, now, eventId: event.eventId })
@@ -13641,6 +13641,8 @@ async function resolveTurnChoice(
   const choice = session && metadata && offer ? resolveBoundChoice(offer, { sessionId: session.id, metadata, body, now }) : undefined;
   if (choice?.status === "resolved" && choice.reply.startsWith("photo:")
       && (event.forwarded || (choice.tapped && event.messageType !== "interactive"))) return { kind: "stale_tap", label };
+  // Typing “Identify item” is not a tap, and not a short request for the photo as “Find similar” is.
+  if (choice?.status === "resolved" && !choice.tapped && choice.reply === "photo:Identify item") return { kind: "none" };
   // Delivery and saved request controls act on the chat's own tap only: typed titles stay ordinary words and commands, and a
   // forwarded tap changes nothing.
   if (choice?.status === "resolved" && TAP_ONLY_REPLY.test(choice.reply)) {
@@ -13873,7 +13875,7 @@ async function isCategoryBrowsePromptCurrent(db: AppDatabase, session: ChatSessi
 /** Whatever a typed message says, it ends an earlier photo unless all of it is a short request to shop for what the photo shows. */
 const endsPhoto = (event: WhatsAppInboundWebhookEvent) => event.messageType === "text" && !asksAboutPhoto(event);
 
-/** At the start of the turn that answers the message, so no branch of it leaves the photo, or a button that reads it, usable. */
+/** Before the message is answered, with or without a turn, so no branch of it leaves the photo, or a button that reads it, usable. */
 async function forgetPhoto(db: AppDatabase, session: ChatSessionRecord): Promise<ChatSessionRecord> {
   const { pendingItemPhoto, ...metadata } = readChatMetadata(session);
   if (!pendingItemPhoto) return session;
@@ -13890,6 +13892,8 @@ async function answerTapWithoutTurn(
     now: string;
     routeConversationIdentity?: string;
     inboxEvent?: { id: string; occurredAt: string; providerSequence?: string; receiptOrder: number };
+    /** The body was a button's own ID. Sent as text it is not something a person said, so it ends nothing. */
+    controlId?: boolean;
     respond?: (transaction: AppDatabase, session: ChatSessionRecord) => Promise<TapReply>;
   },
 ): Promise<{ session: ChatSessionRecord; message: MessageEventRecord; duplicate: boolean; outboundMessage?: MessageEventRecord }> {
@@ -13905,7 +13909,8 @@ async function answerTapWithoutTurn(
       const message = await getMessageEvent(transaction, duplicate.message_event_id);
       return { session: await getChatSession(transaction, message.chatSessionId), message, duplicate: true };
     }
-    const session = await getOrCreateWhatsAppSession(transaction, event.fromPhoneNumber, now, input.routeConversationIdentity);
+    const opened = await getOrCreateWhatsAppSession(transaction, event.fromPhoneNumber, now, input.routeConversationIdentity);
+    const session = endsPhoto(event) && !input.controlId ? await forgetPhoto(transaction, opened) : opened;
     const messageId = createSortableId(new Date(now));
     await transaction.execute(
       `INSERT INTO message_events (

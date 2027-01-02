@@ -379,7 +379,7 @@ Temu, AliExpress, Amazon or SHEIN) asks to add the item to a cart, `outside-shop
 24 hours of that person's own chat, without a model or a catalogue search:
 
 - nothing has been added to any cart;
-- what they asked for, quoted, with any price limit, and that the photo they sent is in the chat;
+- what they asked for, quoted, with any price limit, and that Neo has the photo they sent, if this message did not end it;
 - the last step they can do on the shop's site, with the quantity they gave. One Jumia address ending `.html` is
   passed on as the item page; category and search pages are not.
 - for footwear with no size given, a list of sizes 38 to 45. A tap, or a typed “size 43”, is answered with the size
@@ -424,13 +424,16 @@ An earlier photo is used again in two cases only, and always for the same person
 
 - they tap a button under it, such as **Find similar**;
 - they type one short request and nothing else, such as “shoes like this on Jumia”, “how much is this” or “find similar ones”.
-  `shopping-photo-reference.ts` holds that rule. A “no”, a link, another named thing or a second sentence makes it something else.
+  `shopping-photo-reference.ts` holds that rule. Every word has to be on its short lists of request, describing
+  and item words, and none of those can turn a photo down, so “never find shoes like this” or “buy different from my photo” is not a request. An item
+  that is not listed counts as other words too, and they send the photo again. To support another item, add its word to `ITEMS`.
 
 **Any other typed message ends the photo**, whatever it says: “I do not want that used”, “use my photo? no, use my description”, “any cheaper
-ones?”, a reminder or STOP. The photo is not downloaded, its reference is removed in the same transaction as the reply (`forgetPhoto`), and its old buttons stop
+ones?”, a reminder, STOP, “listing: …”, or a button's label typed instead of tapped, such as “Identify item”. The photo is not downloaded, its reference is removed in the same transaction as the reply (`forgetPhoto`), and its old buttons stop
 working. Nothing has to recognise a refusal. The cost is that “any cheaper ones?” or “do they have it in red” no longer looks at the photo,
-and they have to send it again. “Find similar ones” does look at it. One exception: a cart reply that holds only cart words and the
-searched item, such as “please add two to my cart”, keeps the photo for the next short request.
+and they have to send it again. “Find similar ones” does look at it. One exception: a cart reply that is a single
+request, item, size, count or position, with only known cart words and the searched item, such as “please add two to my cart” or “the black
+sneakers?”, keeps the photo for the next short request. “Please add two to my cart. How much is delivery?” ends it.
 
 No planner decides this. `shown_photo`, which let the planner pick the photo from the meaning (#1097), is switched off in
 `commerce-conversation.ts`, because it could read a refusal as a request. #1121 holds the work on asking first, for when it is taken up again.

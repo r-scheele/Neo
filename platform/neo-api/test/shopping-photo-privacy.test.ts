@@ -63,7 +63,10 @@ function chat(homes = false, native?: ConversationPlanner) {
 
 // Each of these is said right after a photo. The first two are from review 7 of #1121, which read them with word rules and used the photo.
 const SAID = ["I do not want that used", "Use my photo? No, use my description", "No. Use the words I sent.", "Don't use my photo", "No download am", "Leave my photo out of it",
-  "That picture was a mistake", "Use my photo but don't share it", "Find shoes like this on Jumia, but don't use my photo", "Find similar ones, not my photo", "Should you use my photo?", "Delete my photo"];
+  "That picture was a mistake", "Use my photo but don't share it", "Find shoes like this on Jumia, but don't use my photo", "Find similar ones, not my photo", "Should you use my photo?", "Delete my photo",
+  // From review 1 of #1133: refusals shaped like a request, a listing command, and a button's label typed instead of tapped.
+  "Never find shoes like this", "Avoid shoes like this on Jumia", "Skip shoes like this on Konga", "Find nothing like this on Jumia", "Buy different from my photo", "Show me anything except shoes like this", "I want this kind deleted",
+  "listing: please leave my picture out", "Listing: please leave my picture out", "Identify item"];
 
 test("after a refusal, a mixed message or any other words, nothing reads the photo and its real button is dead", async () => {
   // A plain follow-up loses the photo too: that is the cost of not guessing.
@@ -80,7 +83,7 @@ test("after a refusal, a mixed message or any other words, nothing reads the pho
 });
 
 test("the photo button and a whole short request still use the photo", async () => {
-  for (const ask of ["tap", "Find shoes like this on Jumia", "How much is this?", "abeg find similar ones", "find the shoe in my photo"]) {
+  for (const ask of ["tap", "Find shoes like this on Jumia", "How much is this?", "abeg find similar ones", "find the shoe in my photo", "Find similar", "red leather shoes like this on Konga"]) {
     const { send, tap, photo, downloads, images } = chat();
     await send("Hi Neo");
     const similar = (await photo()).button("Find similar");
@@ -103,15 +106,17 @@ test("after the photo was used once, a refusal still ends it", async () => {
   }
 });
 
-test("a cart reply keeps the photo only when it is about nothing but the cart", async () => {
-  for (const [words, kept] of [["Please add two to my cart", true], ["Please add two to my cart but don't use my photo", false], ["Please add two to my cart, and my photo is private", false],
-    ["Please add two to my cart and leave my picture out", false], ["Please add two to my cart, ignore the image", false]] as const) {
+test("a cart reply keeps the photo only when all of it is about the cart", async () => {
+  for (const [words, kept] of [["Please add two to my cart", true], ["Please add two to my cart. How much is delivery?", false], ["Please add two to my cart now, delivery today", false], ["Please add two to my cart but don't use my photo", false],
+    ["Please add two to my cart, and my photo is private", false], ["Please add two to my cart and leave my picture out", false], ["Please add two to my cart, ignore the image", false]] as const) {
     const { send, tap, photo, stored, downloads } = chat();
     await send("Hi Neo");
     const similar = (await photo()).button("Find similar");
     await send("Find shoes like this on Jumia");
-    assert.match((await send(words)).text, /Quantity you want: 2\./, words);
-    assert.equal(/shoe-photo/.test(await stored()), kept, words);
+    const reply = (await send(words)).text;
+    assert.match(reply, /Quantity you want: 2\./, words);
+    // Neo says it has the photo only while it does.
+    assert.deepEqual([/photo you sent/.test(reply), /shoe-photo/.test(await stored())], [kept, kept], words);
     if (!kept) await tap(similar);
     await send("Find similar ones on Konga");
     assert.equal(downloads.length, kept ? 2 : 1, words);
