@@ -626,7 +626,10 @@ async function enqueueWhatsAppFailureFallback(
         "SELECT chat_session_id FROM message_events WHERE direction = 'outbound' AND provider_message_id = $1",
         [`outbox:${command.id}`],
       );
-  const replace = async (transaction: AppDatabase) => {
+  // A deletion holds the person's lock too, so it either sees the new message or is seen here.
+  const exclusively = <T>(action: (transaction: AppDatabase) => Promise<T>) => canonicalParticipantPhoneKeyOf(fallback.toPhoneNumber)
+    ? withCanonicalParticipantLock(db, fallback.toPhoneNumber, action) : db.transaction(action);
+  await exclusively(async (transaction) => {
     // An account deletion can have taken the rejected reply since. Then nothing may take its place.
     if (await transaction.queryOne("SELECT id FROM outbox_commands WHERE id = $1 AND privacy_erased_at IS NOT NULL", [command.id])) return;
     const { command: replacement } = await enqueueOutboxCommand<WhatsAppSendCommandPayload>(transaction, {
@@ -655,10 +658,7 @@ async function enqueueWhatsAppFailureFallback(
       [`outbox:${replacement.id}`, fallback.messageType, fallback.body ?? fallback.interactive?.body ?? null,
         JSON.stringify({ queued: true, commandId: replacement.id, idempotencyKey: replacement.idempotencyKey }), `outbox:${command.id}`],
     );
-  };
-  // The deletion holds this lock too, so it either sees the new message or is seen here.
-  if (canonicalParticipantPhoneKeyOf(fallback.toPhoneNumber)) await withCanonicalParticipantLock(db, fallback.toPhoneNumber, replace);
-  else await db.transaction(replace);
+  });
 }
 
 async function isSupersededConversationReply(
