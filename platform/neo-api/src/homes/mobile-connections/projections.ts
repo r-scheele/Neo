@@ -136,8 +136,7 @@ function listingSummary(scope: HomesConnectionsScope, row: HomesConnectionMatchR
   return {
     matchId: row.match_id,
     listingId: row.listing_id,
-    apartmentType: row.apartment_type,
-    areaLabel: row.lister_participant_id === scope.participantId ? row.area_label : publicHomesAreaLabel(row.area_label) ?? null,
+    ...listingTitle(scope, row),
     rentMinorUnits: row.rent_minor_units === null ? null : Number(row.rent_minor_units),
     rentPeriod: row.rent_period,
     availabilityDate: row.availability_date,
@@ -184,12 +183,70 @@ export function connectionNextStep(row: HomesConnectionMatchRow, status: HomesCo
   }
 }
 
-/** Every request the seeker sent, newest first. Feature 27 and 32. */
-export async function listSeekerInterestRequests(db: AppDatabase, scope: HomesConnectionsScope, now = new Date().toISOString()): Promise<HomesInterestRequest[]> {
-  const rows = await db.query<HomesConnectionMatchRow>(
+function seekerRows(db: AppDatabase, scope: HomesConnectionsScope) {
+  return db.query<HomesConnectionMatchRow>(
     `${REQUEST_SELECT} WHERE i.tenant_id = $1 AND i.seeker_participant_id = $2 ORDER BY i.updated_at DESC, i.id DESC LIMIT 50`,
     [scope.tenantId, scope.participantId],
   );
+}
+
+function interestedRows(db: AppDatabase, scope: HomesConnectionsScope) {
+  return db.query<HomesConnectionMatchRow>(
+    `${REQUEST_SELECT} WHERE i.tenant_id = $1 AND m.lister_participant_id = $2 AND i.status IN ('expressed', 'declined')
+      ORDER BY (i.expressed_at IS NULL), i.expressed_at DESC, i.id DESC LIMIT 50`,
+    [scope.tenantId, scope.participantId],
+  );
+}
+
+function introducedRows(db: AppDatabase, scope: HomesConnectionsScope) {
+  return db.query<HomesConnectionMatchRow>(
+    `${REQUEST_SELECT} WHERE i.tenant_id = $1 AND (m.seeker_participant_id = $2 OR m.lister_participant_id = $2) AND intro.id IS NOT NULL
+      ORDER BY intro.introduced_at DESC, intro.id DESC LIMIT 50`,
+    [scope.tenantId, scope.participantId],
+  );
+}
+
+function listingTitle(scope: HomesConnectionsScope, row: HomesConnectionMatchRow) {
+  return {
+    apartmentType: row.apartment_type,
+    areaLabel: row.lister_participant_id === scope.participantId ? row.area_label : publicHomesAreaLabel(row.area_label) ?? null,
+  };
+}
+
+/** Only the fields used by the three tabs. Details and contacts stay on their own reads. */
+export async function connectionsOverview(db: AppDatabase, scope: HomesConnectionsScope) {
+  const now = new Date().toISOString();
+  const [requests, people, connections] = await Promise.all([
+    seekerRows(db, scope), interestedRows(db, scope), introducedRows(db, scope),
+  ]);
+  return {
+    requests: requests.map((row) => ({
+      interestId: row.interest_id!,
+      matchId: row.match_id,
+      listing: listingTitle(scope, row),
+      updatedAt: row.interest_updated_at ?? row.match_id,
+      status: connectionRequestStatus(row, now),
+    })),
+    people: people.map((row) => ({
+      interestId: row.interest_id!,
+      seeker: { label: maskedParticipantLabel(row.seeker_participant_id) },
+      listing: listingTitle(scope, row),
+      status: connectionRequestStatus(row, now),
+    })),
+    connections: connections.map((row) => ({
+      introductionId: row.introduction_id!,
+      matchId: row.match_id,
+      interestId: row.interest_id!,
+      viewerParty: row.seeker_participant_id === scope.participantId ? "seeker" : "lister",
+      listing: listingTitle(scope, row),
+      introducedAt: row.introduced_at ?? row.interest_updated_at ?? row.match_id,
+    })),
+  };
+}
+
+/** Every request the seeker sent, newest first. Feature 27 and 32. */
+export async function listSeekerInterestRequests(db: AppDatabase, scope: HomesConnectionsScope, now = new Date().toISOString()): Promise<HomesInterestRequest[]> {
+  const rows = await seekerRows(db, scope);
   const fees = await readHomesCostFees(db, scope.tenantId, rows.map((row) => row.listing_id));
   const requests: HomesInterestRequest[] = [];
   for (const row of rows) {
@@ -210,11 +267,7 @@ export async function listSeekerInterestRequests(db: AppDatabase, scope: HomesCo
 
 /** Requests waiting on the lister, plus the ones already answered. Feature 28. */
 export async function listInterestedPeople(db: AppDatabase, scope: HomesConnectionsScope, now = new Date().toISOString()): Promise<HomesInterestedPerson[]> {
-  const rows = await db.query<HomesConnectionMatchRow>(
-    `${REQUEST_SELECT} WHERE i.tenant_id = $1 AND m.lister_participant_id = $2 AND i.status IN ('expressed', 'declined')
-      ORDER BY (i.expressed_at IS NULL), i.expressed_at DESC, i.id DESC LIMIT 50`,
-    [scope.tenantId, scope.participantId],
-  );
+  const rows = await interestedRows(db, scope);
   const fees = await readHomesCostFees(db, scope.tenantId, rows.map((row) => row.listing_id));
   const people: HomesInterestedPerson[] = [];
   for (const row of rows) {
@@ -266,11 +319,7 @@ export async function listIntroducedConnections(
   db: AppDatabase,
   scope: HomesConnectionsScope,
 ): Promise<Array<{ introductionId: string; matchId: string; interestId: string; viewerParty: "seeker" | "lister"; listing: HomesConnectionListingSummary; otherPartyPhone: string | null; contact: HomesConnectionContactProjection; introducedAt: string }>> {
-  const rows = await db.query<HomesConnectionMatchRow>(
-    `${REQUEST_SELECT} WHERE i.tenant_id = $1 AND (m.seeker_participant_id = $2 OR m.lister_participant_id = $2) AND intro.id IS NOT NULL
-      ORDER BY intro.introduced_at DESC, intro.id DESC LIMIT 50`,
-    [scope.tenantId, scope.participantId],
-  );
+  const rows = await introducedRows(db, scope);
   const connections: Array<{ introductionId: string; matchId: string; interestId: string; viewerParty: "seeker" | "lister"; listing: HomesConnectionListingSummary; otherPartyPhone: string | null; contact: HomesConnectionContactProjection; introducedAt: string }> = [];
   const otherParty = (row: HomesConnectionMatchRow) => row.seeker_participant_id === scope.participantId ? row.lister_participant_id : row.seeker_participant_id;
   const fees = await readHomesCostFees(db, scope.tenantId, rows.map((row) => row.listing_id));

@@ -16,6 +16,7 @@ export function connectionDetailPath(connection: Pick<HomesConnection, "viewerPa
 }
 
 export type HomesConnectionPath =
+  | `${typeof HOMES_CONNECTIONS_BASE}/overview`
   | `${typeof HOMES_CONNECTIONS_BASE}/interests`
   | `${typeof HOMES_CONNECTIONS_BASE}/requests`
   | `${typeof HOMES_CONNECTIONS_BASE}/connections`
@@ -25,6 +26,10 @@ export type HomesConnectionPath =
   | `${typeof HOMES_CONNECTIONS_BASE}/consents/review`
   | `${typeof HOMES_CONNECTIONS_BASE}/consents/confirm`
   | `${typeof HOMES_CONNECTIONS_BASE}/consents/decline`;
+
+export function connectionsOverviewPath(): HomesConnectionPath {
+  return `${HOMES_CONNECTIONS_BASE}/overview`;
+}
 
 export function listInterestRequestsPath(): HomesConnectionPath {
   return `${HOMES_CONNECTIONS_BASE}/interests`;
