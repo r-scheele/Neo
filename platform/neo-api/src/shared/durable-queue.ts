@@ -929,9 +929,14 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
       if (error instanceof DeferredCommandError && !usesDurableOutboxDispatch(outbox)) {
         await settleOutboxClaim(db, outbox, options.now, (transaction) => deferOutboxCommand(transaction, outbox, error.until, options.now, error.response));
       } else {
-        const failed = await settleOutboxFailure(db, outbox, error, options.clock?.() ?? options.now);
-        if (failed) await handlers.afterOutboxFailure?.(failed,
-          usesDurableOutboxDispatch(failed) ? new Error(failed.errorMessage ?? "Durable dispatch failed.") : error);
+        const record = async () => {
+          const failed = await settleOutboxFailure(db, outbox, error, options.clock?.() ?? options.now);
+          if (failed) await handlers.afterOutboxFailure?.(failed,
+            usesDurableOutboxDispatch(failed) ? new Error(failed.errorMessage ?? "Durable dispatch failed.") : error);
+        };
+        // A notice also has an attempt and money held. They change with its command or not at all: a command already given up
+        // is never claimed again, and one waiting for a retry can be claimed by another worker at once.
+        await (outbox.commandType === NEO_NOTIFICATION ? db.transaction(record) : record());
       }
     } finally {
       clearInterval(heartbeat);

@@ -118,7 +118,7 @@ export const NEO_CORE_DATA_CLASSIFICATION: readonly NeoCoreTableClassification[]
   {
     table: "neo_notification_attempts", category: "audit",
     privacySensitiveFields: fields("id delivery_id claim provider_reference"),
-    nonSensitiveFields: fields("provider account_id address_id environment mode state estimated_minor currency observed_minor started_at updated_at"),
+    nonSensitiveFields: fields("provider account_id address_id environment mode state handoff estimated_minor currency observed_minor started_at updated_at"),
     retention: { kind: "while_active", note: "Keep attempts with the owning delivery. No message body is stored." },
     deletion: { method: "participant_erase", note: "Cascade when the participant’s delivery is erased." },
     legalHold: "not_applicable",

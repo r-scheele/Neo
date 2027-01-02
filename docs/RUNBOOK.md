@@ -691,7 +691,10 @@ payer in the other period until the stopped approval would have expired. `revoke
 undo it; a new approval needs a later effective time. A message already past reservation may still be sent. Deliveries show
 `budget_unavailable` when the limit refused them; `SELECT * FROM neo_cost_reservations WHERE settled_at IS NULL` lists open holds.
 **Erasure.** Holds and cost lines for these alerts name the paying workspace only: no recipient, task or correlation id. So
-erasing a recipient deletes their notifications and identity but never returns spending capacity. What remains is amounts, times,
+erasing a recipient deletes their notifications and identity but never returns spending capacity for a message that was or may
+have been sent. Money held for a notice that was never handed to the provider is released, and that notice can no longer be sent. Erasure cannot
+recall a send that is already under way: if the worker saved the handover first, that one message can still go out just after the
+erasure. It is not tried again, its money stays held, and nothing about the person is saved again. What remains is amounts, times,
 the route's provider and market, and random send ids that no remaining record resolves. An unknown send of an erased recipient
 can no longer get a receipt, and neither can one Meta accepted but had not yet confirmed delivered: the record a receipt
 matches is gone. Both stay held at their estimate, in every period, until `releaseOperatingReservation` (reason code, billing
