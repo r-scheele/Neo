@@ -166,8 +166,8 @@ test("a message about a home is not taken by a watch rule, read or not", async (
     assert.equal(reply.text, ASK, body);
   }
   const home = { purpose: "start_home", intent: "unknown", extractedEntities: { size: "2 bedroom flat", maximumPriceNaira: 2_000_000 } } as Partial<ConversationPlan>;
-  const read = await send(person(), "Notify me when a 2 bedroom flat under 2m is available", { plan: home });
-  assert.match(read.text, /^So far I have: 2 bedroom flat, up to ₦2,000,000 a year\. What area/);
+  for (const body of ["Alert me when the price of a two bedroom flat drops", "Notify me when a 2 bedroom flat under 2m is available"])
+    assert.match((await send(person(), body, { plan: home })).text, /^So far I have: 2 bedroom flat, up to ₦2,000,000 a year\. What area/, body);
 });
 
 test("a message with an identity number, or sent while a person is helping, starts no home search", async () => {
