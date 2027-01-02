@@ -979,7 +979,7 @@ export async function ingestWhatsAppWebhook(
   const isCommand = Boolean(command || shopCommand || activityTurn || interestTurn || deliveryTurn)
     || Boolean(parseNotificationCommand(event.body) || ownListing || (preference && !preference.rest))
     || Boolean(notificationControlFromMessage(event.body) || notificationControl || savedIntentChoice || returnIssueMenuRequested || returnIssueChoice || cancelSale || saleButton)
-    || /^(?:my orders|(?:show (?:me )?)?my reminders|cancel reminder|confirm reminder|show (?:me )?my orders|order history|show reminders|cancel my reminder|view privacy status|cancel this task|verify my shop|notification settings|pause (?:my )?(?:apartment )?alerts)[.!?]*$/i.test(event.body?.trim() ?? "")
+    || /^(?:my orders|(?:show (?:me )?)?my reminders|cancel reminder|confirm reminder|show (?:me )?my orders|order history|show reminders|cancel my reminder|view privacy status|delete my neo data|any updates on the (?:apartment|house|property)|cancel property watch|show property watch|notify me|show pending reminders|forget this|show my job (?:matches|reports)|cancel this task|verify my shop|notification settings|pause (?:my )?(?:apartment )?alerts)[.!?]*$/i.test(event.body?.trim() ?? "")
     || boundChoice.kind !== "none" || categoryResolution.kind !== "none" || explicitSupportInteraction || supportContinueRequested
     || pureGreetingRequested || returnLaterContinueRequested || returnLaterCloseRequested || categoryBrowseRequested
     || sellerEntryRequested || sellerHandoffRequested || checkoutRetryRequested || Boolean(checkoutEditActionId || selectedCategory)

@@ -207,3 +207,21 @@ test("a wish that ends in “tell me when you find one” is read, and customer 
     assert.ok((await send(person(), body, { fails: true })).supportCase, body);
   }
 });
+
+test("dates, phone numbers and prices beside the word passport are kept; commands Neo asks for need no reading", async () => {
+  for (const body of ["Remind me to renew my passport on 2027-03-15 at 5pm", "I need passport photographs, call me on 08012345678",
+    "Sell my passport cover for ₦1500000", "My order ID number 12345678 has not arrived"]) {
+    const seen: ConversationPlannerInput[] = [];
+    await send(person(), body, { seen });
+    assert.doesNotMatch(JSON.stringify(seen), /REDACTED/, body);
+  }
+  for (const body of ["Remind me tomorrow at 9am to send identity number 12345678901 to Ada", "note that B50123456 is my passport number",
+    "Remind me to send 12345678901, my national ID, to Ada"]) {
+    const seen: ConversationPlannerInput[] = [];
+    await send(person(), body, { seen });
+    assert.doesNotMatch(JSON.stringify(seen), /12345678901|50123456/, body);
+  }
+  for (const body of ["Cancel property watch", "Show pending reminders", "Forget this", "Any updates on the apartment?", "Show my job matches"]) {
+    assert.doesNotMatch((await send(person(), body, { fails: true })).text, /couldn’t read that/, body);
+  }
+});

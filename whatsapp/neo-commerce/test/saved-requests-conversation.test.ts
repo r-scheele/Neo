@@ -222,5 +222,6 @@ test("the Tanke sentence works through the signed webhook, and alerts are not pr
   assert.match(text(done), /not open yet/);
   assert.match(text(await send("Pause my alerts.")), /not on/);
   assert.match(text(await send("Show me what you're monitoring.")), /Status: active/);
-  assert.deepEqual(planned, ["Tanke only"]);
+  // A wish written as a sentence is read first; so is the answer to the prompt it opens.
+  assert.deepEqual(planned, ["I’m looking for a fairly used iPhone 13, 128GB, under ₦370k around Tanke, Ilorin. Let me know when you find one.", "Tanke only"]);
 });
