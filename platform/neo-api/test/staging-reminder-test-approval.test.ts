@@ -231,9 +231,8 @@ test("the window ends with the day and the quote, and an expired approval allows
   assert.equal(await press(db, env, new Date("2027-03-01T23:50:00Z")), "refused", "too close to midnight to approve");
   assert.deepEqual(await written(db), [0, 0]);
 
-  const past = new Date(Date.now() - 24 * 60 * 60_000);
-  past.setUTCHours(10, 0, 0, 0);
-  assert.equal(await press(db, env, past), "recorded");
+  // A fixed day that is over and inside the quote, whatever today is.
+  assert.equal(await press(db, env, new Date("2026-12-30T10:00:00Z")), "recorded");
   const state = await db.transaction((tx) => reminderTestState(tx, env, routeOf(env), me));
   assert.ok(state.kind === "recorded" && state.state === "expired");
   assert.equal(await allows(db, state.budget), false);
