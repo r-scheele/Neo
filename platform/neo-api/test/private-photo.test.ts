@@ -84,3 +84,30 @@ test("only the sender's explicit photo choice reads the image, then forgets its 
   assert.equal(downloads.length, 3);
   assert.deepEqual(searches, ["black sneakers"]);
 });
+
+test("a photo that opened but got no answer is explained with the recorded reason, or as not known", async t => {
+  const db = openTestDatabase();
+  t.after(() => db.close());
+  await runMigrations(db);
+  const route = { tenantId: "neo", routeId: "commerce-primary", domain: "commerce", environment: "test", enabled: true, channel: "whatsapp" } as ChannelRoute;
+  let photoOpens = true, failure: "timed_out" | undefined = "timed_out";
+  const send = async (body: string, messageType: "image" | "text") => {
+    const eventId = randomUUID();
+    return (await ingestWhatsAppWebhook(db, {
+      verifiedEvent: { eventId, providerMessageId: eventId, fromPhoneNumber: "+2348098000632", channelRoute: route, body, messageType, rawPayload: {},
+        media: messageType === "image" ? { id: "mock-shoes", kind: "image" } : undefined },
+      privateTurnsEnabled: true, assistantToolsEnabled: true,
+      provider: { ...mockWhatsAppProvider, async downloadMedia() { if (!photoOpens) throw new Error("gone"); return { data: Buffer.from("sample"), contentType: "image/jpeg", fileName: "photo.jpg" }; } },
+      conversationPlanner: { ...mockConversationPlanner, async assist(input) { if (failure) input.onFailure?.(failure); return undefined; } },
+    })).outboundMessage?.body;
+  };
+  const again = " Send the photo again with your question.";
+  await send("", "image");
+  assert.equal(await send("Identify item", "text"), `Sorry, I couldn’t answer that: my reply took too long to write.${again}`);
+  failure = undefined;
+  await send("", "image");
+  assert.equal(await send("Identify item", "text"), `Sorry, I couldn’t answer that, and I don’t know why.${again}`);
+  photoOpens = false;
+  await send("", "image");
+  assert.equal(await send("Identify item", "text"), "I can’t read that photo now. Send it again with your question.");
+});

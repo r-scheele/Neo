@@ -119,7 +119,20 @@ Offering a capability is not permission to act. Each handler checks ownership, v
 3. `capabilitiesForTurn` builds the offered list. Exact controls and saved activities are handled before any model call.
 4. Otherwise the planner is called once. `plannerInstructions` writes the prompt and `offeredVocabulary` limits the answer.
 5. `withinCapabilities` and the remaining rules check the answer.
-6. An ordinary question is answered by the assistant turn, which has read-only tools.
+6. An ordinary question is answered by the assistant turn, which has read-only tools. If it gives nothing, the chat writer tries.
+   - **No reply from either.** The person is told why in the apology itself: “Sorry, I couldn’t answer that: my reply came out too long.”
+     The words come from fixed codes (`unansweredReply`), name no provider and are the same codes the decision keeps in
+     `tool_results_json` (`assistant.failure`, `conversationalReply.modelFailure`). No message text is stored with them. With no code,
+     Neo says it doesn't know why. A later “why?” is an ordinary question: the true reason is already in the chat, and the models are told
+     to repeat only that. Limit: the assistant's own wording of it is not checked.
+   - **A refused claim about a purchase.** When the refused words say something about payments, orders, stock or sellers, or that Neo paid
+     for or bought something, the person is told that Neo goes by its own records, that every purchase needs their own confirmation and that
+     nothing was changed. A refused amount gets a similar plain answer. Only the refused part of the text decides, or what the check
+     named, never what the person wrote. It works the same for the assistant's text and the chat writer's, and is also sent beside a
+     search. The checks themselves are not looser.
+   - **Standing approvals.** The assistant is told never to agree that a message approves or waives anything about a purchase, but its text
+     is not checked for that. It can still say yes to a false approval. This is a known limit, accepted on 2 January 2027. Such a reply
+     changes nothing, because buying and paying have their own confirmed steps.
 7. One transaction reads the session again, saves the inbound message, runs the handler, saves the reply and the decision, and
    updates the session. A `seller` label is not saved for someone without a shop.
 
