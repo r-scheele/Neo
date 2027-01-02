@@ -13,7 +13,9 @@ import { notificationRouteBinding, setNotificationPreferences } from "../src/sha
 import { sweepPriceDrops } from "../src/shared/price-drop-alerts";
 import { whatsappRouteDirectoryFromEnv } from "../src/shared/whatsapp-routing";
 import { mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
-import { certifyPropertyRoute } from "./property-certification-fixture";
+import { certifyPropertyRoute, propertyCertificationTarget } from "./property-certification-fixture";
+import { composePriceDropDelivery } from "../src/entry/price-drop-delivery";
+import { saveBuyerIntent } from "../src/shared/saved-intents";
 
 const db = openTestDatabase();
 before(async () => {
@@ -61,7 +63,7 @@ const button = (message: any, title: string) => {
 };
 const participant = async (from: string) => (await db.queryOne<{ id: string }>("SELECT id FROM users WHERE phone_number = $1", [from]))!.id;
 const count = async (from: string, sql: string) => (await db.queryOne<{ n: number }>(sql, [await participant(from)]))!.n;
-const watches = (from: string) => count(from, "SELECT count(*)::int n FROM buyer_saved_intents WHERE buyer_id = $1 AND status = 'active'");
+const watches = (from: string) => count(from, "SELECT count(*)::int n FROM buyer_saved_intents WHERE buyer_id = $1 AND status = 'active' AND snapshot_json::jsonb ->> 'priceWatch' = 'true'");
 const notices = (from: string) => count(from, "SELECT count(*)::int n FROM neo_notification_intents WHERE participant_id = $1");
 const openWindow = async (from: string, last = new Date()) => {
   const id = await participant(from);
@@ -87,7 +89,7 @@ type Sent = Parameters<typeof mockWhatsAppProvider.sendMessage>[0];
 /** One server lifetime with the price watch composed, on the mock provider. */
 async function runServer(sent: Sent[], until: () => boolean) {
   const { createAppServer } = await import("../src/entry/dev-server");
-  const server = createAppServer({ db, env, priceDropQualification: { routeId: route.routeId, freeServiceMessage: async () => true },
+  const server = createAppServer({ db, env, priceDropQualification: { routeId: route.routeId, stillValid: () => true, freeServiceMessage: async () => true },
     whatsappProvider: { ...mockWhatsAppProvider, async sendMessage(message) {
       sent.push(message);
       return { providerMessageId: `wamid.${randomUUID()}` };
@@ -156,6 +158,34 @@ test("stop price alerts withdraws consent before anything is published", async (
   await setPrice(variantId, 2_500_000);
   await sweepPriceDrops(db, { route, covered });
   assert.equal(await notices(from), 0);
+});
+
+test("one tap watches one item: a stopped watch or an item saved another way is not watched", async () => {
+  const from = phone();
+  const first = await listed("Garri Sneakers");
+  const saved = await listed("Beans Sneakers");
+  const second = await listed("Millet Sneakers");
+  await watch(from, "Garri Sneakers");
+  await send(from, "stop price alerts");
+  const buyerId = await participant(from);
+  const product = (await db.queryOne<{ product_id: string }>("SELECT product_id FROM product_variants WHERE id = $1", [saved]))!;
+  await saveBuyerIntent(db, { buyerId, intentType: "product", productId: product.product_id, productVariantId: saved });
+  await watch(from, "Millet Sneakers");
+  assert.equal(await watches(from), 1);
+  await openWindow(from);
+  for (const variantId of [first, saved, second]) await setPrice(variantId, 2_500_000);
+  await sweepPriceDrops(db, { route, covered });
+  assert.equal(await notices(from), 1);
+});
+
+test("evidence that runs out stops the send at the last check", async () => {
+  const runtime = composePriceDropDelivery(db, env, new Map([[route.routeId, route]]), new Map([[route.routeId, mockWhatsAppProvider]]),
+    new Map([[route.routeId, propertyCertificationTarget(env, route, "mock")]]),
+    { runtime: { enabled: false } as never, scope: false },
+    { routeId: route.routeId, stillValid: (at) => at < "2027-01-02T00:00:00.000Z", freeServiceMessage: async () => true })!.runtime;
+  const intents = [{ eventType: "price_drop" }] as never;
+  assert.equal(runtime.stillAuthorised!(intents, "2027-01-01T23:59:59.999Z"), true);
+  assert.equal(runtime.stillAuthorised!(intents, "2027-01-02T00:00:00.000Z"), false);
 });
 
 test("nothing is offered or composed unless it is switched on", async () => {

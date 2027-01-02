@@ -1,6 +1,5 @@
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
-import { startPriceWatch, watchableVariant } from "../../../platform/neo-api/src/shared/price-drop-alerts";
-import { removeBuyerSavedIntent } from "../../../platform/neo-api/src/shared/saved-intents";
+import { startPriceWatch, stopPriceWatch, watchableVariant } from "../../../platform/neo-api/src/shared/price-drop-alerts";
 
 // The bare ask only. A named item, shop or order in the sentence belongs elsewhere.
 const ASK = /^\s*(?:(?:please|pls|abeg|kindly|ok(?:ay)?|yes|now|also|can you|could you)[\s,]+)*(?:track|watch|monitor|follow)\s+(?:(?:the|this|that|its)\s+)?prices?(?:\s+for\s+me)?(?:[\s,]+please)?\s*[.!?]*$/i;
@@ -28,8 +27,8 @@ export async function handlePriceWatchTap(db: AppDatabase, buyerId: string, cont
   const [, action, id] = CONTROL.exec(controlId)!;
   if (action === "stop") {
     // Another person's id is not found, so it changes nothing.
-    const removed = await removeBuyerSavedIntent(db, buyerId, id!).catch(() => undefined);
-    return { body: removed ? "Stopped. I will not message you about that price." : "I couldn’t find that price watch.", buttons: [] };
+    const stopped = await stopPriceWatch(db, buyerId, id!);
+    return { body: stopped ? "Stopped. I will not message you about that price." : "I couldn’t find that price watch.", buttons: [] };
   }
   if (!open) return { body: "Price messages are not open right now, so nothing was saved.", buttons: [] };
   const started = await startPriceWatch(db, buyerId, id!);

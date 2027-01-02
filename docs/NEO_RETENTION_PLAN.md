@@ -78,11 +78,13 @@ window, cost and receipt checks, and it never sends a paid template. It is off u
 
 1. A person looking at one Neo item sends “watch the price” (or “track the price”). Where notices are open and covered
    for their number, Neo names the item and today's price and offers **Watch price**. Nothing is saved before the tap.
-2. The tap saves the variant with that price (`buyer_saved_intents`) and grants the `price_drop_alerts` purpose.
+2. The tap saves the variant with that price (`buyer_saved_intents`), marks that one record as watched and grants the
+   `price_drop_alerts` purpose. An item saved any other way is not watched.
 3. A worker sweep publishes one `price_drop` notice when the published variant is cheaper than the saved price, the
    person messaged in the last 24 hours, and the send is covered. The price is checked again just before sending.
 4. The message says the price of a watched item dropped and asks the person to search for it. It names no item or price.
-5. **Stop watching** removes one watch. “Stop price alerts” or STOP withdraws consent for all of them.
+5. **Stop watching** ends one watch and keeps the saved item. “Stop price alerts” or STOP ends all of them; a later tap
+   watches only the item tapped.
 
 A drop seen while the window is closed or the send is not covered waits for a later sweep. Each watch gets one notice;
 tapping **Watch price** again after it starts a new watch at the new price. Only Neo catalogue items are watched: other

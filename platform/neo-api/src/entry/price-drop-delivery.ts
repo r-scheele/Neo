@@ -14,6 +14,8 @@ import type { WhatsAppProvider } from "../shared/whatsapp-contracts";
 
 export type PriceDropQualification = {
   routeId: string;
+  /** Read again at the moment of sending: false once the evidence has run out, with no database read. */
+  stillValid(at: string): boolean;
   /**
    * True only when verified evidence says a free-form service message from this route to this phone is not charged
    * at `at` (ISO time). It adds to provider certification and the rate check, and replaces neither. It fails closed.
@@ -27,13 +29,14 @@ export function stagingPriceDropQualification(env: RuntimeEnv): PriceDropQualifi
   if (!evidence) return;
   const verified = Date.parse(evidence.verifiedAt);
   const expires = Date.parse(evidence.expiresAt);
+  const current = (at: string) => verified <= Date.parse(at) && Date.parse(at) < expires;
   return {
     routeId: evidence.routeId,
+    stillValid: current,
     async freeServiceMessage(tx, { route, phone, at }) {
-      const time = Date.parse(at);
       if (route.routeId !== evidence.routeId || route.accountId !== evidence.accountId || route.addressId !== evidence.addressId
-        || !(verified <= time && time < expires)) return false;
-      return await estimateNotificationCost(tx, { provider: route.provider, phone, category: "service", occurredAt: new Date(time) }) === 0;
+        || !current(at)) return false;
+      return await estimateNotificationCost(tx, { provider: route.provider, phone, category: "service", occurredAt: new Date(at) }) === 0;
     },
   };
 }
@@ -84,7 +87,7 @@ export function composePriceDropDelivery(db: AppDatabase, env: RuntimeEnv, route
       return send.category === "service" && unpriced(send.estimatedMinor) && !!person && await covered(tx, person.phone, send.at);
     },
     stillAuthorised(intents, at, send) {
-      return isPriceDrop(intents[0]) || (inner.stillAuthorised?.(intents, at, send) ?? true);
+      return isPriceDrop(intents[0]) ? qualification.stillValid(at) : inner.stillAuthorised?.(intents, at, send) ?? true;
     },
     async sendStillFree(held, intents, at, send) {
       const [first] = intents;

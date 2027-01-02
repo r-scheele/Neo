@@ -1063,8 +1063,9 @@ current service rate of exactly zero. The [recorded Nigerian service rate](neo-c
 positive, so with today's recorded pricing these notices stay off. Never enter a zero rate to stand for unused
 allowance. Production is never composed.
 
-Set the same value on web and worker and restart both. To roll back, empty the setting; saved watches and consent stay,
-and nothing is sent.
+Set the same value on web and worker and restart both. The dates are checked again at the moment of sending, so a
+notice is not sent after the evidence runs out. To roll back, empty the setting; saved watches and consent stay, and
+nothing is sent.
 
 
 A free-form item alert (no template button) now carries its public item link in the message text.

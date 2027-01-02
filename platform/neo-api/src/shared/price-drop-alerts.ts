@@ -32,6 +32,12 @@ export async function startPriceWatch(db: AppDatabase, buyerId: string, variantI
     if (existing && used) await removeBuyerSavedIntent(db, buyerId, existing.id);
     const intent = existing && !used ? existing : await saveBuyerIntent(db,
       { buyerId, intentType: "product", productId: found.productId, productVariantId: variantId });
+    // Only an item tapped for is watched. An item saved another way, or watched before a stop, starts at today's price.
+    if (intent.snapshot.priceWatch !== true) {
+      intent.snapshot = { ...intent.snapshot, price: found.price, priceWatch: true };
+      await db.execute("UPDATE buyer_saved_intents SET snapshot_json = $1 WHERE id = $2 AND buyer_id = $3",
+        [JSON.stringify(intent.snapshot), intent.id, buyerId]);
+    }
     await setNotificationPurposeConsent(db, buyerId, "price_drop_alerts", true);
     return { intent, found };
   });
@@ -43,7 +49,15 @@ const DROPPED = `FROM buyer_saved_intents i
   JOIN products p ON p.id = v.product_id AND p.status = 'published'
   JOIN neo_notification_permissions c ON c.participant_id = i.buyer_id AND c.scope = 'purpose'
     AND c.scope_key = 'price_drop_alerts' AND c.granted
-  WHERE i.status = 'active' AND i.intent_type = 'product' AND v.price < (i.snapshot_json::jsonb ->> 'price')::numeric`;
+  WHERE i.status = 'active' AND i.intent_type = 'product' AND i.snapshot_json::jsonb ->> 'priceWatch' = 'true' AND v.price < (i.snapshot_json::jsonb ->> 'price')::numeric`;
+
+/** Stops one watch of this person's. The saved item itself is left as it was. */
+export async function stopPriceWatch(db: AppDatabase, buyerId: string, intentId: string): Promise<boolean> {
+  const changed = await db.execute(
+    `UPDATE buyer_saved_intents SET snapshot_json = (snapshot_json::jsonb - 'priceWatch')::text
+     WHERE id = $1 AND buyer_id = $2 AND snapshot_json::jsonb ->> 'priceWatch' = 'true'`, [intentId, buyerId]);
+  return changed.changes > 0;
+}
 
 export async function priceStillDropped(db: AppDatabase, buyerId: string, intentId: string): Promise<boolean> {
   return Boolean(await db.queryOne(`SELECT 1 ${DROPPED} AND i.buyer_id = $1 AND i.id = $2`, [buyerId, intentId]));

@@ -96,6 +96,7 @@ async function writePreferences(db: AppDatabase, participantId: string, patch: P
     await db.execute("UPDATE neo_notification_permissions SET granted = FALSE WHERE participant_id = $1 AND scope = 'purpose'", [participantId]);
     await suppressOutstanding(db, participantId, "opted_out");
     await withdrawDemandAlerts(db, participantId);
+    await withdrawPriceWatches(db, participantId);
     await cancelLegacyRetentionNotifications(db, participantId);
   }
 }
@@ -146,6 +147,15 @@ async function writeConsent(db: AppDatabase, participantId: string, purpose: Not
   );
   if (!granted) await suppressOutstanding(db, participantId, "consent_required", purpose);
   if (!granted && purpose === "item_match_alerts") await withdrawDemandAlerts(db, participantId);
+  if (!granted && purpose === "price_drop_alerts") await withdrawPriceWatches(db, participantId);
+}
+
+// Each watched item was agreed to on its own. After a stop, a later tap for one item restores no other.
+async function withdrawPriceWatches(db: AppDatabase, participantId: string) {
+  await db.execute(
+    `UPDATE buyer_saved_intents SET snapshot_json = (snapshot_json::jsonb - 'priceWatch')::text
+     WHERE buyer_id = $1 AND snapshot_json::jsonb ->> 'priceWatch' = 'true'`, [participantId],
+  );
 }
 
 async function stopMarketing(db: AppDatabase, participantId: string) {
@@ -427,6 +437,7 @@ export async function recordProviderMarketingOptOut(db: AppDatabase, participant
       [participantId, purpose],
     );
     await suppressOutstanding(db, participantId, "provider_opt_out", purpose);
+    if (purpose === "price_drop_alerts") await withdrawPriceWatches(db, participantId);
   }
   await withdrawDemandAlerts(db, participantId);
 }
