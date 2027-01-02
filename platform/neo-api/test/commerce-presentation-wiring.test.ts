@@ -1,3 +1,5 @@
+import "./support/block-network";
+import { seedExistingSeller } from "./support/existing-seller";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import test from "node:test";
@@ -244,7 +246,7 @@ async function inboundBodies(db: AppDatabase, sessionId: string): Promise<string
 
 test("browsing categories during a seller step stores no offer, so a later number is not rewritten", async () => {
   await withDb(async (db) => {
-    await ingestAsSeller(db, "cat-seller-0", "Register my shop", "seller_registration");
+    await seedExistingSeller(db, "+2348070000001");
     await ingestAsSeller(db, "cat-seller-1", "Add product", "product_creation");
     const drafting = await ingest(db, "cat-seller-2", "Elim table water 50cl");
     assert.ok((drafting.session.metadata as { productCreation?: { title?: string } }).productCreation?.title, "a product draft is waiting on an answer");

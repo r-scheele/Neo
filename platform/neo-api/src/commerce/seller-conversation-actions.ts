@@ -18,6 +18,7 @@ import {
   type StoreRecord,
 } from "./commerce";
 import type { AppDatabase } from "../shared/db";
+import { chatProductCode } from "../shared/conversation-replay";
 import { enqueueOutboxCommand, getOutboxCommand, type DeliveryMode } from "../shared/durable-queue";
 import type { MerchantStatus, MerchantVerificationStatus, StoreStatus } from "../shared/domain";
 import { getOrder, type OrderRecord } from "./orders";
@@ -488,7 +489,7 @@ export async function publishSellerProductAction(
       aiGeneratedFields: { source: "whatsapp_confirmed_draft", checkpointId: draftCheckpointId },
     });
     const variant = await createProductVariant(transaction, {
-      productId: product.id, sku: deterministicSellerSku(merchantId, draftCheckpointId), name: "Default",
+      productId: product.id, sku: chatProductCode(merchantId, draftCheckpointId), name: "Default",
       price: draft.price, initialStock: draft.stock, actorId: actorUserId,
     });
     const published = await publishProduct(transaction, product.id);
@@ -1077,10 +1078,6 @@ async function currentSellerProductCheckpoint(
     updatedAt: row.updated_at,
   }));
   return { version: `${row.id}:${row.updated_at}`, digest };
-}
-
-function deterministicSellerSku(merchantId: string, checkpointId: string): string {
-  return `WA-${sha256(`${merchantId}:${checkpointId}`).slice(0, 16).toUpperCase()}`;
 }
 
 function parseProductPublicationFact(value: string): SellerProductPublicationActionFact {

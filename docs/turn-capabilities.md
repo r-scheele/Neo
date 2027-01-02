@@ -1,0 +1,176 @@
+# What Neo can do on one turn
+
+Neo is one assistant. Shopping, running a shop, renting a home and reminders are capabilities it offers, not identities it
+takes on. Before the planner is called, the backend decides which capabilities this person may use on this turn. The planner
+can only answer with those.
+
+Source: `platform/neo-api/src/shared/turn-capabilities.ts`. Test: `platform/neo-api/test/turn-capabilities.test.ts`, which
+also fails when this table and the code differ.
+
+## Rules
+
+- Eligibility comes from records and switches: who owns a shop, who has a creator profile, whether Commerce is on. It never
+  comes from how a message is worded.
+- The planner's instructions, its allowed answers and its list of tools are all built from the same offered list. Someone
+  without a shop is never shown shop orders, customers or payouts.
+- If the planner still names something that was not offered, the turn becomes ordinary conversation. Nothing is read, no role
+  is given and the message is answered.
+- Code does not overrule the planner because a sentence contains "customer", "order", "business" or "payout". Exact button
+  labels and safety rules (payment claims, data deletion) remain.
+- Talking to Neo or searching gives nobody a stored role. Someone becomes a buyer once they have a cart, an order, a saved
+  item or a place in a group deal. Only owning a shop makes someone a seller. A search that finds nothing leaves no label.
+- Owning a shop is not asking about it. One rule covers shop orders, customers, payouts, shop status and the product list. They
+  open for an exact command, or for a plan that names the read as its goal, or as both its decision and its tool. An intent alone
+  is not enough, even right after the same read, and the wording is never the reason. A typed order number, a saved reference such
+  as "continue my order work" and a choice from that shop's list on screen also count. Otherwise the owner gets an ordinary answer.
+- An open confirmation (accept an order, confirm a courier, send a customer message) takes its own buttons, by tap or typed label, and
+  the order choices above. Anything else goes by the same rule, and the confirmation stays open. A typed label never confirms by itself.
+- Setting up a shop, verifying it and adding a product are actions, and the planner is told to give no goal for those. Setup answers an
+  owner with their shop's status, so for an owner the plan must name setup or verification as its decision. The setup intent
+  alone, or with the general "shop action" decision, is not enough. Two cases still show an owner that status on an unrelated message:
+  a plan that wrongly names setup twice, as intent and as decision, and a wrong setup plan while a setup step is unfinished.
+- A typed order number such as NEO-20260710-ABCD is looked up even when the planner read the message as talk or as shopping. The shop that
+  sold it sees the order. Anyone else gets the buyer lookup, which refuses an order that is not theirs.
+- The list of what Neo can do includes "Build a cart, check out and pay" only when a payment by this person would be let through: the payment provider is
+  certified and works inside WhatsApp, and checkout is open to them. It asks the same check that guards the payment itself
+  (`acceptsPayment` in `provider-certification.ts`), which starts no payment. If the check cannot be read, Neo leaves
+  that line out. Carts and checkout themselves work as before, and the planner is still offered them. This covers the list and
+  the replies written from it. The messages inside checkout have their own wording, which does not read the certification.
+- Asked to confirm a payment or order that did not happen, or whether it would, Neo answers "No" in fixed words, in the reply
+  language the person saved or else the one they wrote in (English or Nigerian Pidgin). The planner names this with the purpose
+  `unproven_payment`, so it does not depend on the wording. No other model writes the answer and nothing is changed. Someone who says they
+  paid and wants it checked goes to their order or pending payment as before. If they typed an order number, that order is looked up instead of saying "No",
+  even when the planner also read the message as a goodbye. This holds while shopping is available and no order is waiting for
+  payment or for a typed step, such as the delivery address; those come first. A forwarded message is not read as the person's own question.
+- Leaving a home search for another time is not returning to it. The planner names it with the purpose `leave_home`, also when it
+  read the message as a goodbye. Neo says the search is still saved, says so when its alerts are still on, shows no buttons and
+  changes nothing. It names the search only when there is exactly one it can mean, and not while Neo is asking about another home.
+  This covers home searches only.
+- Changing an open home search, or answering Neo's question about a home, has the purpose `change_home`, whatever the wording: “Lekki is
+  too far from my office, try Yaba”. It applies when the fixed rules did not already answer the message and a home is open. The planner
+  gives what the person now wants (`extractedEntities`: `location`, `size`, the yearly `maximumPriceNaira`, and `otherWishes` for anything
+  else) and which open home they mean (`openItem`). `changeHome` in `property-watch.ts` checks them, shows the result and asks. The words
+  of the message are not read again there. A saved search changes only after a yes. A new home with a detail from the planner is shown
+  complete before it is saved, also when a fixed rule reads the last detail. Then a yes saves it, or a correction in the person's own words.
+  There are at most two homes: the saved search, and another home that Neo is asking about or that may replace the saved search. A saved
+  search gets “Confirm change” and “Keep old search”; the other home gets its next question, or “Should I look for this: …?” when it is
+  complete, and a no keeps what was given before. A second change, such as “and we can go up to 1.5m”, adds to the one that still waits.
+  “Keep old search” and “Keep old rent” both end every waiting change.
+  When both homes are open and the planner did not say which, Neo asks “Which home do you mean”, with the buttons “The new one” and “My
+  saved search”. The change waits with that question for 15 minutes. A typed answer counts only right after the question, so “The new one”
+  after another topic goes to the planner. A button counts for the full 15 minutes.
+  Neo checks one area at a time, cannot search by street address, does not know every kind of home and cannot take other wishes here, such
+  as a balcony. It leaves these out and says so, and a saved preference stays. A wrong reading by the planner is possible. The person sees it
+  before anything changes.
+- Most home messages are answered by fixed rules without the planner. When someone has a home search or an open home question and
+  writes ordinary words about a home, without home details alone, an amount or a command, the planner is asked first. Only `leave_home`
+  changes the answer. With any other plan, or if the planner fails, the fixed rules answer as before.
+- Checkout, a payment claim and the shop attention list are offered only when they can be used: checkout is available, an
+  order is waiting for payment, or the attention list is switched on.
+- Exact shop commands such as "View orders" go straight to their handler without a model call. The handler refuses anyone who
+  does not own the shop. The pages for a used or expired courier handoff link suggest "View orders" for that reason.
+- A message withheld because it may hold a password, PIN or code reaches no model: not the planner, the reply writer, the
+  checker, the assistant or offline replay. A photo sent with it is not downloaded. Test: `platform/neo-api/test/withheld-turn.test.ts`.
+- A chat that an older release left in a seller state keeps its history. The seller state is dropped on the person's next
+  message of any kind. Two things still reach the old step once: a bare answer such as "yes", which is then explained, and a
+  submitted WhatsApp form, which its own handler checks.
+
+## Capabilities
+
+| Name | What it does | Offered when | Who may use it | Confirmation | Returns | If it fails |
+| --- | --- | --- | --- | --- | --- | --- |
+| `conversation` | Talk, answer a question, give advice, or explain Neo itself. | Always | Anyone. | None. It changes nothing. | A reply. | Say plainly that it could not answer. |
+| `human_support` | Hand over to a person on the Neo team. | Always | The verified sender, for their own conversation. | None. | An open support case. | Say the request was not sent. |
+| `privacy` | Take a request to delete the person's Neo data. | Always | The verified sender, for their own data. | A separate explicit confirmation. | A recorded request, never a claim that deletion is complete. | Say nothing was deleted. |
+| `homes` | Look for a home to rent, return to a rental search they already have, change it, leave it for later, or be told when one turns up. | This number can search rentals | The verified sender, for their own searches. | Saving a search, changing it and turning alerts on are each confirmed. | Published listings that match, or that there are none. | Keep the search and say what is missing. |
+| `reminders` | Remind the person of something at a time. | Private turns are on for this number | The verified sender, for their own reminders. | The reminder is shown and confirmed before it is saved. | A saved reminder and whether it can be delivered. | Say nothing was saved and ask for the missing part. |
+| `activities` | Show or change something Neo is already keeping or doing for them. | Private turns are on for this number | The verified sender, for their own activities. | Each change is confirmed by the activity it belongs to. | The activities that exist, or one short question when two fit. | Say nothing changed. |
+| `shopping` | Find and compare products to buy, and keep a cart. | Commerce is on | Anyone may search. A cart belongs to the verified sender. | None to search or change a cart. Ordering is its own step. | Products that are listed now, with their real price and stock. | Say nothing matched and keep the request. |
+| `checkout` | Place and pay for an order from their cart. | Commerce is on and this sender can complete checkout here | The owner of that cart. | The exact order and total are confirmed before anything is placed. | The order and how to pay. | Say no order was placed and keep the cart. |
+| `pending_payment` | Check a payment they say they made for the order waiting for it. | An order of theirs is waiting for payment in this chat | The buyer of that order. | None. Saying it was paid never marks it paid. | What the payment provider has recorded. | Say the payment is not confirmed yet. |
+| `saved_items` | Keep an item or search to come back to, and choose whether to be told about it. | Saved items are on | The verified sender, for their own saved items. | Turning messages on is confirmed. | The saved items. | Say nothing was saved. |
+| `orders` | Track, cancel, return, rate or get a refund for something they bought on Neo. | Commerce is on | The buyer of that order. | Cancelling, a refund and an address change are confirmed. | The recorded order status. | Say the order could not be found for this account. |
+| `reorder` | Buy something again from an earlier order. | Reordering is on | The buyer of that order. | The new cart is reviewed before checkout. | A cart checked against current prices and stock. | Say which items are no longer available. |
+| `sell_item` | Help someone sell something of their own. | Commerce is on | The verified sender, for their own item. It never makes them a shop owner. | Saving and listing are confirmed. | How to list the item here, or that listing is not open yet. | Say nothing was listed. |
+| `shop` | Run the shop they own on Neo: its stock, orders, customers, payouts and verification. | Commerce is on and they own a shop | The owner of that shop, checked again when the record is read. | Publishing, dispatching and messaging a customer are confirmed. | The shop's own records. | Say access could not be verified. The person's role does not change. |
+| `shop_attention` | List what needs attention in the shop they own. | They own a shop and the attention list is on | The owner of that shop, checked again when the record is read. | None. It changes nothing. | The shop work that is waiting, or that nothing is. | Say access could not be verified. |
+| `creator_payouts` | Show what they have earned as a creator. | Commerce is on and they have a creator profile | The creator, for their own earnings. | Payout setup happens on a protected page. | Recorded earnings. | Say no payout was requested. |
+| `shopping_closed` | Recognise a request for shopping or selling while it is switched off, so Neo can say so. | Commerce is off | Anyone. | None. It changes nothing. | That shopping and selling are not available here. | The same answer. |
+
+Offering a capability is not permission to act. Each handler checks ownership, version and confirmation again when it runs.
+
+## From a message to the reply
+
+1. `provider-runtime.ts` takes a verified inbox event and calls `ingestWhatsAppWebhook` in `commerce-conversation.ts`.
+2. It loads the chat session, resolves a tapped button against what was offered, and looks up whether the sender owns a shop.
+3. `capabilitiesForTurn` builds the offered list. Exact controls and saved activities are handled before any model call.
+4. Otherwise the planner is called once. `plannerInstructions` writes the prompt and `offeredVocabulary` limits the answer.
+5. `withinCapabilities` and the remaining rules check the answer.
+6. An ordinary question is answered by the assistant turn, which has read-only tools.
+7. One transaction reads the session again, saves the inbound message, runs the handler, saves the reply and the decision, and
+   updates the session. A `seller` label is not saved for someone without a shop.
+
+The planner also gets `openItems`: what this person has open with Neo on this number, read from their own records, and what Neo is
+waiting for. For now that is the home search they saved in this chat, and each question about a home while Neo still takes its answer.
+A search made only in the app is not listed.
+
+- **Written from the home's own fields** (type, area, rent limit). Neo's messages are not copied, because they can hold a lister's words
+  or the person's preferences. Labels are redacted, long numbers are hidden, and there are no database ids.
+- **Data only.** It is never a request or a confirmation.
+- **Not stored.** The replay record leaves it out, so a replayed turn is planned without it. The planner can still repeat part of it
+  in its own `reason` and `responsePlan`, which are stored.
+- **Read only when a plan is about to be asked for**, once in a turn. PostgreSQL stops any of its queries after 150 ms. If it cannot be read, the
+  planner works without it and `whatsapp.open_items.unread` is logged, with no content.
+
+Code: `openItemsFor` in `private-turn.ts` and `openHomes` in `property-watch.ts`.
+
+### What the model reads from earlier messages
+
+Before an earlier message goes back to a model, links become `[link]` and long numbers (six digits or more, however they are spaced)
+become `[number]`. That hides phone, account, card, BVN, NIN and order numbers and codes.
+
+One kind of number stays, so Neo can use a budget somebody stated or corrected: an amount of at most nine digits with ₦, $, £ or € joined
+to its front, as in `₦150,000`. It must end there. In `₦803,123 4567` or `₦150,000 128GB` everything is hidden, because the digits after it
+could be part of the same number. Every other way of writing money is hidden too: `₦ 150,000`, `NGN 150,000`, "150,000 naira", `N150,000`
+and "my budget is 150000". The rule is `maskLongNumbers` in `platform/neo-api/src/shared/conversation-about-neo.ts`.
+
+## What assumed commerce before
+
+This is the state at `9146ba973`, in `whatsapp/neo-commerce/src/commerce-conversation.ts` unless another file is named.
+
+| Where | What it did | Now |
+| --- | --- | --- |
+| 12862 | With Commerce on, the prompt opened with "conversation planner for buying and selling in Nigeria" | Neo first, then the offered capabilities |
+| 12707, 12872 | Every seller intent was allowed for everyone | Only offered intents |
+| `commerce-capabilities.ts` 29 | Everyone was told Neo could show "your shop's orders" and "your customers" | Shop owners only |
+| 11596 | "I own a business" started shop registration | Removed |
+| 11668, 11692 | A chat labelled seller sent "customers" and order numbers to the shop | Removed |
+| 11680 | "Add" or "list" with a price and a count started a product | Removed |
+| 11704 | "Message" or "remind" with "customer" opened the shop's customer list | Removed |
+| 11716, 11740 | "Show my payout" and "show orders deliver" opened shop records | Removed |
+| 11644, 11728 | Two exact phrases had their own routes | Removed |
+| 945, 1029, 1031 | Three later checks corrected some wrong seller guesses | One check on the plan itself, not the wording |
+| 1469, 1479 | "Business status" or "verify a business" opened shop work even in ordinary talk | Exact commands, or the same evidence as any other shop read |
+| 9207 | A new contact whose role was unknown, and anyone who searched, became a buyer | No role until there is a cart, order, saved item or group deal |
+| 654 | The planner was given a saved seller label as if a shop task were open | Role is sent only with an open task |
+
+## Known limits
+
+If the planner reads a request to confirm an unmade payment as an ordinary question, the normal reply checks still stop a false
+confirmation, but the person may get the list of what Neo can do instead of "No". The opposite mistake tells someone who did pay
+"No" too, so that answer also says how to get the payment checked. While an order waits for payment, a message that contains "I paid"
+gets that order's payment reply instead, and while a step such as the delivery address waits, the message belongs to that step. How often the staging model does this has not
+been measured.
+
+A planner answer that is wrong but complete still shows an owner their own shop's records. That means naming the same shop read in
+every part, or naming shop setup as both intent and decision, which shows the shop's status. It gives no role, changes nothing and never shows another shop's records. How often a model does this has not been
+measured: the tests use scripted plans.
+
+## Check it
+
+```bash
+cd platform/neo-api
+npm run test:postgres:sharded -- test/turn-capabilities.test.ts
+# The "No" to an unmade payment, and the payment offer before and after certification
+npm run test:postgres:sharded -- test/neutral-entry-boundary.test.ts test/reply-preferences-live.test.ts
+```

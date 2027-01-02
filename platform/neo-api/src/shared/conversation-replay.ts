@@ -2,6 +2,7 @@ import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto
 
 import type { AppDatabase } from "./db";
 import { redactConversationText } from "./conversation-shadow";
+import { parsePendingPrivacyDeletionConfirmation } from "./pending-actions";
 import { defineDomainReplayRegistration, replayDomainArtifact } from "./platform/domain-replay";
 
 export const CONVERSATION_REPLAY_SCHEMA_VERSION = "neo-conversation-replay-v1" as const;
@@ -24,6 +25,8 @@ export type ConversationActionReplayBinding = {
   resultIdentity: string;
   resultStatus: string;
   resultReference: string;
+  /** The button that confirmed the action, recorded only after the live turn checked it was this person's own. */
+  confirmationId?: string;
   resultDigestSha256: string;
   attestationHmacSha256: string;
 };
@@ -202,6 +205,11 @@ export function createConversationReplayEnvelope(
     ...input,
     schemaVersion: CONVERSATION_REPLAY_SCHEMA_VERSION,
   }) as Omit<ConversationReplayEnvelope, "integritySha256">;
+  // Hiding digits could make two buttons look the same, so a tapped confirmation is kept whole when it is the signed one.
+  const { body, messageType } = input.context.message;
+  if (messageType === "interactive" && body === input.tools.actionBinding?.confirmationId && parsePendingPrivacyDeletionConfirmation(body)) {
+    redacted.context.message.body = body;
+  }
   const integritySha256 = sha256(stableJson(redacted));
   return { ...redacted, integritySha256 };
 }
@@ -362,6 +370,38 @@ export function diffConversationReplayTraces(
   };
 }
 
+/** Compare captured outputs only. This neither executes a candidate nor establishes delivery. */
+export function compareRecordedReplies(baseline: ConversationReplayTrace, candidate: ConversationReplayTrace) {
+  const diff = diffConversationReplayTraces(baseline, candidate);
+  if (!baseline.chatSessionId || !candidate.chatSessionId || baseline.chatSessionId === candidate.chatSessionId) {
+    throw new Error("Recorded comparison requires independent sessions.");
+  }
+  if (!diff.productionTurns || diff.productionTurns !== diff.candidateTurns) {
+    throw new Error("Recorded traces must have the same nonzero length.");
+  }
+  const maskedOrLinked = /\[redacted(?:-|\])|https?:\/\//i;
+  const replies = baseline.turns.map((turn, index) => {
+    const other = candidate.turns[index]!;
+    if (turn.versions.candidateAdapter || other.versions.candidateAdapter) {
+      throw new Error("Expected recorded sessions, not generated candidate traces.");
+    }
+    const input = turn.context.message;
+    // The recording strips URL secrets and masks personal data. Equal placeholders cannot prove alignment.
+    if (input.messageType !== "text" || !input.body?.trim() || maskedOrLinked.test(input.body)
+      || input.hasMedia || input.referredProduct || input.catalogueCart || input.flowType
+      || !same(input, other.context.message)) {
+      throw new Error(`Unmatched or unsupported recorded input at turn ${index + 1}.`);
+    }
+    const before = turn.response.message;
+    const after = other.response.message;
+    if (!before) return after ? "missing_baseline" : "missing_both";
+    if (!after) return "missing_candidate";
+    if (maskedOrLinked.test(before.body ?? "") || maskedOrLinked.test(after.body ?? "")) return "unverifiable";
+    return same(before, after) ? "same" : "changed";
+  });
+  return { mode: "recorded_comparison" as const, replies, diff };
+}
+
 export function parseConversationReplayEnvelope(value: string): ConversationReplayEnvelope {
   const parsed = JSON.parse(value) as ConversationReplayEnvelope;
   if (parsed.schemaVersion !== CONVERSATION_REPLAY_SCHEMA_VERSION) {
@@ -416,6 +456,11 @@ function omitTopLevelKeys(value: unknown, keys: string[]): unknown {
   return Object.fromEntries(Object.entries(value as Record<string, unknown>).filter(([key]) => !omitted.has(key)));
 }
 
+/** The code Neo gives a product published in chat. */
+export function chatProductCode(merchantId: string, draftCheckpointId: string): string {
+  return `WA-${sha256(`${merchantId}:${draftCheckpointId}`).slice(0, 16).toUpperCase()}`;
+}
+
 function redactReplayValue(value: unknown, key = ""): unknown {
   if (value === null || value === undefined || typeof value === "number" || typeof value === "boolean") return value;
   if (typeof value === "string") {
@@ -425,9 +470,12 @@ function redactReplayValue(value: unknown, key = ""): unknown {
   }
   if (Array.isArray(value)) return value.map((item) => redactReplayValue(item, key));
   if (typeof value === "object") {
+    const { merchantId, draftCheckpointId } = value as Record<string, unknown>;
+    // A seller can type a code of any shape, so a product code is kept only when it is the one Neo makes from these IDs.
+    const ownCode = typeof merchantId === "string" && typeof draftCheckpointId === "string" ? chatProductCode(merchantId, draftCheckpointId) : undefined;
     return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([childKey, childValue]) => [
       childKey,
-      redactReplayValue(childValue, childKey),
+      childKey === "sku" && childValue === ownCode ? childValue : redactReplayValue(childValue, childKey),
     ]));
   }
   return String(value);
@@ -441,6 +489,7 @@ function isStructuralReplayString(key: string, value: string): boolean {
     || normalized === "ordernumber"
     || normalized === "orderreference"
     || ((normalized === "supportreference" || normalized === "resultreference") && /^NEO-SUP-[A-F0-9]{10}$/.test(value))
+    || ((normalized === "confirmationreference" || normalized === "resultreference") && /^NEO-PRIV-[A-F0-9]{16}$/.test(value))
     || normalized === "actionkey"
     || normalized === "commandkey"
     || normalized === "idempotencykey"
