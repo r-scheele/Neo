@@ -731,6 +731,48 @@ test("dashboard area filters include reports and invalid windows fail instead of
   } finally { await db.close(); }
 });
 
+test("time to first interest uses each listing's earliest expressed interest and reads the interests once", async () => {
+  const db = openTestDatabase(); await runMigrations(db);
+  try {
+    const { opsAdmin, actorFor } = await staffFixture(db); const actor = actorFor(opsAdmin, "ops_admin");
+    const day = (n: number, hour = 0) => new Date(Date.UTC(2026, 9, n, hour)).toISOString();
+    const ids: string[] = [];
+    for (const [index, area] of ["Central", "Central", "North", "North", "North"].entries()) {
+      const { listing } = await draftListing(db, `+23480000009${30 + index}`, `first-interest-${index}`);
+      ids.push(listing.id);
+      await db.execute("UPDATE homes_listings SET area_label=$1,published_at=$2 WHERE id=$3", [area, index === 4 ? null : day(1 + index), listing.id]);
+    }
+    const interest = (listing: number, expressedAt: string | null, status = "expressed", tenantId = TENANT) => db.transaction(async tx => {
+      await tx.execute("SET LOCAL session_replication_role = replica");
+      const id = `interest-${listing}-${expressedAt}-${tenantId}`;
+      await tx.execute(`INSERT INTO homes_interests(id,tenant_id,match_id,listing_id,listing_version,subscription_id,subscription_version,seeker_participant_id,status,review_digest,expressed_at,created_at,updated_at)
+        VALUES($1,$2,$1,$3,1,'search',1,'seeker',$4,'digest',$5,$6,$6)`, [id, tenantId, ids[listing], status, expressedAt, day(1)]);
+    });
+    await interest(0, day(1, 9)); await interest(0, day(1, 2), "expired"); await interest(0, null, "review"); await interest(0, day(1, 1), "expressed", "other");
+    await interest(1, day(2, 6), "withdrawn");
+    await interest(2, null, "review");
+    await interest(4, day(5, 1));
+    const average = async (filter = {}) => (await staffPerformanceDashboard(db, actor, filter)).metrics.publicationToFirstInterestSecondsAverage;
+    assert.equal(await average(), 4 * 3600, "2 hours and 6 hours; an erased or withdrawn person's recorded interest still counts");
+    assert.equal(await average({ areaLabel: "Central" }), 4 * 3600);
+    assert.equal(await average({ areaLabel: "North" }), null, "no expressed interest, or never published");
+    assert.equal(await average({ fromTimestamp: day(2) }), 6 * 3600);
+    assert.equal(await average({ toTimestamp: day(1) }), 2 * 3600);
+    assert.equal(await average({ fromTimestamp: day(20), toTimestamp: day(21) }), null);
+
+    let captured: { sql: string; params: unknown[] } | undefined;
+    await staffPerformanceDashboard(new Proxy(db, { get(target, name) {
+      const member = Reflect.get(target, name, target) as unknown;
+      if (typeof member !== "function") return member;
+      return (...args: unknown[]) => { if (name === "queryOne" && String(args[0]).includes("first_interest")) captured = { sql: String(args[0]), params: args[1] as unknown[] }; return member.apply(target, args); };
+    } }), actor);
+    await db.execute("ANALYZE homes_listings"); await db.execute("ANALYZE homes_interests");
+    const plan = await db.query<Record<string, string>>(`EXPLAIN (ANALYZE, COSTS OFF, TIMING OFF) ${captured!.sql}`, captured!.params);
+    const scans = plan.map(row => Object.values(row)[0]!).filter(line => line.includes("on homes_interests"));
+    assert.equal(scans.length, 1); assert.match(scans[0]!, /loops=1\)/, "one read of the interests, not one per listing");
+  } finally { await db.close(); }
+});
+
 test("badge review requires explicit expiry, binds current evidence and forwards the exact decision to the inspection port", async () => {
   const db = openTestDatabase(); await runMigrations(db);
   try {
