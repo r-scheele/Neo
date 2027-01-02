@@ -58,8 +58,8 @@ test("one planner call supplies a bounded hint and old plans still work", async 
     return Response.json({ output_text: JSON.stringify({ ...plan, purpose: "request_home_alert" }) });
   });
   const planner = createOpenAiConversationPlanner({ apiKey: "test", baseUrl: "https://model.invalid", maximumAttempts: 1 });
-  assert.equal(planner.promptVersion, "neo-whatsapp-planner-prompt-v25");
-  assert.equal(planner.schemaVersion, "neo-whatsapp-conversation-plan-v6");
+  assert.equal(planner.promptVersion, "neo-whatsapp-planner-prompt-v27");
+  assert.equal(planner.schemaVersion, "neo-whatsapp-conversation-plan-v7");
   assert.equal((await planner.plan({ messageType: "text", body: "Keep me posted", offered: capabilitiesForTurn({ commerceEnabled: true, privateTurns: true, homes: true }) })).purpose, "request_home_alert");
   assert.equal(calls, 1);
 });
@@ -955,6 +955,13 @@ test("signed planner hints can open a review but never grant consent", async t =
     failure = false; handlers = runtime(true, true, true);
     assert.deepEqual([await areas(offline), titles()], [[], ["Yes"]], words);
   }
+  // Words the planner could not read get its question. Nothing is taken from them, and Neo's question about the home stays open.
+  const unread = await askedHome();
+  started = calls;
+  override = { understood: false, needsClarification: true, clarificationQuestion: "Do you want that flat, or is it an example?" } as typeof override;
+  assert.equal(await tell(unread, "The two bedroom flat we saw in Yaba was 2m", "start_home"), "Do you want that flat, or is it an example?");
+  override = {};
+  assert.deepEqual([await areas(unread), calls - started], [[], 1]);
   // “At Yaba” is read like “in Yaba”.
   const friend = await askedHome();
   assert.equal(await tell(friend, "My friend lives in a flat at Yaba", "answer"), "General guidance.");

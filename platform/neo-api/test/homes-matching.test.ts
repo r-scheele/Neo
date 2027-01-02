@@ -3,12 +3,13 @@ import { homesErasureAuthority } from "./homes-erasure-fixture";
 import { confirmFixtureRentalCosts } from "./homes-rental-cost-fixture";
 import assert from "node:assert/strict";
 import { AsyncLocalStorage } from "node:async_hooks";
+import { createHmac } from "node:crypto";
 import test, { type TestContext } from "node:test";
 import { readFileSync } from "node:fs";
 
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import { confirmRentalCostReview, extractRentalCosts, listRentalFeeTypes, stageRentalCostReview, type RentalCostsInput } from "../src/homes/homes-rental-costs";
-import { AmbiguousProviderError, TransientProviderError, claimNextOutboxCommand, enqueueOutboxCommand, failOutboxCommand, getOutboxCommand, runDurableWorkerOnce, type OutboxCommand } from "../src/shared/durable-queue";
+import { AmbiguousProviderError, ProviderResponseError, TransientProviderError, claimNextOutboxCommand, enqueueOutboxCommand, failOutboxCommand, getOutboxCommand, replayOutboxCommand, resolveOutboxReconciliation, runDurableWorkerOnce, type OutboxCommand } from "../src/shared/durable-queue";
 import type { UploadStorage } from "../src/shared/uploads";
 import { withdrawHomesInterest, confirmHomesInterest, confirmHomesListerConsent, evaluateHomesListingMatches, evaluateHomesSearchMatches, homesMetrics, confirmAndQueueHomesIntroduction, queueHomesMatchMediaNotifications, queueHomesRentalCostChangeNotifications, stageHomesInterest, stageHomesListerConsent, type HomesMatchAlertCommandPayload, type HomesDomainNotificationCommandPayload } from "../src/homes/homes-matching";
 import { deliverHomesDomainNotification, deliverHomesMatchAlert } from "../../../whatsapp/neo-homes/src/homes-notifications";
@@ -22,7 +23,7 @@ import {
 import {
   confirmHomesSearchAction, createOrResumeHomesSearchDraft, stageHomesSearchAction, updateHomesSearch,
 } from "../src/homes/homes-searches";
-import { createMetaWhatsAppProvider, mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
+import { createMetaWhatsAppProvider, mockWhatsAppProvider, StagingWhatsAppDispatchError } from "../src/shared/whatsapp-provider";
 import { type WhatsAppOutboundMessage, type WhatsAppProvider } from "../src/shared/whatsapp-contracts";
 import { deleteHomesParticipantData } from "../src/homes/homes-privacy";
 import { confirmHomesAccessGrant, createHomesAccessProduct, stageHomesAccessGrant } from "../src/homes/homes-access";
@@ -38,7 +39,7 @@ import { createNeoWorkspaceBilling } from "../src/neo-core/workspace-billing";
 import { confirmTestBillingChange } from "./helpers/neo-billing";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { mockPaymentProvider } from "../src/shared/payments";
-import { createOutboxWhatsAppProvider, createRuntimeWorkerHandlers } from "../src/shared/provider-runtime";
+import { createOutboxWhatsAppProvider, createRuntimeWorkerHandlers, receiveWhatsAppCallback } from "../src/shared/provider-runtime";
 import { mockLogisticsProvider } from "../src/shared/shipments";
 
 import { capabilityReference, defineProviderCapability } from "../src/shared/platform/domain-capability-contract";
@@ -262,7 +263,12 @@ for (const interruption of ["before suppression", "during deferral"] as const) {
 test("166-R8 recovers after PostgreSQL rejects the denial marker on the final attempt",
   context => checkMatchAlertQuotaRecovery(context, "during marker write"));
 
-async function checkMatchAlertQuotaRecovery(context: TestContext, interruption?: "before suppression" | "during deferral" | "during marker write") {
+test("166-R9 keeps a quota denial when the connections drop while it is saved, also after renewal",
+  context => checkMatchAlertQuotaRecovery(context, "during a dropped marker write"));
+
+async function checkMatchAlertQuotaRecovery(context: TestContext, interruption?: "before suppression" | "during deferral" | "during marker write" | "during a dropped marker write") {
+  const dropped = interruption === "during a dropped marker write";
+  const markerWrite = dropped || interruption === "during marker write";
   const period = { startsAt: "2026-08-03T12:00:00.000Z", endsAt: "2026-08-03T12:00:02.000Z" };
   const renewedPeriodEndsAt = "2026-08-03T12:01:02.000Z";
   context.mock.timers.enable({ apis: ["Date"], now: Date.parse(period.startsAt) });
@@ -291,20 +297,21 @@ async function checkMatchAlertQuotaRecovery(context: TestContext, interruption?:
     await db.execute("UPDATE outbox_commands SET attempts=max_attempts-1 WHERE tenant_id=$1 AND id=$2", [tenantId, alert.outbox_command_id]);
 
     // PostgreSQL rejects only the quota suppression write while the trigger is installed.
+    // Or it ends the connection that writes, and for the marker also the one that holds the alert.
+    const drop = (first = "") => `BEGIN ${first} PERFORM pg_terminate_backend(pg_backend_pid()); PERFORM pg_sleep(5); RETURN NEW; END`;
     await db.execute(`CREATE FUNCTION reject_quota_suppression() RETURNS trigger LANGUAGE plpgsql AS $$
-      BEGIN RAISE EXCEPTION 'Synthetic suppression write failure' USING ERRCODE = '40001'; END
+      ${dropped ? drop() : "BEGIN RAISE EXCEPTION 'Synthetic suppression write failure' USING ERRCODE = '40001'; END"}
       $$`);
     await db.execute(`CREATE TRIGGER reject_quota_suppression BEFORE UPDATE ON homes_match_alerts
       FOR EACH ROW WHEN (NEW.error_code = 'billing_entitlement_denied') EXECUTE FUNCTION reject_quota_suppression()`);
 
-    if (interruption === "during marker write") {
+    if (markerWrite) {
       // Sequence increments survive rollback, proving the failing statement reached PostgreSQL.
       await db.execute("CREATE SEQUENCE rejected_quota_marker_writes");
       await db.execute(`CREATE FUNCTION reject_quota_marker() RETURNS trigger LANGUAGE plpgsql AS $$
-        BEGIN
-          PERFORM nextval('rejected_quota_marker_writes');
-          RAISE EXCEPTION 'Synthetic denial marker write failure' USING ERRCODE = '40001';
-        END
+        ${dropped ? drop(`PERFORM nextval('rejected_quota_marker_writes');
+          PERFORM pg_terminate_backend(pid) FROM pg_locks WHERE relation = 'homes_match_alerts'::regclass AND pid <> pg_backend_pid();`)
+          : `BEGIN PERFORM nextval('rejected_quota_marker_writes'); RAISE EXCEPTION 'Synthetic denial marker write failure' USING ERRCODE = '40001'; END`}
       $$`);
       await db.execute(`CREATE TRIGGER reject_quota_marker BEFORE UPDATE OF response_json ON outbox_commands
         FOR EACH ROW WHEN (NEW.status = 'processing' AND NEW.response_json = '"homes_match_alert_quota_settlement"')
@@ -351,7 +358,7 @@ async function checkMatchAlertQuotaRecovery(context: TestContext, interruption?:
     assert.deepEqual(await alertState(), pending);
     assert.deepEqual(sends, []);
     assert.deepEqual(await usage(), []);
-    if (interruption === "during marker write") {
+    if (markerWrite) {
       assert.deepEqual(await db.queryOne("SELECT last_value::int, is_called FROM rejected_quota_marker_writes"),
         { last_value: 1, is_called: true });
     }
@@ -411,7 +418,7 @@ async function checkMatchAlertQuotaRecovery(context: TestContext, interruption?:
     assert.deepEqual(sends, [delivery.id]);
     assert.deepEqual(await usage(), [{ workspace_id: tenantId, operation_id: delivery.id, delta: 1 }]);
 
-    if (interruption === "during marker write") {
+    if (markerWrite) {
       // A genuine provider failure on the final attempt still uses the normal attempt limit.
       const startsAt = renewedPeriodEndsAt;
       context.mock.timers.setTime(Date.parse(startsAt));
@@ -1071,6 +1078,829 @@ test("MV-05 overlapping and interrupted search refreshes alert once for each hom
       assert.deepEqual(await counts(dropped.id), once, cut);
     }
   } finally { await other.close(); await db.close(); }
+});
+
+for (const failure of ["a deadlock", "a lost connection"] as const) test(`MV-05 ${failure} before the send delays the alerts of a refresh and loses none`, { timeout: 60_000 }, async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const listing = await seedListing(db, "+2348000000641", "Gwarinpa, Abuja", 9.0765, 7.3986);
+    await copyListings(db, listing.id, "home-", 29);
+    const search = await seedSearch(db, "+2348000000642", "Gwarinpa", 4_000_000_00, true);
+    assert.equal((await evaluateHomesSearchMatches(db, refreshInput(search.id, "bulk"))).queuedAlerts, 30);
+    context.mock.timers.setTime(Date.parse("2026-08-04T12:00:00.000Z"));
+
+    const sends: string[] = [];
+    const handlers = createRuntimeWorkerHandlers(db, {
+      whatsappProvider: { ...mockWhatsAppProvider, sendMessage(message: WhatsAppOutboundMessage) {
+        sends.push(message.commandContext!.commandId);
+        return { providerMessageId: `wamid.${sends.length}`, rawPayload: {} };
+      } },
+      paymentProvider: mockPaymentProvider, logisticsProvider: mockLogisticsProvider,
+      conversationPlanner: mockConversationPlanner, whatsappDeliveryMode: "outbox", paymentDeliveryMode: "outbox",
+      logisticsDeliveryMode: "outbox", automatedCommerceWritesEnabled: false, homesEnabled: true, homesMatchingEnabled: true,
+    });
+    // Fails one numbered database call of a delivery. Each alert fails at the next call, until the failure comes after the send.
+    let failAt = -1, calls = 0, failed = false;
+    for (const method of ["query", "execute"] as const) {
+      const run = db[method].bind(db) as (sql: string, params?: unknown[]) => Promise<never>;
+      context.mock.method(db, method, async (sql: string, params?: unknown[]) => {
+        if (calls++ === failAt) {
+          failed = true;
+          if (failure === "a deadlock") throw Object.assign(new Error("deadlock detected"), { code: "40P01" });
+          await run("SELECT pg_terminate_backend(pg_backend_pid())").catch(() => undefined);
+        }
+        return run(sql, params);
+      });
+    }
+    const deliver = async (failingCall: number) => (await runDurableWorkerOnce(db, { ...handlers, async outbox(command) {
+      calls = 0; failed = false; failAt = failingCall;
+      try { return await handlers.outbox(command); } finally { failAt = -1; }
+    } })).outbox;
+
+    let call = 0, retried = 0, recordedAgain = 0;
+    for (; ; call++) {
+      const sent = sends.length;
+      const first = await deliver(call);
+      assert.ok(first, `call ${call}`);
+      const cut = failed;
+      if (cut && sends.length > sent) {
+        // The provider has the message, so only its record is made again.
+        assert.equal(first.status, "completed");
+        assert.equal(first.providerReference, `wamid.${sends.length}`);
+        recordedAgain++;
+      }
+      if (first.status !== "completed") {
+        retried++;
+        assert.ok(["retry", "pending"].includes(first.status), `call ${call}: ${first.status} ${first.errorMessage}`);
+        assert.equal(sends.length, sent);
+        let next = first;
+        for (let retry = 0; retry < 3 && next.status !== "completed"; retry++) {
+          context.mock.timers.setTime(Date.parse(next.nextAttemptAt));
+          next = (await deliver(-1))!;
+          assert.equal(next.id, first.id, "the order of the alerts stays");
+        }
+        assert.equal(next.status, "completed");
+      }
+      assert.deepEqual(sends.slice(sent), [first.id]);
+      assert.deepEqual(await db.queryOne("SELECT status FROM homes_match_alerts WHERE outbox_command_id = $1", [first.id]), { status: "delivered" });
+      if (!cut) break;
+    }
+    assert.ok(retried >= 14, `${retried} calls before the send were tried`);
+    assert.ok(recordedAgain >= 2, `${recordedAgain} calls after the send were tried`);
+  } finally { await db.close(); }
+});
+
+/** One search with several queued alerts. `answer` is what WhatsApp does with send n, from 1. Receipts arrive as signed webhooks. */
+async function alertDelivery(context: TestContext, homes: number, answer: (n: number, message: WhatsAppOutboundMessage) => unknown, prepare?: () => unknown) {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const listing = await seedListing(db, "+2348000000661", "Gwarinpa, Abuja", 9.0765, 7.3986);
+  await copyListings(db, listing.id, "home-", homes - 1);
+  const search = await seedSearch(db, "+2348000000662", "Gwarinpa", 4_000_000_00, true);
+  assert.equal((await evaluateHomesSearchMatches(db, refreshInput(search.id, "bulk"))).queuedAlerts, homes);
+  context.mock.timers.setTime(Date.parse("2026-08-04T12:00:00.000Z"));
+  const sends: WhatsAppOutboundMessage[] = [];
+  const send = async (message: WhatsAppOutboundMessage) => {
+    sends.push(message);
+    await answer(sends.length, message);
+    return { providerMessageId: `wamid.${sends.length}`, rawPayload: {} };
+  };
+  const handlers = createRuntimeWorkerHandlers(db, {
+    whatsappProvider: { ...mockWhatsAppProvider, sendMessage: send, prepareMessageSend: async (message) => { await prepare?.(); return () => send(message); } },
+    paymentProvider: mockPaymentProvider, logisticsProvider: mockLogisticsProvider,
+    conversationPlanner: mockConversationPlanner, whatsappDeliveryMode: "outbox", paymentDeliveryMode: "outbox",
+    logisticsDeliveryMode: "outbox", automatedCommerceWritesEnabled: false, homesEnabled: true, homesMatchingEnabled: true,
+  });
+  const meta = createMetaWhatsAppProvider({ appSecret: "synthetic", accessToken: "synthetic", phoneNumberId: "phone-homes" });
+  // A webhook is its own request, also when a test sends it from inside a send: it must not join that transaction.
+  const receipt = AsyncLocalStorage.bind(async (message: WhatsAppOutboundMessage, id: string, status: string | readonly string[], change: { key?: string; phoneNumberId?: string; recipient?: string } = {}) => {
+    const rawBody = JSON.stringify({ object: "whatsapp_business_account", entry: [{ id: message.channelAddress!.businessAccountId, changes: [{ field: "messages", value: {
+      messaging_product: "whatsapp", metadata: { phone_number_id: change.phoneNumberId ?? message.channelAddress!.phoneNumberId },
+      statuses: [status].flat().map((one) => ({ id, status: one, timestamp: "1", recipient_id: change.recipient ?? message.toPhoneNumber.slice(1), biz_opaque_callback_data: change.key ?? message.commandContext!.statusCallbackData })) } }] }] });
+    const signature = `sha256=${createHmac("sha256", "synthetic").update(rawBody).digest("hex")}`;
+    assert.equal(await receiveWhatsAppCallback(db, { provider: meta, rawBody, signature, receiveApplicationStatuses: async () => false }), undefined);
+  });
+  return {
+    db, sends, receipt, search,
+    work: async (run: typeof handlers.outbox = handlers.outbox) => (await runDurableWorkerOnce(db, { ...handlers, outbox: run })).outbox, handlers,
+    wait: (ms: number) => context.mock.timers.setTime(Date.now() + ms),
+    alert: async (command: { id: string }) => (await db.queryOne<{ status: string }>("SELECT status FROM homes_match_alerts WHERE outbox_command_id = $1", [command.id]))!.status,
+    delivered: async () => (await db.query("SELECT 1 FROM homes_connection_events WHERE event_type = 'match_alert_delivered'")).length,
+  };
+}
+
+test("MV-05 a match alert is not sent again when its worker or database is lost after the send, and its receipt settles it", async (context) => {
+  const run = await alertDelivery(context, 3, () => undefined);
+  const { db, sends, receipt, work, wait, alert } = run;
+  try {
+    // The worker ends right after WhatsApp took the message: nothing else is written.
+    const claimed = (await claimNextOutboxCommand(db, "lost-worker"))!;
+    const lost = interceptDatabase(db, { transaction: (action) => sends.length ? Promise.reject(new Error("Connection terminated unexpectedly")) : db.transaction((tx) => action(interceptDatabase(tx, {
+      execute: (sql, params) => sends.length ? Promise.reject(new Error("Connection terminated unexpectedly")) : tx.execute(sql, params) }))) });
+    const handlers = createRuntimeWorkerHandlers(lost, {
+      whatsappProvider: { ...mockWhatsAppProvider, sendMessage(message) { sends.push(message); return { providerMessageId: "wamid.1", rawPayload: {} }; } },
+      paymentProvider: mockPaymentProvider, logisticsProvider: mockLogisticsProvider, conversationPlanner: mockConversationPlanner, whatsappDeliveryMode: "outbox",
+      paymentDeliveryMode: "outbox", logisticsDeliveryMode: "outbox", automatedCommerceWritesEnabled: false, homesEnabled: true, homesMatchingEnabled: true,
+    });
+    await assert.rejects(handlers.outbox(claimed) as Promise<unknown>, AmbiguousProviderError);
+    assert.equal((await getOutboxCommand(db, claimed.id)).status, "processing");
+
+    wait(31_000);
+    assert.deepEqual([(await work())!.status, sends.length], ["reconciling", 1]);
+    wait(3_600_000);
+    assert.deepEqual([(await work())!.status, (await work())!.status, await work(), sends.length], ["completed", "completed", undefined, 3], "the later alerts still go out");
+
+    const [message] = sends;
+    const key = message!.commandContext!.statusCallbackData!;
+    for (const change of [{ recipient: "2348000000999" }, { phoneNumberId: "phone-other" }, { key: `${key.slice(0, -1)}${key.endsWith("0") ? "1" : "0"}` }]) {
+      await receipt(message!, "wamid.1", "delivered", change);
+      assert.equal((await getOutboxCommand(db, claimed.id)).status, "reconciling", JSON.stringify(change));
+    }
+    await receipt(message!, "wamid.1", "sent");
+    await receipt(message!, "wamid.1", "delivered");
+    const settled = await getOutboxCommand(db, claimed.id);
+    assert.deepEqual([settled.status, settled.reconciliationStatus, settled.providerReference, await alert(settled), await run.delivered()], ["completed", "succeeded", "wamid.1", "delivered", 3]);
+
+    assert.equal(await work(), undefined);
+    assert.equal(new Set(sends.map((sent) => sent.commandContext!.commandId)).size, 3);
+    assert.equal(sends.length, 3);
+  } finally { await db.close(); }
+});
+
+test("MV-05 a receipt that is faster than WhatsApp's answer settles the match alert", async (context) => {
+  const run = await alertDelivery(context, 3, async (n, message) => {
+    if (n === 3) return;
+    await run.receipt(message, `wamid.${n}`, n === 1 ? "delivered" : "failed");
+    throw Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" });
+  });
+  try {
+    const first = (await run.work())!;
+    assert.deepEqual([first.status, first.providerReference, await run.alert(first)], ["completed", "wamid.1", "delivered"]);
+    // WhatsApp took the second one and could not deliver it. That is known, so it does not hold up the third.
+    const second = (await run.work())!;
+    assert.deepEqual([second.status, second.reconciliationStatus, await run.alert(second)], ["dead_letter", "failed", "failed"]);
+    assert.deepEqual([(await run.work())!.status, run.sends.length], ["completed", 3]);
+  } finally { await run.db.close(); }
+});
+
+test("MV-05 a settled match alert closes its queue entry from the delivery record when the last write fails", async (context) => {
+  const run = await alertDelivery(context, 2, () => undefined);
+  try {
+    let cut = true;
+    const real = run.db.transaction.bind(run.db);
+    context.mock.method(run.db, "transaction", ((action: (tx: AppDatabase) => Promise<unknown>, options: never) => real((tx) => action(interceptDatabase(tx, { execute: (sql, params) => {
+      if (cut && sql.includes("SET status = 'completed'")) { cut = false; return Promise.reject(new Error("Connection terminated unexpectedly")); }
+      return tx.execute(sql, params);
+    } })), options)) as never);
+    const first = (await run.work())!;
+    assert.equal(cut, false);
+    assert.deepEqual([first.status, first.reconciliationStatus, await run.alert(first), run.sends.length], ["completed", "succeeded", "delivered", 1]);
+    assert.deepEqual([(await run.work())!.status, run.sends.length, await run.delivered()], ["completed", 2, 2]);
+  } finally { await run.db.close(); }
+});
+
+test("MV-05 an error answer does not make WhatsApp send a match alert twice that its receipt says it took", async (context) => {
+  for (const [status, when] of [[503, "before"], [503, "after"], [500, "before"], [429, "before"], [400, "before"], [429, "after"], [400, "after"], [429, "after, then the alerts are switched off"], [429, "while the next try is prepared"]] as const) {
+    const run = await alertDelivery(context, 2, async (n, message) => {
+      if (n > 1) return;
+      if (when === "before") await run.receipt(message, "wamid.1", "sent");
+      throw new ProviderResponseError(`Meta WhatsApp send failed with HTTP ${status}`, { error: { code: 131016 } }, status);
+    }, () => when.startsWith("while") && run.sends.length === 1 ? run.receipt(run.sends[0]!, "wamid.1", "sent") : undefined);
+    try {
+      const first = (await run.work())!;
+      if (when.startsWith("after")) await run.receipt(run.sends[0]!, "wamid.1", "sent");
+      const off = when.endsWith("off");
+      if (off) await updateHomesNotificationPreference(run.db, { tenantId: "neo-homes", participantId: run.search.participantId, kind: "match_alert", enabled: false });
+      const all = off ? 1 : 2;
+      run.wait(61_000);
+      for (let pass = 0; pass < 3; pass++) await run.work();
+      // "sent" keeps it from going out again and lets the other home go out. Only "delivered" settles it.
+      assert.deepEqual([(await getOutboxCommand(run.db, first.id)).status, await run.alert(first), run.sends.length, await run.delivered()], ["reconciling", "pending", all, all - 1], `${status} ${when}`);
+      await run.receipt(run.sends[0]!, "wamid.1", "delivered");
+      const settled = await getOutboxCommand(run.db, first.id);
+      assert.deepEqual([settled.status, settled.providerReference, await run.alert(first), run.sends.length, await run.delivered()], ["completed", "wamid.1", "delivered", all, all], `${status} ${when}`);
+    } finally { await run.db.close(); context.mock.timers.reset(); }
+  }
+});
+
+test("MV-05 a match alert that may have been sent never becomes an ordinary dead letter", async (context) => {
+  const run = await alertDelivery(context, 1, () => { throw new Error("The worker ends here"); });
+  const staff = { actorType: "admin", actorId: "staff" } as const;
+  try {
+    const claimed = (await claimNextOutboxCommand(run.db, "lost-worker"))!;
+    await assert.rejects(Promise.resolve(run.handlers.outbox(claimed)), AmbiguousProviderError);
+    const real = run.db.queryOne.bind(run.db);
+    const unreadable = context.mock.method(run.db, "queryOne", (async (sql: string, params?: unknown[]) => {
+      if (sql.startsWith("SELECT 1 FROM homes_match_alerts")) throw new Error("Connection terminated unexpectedly");
+      return await real(sql, params);
+    }) as never);
+    let last = claimed;
+    // The last pass also fails to look for evidence. By then the entry is stored.
+    for (let tries = 0; tries < 12 && last.status !== "reconciling"; tries++) { run.wait(120_000); await run.work().catch(() => undefined); last = await getOutboxCommand(run.db, claimed.id).catch(() => last); }
+    unreadable.mock.restore();
+    assert.deepEqual([last.status, last.attempts], ["reconciling", 2]);
+    await assert.rejects(replayOutboxCommand(run.db, last.id, staff), /Resolve its outcome/);
+    assert.equal(run.sends.length, 1);
+  } finally { await run.db.close(); }
+});
+
+test("MV-05 after a justified replay only the new attempt decides about a match alert, unless the old one arrived", async (context) => {
+  const staff = { actorType: "admin", actorId: "staff" } as const;
+  for (const old of ["failed", "delivered before the replay", "delivered after the replay"] as const) {
+    const run = await alertDelivery(context, 1, (n) => { if (n === 2) throw Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" }); });
+    try {
+      // WhatsApp took the first attempt and Neo could not record it, so the entry keeps its message id.
+      const real = run.db.transaction.bind(run.db);
+      const cut = context.mock.method(run.db, "transaction", ((action: (tx: AppDatabase) => Promise<unknown>, options: never) => real((tx) => action(interceptDatabase(tx, { execute: (sql, params) =>
+        sql.includes("homes_match_alerts SET status = 'delivered'") ? Promise.reject(new Error("Connection terminated unexpectedly")) : tx.execute(sql, params) })), options)) as never);
+      await assert.rejects(run.work(), /Connection terminated/);
+      cut.mock.restore();
+      const first = await getOutboxCommand(run.db, run.sends[0]!.commandContext!.commandId);
+      assert.deepEqual([first.status, first.providerReference], ["reconciling", "wamid.1"]);
+      await run.receipt(run.sends[0]!, "wamid.1", "failed");
+      if (old !== "failed") {
+        if (old.endsWith("after the replay")) await replayOutboxCommand(run.db, first.id, staff);
+        await run.receipt(run.sends[0]!, "wamid.1", "delivered");
+        await run.work();
+        assert.deepEqual([(await getOutboxCommand(run.db, first.id)).status, run.sends.length, await run.alert(first)], ["completed", 1, "delivered"], old);
+        await assert.rejects(replayOutboxCommand(run.db, first.id, staff), /Only dead-letter/);
+        continue;
+      }
+      await replayOutboxCommand(run.db, first.id, staff);
+      const second = (await run.work())!;
+      assert.deepEqual([second.status, second.providerReference, run.sends.length], ["reconciling", undefined, 2]);
+      await run.receipt(run.sends[0]!, "wamid.1", "failed");
+      assert.equal((await getOutboxCommand(run.db, first.id)).status, "reconciling");
+      await run.receipt(run.sends[1]!, "wamid.2", "failed");
+      const failed = await getOutboxCommand(run.db, first.id);
+      assert.deepEqual([failed.status, failed.reconciliationStatus, await run.alert(first)], ["dead_letter", "failed", "failed"]);
+      // Staff may still try once more, and that success counts.
+      await replayOutboxCommand(run.db, first.id, staff);
+      assert.deepEqual([(await run.work())!.status, run.sends.length, await run.alert(first), await run.delivered()], ["completed", 3, "delivered", 1]);
+    } finally { await run.db.close(); context.mock.timers.reset(); }
+  }
+});
+
+test("MV-05 settling and replaying a match alert keeps neither the number nor the message id in the audit trail", async (context) => {
+  const run = await alertDelivery(context, 1, (n) => { if (n < 3) throw Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" }); });
+  const staff = { actorType: "admin", actorId: "staff" } as const;
+  try {
+    const first = (await run.work())!;
+    await assert.rejects(resolveOutboxReconciliation(run.db, first.id, { outcome: "failed", providerReference: "wamid.1", actor: staff, note: "Checked" }), /cannot be replayed/);
+    await run.receipt(run.sends[0]!, "wamid.1", "failed");
+    await replayOutboxCommand(run.db, first.id, staff);
+    await run.work();
+    await run.receipt(run.sends[1]!, "wamid.2", "delivered");
+    const rows = await run.db.query<{ action: string; snapshots: string }>("SELECT action, concat(before_snapshot, after_snapshot) AS snapshots FROM audit_logs WHERE entity_id = $1 ORDER BY created_at, id", [first.id]);
+    assert.deepEqual(rows.map((row) => row.action).sort(), ["outbox.reconciliation_failed", "outbox.reconciliation_succeeded", "outbox.replayed"]);
+    for (const { action, snapshots } of rows) { assert.doesNotMatch(snapshots, /8000000662|wamid/, action); assert.match(snapshots, /reconciliationStatus/, action); }
+  } finally { await run.db.close(); }
+});
+
+test("MV-05 a match alert with an unknown outcome holds up only what depends on it", async (context) => {
+  const run = await alertDelivery(context, 3, (n) => { if (n === 1) throw Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" }); });
+  try {
+    const [first, second] = await run.db.query<{ id: string; match: string }>("SELECT id, canonical_payload_json::jsonb ->> 'matchId' AS match FROM outbox_commands ORDER BY ordering_sequence");
+    assert.equal((await run.work())!.status, "reconciling");
+    const waits = async (change: string, params: unknown[]) => {
+      let claimed: unknown;
+      await assert.rejects(run.db.transaction(async (tx) => { await tx.execute(change, params); claimed = (await claimNextOutboxCommand(tx, "worker"))?.id; throw new Error("undo"); }), /undo/);
+      return claimed;
+    };
+    assert.equal(await waits("SELECT 1", []), second!.id, "another home");
+    for (const [change, params] of [
+      ["UPDATE homes_matches SET listing_id = (SELECT listing_id FROM homes_matches WHERE id = $1), listing_version = 2 WHERE id = $2", [first!.match, second!.match]],
+      ["UPDATE outbox_commands SET tenant_id = 'neo' WHERE id = $1", [first!.id]],
+      ["UPDATE outbox_commands SET domain = 'commerce' WHERE id = $1", [first!.id]],
+      ["UPDATE outbox_commands SET command_type = 'whatsapp_send' WHERE id = $1", [first!.id]],
+      ["UPDATE outbox_commands SET canonical_payload_json = '{}' WHERE id = $1", [first!.id]],
+      ["UPDATE outbox_commands SET aggregate_type = 'homes_match' WHERE command_type = 'domain_notification'", []],
+      ["UPDATE outbox_commands SET status = 'dead_letter', reconciliation_status = 'none' WHERE id = $1", [first!.id]],
+      ["UPDATE outbox_commands SET status = 'retry', next_attempt_at = '2099-01-01T00:00:00.000Z' WHERE id = $1", [first!.id]],
+    ] as const) assert.equal(await waits(change, [...params]), undefined, change);
+    assert.deepEqual([(await run.work())!.status, (await run.work())!.status, await run.work(), run.sends.length], ["completed", "completed", undefined, 3]);
+  } finally { await run.db.close(); }
+});
+
+test("MV-05 a refused match alert that its receipt reports as failed lets other homes go and stays as it was", async (context) => {
+  const refused = () => new ProviderResponseError("Meta WhatsApp send failed with HTTP 400", {}, 400);
+  for (const [name, answers, receipts, others] of [
+    ["one receipt", [refused], [[1, "failed"]], 2],
+    ["a late \"sent\"", [refused], [[1, "failed"], [1, "sent"]], 2],
+    ["after a rate limit", [rateLimited, refused], [[2, "failed"]], 2],
+    ["only the attempt before it failed", [rateLimited, refused], [[1, "failed"]], 0],
+    ["no receipt", [refused], [], 0],
+  ] as const) {
+    const tries: WhatsAppOutboundMessage[] = [];
+    let id = "";
+    const run = await alertDelivery(context, 3, (_, message) => {
+      if (message.commandContext!.commandId !== id) return;
+      tries.push(message);
+      const answer = answers[tries.length - 1];
+      if (answer) throw answer();
+    });
+    try {
+      id = (await run.db.queryOne<{ id: string }>("SELECT id FROM outbox_commands ORDER BY ordering_sequence LIMIT 1"))!.id;
+      for (let attempt = 0; attempt < answers.length; attempt++) { await run.work(); run.wait(61_000); }
+      const refusedAt = (await getOutboxCommand(run.db, id)).updatedAt;
+      for (const [attempt, status] of receipts) { await run.receipt(tries[attempt - 1]!, `wamid.${attempt}`, status); run.wait(1_000); }
+      for (let pass = 0; pass < 3; pass++) await run.work();
+      assert.equal(run.sends.length - tries.length, others, `${name}: other homes`);
+      // Staff and the operations scan see the refused alert as before, with the time at which it was refused.
+      const entry = await getOutboxCommand(run.db, id);
+      assert.deepEqual([entry.status, entry.reconciliationStatus, entry.updatedAt, await run.alert({ id })], ["dead_letter", "none", refusedAt, "pending"], name);
+      await replayOutboxCommand(run.db, id, { actorType: "admin", actorId: "staff" });
+      assert.deepEqual([(await run.work())!.id, tries.length, await run.alert({ id })], [id, answers.length + 1, "delivered"], name);
+    } finally { await run.db.close(); context.mock.timers.reset(); }
+  }
+});
+
+/** Five alerts of one search. WhatsApp refuses the first or leaves its outcome unknown. Then the owner changes that home, and the alert at place `newer` is about its new version. */
+async function changedHome(context: TestContext, outcome: "refused" | "unknown", newer: number) {
+  let id = "";
+  const run = await alertDelivery(context, 5, (_, message) => {
+    if (message.commandContext!.commandId === id) throw outcome === "refused" ? new ProviderResponseError("Meta WhatsApp send failed with HTTP 400", {}, 400) : timedOut();
+  });
+  const alerts = await run.db.query<{ id: string; match: string }>("SELECT id, canonical_payload_json::jsonb ->> 'matchId' AS match FROM outbox_commands ORDER BY ordering_sequence");
+  id = alerts[0]!.id;
+  assert.equal((await run.work())!.status, outcome === "refused" ? "dead_letter" : "reconciling");
+  await run.db.execute("UPDATE homes_listings SET version = version + 1 WHERE id = (SELECT listing_id FROM homes_matches WHERE id = $1)", [alerts[0]!.match]);
+  await run.db.execute(`UPDATE homes_matches SET (listing_id, listing_version) = (SELECT l.id, l.version FROM homes_listings l JOIN homes_matches m ON m.listing_id = l.id WHERE m.id = $1)
+    WHERE id = $2`, [alerts[0]!.match, alerts[newer]!.match]);
+  if (outcome === "refused") await run.receipt(run.sends[0]!, "wamid.1", "failed");
+  return { ...run, id, alerts, newer: alerts[newer]!.id };
+}
+
+test("MV-05 a newer version of a home waits for the refused or unknown alert about that home, and so do the alerts queued after it", { timeout: 60_000 }, async (context) => {
+  const staff = { actorType: "admin", actorId: "staff" } as const;
+  for (const outcome of ["refused", "unknown"] as const) for (const [newer, others] of [[1, 0], [2, 1], [4, 3]] as const) {
+    const run = await changedHome(context, outcome, newer);
+    const name = `${outcome}, newer version at place ${newer}`;
+    try {
+      for (let pass = 0; pass < 6; pass++) { await run.work(); run.wait(61_000); }
+      const waiting = await getOutboxCommand(run.db, run.newer);
+      assert.deepEqual([run.sends.length - 1, waiting.status, waiting.attempts], [others, "pending", 0], name);
+      // The replay drops the refused old version. A signed failure resolves an unknown send.
+      if (outcome === "refused") await replayOutboxCommand(run.db, run.id, staff);
+      else await run.receipt(run.sends[0]!, "wamid.1", "failed");
+      for (let pass = 0; pass < 6; pass++) await run.work();
+      assert.deepEqual(run.sends.map((message) => message.commandContext!.commandId).sort(), run.alerts.map((alert) => alert.id).sort(), `${name}: every alert left once`);
+    } finally { await run.db.close(); context.mock.timers.reset(); }
+  }
+});
+
+test("MV-05 staff can send a match alert again only once its outcome is known", async (context) => {
+  const run = await alertDelivery(context, 1, (n) => { if (n === 1) throw Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" }); });
+  const staff = { actorType: "admin", actorId: "staff" } as const;
+  try {
+    const unknown = (await run.work())!;
+    assert.equal(unknown.status, "reconciling");
+    await assert.rejects(replayOutboxCommand(run.db, unknown.id, staff), /Resolve its outcome/);
+    await assert.rejects(resolveOutboxReconciliation(run.db, unknown.id, { outcome: "failed", actor: staff, note: "Not in the WhatsApp log" }), /cannot be replayed/);
+    await run.receipt(run.sends[0]!, "wamid.1", "failed");
+    await replayOutboxCommand(run.db, unknown.id, staff);
+    assert.deepEqual([(await run.work())!.status, run.sends.length, await run.delivered()], ["completed", 2, 1]);
+  } finally { await run.db.close(); }
+});
+
+/** Matches a second search of the same person, which fits the same homes. Returns how many alerts it queued. */
+async function matchSecondSearch(db: AppDatabase): Promise<number> {
+  const known = await db.queryOne<{ id: string }>("SELECT id FROM homes_search_subscriptions WHERE notification_consent_event_id = 'second-consent'");
+  const { id } = known ?? await seedSearch(db, "+2348000000662", "Gwarinpa", 4_000_000_00, false, "legacy", "Two-bedroom flat", ":second");
+  if (!known) await db.execute("UPDATE homes_search_subscriptions SET status='active',notification_consent=TRUE,notification_consent_at=$1,notification_consent_event_id='second-consent' WHERE id=$2", ["2026-08-03T11:01:00.000Z", id]);
+  return (await evaluateHomesSearchMatches(db, { ...refreshInput(id, "second"), now: "2026-08-03T14:00:00.000Z" })).queuedAlerts;
+}
+const timedOut = () => Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" });
+
+test("MV-05 after a staff replay a second search does not send the same home while the replay may have arrived", async (context) => {
+  for (const [queued, replay] of [["before", "times out"], ["before", "loses its worker"], ["before", "is refused, but its receipt comes"], ["after", "times out"], ["after", "loses its worker"]] as const) {
+    const run = await alertDelivery(context, 1, (n) => { if (n > 2) return; throw n === 2 && replay.startsWith("is refused") ? new ProviderResponseError("Meta WhatsApp send failed with HTTP 429", {}, 429) : timedOut(); });
+    const name = `queued ${queued}, replay ${replay}`;
+    try {
+      const { id } = (await run.work())!;
+      await run.receipt(run.sends[0]!, "wamid.1", "failed");
+      assert.equal(await run.alert({ id }), "failed");
+      if (queued === "before") assert.equal(await matchSecondSearch(run.db), 1, name);
+      await replayOutboxCommand(run.db, id, { actorType: "admin", actorId: "staff" });
+      if (replay === "loses its worker") {
+        await assert.rejects(Promise.resolve(run.handlers.outbox((await claimNextOutboxCommand(run.db, "lost-worker"))!)), AmbiguousProviderError);
+        if (queued === "before") assert.deepEqual([await run.work(), run.sends.length], [undefined, 2], "the worker leaves the other alert unclaimed while this recipient is busy");
+      } else await run.work();
+      if (replay.startsWith("is refused")) await run.receipt(run.sends[1]!, "wamid.2", "sent");
+      if (queued === "after") assert.equal(await matchSecondSearch(run.db), 0, name);
+      for (let pass = 0; pass < 4; pass++) { await run.work(); run.wait(60_000); }
+      await run.receipt(run.sends[1]!, "wamid.2", "delivered");
+      assert.deepEqual([run.sends.length, (await getOutboxCommand(run.db, id)).status, await run.alert({ id }), await run.delivered()], [2, "completed", "delivered", 1], name);
+    } finally { await run.db.close(); context.mock.timers.reset(); }
+  }
+});
+
+test("MV-05 a second search sends the home when the replayed match alert did not arrive", async (context) => {
+  for (const when of ["the replay is refused", "the refusal is not stored yet", "staff receive a failed receipt for the replay"] as const) {
+    const run = await alertDelivery(context, 1, (n) => { if (n > 2) return; throw n === 2 && !when.startsWith("staff") ? new ProviderResponseError("Meta WhatsApp send failed with HTTP 400", {}, 400) : timedOut(); });
+    const staff = { actorType: "admin", actorId: "staff" } as const;
+    try {
+      const { id } = (await run.work())!;
+      await run.receipt(run.sends[0]!, "wamid.1", "failed");
+      if (!when.startsWith("staff")) assert.equal(await matchSecondSearch(run.db), 1);
+      await replayOutboxCommand(run.db, id, staff);
+      if (when === "the refusal is not stored yet") {
+        await run.work(async (command) => {
+          try { return await run.handlers.outbox(command); } catch (error) {
+            assert.equal(await run.work(), undefined, "another worker cannot claim a second alert for the same person during the send");
+            throw error;
+          }
+        });
+      } else await run.work();
+      if (when.startsWith("staff")) {
+        assert.equal(await matchSecondSearch(run.db), 0);
+        await run.receipt(run.sends[1]!, "wamid.2", "failed");
+        assert.equal(await matchSecondSearch(run.db), 1);
+      }
+      run.wait(60_000);
+      assert.deepEqual([(await run.work())!.status, run.sends.length, (await getOutboxCommand(run.db, id)).status, await run.alert({ id }), await run.delivered()], ["completed", 3, "dead_letter", "failed", 1], when);
+      // Sending the first one again now would be the second message about this home.
+      await replayOutboxCommand(run.db, id, staff);
+      assert.deepEqual([(await run.work())!.status, run.sends.length, await run.alert({ id })], ["completed", 3, "suppressed"], when);
+    } finally { await run.db.close(); context.mock.timers.reset(); }
+  }
+});
+
+test("MV-05 switching off a search does not let another search send a home that may have arrived", async (context) => {
+  const run = await alertDelivery(context, 1, (n) => { if (n === 1) throw timedOut(); });
+  try {
+    const { id } = (await run.work())!;
+    await setHomesSearchAlertConsent(run.db, { tenantId: "neo-homes", participantId: run.search.participantId, searchId: run.search.id, consent: false, sourceEventId: "alerts-off" });
+    assert.deepEqual([await run.alert({ id }), await matchSecondSearch(run.db)], ["suppressed", 0]);
+    await run.receipt(run.sends[0]!, "wamid.1", "sent");
+    assert.deepEqual([(await getOutboxCommand(run.db, id)).status, await matchSecondSearch(run.db), await run.work(), run.sends.length], ["reconciling", 0, undefined, 1]);
+    await run.receipt(run.sends[0]!, "wamid.1", "delivered");
+    assert.deepEqual([(await getOutboxCommand(run.db, id)).status, await matchSecondSearch(run.db), await run.work(), run.sends.length], ["completed", 0, undefined, 1]);
+  } finally { await run.db.close(); }
+});
+
+test("MV-05 a home that arrived is not sent by another search when its search is switched off before the send is recorded", async (context) => {
+  for (const second of ["matched afterwards", "already queued"] as const) {
+    const run = await alertDelivery(context, 1, (n) => { if (n === 1 && second === "already queued") throw timedOut(); });
+    try {
+      let id = (await run.db.queryOne<{ id: string }>("SELECT id FROM outbox_commands"))!.id;
+      if (second === "already queued") {
+        id = (await run.work())!.id;
+        await run.receipt(run.sends[0]!, "wamid.1", "failed");
+        assert.equal(await matchSecondSearch(run.db), 1);
+        await replayOutboxCommand(run.db, id, { actorType: "admin", actorId: "staff" });
+      }
+      // The first write of the delivery loses its connection. Before the second one the person switches the search off.
+      const switchOff = AsyncLocalStorage.bind(() => second === "matched afterwards"
+        ? setHomesSearchAlertConsent(run.db, { tenantId: "neo-homes", participantId: run.search.participantId, searchId: run.search.id, consent: false, sourceEventId: "alerts-off" })
+        : run.db.execute("UPDATE homes_match_alerts SET status='suppressed' WHERE outbox_command_id=$1", [id]));
+      const real = run.db.transaction.bind(run.db);
+      let writes = 0;
+      const cut = context.mock.method(run.db, "transaction", ((action: (tx: AppDatabase) => Promise<unknown>, options: never) => real((tx) => action(interceptDatabase(tx, { execute: async (sql, params) => {
+        if (sql.includes("homes_match_alerts SET status = 'delivered'")) {
+          if (++writes === 1) throw new Error("Connection terminated unexpectedly");
+          await switchOff();
+        }
+        return await tx.execute(sql, params);
+      } })), options)) as never);
+      const sent = (await run.work())!;
+      cut.mock.restore();
+      const sends = run.sends.length;
+      assert.deepEqual([sent.id, sent.status, sent.providerReference, await run.alert({ id }), writes], [id, "completed", `wamid.${sends}`, "suppressed", 2], second);
+      if (second === "matched afterwards") assert.equal(await matchSecondSearch(run.db), 0);
+      await run.work();
+      assert.equal(run.sends.length, sends, second);
+    } finally { await run.db.close(); context.mock.timers.reset(); }
+  }
+  // Switched off before anything left: the other search still sends it.
+  const run = await alertDelivery(context, 1, () => undefined);
+  try {
+    await setHomesSearchAlertConsent(run.db, { tenantId: "neo-homes", participantId: run.search.participantId, searchId: run.search.id, consent: false, sourceEventId: "alerts-off" });
+    assert.deepEqual([(await run.work())!.status, run.sends.length, await matchSecondSearch(run.db)], ["completed", 0, 1]);
+    assert.deepEqual([(await run.work())!.status, run.sends.length], ["completed", 1]);
+  } finally { await run.db.close(); }
+});
+
+const rateLimited = () => new ProviderResponseError("Meta WhatsApp send failed with HTTP 429", { error: { code: 130429 } }, 429);
+
+test("MV-05 after a rate limit a match alert waits a minute longer, and a receipt in that time settles it", async (context) => {
+  for (const receipt of ["none", "after 59 seconds"] as const) {
+    const run = await alertDelivery(context, 3, (n) => { if (n === 1) throw rateLimited(); });
+    try {
+      const first = (await run.work())!;
+      const wait = Date.parse(first.nextAttemptAt) - Date.now();
+      assert.equal(first.status, "retry");
+      assert.ok(wait >= 60_500 && wait < 60_625, `waits ${wait} ms`);
+      run.wait(59_000);
+      if (receipt !== "none") await run.receipt(run.sends[0]!, "wamid.1", "sent");
+      run.wait(wait - 59_001);
+      assert.deepEqual([await run.work(), run.sends.length], [undefined, 1], "nothing leaves early");
+      run.wait(1);
+      for (let pass = 0; pass < 4; pass++) await run.work();
+      if (receipt !== "none") await run.receipt(run.sends[0]!, "wamid.1", "delivered");
+      // Each home once: the refused try counts as a send only here.
+      assert.deepEqual([run.sends.length, (await getOutboxCommand(run.db, first.id)).status, await run.delivered()], [receipt === "none" ? 4 : 3, "completed", 3], receipt);
+    } finally { await run.db.close(); context.mock.timers.reset(); }
+  }
+});
+
+test("MV-05 match alerts get through a rate limit of five minutes, and nothing else waits longer", async (context) => {
+  let end = Infinity;
+  const run = await alertDelivery(context, 3, () => { if (end === Infinity) end = Date.now() + 300_000; if (Date.now() < end) throw rateLimited(); });
+  try {
+    const limited = (await run.work())!;
+    for (let pass = 0; pass < 12; pass++) { run.wait(35_000); await run.work(); }
+    assert.deepEqual([(await getOutboxCommand(run.db, limited.id)).status, await run.delivered()], ["completed", 3]);
+
+    const waitOf = async (change: Partial<Parameters<typeof enqueueOutboxCommand>[1]>, error: Error) => {
+      const { command } = await enqueueOutboxCommand(run.db, { tenantId: "neo-homes", domain: "homes", commandContractVersion: "neo-homes-provider-commands-v1", commandType: "domain_notification",
+        aggregateType: "homes_subscription", aggregateId: `wait-${JSON.stringify(change)}-${error.message}`, payload: {}, idempotencyKey: `wait-${JSON.stringify(change)}-${error.message}`, orderingSequence: 0, provider: "meta", traceId: "wait", ...change });
+      const claimed = (await claimNextOutboxCommand(run.db, "worker"))!;
+      assert.equal(claimed.id, command.id);
+      return Date.parse((await failOutboxCommand(run.db, claimed, error)).nextAttemptAt) - Date.now();
+    };
+    assert.ok(await waitOf({}, rateLimited()) >= 60_500);
+    assert.ok(await waitOf({}, new TransientProviderError("Try again")) < 625, "another error of a match alert");
+    assert.ok(await waitOf({ aggregateType: "homes_match" }, rateLimited()) < 625, "another Homes notification");
+    assert.ok(await waitOf({ commandType: "whatsapp_send", aggregateType: "conversation" }, rateLimited()) < 625, "an ordinary WhatsApp message");
+  } finally { await run.db.close(); }
+});
+
+test("MV-05 a second search does not send a home while the first alert waits after a rate limit", async (context) => {
+  for (const [first, receipt] of [["replayed", true], ["replayed", false], ["switched off", true], ["switched off", false]] as const) {
+    const limitedSend = first === "replayed" ? 2 : 1, name = `${first}, ${receipt ? "receipt" : "no receipt"}`;
+    const run = await alertDelivery(context, 1, (n) => { if (n < limitedSend) throw timedOut(); if (n === limitedSend) throw rateLimited(); });
+    try {
+      let { id } = (await run.work())!;
+      if (first === "replayed") {
+        await run.receipt(run.sends[0]!, "wamid.1", "failed");
+        await replayOutboxCommand(run.db, id, { actorType: "admin", actorId: "staff" });
+        await run.work();
+      } else await setHomesSearchAlertConsent(run.db, { tenantId: "neo-homes", participantId: run.search.participantId, searchId: run.search.id, consent: false, sourceEventId: "alerts-off" });
+      assert.equal(await matchSecondSearch(run.db), 1);
+      const waiting = (await run.work())!;
+      assert.deepEqual([waiting.status, waiting.attempts, waiting.nextAttemptAt, run.sends.length], ["pending", 0, (await getOutboxCommand(run.db, id)).nextAttemptAt, limitedSend], name);
+      run.wait(30_000);
+      if (receipt) await run.receipt(run.sends[limitedSend - 1]!, "wamid.limited", "sent");
+      run.wait(31_000);
+      for (let pass = 0; pass < 3; pass++) await run.work();
+      assert.equal(run.sends.length, receipt ? limitedSend : limitedSend + 1, name);
+    } finally { await run.db.close(); context.mock.timers.reset(); }
+  }
+});
+
+/** Two attempts at one alert. The first is rate limited or explicitly refused. The second gets no usable answer; `during` runs before that. */
+async function twoAttempts(context: TestContext, first: "rate limit" | "staff", during?: (receipt: (attempt: 1 | 2, status: string) => Promise<void>) => Promise<void>) {
+  const run = await alertDelivery(context, 1, async (n) => {
+    if (n === 1) throw first === "staff" ? new ProviderResponseError("Meta WhatsApp send failed with HTTP 400", {}, 400) : rateLimited();
+    if (n === 2) { await during?.(receipt); throw timedOut(); }
+  });
+  const staff = { actorType: "admin", actorId: "staff" } as const;
+  const receipt = (attempt: 1 | 2, status: string) => run.receipt(run.sends[attempt - 1]!, `wamid.${attempt}`, status);
+  const { id } = (await run.work())!;
+  return { ...run, id, receipt, replay: () => replayOutboxCommand(run.db, id, staff), state: async () => [(await getOutboxCommand(run.db, id)).status, await run.alert({ id })],
+    second: async () => {
+      if (first === "staff") { await replayOutboxCommand(run.db, id, staff); } else run.wait(61_000);
+      await run.work();
+      assert.equal(run.sends.length, 2);
+    } };
+}
+
+test("MV-05 a match alert whose earlier attempt may arrive is not sent again because a later attempt failed", async (context) => {
+  for (const first of ["rate limit", "staff"] as const) for (const order of ["failure first", "both during the send"] as const) for (const end of ["delivered", "failed"] as const) {
+    const run = await twoAttempts(context, first, order === "failure first" ? undefined : async (receipt) => { await receipt(1, "sent"); await receipt(2, "failed"); });
+    try {
+      await run.second();
+      if (order === "failure first") {
+        await run.receipt(2, "failed");
+        assert.deepEqual(await run.state(), ["dead_letter", "failed"]);
+        await run.receipt(1, "sent");
+      }
+      // The first attempt can still arrive, so nobody sends the home again. It can also still fail, so it is not delivered yet.
+      const name = `${first}, ${order}, then ${end}`;
+      assert.deepEqual([...await run.state(), await run.delivered(), await matchSecondSearch(run.db)], ["dead_letter", "failed", 0, 0], name);
+      await assert.rejects(run.replay(), /Resolve its outcome/, name);
+      await run.receipt(1, end);
+      if (end === "delivered") {
+        assert.deepEqual([...await run.state(), (await getOutboxCommand(run.db, run.id)).providerReference, await run.delivered(), await matchSecondSearch(run.db)], ["completed", "delivered", "wamid.1", 1, 0], name);
+        await assert.rejects(run.replay(), /Only dead-letter/, name);
+        assert.deepEqual([await run.work(), run.sends.length], [undefined, 2], name);
+      } else {
+        if (first === "staff") await run.replay(); else assert.equal(await matchSecondSearch(run.db), 1, name);
+        assert.deepEqual([(await run.work())!.status, run.sends.length, await run.delivered()], ["completed", 3, 1], name);
+      }
+    } finally { await run.db.close(); context.mock.timers.reset(); }
+  }
+});
+
+test("MV-05 a match alert that WhatsApp took and then failed to deliver still goes out after a rate limit", async (context) => {
+  for (const [receipts, sends] of [[["sent", "failed"], 2], [["failed", "sent"], 2], [["failed"], 2], [["sent"], 1], [["sent", "failed", "delivered"], 1], [["delivered", "failed"], 1]] as const) for (const other of [false, true]) {
+    const run = await alertDelivery(context, 1, (n) => { if (n === 1) throw rateLimited(); });
+    const name = `${receipts.join(", ")}${other ? ", with a second search" : ""}`;
+    try {
+      const { id, nextAttemptAt } = (await run.work())!;
+      // The person's other search finds the same home. Its alert must neither go out as well nor replace the first one.
+      if (other) { await setHomesSearchAlertConsent(run.db, { tenantId: "neo-homes", participantId: run.search.participantId, searchId: run.search.id, consent: false, sourceEventId: "alerts-off" }); assert.equal(await matchSecondSearch(run.db), 1, name); }
+      for (const status of receipts) await run.receipt(run.sends[0]!, "wamid.1", status);
+      const waiting = await getOutboxCommand(run.db, id);
+      assert.deepEqual([waiting.status, waiting.nextAttemptAt], ["retry", nextAttemptAt], name);
+      run.wait(Date.parse(nextAttemptAt) - Date.now() - 1);
+      if (!other) assert.deepEqual([await run.work(), run.sends.length], [undefined, 1], `${name}: nothing leaves early`);
+      run.wait(1);
+      for (let pass = 0; pass < 3; pass++) await run.work();
+      const held = receipts.at(-1) === "sent" && sends === 1;
+      assert.deepEqual([run.sends.length, (await getOutboxCommand(run.db, id)).status], [sends, held ? "reconciling" : "completed"], name);
+      if (!other) assert.deepEqual([await run.alert({ id }), await run.delivered()], held ? ["pending", 0] : ["delivered", 1], name);
+    } finally { await run.db.close(); context.mock.timers.reset(); }
+  }
+});
+
+test("MV-05 a failure of an earlier attempt is neither a delivery nor the failure of the one that is still unknown", async (context) => {
+  for (const when of ["during the wait", "during the next send", "after the next send"] as const) {
+    const fail = async (receipt: (attempt: 1 | 2, status: string) => Promise<void>) => { if (when !== "after the next send") await receipt(1, "sent"); await receipt(1, "failed"); };
+    const run = await twoAttempts(context, "rate limit", when === "during the next send" ? fail : undefined);
+    try {
+      if (when === "during the wait") await fail(run.receipt);
+      await run.second();
+      if (when === "after the next send") await fail(run.receipt);
+      // The receipts of one attempt can arrive in the wrong order.
+      await run.receipt(1, "sent");
+      assert.deepEqual([...await run.state(), await matchSecondSearch(run.db)], ["reconciling", "pending", 0], when);
+      await assert.rejects(run.replay(), /Resolve its outcome/, when);
+      await run.receipt(2, "sent");
+      await run.receipt(2, "delivered");
+      assert.deepEqual([...await run.state(), (await getOutboxCommand(run.db, run.id)).providerReference, await run.delivered(), run.sends.length], ["completed", "delivered", "wamid.2", 1, 2], when);
+    } finally { await run.db.close(); context.mock.timers.reset(); }
+  }
+  // Both attempts failed: nothing arrived, so staff can send the alert again, or another search does.
+  for (const again of ["second search", "staff replay"] as const) for (const when of ["during the wait", "during the next send"] as const) {
+    const run = await twoAttempts(context, "rate limit", when === "during the wait" ? undefined : async (receipt) => { await receipt(1, "sent"); await receipt(1, "failed"); await receipt(2, "sent"); await receipt(2, "failed"); });
+    try {
+      if (when === "during the wait") await run.receipt(1, "failed");
+      await run.second();
+      if (when === "during the wait") await run.receipt(2, "failed");
+      // Too late: this attempt has failed already, so it must not hold the alert back.
+      await run.receipt(1, "sent");
+      assert.deepEqual([...await run.state(), await run.delivered()], ["dead_letter", "failed", 0], again);
+      if (again === "second search") assert.equal(await matchSecondSearch(run.db), 1); else await run.replay();
+      assert.deepEqual([(await run.work())!.status, run.sends.length, await run.delivered()], ["completed", 3, 1], again);
+    } finally { await run.db.close(); context.mock.timers.reset(); }
+  }
+});
+
+test("MV-05 a match alert that WhatsApp only has is held, and its later receipt decides", async (context) => {
+  const refused = () => new ProviderResponseError("Meta WhatsApp send failed with HTTP 400", {}, 400);
+  for (const answer of ["time-out", "refused"] as const) for (const webhook of ["one", "two"] as const) for (const end of ["failed", "delivered"] as const) for (const again of end === "failed" ? ["staff replay", "second search"] as const : ["nobody"] as const) {
+    const run = await alertDelivery(context, 2, (n) => { if (n === 1) throw answer === "refused" ? refused() : timedOut(); });
+    const staff = { actorType: "admin", actorId: "staff" } as const;
+    const name = `${answer}, ${webhook} webhook, ${end}, ${again}`;
+    try {
+      const { id } = (await run.work())!;
+      const first = () => run.sends[0]!;
+      const state = async () => [(await getOutboxCommand(run.db, id)).status, await run.alert({ id })];
+      if (webhook === "two") {
+        await run.receipt(first(), "wamid.1", "sent");
+        assert.deepEqual([...await state(), await run.delivered()], ["reconciling", "pending", 0], name);
+        await assert.rejects(replayOutboxCommand(run.db, id, staff), /Resolve its outcome/, name);
+        // The alert about the other home does not wait for the outcome, and no other search sends this one.
+        assert.deepEqual([(await run.work())!.status, run.sends.length, await matchSecondSearch(run.db)], ["completed", 2, 0], name);
+        await run.receipt(first(), "wamid.1", end);
+      } else {
+        await run.receipt(first(), "wamid.1", ["sent", end]);
+        assert.deepEqual([(await run.work())!.status, run.sends.length], ["completed", 2], name);
+      }
+      const sends = run.sends.length;
+      if (end === "delivered") {
+        // Nothing overrides a confirmed delivery.
+        await run.receipt(first(), "wamid.1", ["failed", "sent"]);
+        assert.deepEqual([...await state(), await run.delivered(), await matchSecondSearch(run.db), await run.work(), run.sends.length], ["completed", "delivered", 2, 0, undefined, 2], name);
+        continue;
+      }
+      assert.deepEqual([...await state(), await run.delivered()], ["dead_letter", "failed", 1], name);
+      if (again === "staff replay") await replayOutboxCommand(run.db, id, staff);
+      else assert.equal(await matchSecondSearch(run.db), 1, name);
+      assert.deepEqual([(await run.work())!.status, run.sends.length], ["completed", sends + 1], name);
+    } finally { await run.db.close(); context.mock.timers.reset(); }
+  }
+});
+
+test("MV-05 a match alert that failed right after a rate limit goes out at the planned time, also when its first receipt came before the answer", async (context) => {
+  for (const [later, last] of [["failed", false], ["delivered", false], ["none", false], ["failed", true]] as const) {
+    const run = await alertDelivery(context, 1, async (n, message) => { if (n === 1) { await run.receipt(message, "wamid.1", "sent"); throw rateLimited(); } });
+    const name = `${later}${last ? ", last try" : ""}`;
+    try {
+      if (last) await run.db.execute("UPDATE outbox_commands SET attempts = max_attempts - 1");
+      const first = (await run.work())!;
+      if (last) {
+        // No try is left, so nothing is planned. The outcome is open until the receipt.
+        assert.equal(first.status, "reconciling", name);
+        await run.receipt(run.sends[0]!, "wamid.1", later);
+        assert.deepEqual([(await getOutboxCommand(run.db, first.id)).status, await run.alert(first), run.sends.length], ["dead_letter", "failed", 1], name);
+        continue;
+      }
+      const wait = Date.parse(first.nextAttemptAt) - Date.now();
+      assert.equal(first.status, "retry", name);
+      assert.ok(wait >= 60_500 && wait < 60_625, `${name}: waits ${wait} ms`);
+      assert.equal(await matchSecondSearch(run.db), 0, name);
+      if (later !== "none") await run.receipt(run.sends[0]!, "wamid.1", later);
+      run.wait(wait - 1);
+      assert.deepEqual([await run.work(), run.sends.length], [undefined, 1], `${name}: nothing leaves early`);
+      run.wait(1);
+      for (let pass = 0; pass < 3; pass++) await run.work();
+      assert.deepEqual([run.sends.length, (await getOutboxCommand(run.db, first.id)).status, await run.alert(first), await run.delivered()],
+        { failed: [2, "completed", "delivered", 1], delivered: [1, "completed", "delivered", 1], none: [1, "reconciling", "pending", 0] }[later], name);
+    } finally { await run.db.close(); context.mock.timers.reset(); }
+  }
+});
+
+test("MV-05 a receipt after an erasure neither settles nor stores anything about a match alert that WhatsApp only had", async (context) => {
+  for (const status of ["failed", "delivered"] as const) {
+    const run = await alertDelivery(context, 1, () => { throw timedOut(); });
+    try {
+      const { id } = (await run.work())!;
+      await run.receipt(run.sends[0]!, "wamid.1", "sent");
+      const participantId = run.search.participantId;
+      const authority = await homesErasureAuthority(run.db, "neo-homes", participantId);
+      await deleteHomesParticipantData(run.db, { tenantId: "neo-homes", participantId, actorId: "privacy", sourceEventId: "erase", traceId: "erase", authority } as never);
+      const row = () => run.db.queryOne("SELECT status, response_json, provider_reference, canonical_payload_json, updated_at FROM outbox_commands WHERE id = $1", [id]);
+      const erased = await row() as { response_json: string | null; canonical_payload_json: string };
+      assert.deepEqual([erased.response_json, erased.canonical_payload_json], [null, "{}"]);
+      await run.receipt(run.sends[0]!, "wamid.1", status);
+      assert.deepEqual([await row(), await run.delivered(), await run.work(), run.sends.length], [erased, 0, undefined, 1], status);
+    } finally { await run.db.close(); context.mock.timers.reset(); }
+  }
+});
+
+test("MV-05 a match alert that is stopped before it leaves is not taken for sent", async (context) => {
+  const run = await alertDelivery(context, 1, () => undefined, () => { throw new Error("Provider capability messaging/meta is disabled."); });
+  try {
+    const stopped = (await run.work())!;
+    assert.deepEqual([stopped.status, stopped.response, run.sends.length], ["dead_letter", undefined, 0]);
+  } finally { await run.db.close(); }
+});
+
+test("MV-05 a worker that wakes after another one took over neither sends the match alert nor touches the claim", async (context) => {
+  const run = await alertDelivery(context, 1, () => undefined);
+  try {
+    const stale = (await claimNextOutboxCommand(run.db, "worker"))!;
+    run.wait(31_000);
+    const current = (await claimNextOutboxCommand(run.db, "worker"))!;
+    assert.equal(current.id, stale.id);
+    let failure: unknown;
+    assert.equal(await run.work(async () => undefined), undefined, "nothing is free to claim");
+    await assert.rejects(Promise.resolve(run.handlers.outbox(stale)), (error) => { failure = error; return true; });
+    assert.match(String(failure), /not processing/);
+    assert.equal(run.sends.length, 0);
+    await run.handlers.outbox(current);
+    assert.equal(run.sends.length, 1);
+  } finally { await run.db.close(); }
+});
+
+test("MV-05 a match alert the provider may have accepted is reconciled and never sent twice", { timeout: 60_000 }, async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const listing = await seedListing(db, "+2348000000651", "Gwarinpa, Abuja", 9.0765, 7.3986);
+    let phone = 652;
+    for (const [error, status, sends] of [
+      [Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" }), "reconciling", 1],
+      [Object.assign(new Error("read ECONNRESET"), { code: "ECONNRESET" }), "reconciling", 1],
+      [new TypeError("terminated"), "reconciling", 1],
+      // These say that nothing was sent.
+      [new TransientProviderError("Try again"), "retry", 2],
+      [new ProviderResponseError("Slow down, HTTP 429", "<html></html>", 429), "retry", 2],
+      [new ProviderResponseError("The recipient is not connected", {}, 400), "dead_letter", 1],
+      [new StagingWhatsAppDispatchError(), "dead_letter", 1],
+      // After a server error WhatsApp may still have it. Meta's error code does not prove the opposite.
+      [new ProviderResponseError("Overloaded", { error: { code: 131016 } }, 503), "reconciling", 1],
+      [new ProviderResponseError("Something went wrong", { error: { code: 131000 } }, 500), "reconciling", 1],
+      [new ProviderResponseError("Bad gateway", "<html></html>", 502), "reconciling", 1],
+      [new ProviderResponseError("Service unavailable", {}, 503), "reconciling", 1],
+      [new ProviderResponseError("Request timeout", {}, 408), "reconciling", 1],
+    ] as const) {
+      const search = await seedSearch(db, `+2348000000${phone++}`, "Gwarinpa", 4_000_000_00, true);
+      assert.equal((await evaluateHomesListingMatches(db, { ...refreshInput(search.id, error.message), listingId: listing.id })).queuedAlerts, 1);
+      context.mock.timers.setTime(Date.now() + 86_400_000);
+      const accepted: string[] = [];
+      const handlers = createRuntimeWorkerHandlers(db, {
+        whatsappProvider: { ...mockWhatsAppProvider, sendMessage(message: WhatsAppOutboundMessage) {
+          accepted.push(message.commandContext!.commandId);
+          if (accepted.length === 1) throw error;
+          return { providerMessageId: `wamid.${error.message}`, rawPayload: {} };
+        } },
+        paymentProvider: mockPaymentProvider, logisticsProvider: mockLogisticsProvider,
+        conversationPlanner: mockConversationPlanner, whatsappDeliveryMode: "outbox", paymentDeliveryMode: "outbox",
+        logisticsDeliveryMode: "outbox", automatedCommerceWritesEnabled: false, homesEnabled: true, homesMatchingEnabled: true,
+      });
+      assert.equal((await runDurableWorkerOnce(db, handlers)).outbox?.status, status, error.message);
+      for (let hour = 0; hour < 2; hour++) { context.mock.timers.setTime(Date.now() + 3_600_000); await runDurableWorkerOnce(db, handlers); }
+      assert.equal(accepted.length, sends, error.message);
+    }
+  } finally { await db.close(); }
 });
 
 test("MV-05 resuming a search on WhatsApp matches homes that are already published", async (context) => {

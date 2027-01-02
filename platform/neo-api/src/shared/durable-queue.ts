@@ -65,6 +65,19 @@ export class TransientProviderError extends Error {
 }
 
 export class TemporaryRegistrationRejection extends TransientProviderError {}
+/** The match alert certainly did not reach WhatsApp, so another try is safe. */
+export class HomesMatchAlertNotSentError extends TransientProviderError {}
+/**
+ * Kept in the queue entry of a match alert from just before its first send. "started": WhatsApp may have the latest attempt, so nothing
+ * may send the alert again. "released": it does not have it. The digests are those of the callback values, oldest first.
+ * "receipts" holds the last word about each attempt, by its place in that list. "receipt" is that of an attempt WhatsApp took, which rules
+ * out another send, or else of the latest one.
+ */
+export type HomesMatchAlertSend = {
+  homesMatchAlertSend: "started" | "released"; receiptDigests: string[]; refusal?: unknown;
+  receipts?: Record<number, HomesMatchAlertReceipt>; receipt?: HomesMatchAlertReceipt;
+};
+export type HomesMatchAlertReceipt = { status: "sent" | "delivered" | "read" | "failed"; providerReference: string };
 
 export class DurableOutboxPreDispatchError extends Error {
   constructor(readonly code: string, readonly retryable = false) {
@@ -461,7 +474,17 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
                  )))
                AND NOT (command.command_type = 'whatsapp_send' AND earlier.status = 'dead_letter')
                AND NOT (command.command_type = 'logistics_quote' AND earlier.command_type = 'payment_initialize')
-               AND NOT (earlier.status = 'reconciling' AND ${sentOnce("earlier")})
+               AND NOT (earlier.status = 'reconciling' AND ${sentOnce("earlier")} AND earlier.response_json::jsonb ->> 'homesMatchAlertSend' IS NULL)
+               -- Alerts of one search about different homes do not depend on each other, so one with an unknown outcome waits alone.
+               -- So does a refused one about which WhatsApp sent a receipt. Its queue entry stays as it is, for staff and for the operations scan.
+               AND NOT CASE WHEN earlier.status IN ('reconciling', 'dead_letter') AND earlier.tenant_id = command.tenant_id
+                   AND command.aggregate_type = 'homes_subscription' AND (earlier.domain, earlier.command_type) = ('homes', 'domain_notification')
+                   AND (command.domain, command.command_type) = ('homes', 'domain_notification')
+                 THEN (earlier.status = 'reconciling' OR earlier.response_json::jsonb #>> '{receipt,status}' IS NOT NULL)
+                   AND EXISTS (SELECT 1 FROM homes_matches unknown JOIN homes_matches next ON next.tenant_id = unknown.tenant_id AND next.listing_id <> unknown.listing_id
+                   WHERE unknown.tenant_id = command.tenant_id AND unknown.id = earlier.canonical_payload_json::jsonb ->> 'matchId'
+                     AND next.id = command.canonical_payload_json::jsonb ->> 'matchId')
+                 ELSE FALSE END
                AND NOT ${HELD_BY_ANOTHER_LANE_UNKNOWN}
            )`;
       const inOrder = `ORDER BY ${priority}, command.created_at, command.ordering_sequence`;
@@ -500,7 +523,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
            FROM (SELECT * FROM (
              SELECT line.*, (SELECT ${RECIPIENT} FROM outbox_commands command WHERE command.id = line.id) AS person FROM (
                SELECT command.id, ${AGGREGATE} AS aggregate FROM (
-                 SELECT id, tenant_id, domain, command_type, aggregate_type, aggregate_id, priority, created_at, ordering_sequence
+                 SELECT id, tenant_id, domain, command_type, aggregate_type, aggregate_id, canonical_payload_json, priority, created_at, ordering_sequence
                  FROM outbox_commands command WHERE ${due} ${inOrder} OFFSET 0
                ) command WHERE ${unblocked} ${inOrder} OFFSET 0
              ) line OFFSET 0
@@ -660,9 +683,10 @@ export async function failOutboxCommand(db: AppDatabase, command: OutboxCommand,
     return await db.transaction(async (transaction) => {
       const changed = await transaction.execute(
         `UPDATE outbox_commands SET status = 'reconciling', reconciliation_status = 'pending', provider_reference = COALESCE($1, provider_reference),
-         response_json = $2, lease_owner = NULL, lease_expires_at = NULL, error_type = $3, error_message = $4, updated_at = $5
+         response_json = CASE WHEN $7 THEN response_json ELSE $2 END, lease_owner = NULL, lease_expires_at = NULL, error_type = $3, error_message = $4, updated_at = $5
          WHERE id = $6 AND status = 'processing'`,
-        [error.providerReference ?? null, error.response === undefined ? null : canonicalJson(error.response), error.name, error.message, now, command.id],
+        // A match alert keeps its marker, with any receipt that came in the meantime.
+        [error.providerReference ?? null, error.response === undefined ? null : canonicalJson(error.response), error.name, error.message, now, command.id, isHomesMatchAlert(command)],
       );
       if (Number(changed.changes) !== 1) {
         const erased = await erasedOutboxSettlement(transaction, command.id);
@@ -691,9 +715,11 @@ export async function failOutboxCommand(db: AppDatabase, command: OutboxCommand,
   const status: OutboxStatus = terminal ? "dead_letter" : "retry";
   const providerResponse = durable
     ? terminal && preDispatch && /^[a-z_]{1,40}$/.test(preDispatch.code) ? canonicalJson({ status: "failed", code: preDispatch.code }) : null
-    : error instanceof ProviderResponseError ? canonicalJson(error.response) : null;
+    : error instanceof ProviderResponseError && !homesMatchAlertSend(command) ? canonicalJson(error.response) : null;
   const failureName = durable ? "DurableOutboxPreDispatchError" : errorName(error);
   const failureMessage = durable ? "Durable dispatch did not start." : errorMessage(error);
+  // WhatsApp can have taken a match alert that it answered with its rate limit. The receipt gets a minute to arrive before the next try.
+  const extraWait = isHomesMatchAlert(command) && error instanceof ProviderResponseError && error.status === 429 ? 60_000 : 0;
   return await db.transaction(async (transaction) => {
     if (command.commandType === NEO_APPLICATION_MESSAGE) {
       const delivery = await transaction.queryOne<{ provider_reference: string }>(
@@ -709,7 +735,7 @@ export async function failOutboxCommand(db: AppDatabase, command: OutboxCommand,
        error_type = $3, error_message = $4, response_json = COALESCE($5, response_json), updated_at = $6,
        reconciliation_status = CASE WHEN $8 THEN 'failed' ELSE reconciliation_status END
        WHERE id = $7 AND status = 'processing'`,
-      [status, terminal ? now : retryAt(command.attempts, now, command.id), failureName, failureMessage, providerResponse, now, command.id, durable && terminal],
+      [status, terminal ? now : retryAt(command.attempts, now, command.id, extraWait), failureName, failureMessage, providerResponse, now, command.id, durable && terminal],
     );
     if (Number(changed.changes) !== 1) {
       const erased = await erasedOutboxSettlement(transaction, command.id);
@@ -928,6 +954,29 @@ function isRegistrationDelivery(command: { domain: string; commandType: string }
   return command.domain === "neo-registration" && command.commandType === "whatsapp_send";
 }
 
+export function isHomesMatchAlert(command: { domain: string; commandType: string; aggregateType: string }): boolean {
+  return command.domain === "homes" && command.commandType === "domain_notification" && command.aggregateType === "homes_subscription";
+}
+
+export function homesMatchAlertSend(command: Pick<OutboxCommand, "domain" | "commandType" | "aggregateType" | "response">): HomesMatchAlertSend | undefined {
+  const send = isHomesMatchAlert(command) ? command.response as Partial<HomesMatchAlertSend> | null | undefined : undefined;
+  return typeof send === "object" && send?.homesMatchAlertSend ? send as HomesMatchAlertSend : undefined;
+}
+
+/** The latest attempt is known not to have reached the person. Needs the locked row. */
+async function releaseHomesMatchAlertSend(tx: AppDatabase, command: OutboxCommand, refusal?: unknown): Promise<OutboxCommand> {
+  const send = homesMatchAlertSend(command);
+  if (send?.homesMatchAlertSend !== "started") return command;
+  await tx.execute("UPDATE outbox_commands SET response_json = $1 WHERE id = $2", [JSON.stringify({ ...send, homesMatchAlertSend: "released", refusal }), command.id]);
+  return await getOutboxCommand(tx, command.id);
+}
+
+/** Audit rows outlive an erasure, so they hold neither the number nor WhatsApp's message id, which contains it. */
+function homesMatchAlertSnapshot(command: OutboxCommand) {
+  const { status, reconciliationStatus, attempts, errorType, providerReference } = command;
+  return { status, reconciliationStatus, attempts, errorType, providerReferenceHash: providerReference && sha256(providerReference) };
+}
+
 function usesFencedOutboxClaim(command: { domain: string; commandType: string; aggregateType?: string; idempotencyKey: string }): boolean {
   return isSentOnce(command) || command.commandType === NEO_NOTIFICATION || (command.commandType === "whatsapp_send" && command.aggregateType === "retention_notification")
     || command.commandType === NEO_APPLICATION_MESSAGE || command.commandType === NEO_BROWSER_STEP
@@ -1086,17 +1135,29 @@ export async function renewDurableOutboxClaim(db: AppDatabase, command: OutboxCo
 }
 
 async function settleOutboxFailure(db: AppDatabase, command: OutboxCommand, error: unknown, time?: string) {
-  const rejected = isRegistrationDelivery(command) && error instanceof TemporaryRegistrationRejection;
+  const alert = isHomesMatchAlert(command);
+  const notSent = alert && (error instanceof HomesMatchAlertNotSentError || error instanceof ProviderResponseError);
+  const rejected = notSent || (isRegistrationDelivery(command) && error instanceof TemporaryRegistrationRejection);
   // Retry only settlement under the original lease. A rejected send has no receipt to reconcile.
   for (let attempt = 0, backoff = 25; ; attempt++, backoff = Math.min(500, backoff * 2)) {
     try {
       return await settleOutboxClaim(db, command, time, async tx => {
-        if (rejected) {
+        if (rejected && !alert) {
           // The claim is locked. Release the marker and schedule the retry in one transaction.
           await tx.execute("UPDATE outbox_commands SET response_json = NULL WHERE id = $1", [command.id]);
         }
-        const current = await getOutboxCommand(tx, command.id);
-        // The mark of a worker that never settled outlives any other error, such as a failed read. Its send stays unknown.
+        let current = await getOutboxCommand(tx, command.id);
+        const send = homesMatchAlertSend(current);
+        if (send?.homesMatchAlertSend === "started") {
+          // WhatsApp's own receipt outweighs its answer. After a rate limit "sent" can still turn into "failed", and then the planned try goes out.
+          const mayFail = error instanceof ProviderResponseError && error.status === 429 && send.receipt?.status === "sent" && current.attempts < current.maxAttempts;
+          if (notSent && (!send.receipt || mayFail)) current = await releaseHomesMatchAlertSend(tx, current, error instanceof ProviderResponseError ? error.response : undefined);
+          // Used up tries do not tell what became of the alert, so it is not an ordinary dead letter.
+          else if (send.receipt || !(error instanceof TransientProviderError) || current.attempts >= current.maxAttempts) {
+            return await failOutboxCommand(tx, current, error instanceof AmbiguousProviderError ? error
+              : new AmbiguousProviderError("Homes match alert outcome requires verification."), time);
+          }
+        }
         const unknown = singleSendStarted(current) && !(error instanceof AmbiguousProviderError);
         return await failOutboxCommand(tx, current, unknown ? unprovedSend(current) : error, time);
       }, { error });
@@ -1150,9 +1211,10 @@ async function settleOutboxClaim<T>(
 ): Promise<T | undefined> {
   if (isSentOnce(command)) return await settleSingleSendClaim(db, command, settle, failure);
   if (!usesFencedOutboxClaim(command)) return await settle(db);
+  const heldClaim = isHomesMatchAlert(command);
   return await db.transaction(async (transaction) => {
     const leaseExpiresAt = await lockMessageClaim(transaction, command);
-    if (leaseExpiresAt && leaseExpiresAt > (time ?? new Date().toISOString())) return await settle(transaction);
+    if (leaseExpiresAt && (heldClaim || leaseExpiresAt > (time ?? new Date().toISOString()))) return await settle(transaction);
   });
 }
 
@@ -1232,16 +1294,24 @@ export async function replayOutboxCommand(db: AppDatabase, id: string, actor: Au
     if (isRegistrationDelivery(before) && (before.status === "reconciling" || before.response)) {
       throw new Error("WhatsApp registration delivery requires verified provider evidence and cannot be replayed.");
     }
-    if (before.status === "reconciling" && isSentOnce(before)) throw new Error(UNKNOWN_SINGLE_SEND);
+    if (before.status === "reconciling" && isSentOnce(before) && !isHomesMatchAlert(before)) throw new Error(UNKNOWN_SINGLE_SEND);
     if (!["dead_letter", "reconciling"].includes(before.status)) throw new Error("Only dead-letter or reconciling outbox commands can be replayed.");
+    const alert = isHomesMatchAlert(before);
+    const send = homesMatchAlertSend(before);
+    if (alert && (before.status === "reconciling" || send?.homesMatchAlertSend === "started" || (send?.receipt && send.receipt.status !== "failed"))) {
+      throw new Error("WhatsApp may have this match alert. Resolve its outcome before it is sent again.");
+    }
     const changed = await transaction.execute(
       `UPDATE outbox_commands SET status = 'pending', attempts = 0, next_attempt_at = $1, reconciliation_status = 'none',
+       provider_reference = CASE WHEN $4 THEN NULL ELSE provider_reference END,
        error_type = NULL, error_message = NULL, updated_at = $2 WHERE id = $3 AND status IN ('dead_letter', 'reconciling') AND privacy_erased_at IS NULL`,
-      [now, now, id],
+      // The old reference names a message that did not arrive. It must not settle the next attempt.
+      [now, now, id, alert],
     );
     if (Number(changed.changes) !== 1) throw new Error("Outbox command is no longer available for replay.");
     const after = await getOutboxCommand(transaction, id);
-    await insertAuditLogAsync(transaction, { actor, action: "outbox.replayed", entityType: "outbox_command", entityId: id, before, after });
+    await insertAuditLogAsync(transaction, { actor, action: "outbox.replayed", entityType: "outbox_command", entityId: id,
+      before: alert ? homesMatchAlertSnapshot(before) : before, after: alert ? homesMatchAlertSnapshot(after) : after });
     return after;
   });
 }
@@ -1431,12 +1501,18 @@ export async function resolveOutboxReconciliation(
   if (before.commandType === "payout_transfer") throw new Error("Payout transfers require the evidence-backed payout reconciliation flow.");
   if (before.commandType === "payment_refund") throw new Error("Payment refunds require the evidence-backed adjustment flow.");
   const lateMessageDelivery = input.outcome === "succeeded" && before.status === "dead_letter"
-    && (before.commandType === NEO_APPLICATION_MESSAGE || before.commandType === NEO_NOTIFICATION);
+    && (before.commandType === NEO_APPLICATION_MESSAGE || before.commandType === NEO_NOTIFICATION || isHomesMatchAlert(before));
   // Staff looked at the courier: a booking that ended without an answer is not there, so another one may go out.
   const endedBooking = input.outcome === "failed" && before.status === "dead_letter" && before.commandType === "logistics_book" && before.reconciliationStatus !== "failed";
   if (before.status !== "reconciling" && !lateMessageDelivery && !endedBooking) throw new Error("Only reconciling outbox commands can be resolved.");
-  // No stored receipt ties a failure to one of these, so a note or a supplied reference cannot settle it as unsent.
-  if (input.outcome !== "succeeded" && isSentOnce(before)) throw new Error(UNKNOWN_SINGLE_SEND);
+  // A note alone never proves a send failed. Only the signed receipt of the latest attempt can do that.
+  if (input.outcome !== "succeeded" && isSentOnce(before)) {
+    const send = homesMatchAlertSend(before);
+    const latest = send?.receipts?.[send.receiptDigests.length - 1];
+    if (input.outcome !== "failed" || latest?.status !== "failed" || !input.evidence?.verified
+      || input.evidence.contractVersion !== before.commandContractVersion || latest.providerReference !== input.providerReference
+      || input.evidence.providerReference !== latest.providerReference) throw new Error(UNKNOWN_SINGLE_SEND);
+  }
   // A saved search alert is settled only by its provider receipt, never by a supplied reference or note.
   if (before.aggregateType === "retention_notification" && !input.evidence?.verified && !await db.queryOne(
     "SELECT 1 FROM buyer_notification_deliveries WHERE outbox_command_id = $1 AND trigger_type = 'quote_expiry'", [id])) {
@@ -1508,10 +1584,11 @@ export async function resolveOutboxReconciliation(
         [note, now, id, providerReference ?? null, durable, input.outcome === "not_received" ? "ProviderAttemptNotReceived" : "ReconciliationFailed", endedBooking],
       );
     if (Number(changed.changes) !== 1) throw new Error("Outbox command is no longer available for reconciliation.");
-    const after = await getOutboxCommand(transaction, id);
+    let after = await getOutboxCommand(transaction, id);
+    if (input.outcome === "failed") after = await releaseHomesMatchAlertSend(transaction, after);
     const snapshot = (command: OutboxCommand) => command.commandType === NEO_NOTIFICATION || command.commandType === NEO_APPLICATION_MESSAGE || usesDurableOutboxDispatch(command)
       ? { status: command.status, reconciliationStatus: command.reconciliationStatus }
-      : command;
+      : isHomesMatchAlert(command) ? homesMatchAlertSnapshot(command) : command;
     await insertAuditLogAsync(transaction, {
       actor: input.actor, action: `outbox.reconciliation_${input.outcome}`, entityType: "outbox_command", entityId: id,
       before: snapshot(before), after: durableEvidence ? {
@@ -1623,10 +1700,10 @@ export function isAmbiguousProviderFailure(error: unknown): boolean {
     || /abort|connection|econn|fetch failed|network|socket|timed?\s*out|timeout/i.test(errorMessage(error));
 }
 
-function retryAt(attempt: number, now: string, seed: string): string {
+function retryAt(attempt: number, now: string, seed: string, extraWait = 0): string {
   const base = Math.min(60_000, 500 * (2 ** Math.max(0, attempt - 1)));
   const jitter = Number.parseInt(sha256(seed).slice(0, 4), 16) % Math.max(1, Math.floor(base / 4));
-  return new Date(Date.parse(now) + base + jitter).toISOString();
+  return new Date(Date.parse(now) + base + jitter + extraWait).toISOString();
 }
 function errorName(error: unknown): string { return error instanceof Error ? error.name : "Error"; }
 function errorMessage(error: unknown): string { return error instanceof Error ? error.message : String(error); }

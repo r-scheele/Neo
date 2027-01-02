@@ -408,6 +408,7 @@ const ACTION_ID = new RegExp(`^(?:${[
   `neo-notification:${UUID}:\\d`,
   `confirm_(?:cancel_order|refund_request|group_deal|privacy_request):${UUID}:${DIGEST}`,
   `(?:cancel_privacy_request|edit_checkout|confirm_shop_name|continue_shop|listing):${UUID}`,
+  `listing:(?:confirm|keep):${UUID}`,
   `(?:confirm|cancel)_publish:${UUID}`,
   `(?:confirm|edit|cancel)_follow_up:${UUID}`,
   `sale:(?:save|review|photo|discard|keep|cancel):(?:\\d+:)?${UUID}`,

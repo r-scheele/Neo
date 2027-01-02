@@ -171,7 +171,11 @@ async function fixture(t: TestContext, db: AppDatabase, tenantId = homes) {
   const queueFromSecondSearch = async () => {
     await db.execute(`INSERT INTO homes_search_subscriptions SELECT (jsonb_populate_record(s, '{"id":"second-search","conversation_identity":"homes:second","source_event_id":"second","status":"active","paused_at":null}')).*
       FROM homes_search_subscriptions s WHERE s.id = $1`, [subscription.id]);
+    // Simulate work queued by an older worker before it saw the first attempt. Restore its marker before any delivery.
+    const previous = (await db.queryOne<{ id: string; outbox_command_id: string }>("SELECT id, outbox_command_id FROM homes_match_alerts WHERE status = 'suppressed'"))!;
+    await db.execute("UPDATE homes_match_alerts SET outbox_command_id = NULL WHERE id = $1", [previous.id]);
     await evaluateHomesListingMatches(db, { tenantId, listingId: listing.id, routeId: route.routeId, channelAddress, sourceEventId: "second", traceId: "second" });
+    await db.execute("UPDATE homes_match_alerts SET outbox_command_id = $1 WHERE id = $2", [previous.outbox_command_id, previous.id]);
     assert.equal((await db.query("SELECT 1 FROM homes_match_alerts")).length, 2);
   };
   const alert = () => db.queryOne<{ status: string; error_code: string | null }>("SELECT status, error_code FROM homes_match_alerts ORDER BY created_at DESC LIMIT 1");
