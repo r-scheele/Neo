@@ -934,9 +934,9 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
     const note = (criteria.hardRequirements ? "I can’t save must-haves on this number yet. " : "") + (otherPrice || several === "rents" ? "I can only check one yearly rent limit. " : "")
       + (several === "areas" ? "I can only check one area at a time. " : "");
     areaToConfirm = publicHomesAreaLabel(areaToConfirm);
-    // A street address is never kept, so the home on offer goes without its area.
-    if (other) other = { ...other, areaLabel: publicHomesAreaLabel(other.areaLabel) };
-    if (areaToConfirm || other || note || missingDetails(have).length) return askDetails(have, { area: areaToConfirm, other, note });
+    // A street address is never kept as an area. The home on offer goes without it, and with nothing else to offer Neo asks for what is missing.
+    const offer = other && { ...other, areaLabel: publicHomesAreaLabel(other.areaLabel) };
+    if (areaToConfirm || other || note || missingDetails(have).length) return askDetails(have, { area: areaToConfirm, other: offer && Object.values(offer).some(Boolean) ? offer : undefined, note });
     if (prompt) await cancelDomainConfirmation(db, prompts, { ...kind, token: prompt.token, now: input.now });
     criteria = { ...have, maxRentPeriod: "annual" };
   }
@@ -1284,7 +1284,9 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
   if (/^(rent|edit search)$/i.test(text)) return step("details", "Send the area, number of bedrooms and yearly rent limit together.");
   const area = publicHomesAreaLabel(c.areaLabel?.split(/,?\s+preferably\b/i)[0].trim());
   const amount = c.maxRentMinorUnits ?? c.unresolvedBudgetMinorUnits;
-  const edited = editsNow && read ? { areaLabel: details.areaLabel ?? areaToConfirm, apartmentType: details.apartmentType && changedHomeType(search.apartmentType, details.apartmentType),
+  const place = details.areaLabel ?? areaToConfirm;
+  // With a street address for the area, Neo asks for the details again.
+  const edited = editsNow && read && (!place || publicHomesAreaLabel(place)) ? { areaLabel: place, apartmentType: details.apartmentType && changedHomeType(search.apartmentType, details.apartmentType),
     maxRentMinorUnits: details.maxRentMinorUnits, preferences: details.preferences } : {};
   // After “Edit search” one detail changes only that detail, and only after an answer.
   if (Object.values(edited).some(Boolean) && !(edited.areaLabel && edited.apartmentType && edited.maxRentMinorUnits)) return offerChange({ areaLabel: search.areaLabel!,
