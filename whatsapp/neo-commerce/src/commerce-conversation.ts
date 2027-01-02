@@ -776,16 +776,9 @@ export async function ingestWhatsAppWebhook(
     && !pureGreetingRequested && !isGeneralHelpRequest(event.body) && !asksAboutWebAccess(event.body ?? "")
     && (!commerceEnabled || (leavesWorkflowsAlone(existingSession, event.body, now) && !(existingSession && (buyerPendingConversationAction(event.body ?? "", existingSession)
       || awaitsTypedStepAnswer(existingSession, activeConversationMetadata(readChatMetadata(existingSession), existingSession.lastMessageAt, now), now)))));
+  // Code answers this one whatever the plan says, so the planner isn't told about a photo.
   const privacyDeletionStatusRequested = isPrivacyDeletionStatusRequest(event.body, existingSession?.state);
-  const requestedOrderRemedy = commerceEnabled ? buyerOrderRemedyRequest(event.body) : undefined;
-  const trackedReviewOrder = commerceEnabled && existingSession && ratingFromReview(event.body)
-    ? orderNumberFromTrackingRequest(event.body) ?? readChatMetadata(existingSession).orderTracking?.orderNumber
-    : undefined;
-  const asksForSeller = /^(?:(?:please|can you|could you|abeg|help me) )*(?:contact|message|ask|call) (?:the |this |that )?(?:seller|vendor)\b/i.test(event.body?.trim().replace(/\s+/g, " ") ?? "");
-  // Code answers these whatever the plan says, so the planner isn't told about a photo it could not use.
-  const answeredWithoutPhoto = privacyDeletionStatusRequested || Boolean(requestedOrderRemedy || trackedReviewOrder || orderNumberFromTrackingRequest(event.body))
-    || (buyerItemTrackingRequested && isPlainOrderTrackingRead(event.body)) || Boolean(jobRequest(event.body ?? "")) || asksForSeller;
-  const ownPhoto = assistantMayAnswer && !answeredWithoutPhoto && privateEnabled && channel && sender && existingSession?.userId === sender.id && provider.downloadMedia
+  const ownPhoto = assistantMayAnswer && !privacyDeletionStatusRequested && privateEnabled && channel && sender && existingSession?.userId === sender.id && provider.downloadMedia
     ? recentPhoto(readChatMetadata(existingSession).pendingItemPhoto, { userId: sender.id, tenantId: channel.tenantId, routeId: channel.routeId }, now) : undefined;
   const offered = capabilitiesForTurn({
     commerceEnabled, ownsShop,
@@ -1034,6 +1027,7 @@ export async function ingestWhatsAppWebhook(
   const pendingOrderRemedyConfirmation = commerceEnabled ? parsePendingOrderRemedyConfirmation(event.body) : undefined;
   const pendingPrivacyDeletionConfirmation = parsePendingPrivacyDeletionConfirmation(event.body);
   const pendingPrivacyDeletionCancellation = parsePendingPrivacyDeletionCancellation(event.body);
+  const requestedOrderRemedy = commerceEnabled ? buyerOrderRemedyRequest(event.body) : undefined;
   const nativePaymentReceipt = commerceEnabled && existingSession?.state === "buyer_order_payment_pending" && Boolean(event.media) && (event.messageType === "image" || event.messageType === "document");
   const nativeCheckoutLocation = commerceEnabled && existingSession?.state === "buyer_order_address_pending" && event.messageType === "location" && Boolean(event.location);
   const activeBuyerReturn = commerceEnabled && existingSession
@@ -1045,6 +1039,9 @@ export async function ingestWhatsAppWebhook(
       && event.media
       && (event.messageType === "image" || event.messageType === "document"),
   );
+  const trackedReviewOrder = commerceEnabled && existingSession && ratingFromReview(event.body)
+    ? orderNumberFromTrackingRequest(event.body) ?? readChatMetadata(existingSession).orderTracking?.orderNumber
+    : undefined;
   let plan = !commerceEnabled
     ? planned
     : nativePaymentReceipt || nativeCheckoutLocation
@@ -1128,7 +1125,8 @@ export async function ingestWhatsAppWebhook(
   const jobTurn = openTurn && !event.forwarded && event.channelRoute?.domain === "commerce"
     && jobRequest(event.body ?? "");
   // The buyer may append any question or description after naming the seller.
-  const sellerContact = openTurn && !event.forwarded && asksForSeller;
+  const sellerContact = openTurn && !event.forwarded
+    && /^(?:(?:please|can you|could you|abeg|help me) )*(?:contact|message|ask|call) (?:the |this |that )?(?:seller|vendor)\b/i.test(event.body?.trim().replace(/\s+/g, " ") ?? "");
   // Only an unclaimed text turn can use this hint. Never pass a predicted action to a writer.
   // With no home open there is none to change, so a plan that says so gets an ordinary answer.
   const purpose = TURN_PURPOSES.find(value => value === plan.purpose && (value !== "change_home" || plannerInput.openItems?.length));

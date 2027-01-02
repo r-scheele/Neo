@@ -424,8 +424,8 @@ cheaper ones?”. It also judges when the photo is not wanted, such as “leave 
 list overrules it, so a misread refusal can send that person's own photo to the assistant's model provider again. That can happen on
 every misread message until 30 minutes after the photo was sent. Neo itself stores no new copy. What the provider keeps was not checked.
 The planner isn't told about a photo when code already knows the message can't use it: a greeting, a help request, a step waiting for an
-answer, a support case, a deletion status check, a refund or order question, a job search or a request to contact the seller. Short requests such as “shoes like this on Jumia”, “how much is this” or “find similar ones”
-count even when the planner misses them. `shopping-photo-reference.ts` holds that fallback, where the whole message has to be one such
+answer, a support case or a deletion status check. Short requests such as “shoes like this on Jumia”, “how much is this” or “find similar ones”
+count even when the planner misses them or fails. `shopping-photo-reference.ts` holds that fallback, where the whole message has to be one such
 request. An unrelated message in between ends the photo. This works only while private turns are on, for a
 request that goes to the assistant, which gets the photo with it. If the photo can't be downloaded, the words are answered alone
 and the photo can be tried again until it expires. Neo keeps the photo only across turns that
