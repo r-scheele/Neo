@@ -62,6 +62,18 @@ test("Native picks a saved record in one request and never accepts one it was no
   }
 });
 
+test("Native asks in its own words when it cannot tell which record", async t => {
+  let call: [string, unknown?] = pick("not clear which", "show");
+  fakeModel(t, () => call);
+  for (const next of [call, ["ask_which", { question: "Do you mean the 2 bedroom in Lekki?" }] as [string, unknown]]) {
+    call = next;
+    const plan = await native().plan(input);
+    assert.equal(plan.needsClarification, true);
+    assert.equal(plan.clarificationQuestion, "Which one do you mean?");
+    assert.equal(plan.savedRecord, undefined);
+  }
+});
+
 test("Native reads a home change once more for its details, without changing the decision", async t => {
   const common = { confidence: 0.9, language: "en-NG", clarificationQuestion: "", purpose: "stop_home", openItem: "saved_home" };
   let location = "Yaba";
@@ -204,8 +216,8 @@ test("signed Native turns open the sender's own records without changing them", 
   assert.match(seen.at(-1)!, /Just discussed: a reminder/);
   assert.match(seen.at(-1)!, /Earlier messages:[\s\S]*- any luck with the kettle \(use_saved_record: show request to find an item: /);
 
-  want = { kind: "home search", operation: "show" };
-  assert.match(await send("back to that place"), /home search is for a .*Lekki/is);
+  want = { kind: "home search", operation: "cancel" };
+  assert.match(await send("back to that place"), /home search is for a .*Lekki.*Check now/is);
   // “That one” is the record last opened, and an idle spell keeps it.
   t.mock.timers.tick(2 * 60 * 60_000);
   want = undefined;
@@ -232,6 +244,19 @@ test("signed Native turns open the sender's own records without changing them", 
   assert.match(await send("Pause reminder"), /call the bank · paused/i);
   want = { kind: "the one just discussed", operation: "show" };
   assert.match(await send("that one again"), /call the bank · paused/i);
+
+  // Once that reminder is done, “that one” lists reminders instead of opening another.
+  want = { kind: "a reminder", operation: "show", words: "medicine" };
+  const done = /"id":"([^"]+)","title":"Done"/.exec(await send("the medicine one"))![1]!;
+  assert.match(await send("Done", phone, { messageType: "interactive", body: done }), /take the medicine.*(?:done|completed)/is);
+  want = { kind: "the one just discussed", operation: "cancel" };
+  assert.match(await send("cancel that one"), /^Your reminders/);
+
+  await send("FORWARDED words about a house", phone, { forwarded: true });
+  want = undefined;
+  await send("hello again");
+  assert.doesNotMatch(seen.at(-1)!, /FORWARDED/);
+  assert.match(seen.at(-1)!, /Earlier messages:/);
 
   // A day later the choices are still remembered; after three they are not.
   t.mock.timers.tick(24 * 60 * 60_000);

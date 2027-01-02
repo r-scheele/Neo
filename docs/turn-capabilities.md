@@ -255,7 +255,8 @@ reads them from the live records, at most ten of a kind.
 - The model sees each record’s kind, redacted label and state. It never sees a database id. The record
   list carries no reminder text: every reminder reads “a reminder”, and the person’s own word for one
   is matched on the server. The home-details and routing requests read the last six chat messages,
-  which can contain what Neo said about a reminder.
+  which can contain what Neo said about a reminder. The earlier
+  choice lines repeat the person’s own messages, including ones that set a reminder.
 - Item and listing names are sent to the model provider.
 - Records are offered only on a typed turn that could open one. A pending payment or a step waiting
   for typed words keeps the message.
@@ -265,10 +266,15 @@ reads them from the live records, at most ten of a kind.
 - When Neo can’t tell which reminder is meant, it lists them to choose from.
 - Opening a record shows its existing card, and any change keeps that card’s button and confirmation:
   the reminder card, the saved request card (pause, resume, cancel and found ask to confirm) or the
-  listing detail. A home search is shown, and its card’s buttons change or stop it.
+  listing detail. A home search is shown with the
+  same buttons as its activity card. “I no longer need the flat” also opens that card; the “come back
+  to it later” replies are not reached.
 - “That one” is the record the decision was told it means: the last one it picked. For a reminder it is
-  the reminder last opened, and after a list of reminders Neo asks again. Records shown by other
+  the reminder last opened, and after a list of reminders, or once that reminder is
+  done or gone, Neo lists them again. Records shown by other
   replies are not remembered yet. Choice lines are used for three days.
+- When it cannot tell which record is meant, Neo asks “Which one do you mean?” in its own words.
+- Forwarded messages are not remembered as choice lines.
 - While a new reminder waits for your yes, Neo does not open or list others over it.
 - If the home-details request fails, the first decision stands without the details. The two requests
   share one request’s time limit.

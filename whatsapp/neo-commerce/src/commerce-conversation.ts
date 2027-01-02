@@ -3786,8 +3786,11 @@ export async function ingestWhatsAppWebhook(
       : openedRecord || listedRecords ? { ...storedMetadata, turnContinuity: nextMetadata.turnContinuity } : storedMetadata;
     const plannerTurn = planned.plannerTurn;
     // What the planner decided this turn, so the next decision can read “that one” the same way.
-    if (plannerTurn) nextMetadata = { ...nextMetadata, plannerTurns: { last: plannerTurn.last, at: now,
-      lines: [...(rememberedTurns(storedMetadata, now)?.lines ?? []), plannerTurn.line].slice(-6) } };
+    // Forwarded words are not the sender's, so they are never remembered as something they asked. Old lines are dropped.
+    const remembered = rememberedTurns(storedMetadata, now);
+    if (plannerTurn && !event.forwarded) nextMetadata = { ...nextMetadata, plannerTurns: { last: plannerTurn.last, at: now,
+      lines: [...(remembered?.lines ?? []), plannerTurn.line].slice(-6) } };
+    else if (plannerTurn || nextMetadata.plannerTurns) nextMetadata = { ...nextMetadata, plannerTurns: remembered };
     if (!commerceEnabled) {
       roleContext = "unknown";
       // A paused checkout must still accept its receipt after Commerce is switched back on.

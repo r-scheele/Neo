@@ -82,7 +82,8 @@ export async function savedRecordReply(tx: AppDatabase, turn: SavedRecordTurn): 
   if (choice.kind === "reminder" && await reminderWaiting(tx, { tenantId: scope.context.tenantId, routeId: scope.context.routeId, userId, now: scope.now })) {
     return { message: text(REMINDER_WAITING) };
   }
-  const found = await resolveTurnTarget(tx, scope, { operation: choice.operation, reference });
+  // The reminder “that one” meant is no longer there, so another is never opened in its place.
+  const found = choice.focus && !picked ? { status: "none" as const } : await resolveTurnTarget(tx, scope, { operation: choice.operation, reference });
   if (choice.kind === "reminder" && found.status !== "resolved") {
     // Neo can’t tell which one, so it lists them to choose from. The list changes nothing.
     const list = await taskConversation(tx, { tenantId: scope.context.tenantId, routeId: scope.context.routeId, userId, now: scope.now,
@@ -100,7 +101,7 @@ export async function savedRecordReply(tx: AppDatabase, turn: SavedRecordTurn): 
   if (target.kind === "home_search") {
     const reply = await reviewHomeFocus(tx, { tenantId: scope.context.tenantId, routeId: scope.context.routeId, phone: turn.phone,
       userId, now: scope.now, focus: turn.focus, homesBrowseTenantId: scope.homesTenantId },
-      "resume_home", false, { id: target.id, version: Number(target.revision) });
+      "resume_home", false, { id: target.id, version: Number(target.revision), card: true });
     return { target, message: presentPrivateReply("property", { ...reply, body: unchanged + reply.body }) };
   }
   if (target.kind === "reminder") {

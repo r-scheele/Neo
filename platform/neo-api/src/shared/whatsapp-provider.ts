@@ -340,7 +340,7 @@ export function createOpenAiJsonPlannerTransport(config: OpenAiConversationPlann
       if (attempt < maximumAttempts - 1 && isRetryableOpenAiResponse(response.status, payload)) {
         const delay = openAiRetryDelayMs(response, payload, attempt);
         if (performance.now() + delay < endsBy) {
-          await waitFor(delay);
+          await waitFor(delay, signal);
           attemptLimitMs = Math.min(requestTimeoutMs, endsBy - performance.now()); // The wait can end late.
           if (attemptLimitMs > 0) continue;
         }
@@ -1348,8 +1348,13 @@ function openAiRetryDelayMs(response: Response, payload: unknown, attempt: numbe
   return Math.min(10_000, 500 * (2 ** attempt));
 }
 
-function waitFor(milliseconds: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, Math.max(0, milliseconds)));
+/** Ends early when the caller's time is up; the next attempt then fails at once. */
+function waitFor(milliseconds: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, Math.max(0, milliseconds));
+    signal?.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+  });
 }
 
 async function readPayload(response: Response): Promise<{ response: Response; payload: unknown }> {

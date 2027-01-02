@@ -714,7 +714,7 @@ export async function maySetHomeAside(db: AppDatabase, input: Intent): Promise<b
 
 // A planner hint can display the existing versioned control, never press it or advance a step.
 export async function reviewHomeFocus(db: AppDatabase, input: Intent & { userId: string; now: string },
-  purpose: "resume_home" | "leave_home" | "request_home_alert", available: boolean, target?: HomeTarget & { check?: boolean }): Promise<Reply> {
+  purpose: "resume_home" | "leave_home" | "request_home_alert", available: boolean, target?: HomeTarget & { check?: boolean; card?: boolean }): Promise<Reply> {
   const { focus, homesBrowseTenantId: tenantId, userId, now } = input;
   const leaving = purpose === "leave_home";
   const clarify = { body: leaving ? "Okay, we can come back to it later. Nothing changed." : "Which home search do you mean? Nothing changed." };
@@ -738,7 +738,7 @@ export async function reviewHomeFocus(db: AppDatabase, input: Intent & { userId:
     const expiry = Date.parse(now) + 24 * 60 * 60000;
     focus.next = recordFocus(scope, reference, new Date(search.expiresAt ? Math.min(expiry, Date.parse(search.expiresAt)) : expiry).toISOString());
     if (target?.check) return { body: await browse(db, search, now) };
-    return target ? { body } : { body, choices: propertyActivityChoices(row) };
+    return target && !target.card ? { body } : { body, choices: propertyActivityChoices(row) };
   }
   focus.next = focus.current;
   if (leaving) return { body: `Okay, we can come back to it later. Your search is still saved: ${homeNamed(search)}.`

@@ -113,7 +113,7 @@ function recordChoice(args: Fields, input: ConversationPlannerInput): SavedRecor
   const operation = SAVED_RECORD_OPERATIONS.find(value => value === args.operation);
   const picked = args.record;
   const matches = input.savedRecords?.filter(record => option(record) === picked) ?? [];
-  if (!operation || !(matches.length || picked === UNCLEAR || (picked === LAST && input.lastRecord))) throw new Error("Invalid Native choice");
+  if (!operation || !(matches.length || (picked === LAST && input.lastRecord))) throw new Error("Invalid Native choice");
   // “That one” is the record this request named to the model, so the two can never differ.
   if (picked === LAST) {
     // Every reminder reads the same to the model; which one was opened is looked up when the card is.
@@ -122,8 +122,7 @@ function recordChoice(args: Fields, input: ConversationPlannerInput): SavedRecor
     if (!meant[0]) return { operation, id: "gone" };
     return meant.length === 1 ? { operation, kind: meant[0].kind, id: meant[0].id } : { operation, kind: meant[0].kind, words: meant[0].label };
   }
-  const record = matches[0];
-  if (!record) return { operation };
+  const record = matches[0]!;
   if (record.kind !== "reminder") {
     return matches.length === 1 ? { operation, kind: record.kind, id: record.id } : { operation, kind: record.kind, words: record.label };
   }
@@ -138,10 +137,15 @@ export function nativeDecision(output: Fields, input: ConversationPlannerInput, 
   if (!name) throw new Error("Invalid Native choice");
   const plan: ConversationPlan = { intent: "unknown", roleContext: "unknown", confidence: 0.95, replyMode: "text", action: "none", selectionIndex: 0,
     needsClarification: false, clarificationQuestion: "", language: "en-NG", reason: "Native: " + name, purpose: "answer" };
-  const record = name === "use_saved_record" ? recordChoice(output, input) : undefined;
+  const unclear = name === "use_saved_record" && output.record === UNCLEAR;
+  const record = name === "use_saved_record" && !unclear ? recordChoice(output, input) : undefined;
+  // Not understood, so Neo asks, remembers that it asked and reads the answer with its question.
+  // The words are Neo's own: a model's question can repeat a saved record, and questions are kept for replay.
+  const ask = { ...plan, needsClarification: true, understood: false, clarificationQuestion: "Which one do you mean?" } as ConversationPlan;
   const raw: ConversationPlan = (() => {
     switch (name) {
-      case "use_saved_record": case "show_saved": return plan;
+      case "use_saved_record": return unclear ? ask : plan;
+      case "show_saved": return plan;
       case "shop_settings": return { ...plan, roleContext: "seller",
         intent: SHOP_SETTINGS[output.about as keyof typeof SHOP_SETTINGS] ?? "seller_registration" };
       case "set_home_alert": return { ...plan, purpose: "request_home_alert" };
@@ -154,9 +158,7 @@ export function nativeDecision(output: Fields, input: ConversationPlannerInput, 
       case "shop_orders": return { ...plan, intent: "seller_orders", roleContext: "seller" };
       case "shop_customers": return { ...plan, intent: "seller_customers", roleContext: "seller" };
       case "delete_my_data": return { ...plan, intent: "privacy_request" };
-      // Not understood, so Neo asks, remembers that it asked and reads the answer with its question.
-      case "ask_which": return { ...plan, needsClarification: true, understood: false,
-        clarificationQuestion: String(output.question ?? "").slice(0, 200) || "Which one do you mean?" } as ConversationPlan;
+      case "ask_which": return ask;
       case "talk": return { ...plan, conversationalAct: "chat" };
     }
   })();
