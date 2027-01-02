@@ -234,7 +234,8 @@ export type ChatMetadata = {
   listingPrice?: {
     userId: string; routeId: string; tenantId: string; expiresAt: number;
     target?: { reference: string; version: number };
-    review?: { id: string; priceKobo: number };
+    /** The new details they were shown and have not confirmed yet. */
+    review?: { id: string; fields: SaleValues };
   };
   personalSalePrompt?: "intent" | "private";
   saleCancel?: {
@@ -244,6 +245,8 @@ export type ChatMetadata = {
     draft?: {
       userId: string; tenantId: string; routeId: string; sources: string[]; actions: string[];
       reference?: string; version?: number; addingPhoto: boolean;
+      /** For a message among `sources` that the planner read: the new details as they were shown, by message id. */
+      values?: Record<string, SaleValues>;
     };
   };
   pendingItemPhoto?: { mediaId: string; userId: string; tenantId: string; routeId: string; expiresAt: number };
@@ -343,7 +346,12 @@ export type ConversationReplyMode = "text" | "button" | "list" | "cta_url";
 
 export type ConversationAction = "none" | "payment_mark_paid" | "share_group_deal";
 
-export const TURN_PURPOSES = ["answer", "resume_home", "leave_home", "change_home", "stop_home", "request_home_alert", "request_reminder", "unclear_action", "unproven_payment"] as const;
+export const TURN_PURPOSES = ["answer", "resume_home", "leave_home", "change_home", "stop_home", "request_home_alert", "request_reminder", "change_sale", "unclear_action", "unproven_payment"] as const;
+
+/** New details for an item someone is selling, as the planner read them. A detail that is absent stays as it is. `faults` is the whole list. */
+export type SaleChange = { name?: string; priceNaira?: number; condition?: string; storageGB?: number; batteryPercent?: number; faults?: string[]; area?: string };
+/** The same after the item's own checks. */
+export type SaleValues = { name?: string; priceKobo?: number; condition?: "new" | "used" | "refurbished"; storageGB?: number; batteryHealthPercent?: number; faults?: string[]; area?: string };
 
 export type ConversationPlan = {
   purpose?: typeof TURN_PURPOSES[number];
@@ -351,6 +359,8 @@ export type ConversationPlan = {
   openItem?: string;
   /** The message is about the photo they sent a little earlier. Only offered while there is one. */
   aboutPhoto?: boolean;
+  /** With change_sale: what the item should say instead. Only a proposal: code checks it, shows it and asks. */
+  saleChange?: SaleChange;
   /** Set locally when the unknown-intent rule alone supplied the question. */
   defaultedClarification?: true;
   intent: ChatIntent;

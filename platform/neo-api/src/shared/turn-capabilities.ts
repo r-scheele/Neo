@@ -190,14 +190,14 @@ export const TURN_CAPABILITIES: Record<TurnCapabilityId, Capability> = {
     intents: ["order_tracking"], decisions: ["buyer_reorder_action"], tools: ["get_reorder_candidate", "create_reorder_cart"],
   },
   sell_item: {
-    does: "Help someone sell something of their own.",
+    does: "Help someone sell something of their own, and change the details of an item they have not listed yet.",
     requires: ["the item"], optional: ["price", "condition", "area", "photos"],
     available: (context) => context.commerceEnabled,
-    permission: "The verified sender, for their own item. It never makes them a shop owner.", confirmation: "Saving and listing are confirmed.",
-    returns: "How to list the item here, or that listing is not open yet.", recovery: "Say nothing was listed.",
+    permission: "The verified sender, for their own item. It never makes them a shop owner.", confirmation: "Saving, changing a detail and listing are confirmed.",
+    returns: "How to list the item here, the item with the change to confirm, or that listing is not open yet.", recovery: "Say nothing was listed or changed.",
     cost: noCost, controls: "Buttons.",
-    intents: ["seller_registration", "product_creation"],
-    guidance: "Use product_creation only when the person wants to sell or list one specific item of their own, and seller_registration only when they ask to open a shop or start selling without naming an item. Wanting to buy, asking someone to sell to them, asking a selling price, or needing something for a shop, business or customers is not selling. Someone who asks Neo for the orders, customers or payouts of a shop you were not told they have also gets seller_registration, so the backend can say plainly that there is no shop here. ",
+    intents: ["unknown", "seller_registration", "product_creation"], purposes: ["change_sale"],
+    guidance: "When openItems shows an item for sale and the message gives, corrects or changes its details, use intent unknown with purpose change_sale and saleChange, never product_creation. Use product_creation only when the person wants to sell or list one specific item of their own that openItems does not show, and seller_registration only when they ask to open a shop or start selling without naming an item. Wanting to buy, asking someone to sell to them, asking a selling price, or needing something for a shop, business or customers is not selling. Someone who asks Neo for the orders, customers or payouts of a shop you were not told they have also gets seller_registration, so the backend can say plainly that there is no shop here. ",
   },
   shown_photo: {
     does: "Look again at the photo they sent a little earlier, to find, compare or price what it shows.",
@@ -290,7 +290,7 @@ export function withinCapabilities(plan: ConversationPlan, offered: readonly Tur
       intents: [{ type: "unknown", confidence: plan.confidence }],
       extractedEntities: {}, proposedStateChanges: [], requiredTools: [],
       requiresConfirmation: false, confirmationProvided: false,
-      semanticDelta: undefined, catalogueOverview: false, conversationalAct: "none", purpose: undefined, openItem: undefined, aboutPhoto: undefined,
+      semanticDelta: undefined, catalogueOverview: false, conversationalAct: "none", purpose: undefined, openItem: undefined, aboutPhoto: undefined, saleChange: undefined,
     };
   }
   const allowed = offeredVocabulary(offered);

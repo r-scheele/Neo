@@ -287,7 +287,7 @@ export type ConversationReviewCase = {
   createdAt: string;
 };
 
-export const COMMERCE_PLANNER_SCHEMA_VERSION = "neo-whatsapp-conversation-plan-v7" as const;
+export const COMMERCE_PLANNER_SCHEMA_VERSION = "neo-whatsapp-conversation-plan-v8" as const;
 
 export const COMMERCE_CONVERSATION_STATE_CONTRACT = defineDomainConversationContract<
   "commerce",

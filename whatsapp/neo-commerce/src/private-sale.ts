@@ -1,12 +1,12 @@
 import { randomUUID } from "node:crypto";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
 import type { WhatsAppInboundWebhookEvent as Event } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
-import type { ChatMetadata } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
+import type { ChatMetadata, OpenItem, SaleChange, SaleValues } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
 import { canonicalEntryFromVerifiedRoute, isCanonicalParticipantTenant, resolveCanonicalParticipant } from "../../../platform/neo-api/src/shared/identity";
 import { parseLocalMoney } from "../../../platform/neo-api/src/shared/local-values";
 import { formatMoney } from "../../../platform/neo-api/src/shared/domain";
 import { PublicationError } from "../../../platform/neo-api/src/commerce/owner-publication";
-import { saveChatDraft, updateChatDraft, discardChatDraft, readChatDraft, invalidChatDraftFields, makeChatPhotoMain,
+import { saveChatDraft, updateChatDraft, discardChatDraft, listChatDrafts, readChatDraft, invalidChatDraftFields, makeChatPhotoMain,
   type ChatDraftFields, type ChatDraft } from "../../../platform/neo-api/src/commerce/chat-item-draft";
 
 type Control = NonNullable<ChatMetadata["saleCancel"]>;
@@ -78,12 +78,70 @@ export function saleDescription(body: string) {
   if (fields?.condition && fields.priceKobo && valid(fields)) return fields;
 }
 
+const NEGATIVE = /\b(?:not|never|avoid|refrain|stop|without|no be|no (?:make|set|change|put))\b|n['’]t\b|\bdont\b/i;
+
+/** Sent instead of a written reply that sounds as if an item for sale was changed. */
+export const SALE_UNCHANGED = "I haven’t changed anything on your item for sale. To change a detail, send it on its own, for example “Price 330k”. If you meant something else, please ask me again.";
+/**
+ * Whether a written reply, sent to someone with an item for sale, says or suggests that the item was changed. Only code changes an
+ * item, so no such reply is true. A reply that looked something up may quote a price and say “now”; one that did not has no source for it.
+ */
+export function claimsSaleChange(reply: string, message: string, lookedUp: boolean): boolean {
+  const said = (reply.match(/[^.!?\n]+(?:[.!?](?!\s|$)[^.!?\n]*)*/g) ?? []).filter(part => !NEGATIVE.test(part) && !/\bcannot\b/i.test(part)).join(". ");
+  const finished = /\b(?:done|sorted|updated|changed|adjusted|revised|corrected|edited|renamed|replaced)\b/i;
+  if (lookedUp) return /^\W*(?:done|sorted|updated|changed)\b/i.test(said) || /\byour\b[^.!?]*\b(?:(?:is|are) now|(?:has|have) been)\b/i.test(said);
+  const money = /₦\s*\d|\d\s*(?:k|m|naira)\b|\d{1,3}(?:,\d{3})+/i;
+  if (finished.test(said) && (money.test(said) || /\b(?:price|listing|draft|item|phone|storage|battery|condition|area|location|faults?)\b/i.test(said))) return true;
+  if (/\b(?:price|storage|battery|condition|area|location)\b[^.!?]{0,40}\b(?:now|set)\b|\bnow\s+(?:at\s+|for\s+)?₦/i.test(said)) return true;
+  // They gave a figure, and the reply answers with an amount nobody looked up.
+  return money.test(said) && /\d/.test(message) && !/\?|^\s*(?:what|how|is|are|do|does|should|which|why|when|where|who)\b/i.test(message);
+}
+
+const names = { name: "Name", priceKobo: "Price", condition: "Condition", storageGB: "Storage", batteryHealthPercent: "Battery", faults: "Faults", area: "Area" };
+function shown(key: keyof typeof names, fields: ChatDraftFields) {
+  const value = fields[key];
+  if (value === undefined) return "not set";
+  return key === "priceKobo" ? formatMoney(value as number) : key === "storageGB" ? value + "GB" : key === "batteryHealthPercent" ? value + "%"
+    : Array.isArray(value) ? value.join(", ") || "none" : String(value);
+}
+/** “Price: ₦350,000.00 to ₦330,000.00”, so a misread value is seen before it is confirmed. */
+export function difference(before: ChatDraftFields, after: ChatDraftFields, part: ChatDraftFields) {
+  return (Object.keys(part) as (keyof typeof names)[]).map(key => names[key] + ": " + shown(key, before) + " to " + shown(key, after)).join("\n");
+}
+
+/** The planner's values as item details: only those that are new and pass the item's own checks. `refused` names the others. */
+export function saleDetails(change: SaleChange | undefined, current: ChatDraftFields): { fields: SaleValues; refused: string[] } {
+  const wanted: Record<string, unknown> = { name: change?.name, priceKobo: change?.priceNaira === undefined ? undefined : Math.round(change.priceNaira * 100),
+    condition: change?.condition?.toLowerCase(), storageGB: change?.storageGB, batteryHealthPercent: change?.batteryPercent, faults: change?.faults,
+    area: change?.area?.replace(/,\s*/g, " ") };
+  const same = (a: unknown, b: unknown) => JSON.stringify(a)?.toLowerCase() === JSON.stringify(b)?.toLowerCase();
+  const given = Object.entries(wanted).filter(([key, value]) => value !== undefined && !same(value, current[key as keyof ChatDraftFields]));
+  const bad = given.filter(([key, value]) => invalidChatDraftFields({ [key]: value }).length).map(([key]) => key);
+  return { fields: Object.fromEntries(given.filter(([key]) => !bad.includes(key))), refused: bad.map(key => names[key as keyof typeof names].toLowerCase()) };
+}
+
+/** The details of an item not saved yet, from the messages the sender was shown. Undefined when one can no longer be read. */
+export async function unsavedItem(tx: AppDatabase, sessionId: string, draft: NonNullable<Control["draft"]>): Promise<ChatDraftFields | undefined> {
+  const fields: ChatDraftFields = {};
+  if (!draft.sources.length) return fields;
+  const rows = await tx.query<{ id: string; body: string }>("SELECT id,body FROM message_events WHERE chat_session_id=$1 AND direction='inbound' AND id=ANY($2::text[])",
+    [sessionId, draft.sources]);
+  for (const id of draft.sources) {
+    const body = rows.find(row => row.id === id)?.body ?? "", read = draft.values?.[id];
+    const part = read ?? saleFields(body) ?? saleDescription(body);
+    if (!part || !valid(part)) return;
+    // What the planner read is the whole new value. A typed fault is one more.
+    if (read) Object.assign(fields, read); else mergeDetails(fields, part);
+  }
+  return fields;
+}
+
 function mergeDetails(fields: ChatDraftFields, part: ChatDraftFields) {
   if (part.faults?.length) part.faults = [...(fields.faults ?? []), ...part.faults];
   Object.assign(fields, part);
 }
 
-function preview(f: ChatDraftFields, photos: number) {
+export function preview(f: ChatDraftFields, photos: number) {
   return [f.name, f.storageGB && f.storageGB + "GB", f.condition, f.priceKobo && formatMoney(f.priceKobo),
     f.area, f.batteryHealthPercent !== undefined && "Battery " + f.batteryHealthPercent + "%",
     f.faults && "Faults: " + (f.faults.join(", ") || "none"), photos && photos + " photo(s)"].filter(Boolean).join(" · ");
@@ -107,12 +165,40 @@ export function saleFollowUp(event: Event, control: Control | undefined, now: st
     || (event.messageType === "text" && /^(?:publish|confirm|yes|review listing|add photos)[.!]?$/i.test(text)));
 }
 
+/** Said when a change was asked for and none can be shown. */
+export const unchangedSale = (item: string, refused: string[] = []) => "I haven’t changed anything." + leftOut(refused) + " Your item is:\n" + item
+  + "\nWhat should be different?";
+export const leftOut = (refused: string[]) => refused.length ? " I couldn’t use the new " + refused.join(" and ") + "." : "";
+
+/**
+ * What they are selling in this chat that can still be changed, for the planner to read: the item not saved yet and their private drafts.
+ * `references` is filled with the saved draft each id stands for, so the planner never sees a database id.
+ */
+export async function openSales(tx: AppDatabase, input: { userId: string; tenantId: string; routeId: string; sessionId?: string; now: string;
+  control?: Control; references: Map<string, string> }): Promise<OpenItem[]> {
+  const { userId, tenantId, routeId, sessionId, control, references } = input, draft = control?.draft, items: OpenItem[] = [];
+  if (draft && sessionId && !draft.reference && control.expiresAt > Date.parse(input.now) && draft.userId === userId && draft.tenantId === tenantId && draft.routeId === routeId) {
+    const fields = await unsavedItem(tx, sessionId, draft);
+    if (fields?.name) items.push({ id: UNSAVED_SALE, kind: "item_for_sale", label: "an item they are selling, not saved yet: " + preview(fields, 0), waitingFor: "whether to save it as a private draft" });
+  }
+  for (const [index, { reference }] of (await listChatDrafts(tx, userId, tenantId)).entries()) {
+    const saved = await readChatDraft(tx, userId, reference), id = "sale_draft_" + (index + 1);
+    if (!saved) continue;
+    references.set(id, reference);
+    items.push({ id, kind: "item_for_sale", label: "a private draft of an item they are selling: " + preview(saved.fields, saved.photoCount) });
+  }
+  return items;
+}
+export const UNSAVED_SALE = "sale_item";
+
 type Result = { body: string; control?: Control; buttons?: { id: string; title: string }[] };
 const stale = { body: "That draft is no longer current. Check My listings before making changes." };
 
 export async function privateSale(tx: AppDatabase, input: {
   event: Event; now: string; userId: string; sessionId: string; messageId: string; entry: string;
   previous?: Control; cancel: boolean; expiresAt: number; photo?: SalePhoto;
+  /** The planner read this message as a change to the item that is open and not saved yet. */
+  revise?: { change?: SaleChange };
 }): Promise<Result> {
   const { event, userId, entry, previous, now } = input;
   const context = canonicalEntryFromVerifiedRoute(event.channelRoute, event.fromPhoneNumber, event.eventId);
@@ -124,11 +210,11 @@ export async function privateSale(tx: AppDatabase, input: {
   const sources = state?.sources ?? [];
   const text = event.body?.trim() ?? "";
   let draft: ChatDraft | undefined;
-  function reply(body: string, options: Action[], ids: string[] = [], addingPhoto = false): Result {
+  function reply(body: string, options: Action[], ids: string[] = [], addingPhoto = false, values = state?.values): Result {
     const token = (draft?.version ?? 0) + ":" + randomUUID();
     const control = { id: "sale:cancel:" + token, expiresAt: input.expiresAt,
       draft: { userId, routeId: event.channelRoute!.routeId, tenantId: context!.tenantId, sources: ids, actions: options,
-        reference: draft?.reference, version: draft?.version, addingPhoto } };
+        reference: draft?.reference, version: draft?.version, addingPhoto, ...(ids.length && values ? { values } : {}) } };
     const buttons = options.map(key => ({ id: "sale:" + key + ":" + token, title: labels[key] as string }));
     if (!options.includes("discard")) buttons.push({ id: control.id, title: "Cancel listing" });
     return { body, control, buttons };
@@ -136,18 +222,16 @@ export async function privateSale(tx: AppDatabase, input: {
   try {
     if (!state?.reference) {
       if (input.cancel) return { body: "I’ve closed this prompt. Nothing was listed." };
-      const fields: ChatDraftFields = {};
-      // Reconstruct only the inputs the sender saw. Do not copy private facts to session metadata.
-      if (sources.length) {
-        const rows = await tx.query<{ id: string; body: string }>(
-          "SELECT id,body FROM message_events WHERE chat_session_id=$1 AND direction='inbound' AND id=ANY($2::text[])",
-          [input.sessionId, sources]);
-        for (const id of sources) {
-          const body = rows.find(row => row.id === id)?.body ?? "";
-          const part = saleFields(body) ?? saleDescription(body);
-          if (!part || !valid(part)) return stale;
-          mergeDetails(fields, part);
-        }
+      // Only what the sender was shown. Session metadata holds a value only when the planner read it, because the message alone cannot give it again.
+      const fields = state ? await unsavedItem(tx, input.sessionId, state) : {};
+      if (!fields) return stale;
+      if (input.revise) {
+        if (!fields.name) return stale;
+        const { fields: wanted, refused } = saleDetails(input.revise.change, fields), after = { ...fields, ...wanted };
+        if (!Object.keys(wanted).length || sources.length >= 20) return reply(unchangedSale(preview(fields, 0), refused), ["save"], sources);
+        return reply(difference(fields, after, wanted) + leftOut(refused) + "\n" + preview(after, 0)
+          + "\nNothing is saved yet. Save these details as a private draft for 30 days? Nothing will be published.",
+          ["save"], [...sources, input.messageId], false, { ...state?.values, [input.messageId]: wanted });
       }
       if (action !== "save") {
         const part = saleFields(text) ?? saleDescription(text);

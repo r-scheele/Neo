@@ -13,7 +13,7 @@ const args = { confidence: 0.95, language: "en-NG", clarificationQuestion: "", p
 
 test("Native selection is limited to opted-in staging with a real planner", () => {
   const env = { APP_ENV: "staging", OPENAI_API_KEY: "test", STAGING_NATIVE_PLANNER_ENABLED: true } as RuntimeEnv;
-  assert.equal(createConversationPlannerFromEnv(env)?.promptVersion, "neo-native-router-v1");
+  assert.equal(createConversationPlannerFromEnv(env)?.promptVersion, "neo-native-router-v2");
   assert.notEqual(createConversationPlannerFromEnv({ ...env, STAGING_NATIVE_PLANNER_ENABLED: false })?.promptVersion, planner.promptVersion);
   assert.equal(createConversationPlannerFromEnv({ ...env, MOCK_AI_PROVIDER: true }), undefined);
   const prod = { ...env, APP_ENV: "production" as const };

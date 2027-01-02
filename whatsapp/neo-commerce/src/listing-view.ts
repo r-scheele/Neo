@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import { readChatDraft, updateChatDraft, invalidChatDraftFields } from "../../../platform/neo-api/src/commerce/chat-item-draft";
-import type { ChatMetadata } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
+import type { ChatMetadata, SaleChange, SaleValues } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
 import { parseLocalMoney } from "../../../platform/neo-api/src/shared/local-values";
 import { getPublicPersonalItem, eligibleOwner, type PersonalItemFacts } from "../../../platform/neo-api/src/commerce/personal-items";
 import { PublicationError, readSubmission, type Submission } from "../../../platform/neo-api/src/commerce/owner-publication";
@@ -10,6 +10,7 @@ import { canonicalEntryFromVerifiedRoute, canonicalParticipantPhoneKeyOf, resolv
 import { WHATSAPP_PRESENTATION_LIMITS as L } from "../../../platform/neo-api/src/shared/presentation/limits";
 import type { WhatsAppInboundWebhookEvent } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
 import type { PrivateReply } from "./private-presentation";
+import { difference, leftOut, preview, saleDetails, unchangedSale } from "./private-sale";
 
 // The sender's own drafts and listings. A tap or a number carries no authority: ownership is read again.
 
@@ -23,6 +24,11 @@ const unavailable = "I can’t show your listings here. Nothing was changed.";
 type PriceState = NonNullable<ChatMetadata["listingPrice"]>;
 const confirmPrice = "Confirm price";
 const keepPrice = "Keep old price";
+const confirmChange = "Confirm change";
+const keepDetails = "Keep old details";
+const onlyPrice = (fields: SaleValues) => Object.keys(fields).join() === "priceKobo";
+/** A change to a saved draft that the planner read. `reference`: the draft it named. `open`: the one this chat saved last. */
+export type AskedChange = { change?: SaleChange; reference?: string; open?: string };
 export type ListingIntent = { view: "price"; amount: string } | { view: "confirm" | "keep"; id?: string } | { view: "all" } | { view: "item"; reference: string } | { view: "number"; number: number; title?: string };
 
 export function listingIntent(event: WhatsAppInboundWebhookEvent, previous?: PriceState): ListingIntent | undefined {
@@ -39,8 +45,9 @@ export function listingIntent(event: WhatsAppInboundWebhookEvent, previous?: Pri
   if (previous && !event.quotedMessageId) {
     const amount = /^(?:please )?(?:make|set|change|update) (?:the |its )?price (?:to )?(.+)$/i.exec(text)?.[1];
     if (amount) return { view: "price", amount };
-    if (previous.review && text.toLowerCase() === confirmPrice.toLowerCase()) return { view: "confirm" };
-    if (previous.review && text.toLowerCase() === keepPrice.toLowerCase()) return { view: "keep" };
+    // The review is kept for the very next message only, so a bare “yes” or “no” there answers it.
+    if (previous.review && ["yes", "confirm", confirmPrice, confirmChange].some(label => text.toLowerCase() === label.toLowerCase())) return { view: "confirm" };
+    if (previous.review && ["no", keepPrice, keepDetails].some(label => text.toLowerCase() === label.toLowerCase())) return { view: "keep" };
   }
   if (ALL.test(text)) return { view: "all" };
   const number = NUMBER.exec(text)?.[1];
@@ -126,8 +133,8 @@ function detail(item: Shown, ownerEntry?: string): PrivateReply {
 
 /** Only a confirmed, current chat draft price can be written. */
 export async function listingView(tx: AppDatabase, event: WhatsAppInboundWebhookEvent, userId: string,
-  ownerEntry?: string, turn?: { now: string; previous?: PriceState; next?: PriceState }): Promise<PrivateReply | undefined> {
-  const intent = listingIntent(event, turn?.previous);
+  ownerEntry?: string, turn?: { now: string; previous?: PriceState; next?: PriceState; saved?: { reference: string; version: number } }, asked?: AskedChange): Promise<PrivateReply | undefined> {
+  const intent = asked ? { view: "change" as const } : listingIntent(event, turn?.previous);
   if (!intent) return;
   const route = event.channelRoute;
   if (!route?.enabled || route.domain !== "commerce" || route.channel !== "whatsapp") return { body: unavailable };
@@ -141,6 +148,36 @@ export async function listingView(tx: AppDatabase, event: WhatsAppInboundWebhook
   const previous = turn?.previous;
   const now = Date.parse(turn?.now ?? "");
   const stale = { body: "Please open My listings again. Nothing was changed.", choices: [back] };
+  /** Shows the new details beside the old ones. Nothing is written before the owner confirms this exact review. */
+  function ask(row: Row, state: PriceState, before: SaleValues, fields: SaleValues, note = ""): PrivateReply {
+    const id = randomUUID(), [yes, no] = onlyPrice(fields) ? [confirmPrice, keepPrice] : [confirmChange, keepDetails];
+    turn!.next = { ...state, review: { id, fields } };
+    return { body: `Listing ${row.number} · ${nameOf(row)}: ` + (onlyPrice(fields) ? `change the private draft from ${price(row.facts.priceKobo)} to ${price(fields.priceKobo)}?`
+      : `change the private draft?\n${difference(before, { ...before, ...fields }, fields)}\n`) + `${note} Nothing will be published. Reply “${yes}” or “${no}”.`,
+      choices: [{ id: "listing:confirm:" + id, title: yes }, { id: "listing:keep:" + id, title: no }] };
+  }
+  if (intent.view === "change") {
+    if (!turn) return stale;
+    const mine = previous && previous.userId === userId && previous.tenantId === route.tenantId && previous.routeId === route.routeId && previous.expiresAt > now ? previous : undefined;
+    const drafts = rows.filter(row => row.state === "draft" && row.revision != null);
+    const other = drafts.find(row => row.reference === asked!.reference);
+    // The draft they opened, then the one this chat saved last unless they named another, then their only one. With several, they choose.
+    const last = drafts.find(row => row.reference === asked!.open && (!other || other === row))?.reference;
+    const opened = mine?.target?.reference ?? last ?? (drafts.length === 1 ? drafts[0].reference : undefined);
+    const row = drafts.find(row => row.reference === opened);
+    if (!opened || (other && other !== row)) {
+      turn.next = mine && { ...mine, review: undefined };
+      return { body: "I haven’t changed anything. " + (row ? `The item open here is ${nameOf(row)}. Open the other one first, then send the change again:` : "Which one? Open it first, then send the change again:")
+        + "\n" + drafts.filter(item => item !== row).slice(0, 10).map(item => `Listing ${item.number} · ${nameOf(item)}`).join("\n"), choices: [back] };
+    }
+    const draft = row && await readChatDraft(tx, userId, row.reference);
+    if (!row || !draft || draft.version !== row.revision || (mine?.target && mine.target.version !== row.revision)) return stale;
+    const state = { userId, tenantId: route.tenantId, routeId: route.routeId, expiresAt: now + 15 * 60_000, target: { reference: row.reference, version: draft.version } };
+    const { fields, refused } = saleDetails(asked!.change, draft.fields);
+    if (Object.keys(fields).length) return ask(row, state, draft.fields, fields, leftOut(refused));
+    turn.next = state;
+    return { body: unchangedSale(preview(draft.fields, draft.photoCount), refused), choices: [back] };
+  }
   if (intent.view === "price" || intent.view === "confirm" || intent.view === "keep") {
     if (!turn || !previous || previous.userId !== userId || previous.tenantId !== route.tenantId
       || previous.routeId !== route.routeId || previous.expiresAt <= now) return stale;
@@ -156,20 +193,19 @@ export async function listingView(tx: AppDatabase, event: WhatsAppInboundWebhook
         turn.next = { ...previous, review: undefined };
         return { body: "Please send one price, for example “Set the price to ₦370,000”." };
       }
-      const id = randomUUID();
-      turn.next = { ...previous, review: { id, priceKobo } };
-      return { body: `Listing ${row.number} · ${nameOf(row)}: change the private draft from ${price(row.facts.priceKobo)} to ${price(priceKobo)}? Nothing will be published. Reply “Confirm price” or “Keep old price”.`,
-        choices: [{ id: "listing:confirm:" + id, title: confirmPrice }, { id: "listing:keep:" + id, title: keepPrice }] };
+      return ask(row, previous, draft.fields, { priceKobo });
     }
-    if (!review || (intent.id && intent.id !== review.id)) return stale;
-    if (intent.view === "keep") return { body: "Kept the old price. Nothing was changed." };
+    if (!review?.fields || (intent.id && intent.id !== review.id)) return stale;
+    if (intent.view === "keep") return { body: onlyPrice(review.fields) ? "Kept the old price. Nothing was changed." : "Kept the old details. Nothing was changed." };
     try {
-      await updateChatDraft(tx, context, userId, { ...target, fields: { priceKobo: review.priceKobo } });
+      const { version } = await updateChatDraft(tx, context, userId, { ...target, fields: review.fields });
+      turn.saved = { reference: target.reference, version };
     } catch (error) {
       if (error instanceof PublicationError && ["stale", "unavailable"].includes(error.code)) return stale;
       throw error;
     }
-    return { body: `Updated ${nameOf(row)} to ${price(review.priceKobo)}. Your draft is still private.`, choices: [back] };
+    return { body: onlyPrice(review.fields) ? `Updated ${nameOf(row)} to ${price(review.fields.priceKobo)}. Your draft is still private.`
+      : `Updated your private draft: ${preview({ ...draft.fields, ...review.fields }, draft.photoCount)}. It is still private.`, choices: [back] };
   }
   function remember(row?: Row) {
     if (!turn) return;
