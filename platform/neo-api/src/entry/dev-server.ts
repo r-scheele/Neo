@@ -7,8 +7,6 @@ import { composePropertyDelivery, stagingPropertyQualification, type PropertyDel
 import { createNotificationWhatsAppAdapter } from "../shared/notifications/whatsapp";
 import { observeLogisticsProvider, observePaymentProvider, observePayoutProvider, observeWhatsAppProvider } from "../shared/provider-operations";
 import { purgeExpiredCanonicalIdentityProofs } from "../shared/identity";
-import { gzip } from "node:zlib";
-import { promisify } from "node:util";
 import { createHmac, randomBytes, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage } from "node:http";
 
@@ -16,6 +14,7 @@ import { openDatabase, runMigrations, type AppDatabase } from "../shared/db";
 import { closedBetaPolicy, closedBetaPolicyForDomain, closedBetaTesterCount, commerceWhatsAppAccessPolicy, homesClosedBetaPolicy, isClosedBetaPhoneAuthorized } from "../shared/closed-beta";
 import { capabilityHealthSnapshot, type CapabilityScenarioEvidence } from "../shared/capabilities";
 import { runtimeCapabilityTruth } from "../shared/capability-runtime";
+import { encodeText, isPublicPath, publicReply } from "../shared/http-compression";
 import { documentationResponseForPath } from "../shared/documentation";
 import { createWorkerLanes, NEO_SCHEDULED_COMMAND, runDurableWorkerOnce, type ScheduledOutboxHandler } from "../shared/durable-queue";
 import { createNeoApplicationVerificationRoute, NEO_APPLICATION_VERIFICATION_PATH, type NeoApplicationVerificationReaders } from "./neo-application-verification";
@@ -122,17 +121,6 @@ import { adminSessionContext, sessionCsrfToken } from "../commerce/admin-auth";
 import { adminData, adminPage, prefersHtml, type AdminViewer } from "./admin-shell";
 import { NeoTenantIsolationError } from "../neo-core/tenant-isolation";
 import type { CommerceSupplyOrchestrator } from "../commerce/commerce-supply";
-
-const gzipBody = promisify(gzip);
-
-function acceptsGzip(header?: string): boolean {
-  const codings = new Map(header?.split(",").map((coding) => {
-    const [name, weight] = coding.trim().toLowerCase().split(";");
-    const quality = weight === undefined ? 1 : Number(/^q=(0(?:\.[0-9]{0,3})?|1(?:\.0{0,3})?)$/.exec(weight.trim())?.[1]);
-    return [name?.trim(), quality] as const;
-  }));
-  return (codings.get("gzip") ?? codings.get("*") ?? 0) > 0;
-}
 
 const MAX_REQUEST_BODY_BYTES = 6_000_000;
 const AUTH_RATE_LIMIT = { max: 10, name: "auth", windowMs: 60_000 };
@@ -768,6 +756,12 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
       response.writeHead(status, { "content-type": contentType, [REQUEST_ID_HEADER]: requestId, ...(nonIndexableOrigin ? { "X-Robots-Tag": "noindex, nofollow" } : {}), ...headers });
       response.end(body);
     };
+    const sendPublic = async (contentType: string, body: string | Buffer, headers?: Record<string, string>) => {
+      const reply = await publicReply({
+        acceptEncoding: headerValue(request.headers["accept-encoding"]), ifNoneMatch: request.headers["if-none-match"],
+      }, contentType, body, headers);
+      send(reply.status, contentType, reply.body, reply.headers);
+    };
 
     if (malformedPath) {
       send(400, "application/json", JSON.stringify({ ok: false, error: "Invalid request path." }), { "Cache-Control": "private, no-store" });
@@ -909,7 +903,8 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
         && matchesDistinctOrigin(hostname, docsUrl(env), publicUrl)
       ) {
         const docsResponse = documentationResponseForPath(env, url.pathname);
-        send(docsResponse.status, docsResponse.contentType, docsResponse.body);
+        if (docsResponse.status === 200) await sendPublic(docsResponse.contentType, docsResponse.body);
+        else send(docsResponse.status, docsResponse.contentType, docsResponse.body);
         return;
       }
 
@@ -1363,17 +1358,13 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
         if (webResponse.operationError) neoRequest?.recordFailure(webResponse.operationError);
         const { status, contentType, body, headers } = webResponse;
         if (webResponse.compress && request.method === "GET") {
-          const vary = [headers?.Vary, "Accept-Encoding", "Sec-Fetch-Site"].filter(Boolean).join(", ");
           const fetchSite = headerValue(request.headers["sec-fetch-site"]);
-          if ((fetchSite === "same-origin" || fetchSite === "none")
-            && Buffer.byteLength(body) >= 512 && acceptsGzip(headerValue(request.headers["accept-encoding"]))) {
-            const compressed = await gzipBody(body);
-            if (compressed.length < Buffer.byteLength(body)) {
-              send(status, contentType, compressed, { ...headers, Vary: vary, "Content-Encoding": "gzip" });
-              return;
-            }
-          }
-          send(status, contentType, body, { ...headers, Vary: vary });
+          const ownSite = fetchSite === "same-origin" || fetchSite === "none";
+          const encoded = await encodeText(body, ownSite ? headerValue(request.headers["accept-encoding"]) : undefined);
+          const vary = [headers?.Vary, "Accept-Encoding", "Sec-Fetch-Site"].filter(Boolean).join(", ");
+          send(status, contentType, encoded.body, { ...headers, ...encoded.headers, Vary: vary });
+        } else if (status === 200 && request.method === "GET" && isPublicPath(url.pathname)) {
+          await sendPublic(contentType, body, headers);
         } else {
           send(status, contentType, body, headers);
         }
