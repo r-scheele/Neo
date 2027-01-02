@@ -1,3 +1,4 @@
+import "./support/block-network";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -160,7 +161,7 @@ test("template quick replies reach Meta as one button component per reply with i
     const provider = createMetaWhatsAppProvider({ appSecret: "s", accessToken: "t", phoneNumberId: "p" });
     await provider.sendMessage({ toPhoneNumber: "+2348012345678", ...result.payload });
 
-    const body = JSON.parse(String(requestInit?.body)) as { template: { components: Record<string, unknown>[] } };
+    const body = JSON.parse(await new Response(requestInit?.body).text()) as { template: { components: Record<string, unknown>[] } };
     const components = body.template.components;
 
     const bodyComponent = components.find((component) => component.type === "body");

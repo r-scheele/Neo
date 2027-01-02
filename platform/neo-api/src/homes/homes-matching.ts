@@ -4,13 +4,13 @@ import { createHash, randomUUID } from "node:crypto";
 
 import { publicHomesAreaLabel } from "./homes-listings";
 import type { HomesSearchSubscription } from "./homes-searches";
-import { homesAccessAlertDeliveryPlan } from "./mobile-access-passes/access-pass-entitlements";
+import { homesAccessAlertDeliveryPlan, homesAccessAlertDeliveryPlans } from "./mobile-access-passes/access-pass-entitlements";
 import { applicationUrl, readEnv } from "../shared/env";
 import { homesNativeMediaAllowed } from "./homes-native-media";
 import { homesPropertyDetail } from "./homes-renter-journey";
 import { formatNaira, homesCostBreakdown, rentalBudgetLimits, type HomesCostFee } from "./homes-costs";
 import type { AppDatabase } from "../shared/db";
-import { enqueueOutboxCommand, DeferredCommandError, type OutboxCommand } from "../shared/durable-queue";
+import { enqueueOutboxCommand, enqueueOutboxCommands, DeferredCommandError, type OutboxCommand } from "../shared/durable-queue";
 import type { UploadStorage } from "../shared/uploads";
 import {
   claimDomainConfirmation,
@@ -21,7 +21,8 @@ import {
   defineDomainConfirmationRegistration,
   findOpenDomainConfirmation,
 } from "../shared/platform/domain-confirmation";
-import type { WhatsAppProvider, WhatsAppOutboundMessagePayload } from "../shared/whatsapp-contracts";
+import type { MaybePromise, WhatsAppOutboundDelivery, WhatsAppProvider, WhatsAppOutboundMessagePayload } from "../shared/whatsapp-contracts";
+import { apartmentAlertsStopped } from "../shared/notifications/preferences";
 import { guardOutboundDisclosure, type DisclosureSubjectKey } from "../shared/platform/outbound-disclosure";
 import { recordExternalContentDecision, refuseExternalContentAction, type DisclosureDenialReason } from "../shared/platform/security-refusal";
 import { homesContactVisible, readHomesPrivacySettings } from "./mobile-privacy-notifications/privacy";
@@ -81,6 +82,7 @@ type ListingRow = {
   version: number; expires_at: string | null; published_at: string | null; created_at: string; updated_at: string;
 };
 type SearchRow = {
+  commerce_watch_step?: string | null; flexible_move_in?: boolean;
   id: string; tenant_id: string; participant_id: string; conversation_identity: string; source_route_id: string; status: string;
   apartment_type: string | null; area_label: string | null; reference_latitude: string | number | null; reference_longitude: string | number | null;
   hard_requirements: string | null; preferences: string | null; max_upfront_minor_units: string | number | null; allow_incomplete_costs: boolean;
@@ -142,9 +144,10 @@ export async function recordHomesTravelEvidence(db: AppDatabase, input: {
   return id;
 }
 
-export async function evaluateHomesListingMatches(db: AppDatabase, input: {
-  tenantId: string; listingId: string; subscriptionId?: string; routeId: string; channelAddress: { businessAccountId: string; phoneNumberId: string }; sourceEventId: string; traceId: string; now?: string; urgencyAccessEnabled?: boolean;
-}): Promise<{ eligible: HomesMatch[]; queuedAlerts: number }> {
+type MatchingInput = { tenantId: string; routeId: string; channelAddress: { businessAccountId: string; phoneNumberId: string }; sourceEventId: string; traceId: string; now?: string; urgencyAccessEnabled?: boolean };
+type MatchingResult = { eligible: HomesMatch[]; queuedAlerts: number };
+
+export async function evaluateHomesListingMatches(db: AppDatabase, input: MatchingInput & { listingId: string; subscriptionId?: string }): Promise<MatchingResult> {
   const now = input.now ?? new Date().toISOString();
   const listing = await db.queryOne<ListingRow>("SELECT * FROM homes_listings WHERE id = $1 AND tenant_id = $2", [input.listingId, input.tenantId]);
   if (!listing || listing.status !== "published" || !listing.published_at || listing.expires_at && listing.expires_at <= now) return { eligible: [], queuedAlerts: 0 };
@@ -155,33 +158,170 @@ export async function evaluateHomesListingMatches(db: AppDatabase, input: {
       : "SELECT * FROM homes_search_subscriptions WHERE tenant_id = $1 AND status = 'active' AND notification_consent = TRUE AND (expires_at IS NULL OR expires_at > $2) ORDER BY id",
     input.subscriptionId ? [input.tenantId, now, input.subscriptionId] : [input.tenantId, now],
   );
-  const eligible: HomesMatch[] = [];
-  let queuedAlerts = 0;
+  const travel = await freshTravelEvidence(db, listing, searches, now);
+  const matched: MatchedPair[] = [];
   for (const search of searches) {
     if (search.participant_id === listing.owner_participant_id) continue;
-    const decision = await matchDecision(db, listing, fees, search, now);
-    if (!decision.eligible) continue;
-    const match = await upsertMatch(db, listing, search, decision, now);
-    eligible.push(match);
-    if (await queueMatchAlert(db, match, search, input, now)) queuedAlerts += 1;
+    const decision = await matchDecision(db, listing, fees, search, now, false, travel);
+    if (decision.eligible) matched.push({ listing, search, decision });
   }
-  return { eligible, queuedAlerts };
+  return await recordMatches(db, matched, input, now);
 }
 
-export async function evaluateHomesSearchMatches(db: AppDatabase, input: {
-  tenantId: string; subscriptionId: string; routeId: string; channelAddress: { businessAccountId: string; phoneNumberId: string }; sourceEventId: string; traceId: string; now?: string; urgencyAccessEnabled?: boolean;
-}): Promise<{ eligible: HomesMatch[]; queuedAlerts: number }> {
+/**
+ * Saves the matches that are missing and queues the alerts that are due: one listing for many searches, or, with
+ * `group`, many listings for one search. A group never waits for a listing while it holds others. It stops before the
+ * first one that is in use or changed and names it in `busy`, so the caller can take that one on its own, in its turn.
+ */
+async function recordMatches(db: AppDatabase, matched: MatchedPair[], input: MatchingInput, now: string, group = false): Promise<MatchingResult & { busy?: string }> {
+  if (!matched.length) return { eligible: [], queuedAlerts: 0 };
+  const saved = await savedMatches(db, matched);
+  const unsaved = matched.some((item) => !saved.has(savedMatchKey(item)));
+  // Nothing to write means no lock: an alert being sent holds the listing, and refreshes waiting for it could use up the connections it needs.
+  if (!unsaved) {
+    const entries = entriesOf(matched, saved);
+    if (!(await alertsDue(db, entries)).length) return { eligible: entries.map(({ match }) => match), queuedAlerts: 0 };
+  }
+  // Erasure locks people before withdrawing their listings. Take the same order before any match or alert write.
+  return await db.transaction(async (transaction) => {
+    const { listing, search } = matched[0]!;
+    const people = await transaction.query<{ id: string; canonical_phone: string }>(
+      "SELECT id, canonical_phone FROM homes_participants WHERE tenant_id = $1 AND id = ANY($2::text[]) AND erased_at IS NULL ORDER BY id FOR KEY SHARE",
+      [input.tenantId, group ? [search.participant_id] : [listing.owner_participant_id, ...matched.map(({ search }) => search.participant_id)]],
+    );
+    if (!people.length) return { eligible: [], queuedAlerts: 0 };
+    if (!group) {
+      const live = await transaction.queryOne(
+        `SELECT id FROM homes_listings WHERE tenant_id = $1 AND id = $2 AND version = $3 AND owner_participant_id = $4
+           AND status = 'published' AND published_at IS NOT NULL AND (expires_at IS NULL OR expires_at > $5) FOR SHARE`,
+        [input.tenantId, listing.id, listing.version, listing.owner_participant_id, now],
+      );
+      if (!live || !people.some((person) => person.id === listing.owner_participant_id)) return { eligible: [], queuedAlerts: 0 };
+    }
+    const ready = group ? await lockGroup(transaction, matched, now, unsaved) : matched;
+    const busy = matched[ready.length]?.listing.id;
+    const phones = new Map(people.map((row) => [row.id, row.canonical_phone]));
+    // Searches were read before this lock. Someone erased meanwhile is left out: their search here still holds the old conversation identity.
+    const present = ready.filter(({ search }) => phones.has(search.participant_id));
+    if (!present.length) return { eligible: [], queuedAlerts: 0, busy };
+    const entries = entriesOf(present, unsaved ? await saveMatches(transaction, present, saved, now) : saved);
+    return { eligible: entries.map(({ match }) => match), queuedAlerts: await queueMatchAlerts(transaction, entries, phones, input, now), busy };
+  });
+}
+
+/**
+ * Locks a group of listings that fit one search, and returns those before the first one it could not take. The person
+ * and then the search come first, as in erasure and in a change to the search, while nothing else is held yet.
+ */
+async function lockGroup(db: AppDatabase, matched: MatchedPair[], now: string, unsaved: boolean): Promise<MatchedPair[]> {
+  const { search } = matched[0]!;
+  // Saved matches need no search FK lock. Delivery may hold that search for the duration of a send.
+  const unchanged = await db.queryOne(`SELECT s.id FROM homes_search_subscriptions s
+    WHERE s.id = $1 AND s.version = $2 AND s.tenant_id = $3 AND s.participant_id = $4 AND s.status = 'active'
+      AND s.notification_consent = TRUE AND (s.expires_at IS NULL OR s.expires_at > $5) ${unsaved ? "FOR KEY SHARE OF s" : ""}`,
+    [search.id, search.version, search.tenant_id, search.participant_id, now]);
+  if (!unchanged) return [];
+  const held = new Set((await db.query<{ id: string }>(`SELECT l.id FROM unnest($1::text[], $2::int[], $3::text[]) AS read(id, version, owner_id)
+    JOIN homes_listings l ON l.id = read.id AND l.version = read.version AND l.owner_participant_id = read.owner_id
+    JOIN homes_participants o ON o.id = l.owner_participant_id AND o.tenant_id = l.tenant_id AND o.erased_at IS NULL
+    WHERE l.tenant_id = $4 AND l.status = 'published' AND l.published_at IS NOT NULL AND (l.expires_at IS NULL OR l.expires_at > $5)
+      AND l.ctid <> ALL (ARRAY(SELECT format('(%s,%s)', w.page, w.tuple)::tid FROM pg_locks w WHERE w.locktype = 'tuple'
+        AND w.relation = 'homes_listings'::regclass AND w.database = (SELECT oid FROM pg_database WHERE datname = current_database())))
+    FOR KEY SHARE OF o SKIP LOCKED FOR SHARE OF l SKIP LOCKED`,
+    [matched.map(({ listing }) => listing.id), matched.map(({ listing }) => listing.version),
+      matched.map(({ listing }) => listing.owner_participant_id), search.tenant_id, now])).map((row) => row.id));
+  const stop = matched.findIndex(({ listing }) => !held.has(listing.id));
+  return stop < 0 ? matched : matched.slice(0, stop);
+}
+
+/** The listings that fit the search, in the same order. */
+async function fittingListings(db: AppDatabase, search: SearchRow, listings: ListingRow[], now: string): Promise<MatchedPair[]> {
+  const fees = await matchCostFeesBatch(db, search.tenant_id, listings.map((listing) => listing.id));
+  const matched: MatchedPair[] = [];
+  for (const listing of listings) {
+    if (search.participant_id === listing.owner_participant_id) continue;
+    const decision = await matchDecision(db, listing, fees.get(listing.id) ?? [], search, now);
+    if (decision.eligible) matched.push({ listing, search, decision });
+  }
+  return matched;
+}
+
+const activeSearch = (db: AppDatabase, tenantId: string, subscriptionId: string, now: string) => db.queryOne<SearchRow>(
+  "SELECT * FROM homes_search_subscriptions WHERE tenant_id = $1 AND status = 'active' AND notification_consent = TRUE AND (expires_at IS NULL OR expires_at > $2) AND id = $3", [tenantId, now, subscriptionId]);
+
+/** The most listings a refresh saves in one transaction. It limits how long a change to one of them can have to wait. */
+const REFRESH_GROUP_SIZE = 50;
+
+/** The database or the connection failed, not one listing. A connection that was cut often has no code, because its error comes from the driver. */
+function databaseUnavailable(error: unknown): boolean {
+  const { code, message, name } = (error ?? {}) as { code?: string; message?: string; name?: string };
+  return code ? /^(?:08|53|57|58)|^E[A-Z]+$/.test(code) : name !== "TypeError" && /connect/i.test(message ?? "");
+}
+
+/**
+ * The same rows and answer as evaluateHomesListingMatches for each listing in turn, with the reads and writes shared.
+ * `grouping` counts the groups that failed in a row. After two the cause is not one listing, so the rest of the refresh goes one by one.
+ */
+async function evaluateListingsTogether(db: AppDatabase, input: MatchingInput & { subscriptionId: string }, listingIds: string[], now: string, grouping: { failures: number }): Promise<MatchingResult> {
+  const result: MatchingResult = { eligible: [], queuedAlerts: 0 };
+  const add = (part: MatchingResult) => { result.eligible.push(...part.eligible); result.queuedAlerts += part.queuedAlerts; };
+  for (let rest = listingIds; rest.length;) {
+    const ids = rest.slice(0, REFRESH_GROUP_SIZE);
+    let next: string | undefined = ids[0];
+    if (grouping.failures < 2) try {
+      const group = await evaluateListingGroup(db, input, ids, now);
+      grouping.failures = 0;
+      add(group);
+      next = group.busy;
+    } catch (error) {
+      grouping.failures += 1;
+      const { code, name } = (error ?? {}) as { code?: string; name?: string };
+      console.error("homes.matching.group_failed", code ?? name ?? "unknown");
+      // A failed group left nothing behind. Its first listing is then taken on its own: one that cannot be saved still fails the refresh there, after those before it were saved.
+      if (databaseUnavailable(error)) throw error;
+    }
+    if (next) add(await evaluateHomesListingMatches(db, { ...input, listingId: next, now }));
+    rest = rest.slice(next ? rest.indexOf(next) + 1 : ids.length);
+  }
+  return result;
+}
+
+async function evaluateListingGroup(db: AppDatabase, input: MatchingInput & { subscriptionId: string }, listingIds: string[], now: string) {
+  // The page may be stale by now, so the search, the listings and their fees are read again before writing.
+  const search = await activeSearch(db, input.tenantId, input.subscriptionId, now);
+  if (!search) return { eligible: [], queuedAlerts: 0 };
+  const listings = await db.query<ListingRow>("SELECT * FROM homes_listings WHERE tenant_id = $1 AND status = 'published' AND published_at IS NOT NULL AND (expires_at IS NULL OR expires_at > $2) AND id = ANY($3::text[]) ORDER BY id", [input.tenantId, now, listingIds]);
+  return await recordMatches(db, await fittingListings(db, search, listings, now), input, now, true);
+}
+
+export async function evaluateHomesSearchMatches(db: AppDatabase, input: MatchingInput & { subscriptionId: string }): Promise<MatchingResult> {
   const now = input.now ?? new Date().toISOString();
-  const listings = await db.query<{ id: string }>(
-    "SELECT id FROM homes_listings WHERE tenant_id = $1 AND status = 'published' AND published_at IS NOT NULL AND (expires_at IS NULL OR expires_at > $2) ORDER BY id",
-    [input.tenantId, now],
-  );
   const eligible: HomesMatch[] = [];
   let queuedAlerts = 0;
-  for (const listing of listings) {
-    const evaluated = await evaluateHomesListingMatches(db, { ...input, listingId: listing.id, now });
-    eligible.push(...evaluated.eligible);
-    queuedAlerts += evaluated.queuedAlerts;
+  const grouping = { failures: 0 };
+  const pageSize = 500;
+  let afterId = "";
+  while (true) {
+    const search = await activeSearch(db, input.tenantId, input.subscriptionId, now);
+    if (!search) break;
+    const listings = await db.query<ListingRow>(
+      "SELECT * FROM homes_listings WHERE tenant_id = $1 AND status = 'published' AND published_at IS NOT NULL AND (expires_at IS NULL OR expires_at > $2) AND id > $3 ORDER BY id LIMIT $4",
+      [input.tenantId, now, afterId, pageSize],
+    );
+    if (!listings.length) break;
+    const fitting = (await fittingListings(db, search, listings, now)).map(({ listing }) => listing.id);
+    const matches = await settledMatches(db, search, fitting);
+    const open = fitting.filter((listingId) => !matches.has(listingId));
+    // Travel evidence belongs to one listing and expires within minutes, so a travel-limited search keeps taking them one by one.
+    const parts = search.desired_travel_minutes === null ? [await evaluateListingsTogether(db, input, open, now, grouping)] : [];
+    if (!parts.length) for (const listingId of open) parts.push(await evaluateHomesListingMatches(db, { ...input, listingId, now }));
+    for (const part of parts) {
+      for (const match of part.eligible) matches.set(match.listingId, match);
+      queuedAlerts += part.queuedAlerts;
+    }
+    eligible.push(...fitting.flatMap((listingId) => matches.get(listingId) ?? []));
+    if (listings.length < pageSize) break;
+    afterId = listings[listings.length - 1]!.id;
   }
   return { eligible, queuedAlerts };
 }
@@ -191,7 +331,8 @@ export async function homesRentalCostNotificationAllowed(db: AppDatabase, comman
  const allowed = await db.queryOne(`SELECT p.canonical_phone FROM homes_participants p JOIN homes_interests i ON i.tenant_id=p.tenant_id AND i.seeker_participant_id=p.id
       JOIN homes_search_subscriptions s ON s.id=i.subscription_id AND s.tenant_id=i.tenant_id JOIN homes_listings l ON l.id=i.listing_id AND l.tenant_id=i.tenant_id
       WHERE p.tenant_id=$1 AND p.id=$2 AND l.id=$3 AND l.status='published' AND l.version >= $4 AND i.status='expressed' AND s.notification_consent=TRUE AND s.status='active' AND (s.expires_at IS NULL OR s.expires_at > $5) AND (l.expires_at IS NULL OR l.expires_at > $5) LIMIT 1`, [command.tenantId, payload.recipientParticipantId, payload.listingId, payload.listingVersion, new Date().toISOString()]);
- return Boolean(allowed && allowed.canonical_phone === payload.toPhoneNumber);
+ return Boolean(allowed && allowed.canonical_phone === payload.toPhoneNumber
+  && !await apartmentAlertsStopped(db, payload.toPhoneNumber));
 }
 
 export async function queueHomesMatchMediaNotifications(db: AppDatabase, input: {
@@ -223,14 +364,18 @@ export async function queueHomesMatchMediaNotifications(db: AppDatabase, input: 
   return commands;
 }
 
-export async function dispatchHomesMatchAlert(db: AppDatabase, command: OutboxCommand<HomesMatchAlertCommandPayload>, send: (match: HomesMatch, listing: MatchAlertListing, fees: HomesCostFee[]) => ReturnType<WhatsAppProvider["sendMessage"]>, options?: { urgencyAccessEnabled?: boolean }): Promise<{ providerReference: string; response?: unknown }> {
+/** Everything slow is done. Calling it starts the provider call at once. */
+export type PreparedHomesSend = () => MaybePromise<WhatsAppOutboundDelivery>;
+
+export async function dispatchHomesMatchAlert(db: AppDatabase, command: OutboxCommand<HomesMatchAlertCommandPayload>, prepare: (match: HomesMatch, listing: MatchAlertListing, fees: HomesCostFee[]) => Promise<PreparedHomesSend>, options?: { urgencyAccessEnabled?: boolean }): Promise<{ providerReference: string; response?: unknown }> {
 const recipient = await db.queryOne<{ recipient_participant_id: string }>("SELECT recipient_participant_id FROM homes_match_alerts WHERE id=$1 AND tenant_id=$2", [command.payload.alertId, command.tenantId]);
 if (!recipient) throw new Error("Homes match alert is not available in this tenant.");
 return db.withAdvisoryLock(`homes-mobile-preference:${command.tenantId}:${recipient.recipient_participant_id}:match_alert`, () => db.transaction(async db => {
 let now = new Date().toISOString();
 const current = await currentMatchEligibility(db, command.payload.matchId, now);
 // Mutations lock their owning row before suppressing alerts; delivery must follow that order too.
-const listingState = current && await db.queryOne<ListingRow>("SELECT * FROM homes_listings WHERE id=$1 AND tenant_id=$2 FOR UPDATE", [current.listingId, command.tenantId]);
+// A shared lock blocks withdrawal but lets another seeker refresh this listing during dispatch.
+const listingState = current && await db.queryOne<ListingRow>("SELECT * FROM homes_listings WHERE id=$1 AND tenant_id=$2 FOR SHARE", [current.listingId, command.tenantId]);
 const searchState = current && await db.queryOne<SearchRow>("SELECT * FROM homes_search_subscriptions WHERE id=$1 AND tenant_id=$2 FOR UPDATE", [current.subscriptionId, command.tenantId]);
 const alert = await db.queryOne<{ status: string; eligibility_digest: string; match_id: string; recipient_participant_id: string; route_id: string; outbox_command_id: string }>("SELECT status, eligibility_digest, match_id, recipient_participant_id, route_id, outbox_command_id FROM homes_match_alerts WHERE id = $1 AND tenant_id = $2 FOR UPDATE", [command.payload.alertId, command.tenantId]);
 if (!alert) throw new Error("Homes match alert is not available in this tenant.");
@@ -238,10 +383,12 @@ if (alert.status === "suppressed") return { providerReference: `homes-alert:${co
 if (alert.status === "delivered") return { providerReference: `homes-alert:${command.payload.alertId}:delivered` };
 const staffOwned = await db.queryOne("SELECT t.id FROM homes_operations_tasks t JOIN homes_match_alerts a ON a.recipient_participant_id=t.participant_id AND a.tenant_id=t.tenant_id WHERE a.id=$1 AND t.kind='support' AND t.status='claimed'", [command.payload.alertId]);
 if (staffOwned) { await db.execute("UPDATE homes_match_alerts SET status='suppressed',error_code='staff_owned',updated_at=$1 WHERE id=$2", [new Date().toISOString(),command.payload.alertId]); return { providerReference: `homes-alert:${command.payload.alertId}:staff-owned` }; }
+// Another alert for this home counts when it may have arrived: its send is marked or unknown, whatever became of its search since.
 const duplicate = current && await db.queryOne(`SELECT a.id FROM homes_match_alerts a JOIN homes_matches m ON m.id=a.match_id AND m.tenant_id=a.tenant_id
   LEFT JOIN outbox_commands o ON o.id=a.outbox_command_id
   WHERE a.tenant_id=$1 AND a.recipient_participant_id=$2 AND m.listing_id=$3 AND m.listing_version=$4 AND a.id<>$5
-    AND (a.status IN ('delivered','reconciling') OR (a.status='pending' AND o.status='reconciling')) LIMIT 1`, [command.tenantId, alert.recipient_participant_id, current.listingId, current.listingVersion, command.payload.alertId]);
+    AND (a.status IN ('delivered','reconciling') OR o.status='reconciling'
+      OR o.response_json::jsonb ->> 'dispatchState' = 'started') LIMIT 1`, [command.tenantId, alert.recipient_participant_id, current.listingId, current.listingVersion, command.payload.alertId]);
 const recipientPhone = await db.queryOne<{ canonical_phone: string }>("SELECT canonical_phone FROM homes_participants WHERE id=$1 AND tenant_id=$2", [alert.recipient_participant_id, command.tenantId]);
 const preference = await db.queryOne<{ enabled: boolean }>("SELECT enabled FROM homes_mobile_notification_preferences WHERE tenant_id=$1 AND participant_id=$2 AND kind='match_alert'", [command.tenantId, alert.recipient_participant_id]);
 now = new Date().toISOString();
@@ -266,7 +413,18 @@ const listing = await db.queryOne<MatchAlertListing>(
     [current.listingId, command.tenantId],
   );
 if (!listing) throw new Error("Homes match listing is unavailable before delivery.");
-const delivery = await send(current, listing, await matchCostFees(db, current.tenantId, current.listingId));
+const stopped = async () => {
+  if (!await apartmentAlertsStopped(db, command.payload.toPhoneNumber)) return;
+  await db.execute("UPDATE homes_match_alerts SET status='suppressed',error_code='stopped',updated_at=$1 WHERE id=$2", [new Date().toISOString(), command.payload.alertId]);
+  return { providerReference: `homes-alert:${command.payload.alertId}:suppressed` };
+};
+// Before preparing, so a stopped alert uses no allowance. Again after it, as the last read before the provider call.
+const before = await stopped();
+if (before) return before;
+const send = await prepare(current, listing, await matchCostFees(db, current.tenantId, current.listingId));
+const meanwhile = await stopped();
+if (meanwhile) return meanwhile;
+const delivery = await send();
 const deliveredAt = new Date().toISOString();
 await db.execute("UPDATE homes_match_alerts SET status = 'delivered', provider_reference_hash = $1, delivered_at = $2, updated_at = $3 WHERE id = $4 AND status = 'pending'", [sha256(delivery.providerMessageId), deliveredAt, deliveredAt, command.payload.alertId]);
 await connectionEvent(db, { tenantId: command.tenantId ?? current.tenantId, subjectType: "alert", subjectId: command.payload.alertId, actorId: "homes-worker", eventType: "match_alert_delivered", sourceEventId: command.id, traceId: command.traceId, metadata: { delivered: true }, now: deliveredAt });
@@ -418,11 +576,11 @@ export async function stageHomesInterest(db: AppDatabase, input: {
   const costSummary = costsListing ? homesCostBreakdown(costListing(costsListing), await matchCostFees(db, input.tenantId, match.listingId)).lines.join("\n") : "Total package not confirmed";
   const summary = costSummary + "\n\n" + `Request an introduction for this ${match.reasons.join(", ")} match. Your contact is shared only if the person who listed this apartment also consents.`;
   const open = await findOpenDomainConfirmation(db, INTEREST_CONFIRMATION, { tenantId: input.tenantId, actorId: input.actorId, subjectId: interest.id, sessionId: input.conversationIdentity, actionType: "express_interest" });
-  if (open && open.confirmation.payload.eligibilityDigest === match.eligibilityDigest) return { interestId: interest.id, summary: open.confirmation.displayedSummary, token: open.token };
+  if (open && open.confirmation.expiresAt > now && open.confirmation.payload.eligibilityDigest === match.eligibilityDigest) return { interestId: interest.id, summary: open.confirmation.displayedSummary, token: open.token };
   const confirmation = await createDomainConfirmation(db, INTEREST_CONFIRMATION, {
     tenantId: input.tenantId, actionType: "express_interest", actorId: input.actorId, subjectType: "homes_interest", subjectId: interest.id,
     sessionId: input.conversationIdentity, payload: { matchId: match.id, listingId: match.listingId, listingVersion: match.listingVersion, subscriptionId: match.subscriptionId, subscriptionVersion: match.subscriptionVersion, seekerParticipantId: input.seekerParticipantId, eligibilityDigest: match.eligibilityDigest },
-    displayedSummary: summary, expiresAt: input.expiresAt, idempotencyKey: `homes-interest:${interest.id}:${reviewDigest}`, now,
+    displayedSummary: summary, expiresAt: input.expiresAt, idempotencyKey: `homes-interest:${interest.id}:${reviewDigest}:${input.sourceEventId}`, now,
   });
   return { interestId: interest.id, summary, token: confirmation.token };
 }
@@ -448,7 +606,7 @@ export async function confirmHomesInterest(db: AppDatabase, input: {
 }
 
 export async function stageHomesListerConsent(db: AppDatabase, input: {
-  tenantId: string; matchId: string; interestId: string; listerParticipantId: string; actorId: string; conversationIdentity: string; expiresAt: string; now?: string;
+  tenantId: string; matchId: string; interestId: string; listerParticipantId: string; actorId: string; conversationIdentity: string; sourceEventId?: string; expiresAt: string; now?: string;
 }): Promise<{ summary: string; token: string }> {
   const now = input.now ?? new Date().toISOString();
   const match = await getMatch(db, input.matchId);
@@ -456,11 +614,11 @@ export async function stageHomesListerConsent(db: AppDatabase, input: {
   if (!interest || interest.status !== "expressed" || match.status !== "interested" || match.listerParticipantId !== input.listerParticipantId || !(await currentMatchEligibility(db, match.id, now, true))) throw new Error("Homes introduction consent requires a current expressed interest for this lister.");
   const summary = `A qualified searcher asked to connect about your listing. Share both WhatsApp numbers with each other? The workflow ends after introduction.`;
   const open = await findOpenDomainConfirmation(db, CONSENT_CONFIRMATION, { tenantId: input.tenantId, actorId: input.actorId, subjectId: input.interestId, sessionId: input.conversationIdentity, actionType: "consent_introduction" });
-  if (open && open.confirmation.payload.eligibilityDigest === match.eligibilityDigest) return { summary: open.confirmation.displayedSummary, token: open.token };
+  if (open && open.confirmation.expiresAt > now && open.confirmation.payload.eligibilityDigest === match.eligibilityDigest) return { summary: open.confirmation.displayedSummary, token: open.token };
   const confirmation = await createDomainConfirmation(db, CONSENT_CONFIRMATION, {
     tenantId: input.tenantId, actionType: "consent_introduction", actorId: input.actorId, subjectType: "homes_interest", subjectId: input.interestId,
     sessionId: input.conversationIdentity, payload: { matchId: match.id, interestId: input.interestId, listingId: match.listingId, listingVersion: match.listingVersion, listerParticipantId: input.listerParticipantId, eligibilityDigest: match.eligibilityDigest },
-    displayedSummary: summary, expiresAt: input.expiresAt, idempotencyKey: `homes-lister-consent:${input.interestId}:${match.eligibilityDigest}`, now,
+    displayedSummary: summary, expiresAt: input.expiresAt, idempotencyKey: `homes-lister-consent:${input.interestId}:${match.eligibilityDigest}:${input.sourceEventId ?? input.expiresAt}`, now,
   });
   return { summary, token: confirmation.token };
 }
@@ -578,7 +736,12 @@ export async function findHomesRequestedListings(db: AppDatabase, input: { tenan
   return ids;
 }
 
-async function matchDecision(db: AppDatabase, listing: ListingRow, fees: HomesCostFee[], search: SearchRow, now: string, browsing = false): Promise<{ eligible: boolean; reasons: string[]; annualTotal: number; distanceKm?: number; travelEvidenceId?: string }> {
+type MatchDecision = { eligible: boolean; reasons: string[]; annualTotal: number; distanceKm?: number; travelEvidenceId?: string };
+type MatchedPair = { listing: ListingRow; search: SearchRow; decision: MatchDecision };
+type MatchedEntry = { match: HomesMatch; search: SearchRow };
+type TravelEvidence = Map<string, { id: string; duration_minutes: number }>;
+
+async function matchDecision(db: AppDatabase, listing: ListingRow, fees: HomesCostFee[], search: SearchRow, now: string, browsing = false, travel?: TravelEvidence): Promise<MatchDecision> {
   const annualRent = Number(listing.rent_minor_units ?? 0) * (listing.rent_period === "monthly" ? 12 : 1);
   const { packageMaximum, rentMaximum } = rentalBudgetLimits({ maxRentMinorUnits: search.max_rent_minor_units === null ? undefined : Number(search.max_rent_minor_units), maxUpfrontMinorUnits: search.max_upfront_minor_units === null ? undefined : Number(search.max_upfront_minor_units), feeTreatment: search.fee_treatment ?? undefined });
   const annualMaximum = rentMaximum === undefined ? undefined : rentMaximum * (search.max_rent_period === "monthly" ? 12 : 1);
@@ -593,7 +756,7 @@ async function matchDecision(db: AppDatabase, listing: ListingRow, fees: HomesCo
 
   if (!browsing && annualMaximum === undefined && packageMaximum === undefined) return reject;
   const availableBy = search.move_in_end ?? search.move_in_start;
-  if (!listing.availability_date || (!browsing && !availableBy) || (availableBy && listing.availability_date > availableBy)) return { eligible: false, reasons: [], annualTotal };
+  if (!listing.availability_date || (!browsing && !availableBy && !search.flexible_move_in) || (availableBy && listing.availability_date > availableBy)) return { eligible: false, reasons: [], annualTotal };
   let distanceKm: number | undefined;
   if (search.reference_latitude !== null && search.reference_longitude !== null && listing.latitude !== null && listing.longitude !== null) {
     distanceKm = haversine(Number(listing.latitude), Number(listing.longitude), Number(search.reference_latitude), Number(search.reference_longitude));
@@ -601,24 +764,56 @@ async function matchDecision(db: AppDatabase, listing: ListingRow, fees: HomesCo
   } else if ((!browsing || search.area_label) && !sameArea(publicHomesAreaLabel(listing.area_label) ?? null, search.area_label)) return { eligible: false, reasons: [], annualTotal };
   let travelEvidenceId: string | undefined;
   if (search.desired_travel_minutes !== null) {
-    const evidence = await db.queryOne<{ id: string; duration_minutes: number }>(`SELECT id, duration_minutes FROM homes_travel_evidence WHERE tenant_id = $1 AND listing_id = $2 AND subscription_id = $3 AND travel_mode = $4 AND fresh_until > $5 AND observed_at >= $6 AND observed_at >= $7 ORDER BY observed_at DESC, id DESC LIMIT 1`, [search.tenant_id, listing.id, search.id, search.travel_mode, now, search.updated_at, listing.updated_at]);
+    const evidence = (travel ?? await freshTravelEvidence(db, listing, [search], now)).get(search.id);
     if (!evidence || evidence.duration_minutes > search.desired_travel_minutes) return { eligible: false, reasons: [], annualTotal, distanceKm };
     travelEvidenceId = evidence.id;
   }
   return { eligible: true, annualTotal, distanceKm, travelEvidenceId, reasons: ["apartment type", ...(!costs.complete ? ["Possible match: Total package not confirmed; lister must confirm missing charges"] : []), ...(annualMaximum !== undefined ? [search.fee_treatment === "rent_plus_disclosed_fees" ? "Total package limit" : "rent limit"] : []), ...(search.max_upfront_minor_units !== null ? ["Total package limit"] : []), "availability", ...(distanceKm !== undefined ? ["straight-line distance"] : ["area"]), ...(travelEvidenceId ? ["fresh provider travel evidence"] : [])] };
 }
 
-async function upsertMatch(db: AppDatabase, listing: ListingRow, search: SearchRow, decision: { reasons: string[]; annualTotal: number; distanceKm?: number; travelEvidenceId?: string }, now: string): Promise<HomesMatch> {
-  const digest = sha256(JSON.stringify({ listingId: listing.id, listingVersion: listing.version, subscriptionId: search.id, subscriptionVersion: search.version, annualTotal: decision.annualTotal, distanceKm: decision.distanceKm, travelEvidenceId: decision.travelEvidenceId, reasons: decision.reasons }));
-  let row = await db.queryOne<MatchRow>("SELECT * FROM homes_matches WHERE tenant_id = $1 AND listing_id = $2 AND listing_version = $3 AND subscription_id = $4 AND subscription_version = $5", [listing.tenant_id, listing.id, listing.version, search.id, search.version]);
-  if (!row) {
-    const id = randomUUID();
-    await db.execute(`INSERT INTO homes_matches (id, tenant_id, listing_id, listing_version, subscription_id, subscription_version, seeker_participant_id, lister_participant_id, status, eligibility_digest, reason_json, annual_total_minor_units, distance_km, distance_evidence_type, travel_evidence_id, created_at, updated_at)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,$8,'eligible',$9,$10,$11,$12,$13,$14,$15,$16) ON CONFLICT DO NOTHING`, [id, listing.tenant_id, listing.id, listing.version, search.id, search.version, search.participant_id, listing.owner_participant_id, digest, JSON.stringify(decision.reasons), decision.annualTotal, decision.distanceKm ?? null, decision.distanceKm !== undefined ? "great_circle" : null, decision.travelEvidenceId ?? null, now, now]);
-    row = await db.queryOne<MatchRow>("SELECT * FROM homes_matches WHERE tenant_id = $1 AND listing_id = $2 AND listing_version = $3 AND subscription_id = $4 AND subscription_version = $5", [listing.tenant_id, listing.id, listing.version, search.id, search.version]);
-  }
-  if (!row) throw new Error("Homes match creation did not converge.");
-  return mapMatch(row);
+/** The newest usable travel evidence for this listing, by search id. */
+async function freshTravelEvidence(db: AppDatabase, listing: ListingRow, searches: SearchRow[], now: string): Promise<TravelEvidence> {
+  const wanted = searches.filter((search) => search.desired_travel_minutes !== null);
+  if (!wanted.length) return new Map();
+  const rows = await db.query<{ subscription_id: string; id: string; duration_minutes: number }>(`SELECT DISTINCT ON (e.subscription_id) e.subscription_id, e.id, e.duration_minutes
+    FROM unnest($3::text[], $4::text[], $5::text[]) AS s(id, travel_mode, updated_at)
+    JOIN homes_travel_evidence e ON e.tenant_id = $1 AND e.listing_id = $2 AND e.subscription_id = s.id AND e.travel_mode = s.travel_mode
+    WHERE e.fresh_until > $6 AND e.observed_at >= s.updated_at AND e.observed_at >= $7 ORDER BY e.subscription_id, e.observed_at DESC, e.id DESC`,
+  [listing.tenant_id, listing.id, wanted.map((search) => search.id), wanted.map((search) => search.travel_mode), wanted.map((search) => search.updated_at), now, listing.updated_at]);
+  return new Map(rows.map((row) => [row.subscription_id, row]));
+}
+
+const savedMatchKey = ({ listing, search }: MatchedPair) => `${listing.id}:${listing.version}:${search.id}:${search.version}`;
+
+async function savedMatches(db: AppDatabase, matched: MatchedPair[]): Promise<Map<string, HomesMatch>> {
+  return new Map((await db.query<MatchRow>("SELECT * FROM homes_matches WHERE tenant_id = $1 AND listing_id = ANY($2::text[]) AND listing_version = ANY($3::int[]) AND subscription_id = ANY($4::text[])",
+    [matched[0]!.listing.tenant_id, [...new Set(matched.map(({ listing }) => listing.id))], [...new Set(matched.map(({ listing }) => listing.version))], [...new Set(matched.map(({ search }) => search.id))]]))
+    .map((row) => [`${row.listing_id}:${row.listing_version}:${row.subscription_id}:${row.subscription_version}`, mapMatch(row)]));
+}
+
+/** One match per pair, in the same order. */
+function entriesOf(matched: MatchedPair[], saved: Map<string, HomesMatch>): MatchedEntry[] {
+  return matched.map((item) => {
+    const match = saved.get(savedMatchKey(item));
+    if (!match) throw new Error("Homes match creation did not converge.");
+    return { match, search: item.search };
+  });
+}
+
+/** Saves the matches that were missing and returns all of them. */
+async function saveMatches(db: AppDatabase, matched: MatchedPair[], saved: Map<string, HomesMatch>, now: string): Promise<Map<string, HomesMatch>> {
+  const missing = matched.filter((item) => !saved.has(savedMatchKey(item)));
+  await db.execute(`INSERT INTO homes_matches (id, tenant_id, listing_id, listing_version, subscription_id, subscription_version, seeker_participant_id, lister_participant_id, status, eligibility_digest, reason_json, annual_total_minor_units, distance_km, distance_evidence_type, travel_evidence_id, created_at, updated_at)
+    SELECT m.id,$1,m.listing_id,m.listing_version,m.search_id,m.search_version,m.seeker_id,m.lister_id,'eligible',m.digest,m.reasons,m.annual_total,m.distance_km,CASE WHEN m.distance_km IS NOT NULL THEN 'great_circle' END,m.travel_id,$2,$2
+    FROM unnest($3::text[],$4::text[],$5::int[],$6::text[],$7::text[],$8::int[],$9::text[],$10::text[],$11::text[],$12::bigint[],$13::numeric[],$14::text[])
+      AS m(id,listing_id,listing_version,lister_id,search_id,search_version,seeker_id,digest,reasons,annual_total,distance_km,travel_id) ON CONFLICT DO NOTHING`,
+  [matched[0]!.listing.tenant_id, now,
+    missing.map(() => randomUUID()), missing.map(({ listing }) => listing.id), missing.map(({ listing }) => listing.version), missing.map(({ listing }) => listing.owner_participant_id),
+    missing.map(({ search }) => search.id), missing.map(({ search }) => search.version), missing.map(({ search }) => search.participant_id),
+    missing.map(({ listing, search, decision }) => sha256(JSON.stringify({ listingId: listing.id, listingVersion: listing.version, subscriptionId: search.id, subscriptionVersion: search.version, annualTotal: decision.annualTotal, distanceKm: decision.distanceKm, travelEvidenceId: decision.travelEvidenceId, reasons: decision.reasons }))),
+    missing.map(({ decision }) => JSON.stringify(decision.reasons)), missing.map(({ decision }) => decision.annualTotal),
+    missing.map(({ decision }) => decision.distanceKm ?? null), missing.map(({ decision }) => decision.travelEvidenceId ?? null)]);
+  return await savedMatches(db, matched);
 }
 
 // The paid urgency benefits are a rollout. Off means the alert path behaves
@@ -630,37 +825,74 @@ function homesUrgencyAccessRolloutEnabled(explicit?: boolean): boolean {
   return explicit === true;
 }
 
-async function queueMatchAlert(db: AppDatabase, match: HomesMatch, search: SearchRow, input: { tenantId: string; routeId: string; channelAddress: { businessAccountId: string; phoneNumberId: string }; sourceEventId: string; traceId: string; urgencyAccessEnabled?: boolean }, now: string): Promise<boolean> {
-  return db.withAdvisoryLock(`homes-alert:${input.tenantId}:${search.participant_id}:${match.listingId}:${match.listingVersion}`, async () => {
-  const preference = await db.queryOne<{ enabled: boolean }>("SELECT enabled FROM homes_mobile_notification_preferences WHERE tenant_id=$1 AND participant_id=$2 AND kind='match_alert'", [input.tenantId, search.participant_id]);
-  if (preference?.enabled === false) return false;
-  const prior = await db.queryOne(`SELECT a.id FROM homes_match_alerts a JOIN homes_matches m ON m.id=a.match_id AND m.tenant_id=a.tenant_id
-    WHERE a.tenant_id=$1 AND a.recipient_participant_id=$2 AND m.listing_id=$3 AND m.listing_version=$4 AND a.status IN ('pending','reconciling','delivered')`, [input.tenantId, search.participant_id, match.listingId, match.listingVersion]);
-  if (prior) return false;
-  const phone = await db.queryOne<{ canonical_phone: string }>("SELECT canonical_phone FROM homes_participants WHERE id = $1 AND tenant_id = $2", [search.participant_id, input.tenantId]);
-  if (!phone) return false;
-  const idempotencyKey = `homes-match-alert:${match.id}:${match.eligibilityDigest}`;
-  let alert = await db.queryOne<{ id: string; outbox_command_id: string | null }>("SELECT id, outbox_command_id FROM homes_match_alerts WHERE idempotency_key = $1", [idempotencyKey]);
-  if (alert?.outbox_command_id) return false;
-  if (!alert) {
-    alert = { id: randomUUID(), outbox_command_id: null };
-    await db.execute(`INSERT INTO homes_match_alerts (id, tenant_id, match_id, recipient_participant_id, route_id, conversation_identity, eligibility_digest, status, idempotency_key, created_at, updated_at)
-      VALUES ($1,$2,$3,$4,$5,$6,$7,'pending',$8,$9,$10) ON CONFLICT DO NOTHING`, [alert.id, input.tenantId, match.id, search.participant_id, input.routeId, search.conversation_identity, match.eligibilityDigest, idempotencyKey, now, now]);
-    alert = await db.queryOne<{ id: string; outbox_command_id: string | null }>("SELECT id, outbox_command_id FROM homes_match_alerts WHERE idempotency_key = $1", [idempotencyKey]);
-  }
-  if (!alert || alert.outbox_command_id) return false;
-  const plan = homesUrgencyAccessRolloutEnabled(input.urgencyAccessEnabled)
-    ? await homesAccessAlertDeliveryPlan(db, { tenantId: input.tenantId, participantId: search.participant_id, listedAt: now, now })
+/** The alerts still to queue: at most one per person for each listing version, and none for a person who opted out. */
+async function alertsDue(db: AppDatabase, entries: MatchedEntry[]): Promise<(MatchedEntry & { key: string; id?: string })[]> {
+  const { tenantId } = entries[0]!.match;
+  const people = [...new Set(entries.map(({ search }) => search.participant_id))];
+  const optedOut = new Set((await db.query<{ participant_id: string }>("SELECT participant_id FROM homes_mobile_notification_preferences WHERE tenant_id=$1 AND participant_id=ANY($2::text[]) AND kind='match_alert' AND enabled=FALSE", [tenantId, people])).map((row) => row.participant_id));
+  const homeOf = (participantId: string, listingId: string, listingVersion: number) => `${participantId}:${listingId}:${listingVersion}`;
+  // As in settledMatches, the alert lookup stays out of the joins, so the plan does not depend on fresh statistics.
+  const alerted = new Set((await db.query<{ seeker_participant_id: string; listing_id: string; listing_version: number; alerted: boolean }>(`SELECT m.seeker_participant_id, m.listing_id, m.listing_version,
+      EXISTS (SELECT 1 FROM homes_match_alerts a WHERE a.tenant_id=m.tenant_id AND a.match_id=m.id AND a.recipient_participant_id=m.seeker_participant_id AND a.status IN ('pending','reconciling','delivered')) AS alerted
+    FROM homes_matches m WHERE m.tenant_id=$1 AND m.seeker_participant_id=ANY($2::text[]) AND m.listing_id=ANY($3::text[]) AND m.listing_version=ANY($4::int[])`,
+  [tenantId, people, [...new Set(entries.map(({ match }) => match.listingId))], [...new Set(entries.map(({ match }) => match.listingVersion))]]))
+    .filter((row) => row.alerted).map((row) => homeOf(row.seeker_participant_id, row.listing_id, row.listing_version)));
+  const keyOf = (match: HomesMatch) => `homes-match-alert:${match.id}:${match.eligibilityDigest}`;
+  const existing = new Map((await db.query<{ id: string; idempotency_key: string; outbox_command_id: string | null }>("SELECT id, idempotency_key, outbox_command_id FROM homes_match_alerts WHERE idempotency_key = ANY($1::text[])", [entries.map(({ match }) => keyOf(match))])).map((row) => [row.idempotency_key, row]));
+  return entries.flatMap(({ match, search }) => {
+    // Commerce watches must never use the listing publisher’s Homes number.
+    if (search.commerce_watch_step) return [];
+    const key = keyOf(match);
+    const known = existing.get(key);
+    const home = homeOf(search.participant_id, match.listingId, match.listingVersion);
+    if (optedOut.has(search.participant_id) || alerted.has(home) || known?.outbox_command_id) return [];
+    if (!known) alerted.add(home);
+    return [{ match, search, key, id: known?.id }];
+  });
+}
+
+/** Queues the alerts that are due and returns how many. Needs an open transaction. */
+async function queueMatchAlerts(db: AppDatabase, entries: MatchedEntry[], phones: Map<string, string>, input: MatchingInput, now: string): Promise<number> {
+  // One person at a time per listing: without this, two searches refreshed together would each send them an alert.
+  await db.query("SELECT pg_advisory_xact_lock(key) FROM (SELECT DISTINCT hashtext(name) AS key FROM unnest($1::text[]) AS name ORDER BY key) AS keys",
+    [entries.map(({ match, search }) => `homes-alert:${input.tenantId}:${search.participant_id}:${match.listingId}:${match.listingVersion}`)]);
+  const due = (await alertsDue(db, entries)).flatMap(({ id, ...alert }) => {
+    const phone = phones.get(alert.search.participant_id);
+    return phone === undefined ? [] : [{ ...alert, phone, id: id ?? randomUUID(), created: !id }];
+  });
+  if (!due.length) return 0;
+  const created = due.filter((alert) => alert.created);
+  if (created.length) await db.execute(`INSERT INTO homes_match_alerts (id, tenant_id, match_id, recipient_participant_id, route_id, conversation_identity, eligibility_digest, status, idempotency_key, created_at, updated_at)
+    SELECT a.id,$1,a.match_id,a.participant_id,$2,a.conversation_identity,a.digest,'pending',a.key,$3,$3
+    FROM unnest($4::text[],$5::text[],$6::text[],$7::text[],$8::text[],$9::text[]) AS a(id,match_id,participant_id,conversation_identity,digest,key)`,
+  [input.tenantId, input.routeId, now, created.map(({ id }) => id), created.map(({ match }) => match.id), created.map(({ search }) => search.participant_id),
+    created.map(({ search }) => search.conversation_identity), created.map(({ match }) => match.eligibilityDigest), created.map(({ key }) => key)]);
+  const plans = homesUrgencyAccessRolloutEnabled(input.urgencyAccessEnabled)
+    ? await homesAccessAlertDeliveryPlans(db, { tenantId: input.tenantId, participantIds: [...new Set(due.map(({ search }) => search.participant_id))], listedAt: now, now })
     : undefined;
-  const queued = await enqueueOutboxCommand<HomesMatchAlertCommandPayload>(db, {
-    tenantId: input.tenantId, domain: "homes", commandContractVersion: "neo-homes-provider-commands-v1", commandType: "domain_notification",
-    aggregateType: "homes_subscription", aggregateId: search.id, payload: { alertId: alert.id, matchId: match.id, routeId: input.routeId, channelAddress: { ...input.channelAddress, routeId: input.routeId }, toPhoneNumber: phone.canonical_phone },
-    idempotencyKey, orderingSequence: 0, priority: plan?.priority ?? 100, notBefore: plan?.deliverAfter ?? now, now, provider: "meta", traceId: input.traceId,
-  });
-  await db.execute("UPDATE homes_match_alerts SET outbox_command_id = $1, updated_at = $2 WHERE id = $3 AND outbox_command_id IS NULL", [queued.command.id, now, alert.id]);
-  await connectionEvent(db, { tenantId: input.tenantId, subjectType: "alert", subjectId: alert.id, actorId: "homes-matcher", eventType: "match_alert_queued", sourceEventId: input.sourceEventId, traceId: input.traceId, metadata: { relevant: true }, now });
-  return true;
-  });
+  const queued = await enqueueOutboxCommands<HomesMatchAlertCommandPayload>(db, due.map(({ id, key, phone, match, search }) => {
+    const plan = plans?.get(search.participant_id);
+    return {
+      tenantId: input.tenantId, domain: "homes", commandContractVersion: "neo-homes-provider-commands-v1", commandType: "domain_notification",
+      aggregateType: "homes_subscription", aggregateId: search.id, payload: { alertId: id, matchId: match.id, routeId: input.routeId, channelAddress: { ...input.channelAddress, routeId: input.routeId }, toPhoneNumber: phone },
+      idempotencyKey: key, orderingSequence: 0, priority: plan?.priority ?? 100, notBefore: plan?.deliverAfter ?? now, now, provider: "meta", traceId: input.traceId,
+    };
+  }));
+  await db.execute("UPDATE homes_match_alerts a SET outbox_command_id = q.command_id, updated_at = $1 FROM unnest($2::text[], $3::text[]) AS q(alert_id, command_id) WHERE a.id = q.alert_id AND a.outbox_command_id IS NULL",
+    [now, due.map(({ id }) => id), queued.map(({ command }) => command.id)]);
+  await connectionEvent(db, { tenantId: input.tenantId, subjectType: "alert", subjectId: due.map(({ id }) => id), actorId: "homes-matcher", eventType: "match_alert_queued", sourceEventId: input.sourceEventId, traceId: input.traceId, metadata: { relevant: true }, now });
+  return due.length;
+}
+
+/** Recheck current costs and availability, including corrections made without a version change. */
+export async function currentCommerceRentalMatch(db: AppDatabase, tenantId: string, matchId: string, now: string) {
+  const match = await currentMatchEligibility(db, matchId, now);
+  if (!match || match.tenantId !== tenantId || match.seekerParticipantId === match.listerParticipantId) return;
+  const listing = await db.queryOne<ListingRow>("SELECT * FROM homes_listings WHERE tenant_id=$1 AND id=$2 FOR SHARE", [tenantId, match.listingId]);
+  const search = await db.queryOne<SearchRow>("SELECT * FROM homes_search_subscriptions WHERE tenant_id=$1 AND id=$2 FOR SHARE", [tenantId, match.subscriptionId]);
+  if (!listing?.published_at || listing.owner_participant_id !== match.listerParticipantId || search?.commerce_watch_step !== "watching"
+      || search.participant_id !== match.seekerParticipantId || !await currentMatchEligibility(db, matchId, now)) return;
+  if ((await matchDecision(db, listing, await matchCostFees(db, tenantId, listing.id), search, now)).eligible) return match;
 }
 
 export async function currentMatchEligibility(db: AppDatabase, matchId: string, now: string, allowInterested = false): Promise<HomesMatch | undefined> {
@@ -689,6 +921,24 @@ async function matchCostFeesBatch(db: AppDatabase, tenantId: string, listingIds:
     result.set(fee.listing_id, fees);
   }
   return result;
+}
+
+/**
+ * Matches a refresh can take as they are, by listing: evaluateHomesListingMatches would write nothing for them.
+ * The match belongs to the home and the search as they are now, and the person already has an alert for this
+ * version of the home, also from another search, whose message is queued or sent. Anything else is not returned.
+ */
+async function settledMatches(db: AppDatabase, search: SearchRow, listingIds: string[]): Promise<Map<string, HomesMatch>> {
+  if (!listingIds.length) return new Map();
+  // The alert lookup stays out of the joins: joined to the matches, it took seconds whenever the planner had no fresh statistics.
+  const rows = await db.query<MatchRow & { current: boolean; alerted: boolean }>(`SELECT m.*, m.subscription_id = s.id AND m.subscription_version = s.version AND m.status IN ('eligible','interested','introduced') AS current,
+      EXISTS (SELECT 1 FROM homes_match_alerts a WHERE a.tenant_id = m.tenant_id AND a.match_id = m.id AND a.recipient_participant_id = s.participant_id
+        AND a.status IN ('pending','reconciling','delivered') AND a.outbox_command_id IS NOT NULL) AS alerted
+    FROM homes_search_subscriptions s JOIN homes_matches m ON m.tenant_id = s.tenant_id AND m.seeker_participant_id = s.participant_id AND m.listing_id = ANY($2::text[])
+    JOIN homes_listings l ON l.id = m.listing_id AND l.version = m.listing_version AND l.status = 'published'
+    WHERE s.id = $1 AND s.status = 'active' AND s.notification_consent = TRUE`, [search.id, listingIds]);
+  const alerted = new Set(rows.filter((row) => row.alerted).map((row) => row.listing_id));
+  return new Map(rows.filter((row) => row.current && alerted.has(row.listing_id)).map((row) => [row.listing_id, mapMatch(row)]));
 }
 export async function dispatchHomesListerConsentNotification(db: AppDatabase, command: OutboxCommand<Extract<HomesDomainNotificationCommandPayload, { kind: "lister_consent" }>>, send: (match: HomesMatch) => ReturnType<WhatsAppProvider["sendMessage"]>): Promise<{ providerReference: string; response?: unknown }> {
 const match = await currentMatchEligibility(db, command.payload.matchId, command.createdAt, true);
@@ -790,12 +1040,12 @@ export async function dispatchHomesIntroductionNotification(db: AppDatabase, com
 async function participantPhone(db: AppDatabase, tenantId: string, participantId: string): Promise<string> { const row = await db.queryOne<{ canonical_phone: string }>("SELECT canonical_phone FROM homes_participants WHERE id = $1 AND tenant_id = $2", [participantId, tenantId]); if (!row) throw new Error("Homes participant contact is unavailable."); return row.canonical_phone; }
 function mapMatch(row: MatchRow): HomesMatch { return { id: row.id, tenantId: row.tenant_id, listingId: row.listing_id, listingVersion: row.listing_version, subscriptionId: row.subscription_id, subscriptionVersion: row.subscription_version, seekerParticipantId: row.seeker_participant_id, listerParticipantId: row.lister_participant_id, status: row.status, eligibilityDigest: row.eligibility_digest, reasons: JSON.parse(row.reason_json) as string[], annualTotalMinorUnits: Number(row.annual_total_minor_units), ...(row.distance_km !== null ? { distanceKm: Number(row.distance_km), distanceEvidenceType: "great_circle" as const } : {}), ...(row.travel_evidence_id ? { travelEvidenceId: row.travel_evidence_id } : {}), createdAt: row.created_at, updatedAt: row.updated_at }; }
 function sameApartmentType(left: string | null, right: string | null): boolean {
-  const numbers: Record<string, string> = { one: "1", two: "2", three: "3", four: "4" };
+  const numbers: Record<string, string> = { one: "1", two: "2", three: "3", four: "4", five: "5", six: "6", seven: "7", eight: "8", nine: "9", ten: "10" };
   const normalize = (value: string | null) => (value ?? "").toLowerCase()
     .replace(/(\d)\s*[- ]?bed(?:room)?/g, "$1 bedroom")
     .replace(/bed(?:room)?/g, "bedroom").replace(/[^a-z0-9]+/g, " ")
     .replace(/\bself contain\b/g, "self contained")
-    .replace(/\b(one|two|three|four)\b/g, word => numbers[word]).replace(/\bapartment\b/g, "flat").trim();
+    .replace(/\b(one|two|three|four|five|six|seven|eight|nine|ten)\b/g, word => numbers[word]).replace(/\bapartment\b/g, "flat").trim();
   const a = normalize(left); const b = normalize(right);
   return Boolean(a && b && (` ${a} `.includes(` ${b} `) || ` ${b} `.includes(` ${a} `)));
 }
@@ -810,7 +1060,7 @@ function sameArea(listingArea: string | null, searchArea: string | null): boolea
   return listingParts[0] === searchParts[0] && (listingParts.length === 1 || searchParts.length === 1);
 }
 function haversine(lat1: number, lon1: number, lat2: number, lon2: number): number { const rad = Math.PI / 180; const a = Math.sin((lat2 - lat1) * rad / 2) ** 2 + Math.cos(lat1 * rad) * Math.cos(lat2 * rad) * Math.sin((lon2 - lon1) * rad / 2) ** 2; return Math.round(6371 * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a)) * 1000) / 1000; }
-async function connectionEvent(db: AppDatabase, input: { tenantId: string; subjectType: "match" | "alert" | "interest" | "consent" | "introduction"; subjectId: string; actorId: string; eventType: string; sourceEventId: string; traceId: string; metadata: Record<string, unknown>; now: string }): Promise<void> { await db.execute(`INSERT INTO homes_connection_events (id,tenant_id,subject_type,subject_id,actor_id,event_type,source_event_id,trace_id,metadata_json,created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10) ON CONFLICT DO NOTHING`, [randomUUID(), input.tenantId, input.subjectType, input.subjectId, input.actorId, input.eventType, input.sourceEventId, input.traceId, JSON.stringify(input.metadata), input.now]); }
+async function connectionEvent(db: AppDatabase, input: { tenantId: string; subjectType: "match" | "alert" | "interest" | "consent" | "introduction"; subjectId: string | string[]; actorId: string; eventType: string; sourceEventId: string; traceId: string; metadata: Record<string, unknown>; now: string }): Promise<void> { const subjects = [input.subjectId].flat(); await db.execute(`INSERT INTO homes_connection_events (id,tenant_id,subject_type,subject_id,actor_id,event_type,source_event_id,trace_id,metadata_json,created_at) SELECT e.id,$2,$3,e.subject_id,$5,$6,$7,$8,$9,$10 FROM unnest($1::text[],$4::text[]) AS e(id,subject_id) ON CONFLICT DO NOTHING`, [subjects.map(() => randomUUID()), input.tenantId, input.subjectType, subjects, input.actorId, input.eventType, input.sourceEventId, input.traceId, JSON.stringify(input.metadata), input.now]); }
 function sha256(value: string): string { return createHash("sha256").update(value).digest("hex"); }
 
 type HomesMediaPreviewPort = (db: AppDatabase, input: Omit<MediaInput, 'event' | 'conversationIdentity'>, scope: HomesRenterScope, detail: HomesPropertyDetail, mediaId?: string) => Promise<{ message: WhatsAppOutboundMessagePayload }>;

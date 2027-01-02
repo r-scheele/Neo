@@ -10,6 +10,8 @@ Example:
 
 Meta sends a signed webhook to Neo.
 
+If a Homes message or caption was withheld for privacy, Neo asks the sender to try again without the secret. It skips the attachment and leaves the current question open.
+
 The HTTP boundary verifies the request, resolves the signed receiving WABA and `phone_number_id` to one enabled vertical route, normalizes and redacts the payload, and writes an inbox event before returning success to Meta. Each receipt gets its own server-generated `x-request-id`. The inbox assigns an independent execution trace that stays with the queue work through retries. Duplicate receipts keep the original trace. A verified receipt returns the execution trace in `X-Neo-Execution-Trace`. Retained receipt logs use the separate acknowledgement ID. An unknown or disabled number is rejected before durable receipt. Planning does not happen inside the webhook response.
 
 ```mermaid
@@ -57,6 +59,20 @@ The worker wraps the event in a versioned Platform turn envelope:
 The Platform composition root dispatches the turn to the module named by the durable route. Commerce is the existing production product path. The default-off Homes runtime handles its resumable listing, search, matching, interest, and introduction flow only when the exact Homes route and Homes-specific beta gates pass. Unknown domains, mismatched contracts, disabled Homes flags, or a Commerce route carrying Homes intent fail before any Homes business write.
 
 This boundary prevents a channel branch from silently choosing a different runtime contract.
+
+### Tapped notification buttons
+
+A tap on a notification template's button is answered by `platform/neo-api/src/shared/notifications/taps.ts` instead of being planned. It is honoured only from the phone the notification went to, while that notification is current, and it never approves a consequential action.
+
+A notification kind can register its own reply where the runtime worker is composed. `job_updates` does: the tap replies with that daily job report, looked up for its owner only and passed through the outbound disclosure guard. A tap with no matching report keeps the default behaviour. `platform/neo-api/test/neo-job-report-tap.test.ts` checks this with mock providers.
+
+### Due reminders
+
+A due reminder is a proactive notice, not a reply. It carries the person's own words to that person only, with Done,
+Snooze 15 mins and Reschedule buttons whose ids (`rt:due:...`) are checked again by the reminder conversation. See the
+RUNBOOK, "Due reminders", for when it is sent or held.
+
+Just before a notification goes out, Neo runs the send guard, then reads once more whether the notice is still covered, and last whether the person has stopped it: a STOP that is waiting or applied, withdrawn consent, a pause, or a cancelled task. This covers reminders, task updates, summaries, item alerts and property alerts. A STOP saved before that last read prevents the send. One saved after it is too late for that message and applies to the next. If the guard refuses, the notice is held as `send_refused`. Nothing was sent, so any money held for it is released. A dropped or busy database connection is not a refusal: the guard and the cost read are each tried up to three times on the same attempt, and a check that stays unreadable puts the notice back with `check_unavailable`, to be decided again after 30 seconds. Putting it back is retried for about 20 seconds. If the database stays away longer than that, the attempt reads as unknown and is never resent, because Neo can no longer tell whether it went out. A clear refusal, or any other error in the cost read, holds the notice.
 
 ## 4. Restore current context
 
@@ -151,6 +167,28 @@ A deterministic domain service performs the state transition inside a database t
 If an external effect is needed, the same transaction writes an outbox command with a stable idempotency key. Provider delivery happens after commit.
 
 Example: continuing to pay can create a payment-pending order, reserve inventory, and enqueue payment initialization. It must not claim that payment or the order is confirmed. Only verified payment evidence can do that later.
+
+### When a reply is rejected
+
+The outbound sender inventory tracks both Flow and text replacements under `enqueueWhatsAppFailureFallback`. Run `node --import tsx --test test/security-outbound-inventory.test.ts` from `platform/neo-api` to check that the queue call still matches the reviewed entry.
+
+If Meta rejects a reply's buttons, list or link with HTTP 400 and code 100, 131008, 131009 or 131051, nothing was sent. The worker queues the same words once as plain text. It runs no action and takes no payment. A newer customer message still supersedes it. Once a reply has a Flow fallback or a text copy, replaying the rejected command sends nothing.
+
+**Unknown fallback outcome.** A Flow fallback or text copy that times out may have arrived. It stays `reconciling`: `queue:ops` refuses both replay and `reconcile-failed`, whatever note or reference is given, because Neo stores no receipt that could prove it did not arrive. `reconcile-succeeded` still records it as delivered when the provider shows it was. Unlike other unknown replies, it does not hold back later replies to the customer, since it will never be sent again.
+
+A worker marks a fallback as started, with its claim's own name, in the command's `response_json` before handing it to Meta. Each claim of a fallback has a different owner, so a worker whose lease was taken over can neither send nor change the command. If the next worker finds the mark, it moves the command to `reconciling` without sending. The one exception to the takeover rule is the worker that made the mark: if Meta's answer reaches it late, that answer is the evidence, so success completes the command and a refusal is handled as usual, including the retry or the text copy. Only a refusal (an error status other than 408, or a failure before the request) counts as not sent. A timeout or a `200` that cannot be read, such as one without a message id, leaves the command `reconciling`. A crash between the mark and the request also leaves it there, although nothing was sent. Other replies are reclaimed and sent as before. If Meta accepts a fallback and Neo then fails to record it as completed, it waits for reconciliation with Meta's message id and cannot be replayed.
+
+The text copy lists only choices that work when typed: a bound choice of the chat's current offer by its label (or its row number), and a control whose title is its id. Confirmation tokens, delivery and saved request controls need a tap, so they are left out and the text says so. The copy takes over the rejected reply's message record, so a typed label is still checked against the latest thing Neo said.
+
+No text copy is sent after a timeout or a server error, because the first message may have arrived. Other rejections, such as a closed service window, credentials or rate limits, get none either, nor do product cards, notifications or a failure Meta reports later by webhook.
+
+**Open staging.** The text copy of a customer reply, including one that follows a Flow's fallback, is sent without provider certification under the reply's own conditions: the queue is sending it, to the number whose signed message it answers, within 24 hours of that message. A rejected sign-in link's text copy still needs certification. Check with `node --import tsx --test test/interactive-reply-fallback-staging.test.ts`.
+
+**Server errors are separate from the text copy.** The queue itself retries the same interactive message after 502, 503 or 504, up to eight attempts, so it can arrive twice if Meta accepted it before failing. A 500 is not retried. In both cases no text copy follows.
+
+**Flows.** A Flow uses the fallback written for it, now only after a 4xx rejection other than 408. Before, it was also sent after a 500 or exhausted 502 to 504 retries. In those cases the customer now gets nothing further until they write again; the command stays in the dead letters for an operator. The Flow fallback also takes over the rejected message record, so its listed titles can be typed.
+
+Check with `node --import tsx --test test/interactive-reply-fallback.test.ts test/commerce-bound-choices.test.ts` from `platform/neo-api`.
 
 ## 10. Compose a grounded response
 

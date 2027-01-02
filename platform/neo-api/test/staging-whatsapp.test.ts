@@ -1,3 +1,5 @@
+import "./support/block-network";
+import { seedExistingSeller } from "./support/existing-seller";
 import { stagingCommerceWriteRefusal } from "../src/commerce/staging-writes";
 import { closedBetaPolicy, commerceWhatsAppAccessPolicy, homesClosedBetaPolicy, isClosedBetaPhoneAuthorized } from "../src/shared/closed-beta";
 import assert from "node:assert/strict";
@@ -66,7 +68,7 @@ test("staging Meta dispatch refuses unapproved recipients and production senders
 type StagingReply = { to: string; status: string; error_message: string | null };
 
 /** Sends a signed "hi" from each sender through the real staging server and worker, then returns every reply command and Meta send. */
-async function stagingReplies(t: TestContext, options: { senders: string[]; testers: string[]; stagingRecipients: string[]; openBeta: boolean; openAccess?: boolean }) {
+async function stagingReplies(t: TestContext, options: { senders: string[]; testers: string[]; stagingRecipients: string[]; openBeta: boolean; openAccess?: boolean; writes?: boolean }) {
   const db = openTestDatabase();
   try {
     await runMigrations(db);
@@ -75,12 +77,12 @@ async function stagingReplies(t: TestContext, options: { senders: string[]; test
     t.mock.method(globalThis, "fetch", async (input: string | URL | Request, init?: RequestInit) => {
       const target = input instanceof Request ? input.url : String(input);
       if (target.startsWith("http://127.0.0.1:")) return await originalFetch(input, init);
-      metaSends.push(canonicalPhone(String((JSON.parse(String(init?.body ?? "{}")) as { to?: string }).to)));
+      metaSends.push(canonicalPhone(String((JSON.parse(await new Response(init?.body).text()) as { to?: string }).to)));
       return Response.json({ messages: [{ id: `wamid.synthetic-${metaSends.length}` }] });
     });
     const server = createAppServer({
       db,
-      env: { ...runtime, PROCESS_ROLE: "all", AUTOMATED_COMMERCE_WRITES_ENABLED: true, CLOSED_BETA_PROVIDER_WRITES_ENABLED: true,
+      env: { ...runtime, PROCESS_ROLE: "all", AUTOMATED_COMMERCE_WRITES_ENABLED: options.writes ?? true, CLOSED_BETA_PROVIDER_WRITES_ENABLED: options.writes ?? true,
         COMMERCE_OPEN_BETA_ENABLED: options.openBeta, CLOSED_BETA_PHONE_NUMBERS: options.testers, STAGING_ALLOWED_RECIPIENT_PHONES: options.stagingRecipients, STAGING_OPEN_ACCESS_ENABLED: options.openAccess },
       whatsappProvider: createMetaWhatsAppProviderFromEnv({ ...env, STAGING_ALLOWED_RECIPIENT_PHONES: options.stagingRecipients, STAGING_OPEN_ACCESS_ENABLED: options.openAccess }),
     });
@@ -109,7 +111,8 @@ async function stagingReplies(t: TestContext, options: { senders: string[]; test
         if (pending?.count === 0 && replies.length > 0 && replies.every((reply) => ["completed", "dead_letter"].includes(reply.status))) break;
         await new Promise((resolve) => setTimeout(resolve, 50));
       }
-      return { replies, metaSends };
+      const enrollments = await db.query("SELECT id FROM closed_beta_enrollments");
+      return { replies, metaSends, enrollments };
     } finally {
       if (server.listening) await new Promise<void>((resolve) => server.close(() => resolve()));
     }
@@ -147,6 +150,15 @@ test("staging open access answers a sender outside the allowlist but never use a
   const provider = createMetaWhatsAppProviderFromEnv({ ...env, STAGING_OPEN_ACCESS_ENABLED: true });
   await assert.rejects(async () => provider.sendMessage({ messageType: "text", body: "help", toPhoneNumber: outsider,
     channelAddress: { businessAccountId: "10001", phoneNumberId: "20001" } }), /Staging WhatsApp/);
+});
+
+test("open staging replies to an unlisted international sender without signup or Commerce open beta", async t => {
+  const sender = "+447700900123";
+  const { replies, metaSends, enrollments } = await stagingReplies(t, {
+    senders: [sender], testers: [], stagingRecipients: [], openBeta: false, openAccess: true, writes: false,
+  });
+  assertTesterReplied(replies, metaSends, sender);
+  assert.deepEqual(enrollments, []);
 });
 
 test("staging open access lifts every tester-only gate, and only on staging", async () => {
@@ -376,13 +388,13 @@ test("the staging worker refuses a signed WhatsApp checkout confirmation before 
         logisticsProvider: mockLogisticsProvider,
       });
     };
-    await ingest({ eventId: "staging-seller-1", fromPhoneNumber: sellerPhone, body: "I want to start selling" }, planner("seller_registration", "seller"));
+    await seedExistingSeller(db, sellerPhone);
     await ingest({ eventId: "staging-product-1", fromPhoneNumber: sellerPhone, body: "Add product: Lagos glow wig ₦18,500, 5 pieces available" }, planner("product_creation", "seller"));
     const review = await ingest({ eventId: "staging-product-2", fromPhoneNumber: sellerPhone, body: "publish" });
     const publish = ((review.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [])
       .find((button) => button.title === "Confirm publish");
     assert.ok(publish);
-    const published = await ingest({ eventId: "staging-product-3", fromPhoneNumber: sellerPhone, body: publish.id });
+    const published = await ingest({ eventId: "staging-product-3", fromPhoneNumber: sellerPhone, messageType: "interactive", body: publish.id });
     assert.ok(published.variant);
     const seller = await findUserByPhoneNumber(db, sellerPhone);
     const merchant = seller ? await merchantForOwner(db, seller.id) : undefined;

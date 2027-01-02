@@ -1,14 +1,18 @@
+import "./support/block-network";
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
+import { createHmac, randomUUID } from "node:crypto";
 import test from "node:test";
-import { lockCostScope } from "../src/shared/costs/events";
+import { reserveOperatingCost } from "../src/shared/costs/budgets";
+import { lockCostScope, repriceCost } from "../src/shared/costs/events";
+import { recordWhatsAppCost } from "../src/shared/costs/metering";
 import { createNeoTask } from "../src/neo-core/tasks";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
 import { openDatabase, runMigrations, testPostgresDatabaseUrl, type AppDatabase } from "../src/shared/db";
 import { AmbiguousProviderError, runDurableWorkerOnce } from "../src/shared/durable-queue";
 import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant } from "../src/shared/identity";
 import { createChannelRouteDirectory, defineChannelRoute } from "../src/shared/platform/channel-routing";
-import type { MetaWhatsAppStatusReceipt } from "../src/shared/whatsapp-provider";
+import { receiveWhatsAppCallback } from "../src/shared/provider-runtime";
+import { createMetaWhatsAppProvider, type MetaWhatsAppStatusReceipt } from "../src/shared/whatsapp-provider";
 import type { NotificationIntent } from "../src/shared/notifications/contract";
 import {
   dispatchNotification, NotificationRejectedError, recordNotificationQueueFailure, type NotificationAdapter, type NotificationRuntime,
@@ -171,25 +175,69 @@ test("a delivery report after a failure report leaves a gap instead of claiming 
   assert.ok(await f.db.queryOne("SELECT 1 FROM audit_logs WHERE action='notification.cost_unrecorded' AND entity_id=$1", [f.attemptId]));
 }));
 
-test("free-form service messages use the allowance and stay unknown without the billing time zone", () => withDb(async (f) => {
+test("a delivered service message is held until Meta says how it was priced", () => withDb(async (f) => {
   await f.allow();
   await f.openWindow();
-  await f.rate("service", "7", "1");
-  f.setSend(sent("wamid.untimed"));
-  await f.publish();
-  await f.tick();
-  await f.receipt("delivered", "wamid.untimed");
-  const untimed = await f.line();
-  assert.deepEqual([untimed.category, untimed.state, untimed.amount], ["service", "pending", null]);
+  // Neo's own count cannot see ordinary replies, so the allowance on the rate proves nothing about this message.
+  await f.rate("service", "7", "1000");
   f.runtime.whatsappAccountTimeZone = "Africa/Lagos";
-  await f.receipt("read", "wamid.untimed");
-  const free = await f.line();
-  assert.deepEqual([free.state, free.amount, free.free], ["actual", 0, 1]);
-  f.setSend(sent("wamid.paid"));
+  f.setSend(sent("wamid.service"));
   await f.publish();
   await f.tick();
-  await f.receipt("delivered", "wamid.paid");
-  assert.equal((await f.lines()).find((item) => item.attempt_id === f.attemptId)!.amount, 7);
+  await f.receipt("delivered", "wamid.service");
+  await f.receipt("read", "wamid.service");
+  const line = await f.line();
+  assert.deepEqual([line.category, line.state, line.outcome, line.amount, line.free], ["service", "pending", "success", null, null]);
+}));
+
+test("delivery alone never settles a held service budget, and a failure releases it at zero", () => withDb(async (f) => {
+  await f.allow();
+  await f.openWindow();
+  await f.rate("service", "7", "1000");
+  f.runtime.whatsappAccountTimeZone = "Africa/Lagos";
+  const payer = (await createNeoWorkspace(f.db, { actorUserId: f.participantId, name: "Payer", environment: "test" })).id;
+  await f.db.execute(`INSERT INTO neo_cost_budget_limits (id,workspace_id,environment,period,effective_at,hard_ngn_minor)
+    VALUES ($1,$2,'test','month','2026-12-01',100)`, [randomUUID(), payer]);
+  const hold = (reference: string) => async () => {
+    const { deliveryId } = (await f.db.queryOne<{ deliveryId: string }>(
+      'SELECT delivery_id AS "deliveryId" FROM neo_notification_attempts WHERE id=$1', [f.attemptId]))!;
+    assert.equal((await reserveOperatingCost(f.db, { workspaceId: payer, environment: "test", sourceOperationId: deliveryId,
+      attemptId: f.attemptId, category: "service", capability: "notifications", provider: "meta",
+      occurredAt: new Date(start), estimateNgnMinor: "7" })).kind, "reserved");
+    return { providerReference: reference };
+  };
+  const open = async () => Number((await f.db.queryOne<{ count: string }>(
+    "SELECT count(*) AS count FROM neo_cost_reservations WHERE settled_at IS NULL"))!.count);
+  f.setSend(hold("wamid.held"));
+  await f.publish();
+  await f.tick();
+  await f.receipt("delivered", "wamid.held");
+  assert.equal(await open(), 1);
+  f.setSend(hold("wamid.refused"));
+  await f.publish();
+  await f.tick();
+  await f.receipt("failed", "wamid.refused");
+  assert.equal(await open(), 1);
+  const released = (await f.lines()).find((item) => item.attempt_id === f.attemptId)!;
+  assert.deepEqual([released.outcome, released.amount], ["failure", 0]);
+}));
+
+test("a billed message is priced past the free allowance, a non-billable one stays free", () => withDb(async (f) => {
+  await f.rate("service", "7", "1000");
+  const message = (attemptId: string) => ({ environment: "test" as const, disposition: "overhead" as const, provider: "meta",
+    market: "NG", category: "service" as const, sourceOperationId: "billed", attemptId, volumeAccount: "test-number",
+    accountTimeZone: "Africa/Lagos", occurredAt: new Date(start), outcome: "success" as const });
+  await recordWhatsAppCost(f.db, { ...message("later"), billing: "unknown" });
+  for (const attemptId of ["first", "later"]) {
+    const billed = await recordWhatsAppCost(f.db, { ...message(attemptId), billing: "billable" });
+    assert.deepEqual([billed.state, Number(billed.amount_minor), Number(billed.free_quantity)], ["actual", 7, 0], attemptId);
+  }
+  const free = await recordWhatsAppCost(f.db, { ...message("free"), billing: "free" });
+  assert.deepEqual([free.state, Number(free.amount_minor)], ["actual", 0]);
+  // A quantity correction that says the message was billed must not hand the allowance back.
+  const repriced = await repriceCost(f.db, { ...message("later"), billed: true, product: "whatsapp", operation: "send", unit: "message",
+    capability: "notifications", quantity: "1", evidence: "actual" }, "1");
+  assert.equal(Number(repriced!.amountMinor), 7);
 }));
 
 test("a delivered message without a rate is missing, never free", () => withDb(async (f) => {
@@ -222,7 +270,7 @@ test("a rejected send and its retry are two lines", () => withDb(async (f) => {
   f.runtime.whatsappAccountTimeZone = "Africa/Lagos";
   await f.receipt("delivered", "wamid.retry");
   const settled = (await f.lines()).find((item) => item.attempt_id === f.attemptId)!;
-  assert.deepEqual([settled.revision, settled.retry], [1, true]);
+  assert.deepEqual([settled.state, settled.revision, settled.retry], ["pending", 0, true]);
 }));
 
 test("an unknown outcome is recorded unknown and a later receipt settles the same line", () => withDb(async (f) => {
@@ -381,4 +429,171 @@ test("repeated receipts leave one unrecorded marker", () => withDb(async (f) => 
   await f.tick();
   for (const status of ["failed", "delivered", "delivered", "delivered"] as const) await f.receipt(status, "wamid.repeat");
   assert.equal((await f.db.query("SELECT 1 FROM audit_logs WHERE action='notification.cost_unrecorded'")).length, 1);
+}));
+
+const secret = "notification-pricing-test-secret";
+const meta = createMetaWhatsAppProvider({ appSecret: secret, accessToken: "token", phoneNumberId: route.addressId });
+const otherNumber = defineChannelRoute({ ...route, routeId: "commerce-other", accountId: "other-business", addressId: "other-number",
+  operationalProfile: { ...route.operationalProfile, displayAddress: "+2348019000012" } });
+const bothNumbers = createChannelRouteDirectory(route, otherNumber);
+type Fixture = Awaited<ReturnType<typeof fixture>>;
+const regular = { pricing_model: "PMP", type: "regular", category: "service", billable: true };
+const freeService = { pricing_model: "PMP", type: "free_customer_service", category: "service", billable: false };
+
+/** A signed Meta status webhook, through the same entry the server uses. */
+function webhook(f: Fixture, status: string, reference: string, pricing?: object, number = route) {
+  const rawBody = JSON.stringify({ object: "whatsapp_business_account", entry: [{ id: number.accountId, changes: [{ field: "messages", value: {
+    messaging_product: "whatsapp", metadata: { display_phone_number: "2348000000000", phone_number_id: number.addressId },
+    statuses: [{ id: reference, status, timestamp: "1797939000", recipient_id: phone.slice(1),
+      biz_opaque_callback_data: `neo-notification:${f.attemptId}`, ...(pricing && { pricing }) }],
+  } }] }] });
+  return receiveWhatsAppCallback(f.db, { provider: meta, rawBody, channelRoutes: bothNumbers, environment: "test", now: start,
+    signature: "sha256=" + createHmac("sha256", secret).update(rawBody).digest("hex"),
+    whatsappAccountTimeZone: f.runtime.whatsappAccountTimeZone });
+}
+
+async function heldSend(f: Fixture, reference: string) {
+  await f.allow();
+  await f.openWindow();
+  await f.rate("service", "7", "1000");
+  f.runtime.whatsappAccountTimeZone = "Africa/Lagos";
+  const payer = (await createNeoWorkspace(f.db, { actorUserId: f.participantId, name: "Payer", environment: "test" })).id;
+  await f.db.execute(`INSERT INTO neo_cost_budget_limits (id,workspace_id,environment,period,effective_at,hard_ngn_minor)
+    VALUES ($1,$2,'test','month','2026-12-01',100)`, [randomUUID(), payer]);
+  f.setSend(async () => {
+    const { deliveryId } = (await f.db.queryOne<{ deliveryId: string }>(
+      'SELECT delivery_id AS "deliveryId" FROM neo_notification_attempts WHERE id=$1', [f.attemptId]))!;
+    await reserveOperatingCost(f.db, { workspaceId: payer, environment: "test", sourceOperationId: deliveryId,
+      attemptId: f.attemptId, category: "service", capability: "notifications", provider: "meta",
+      occurredAt: new Date(start), estimateNgnMinor: "7" });
+    return { providerReference: reference };
+  });
+  await f.publish();
+  await f.tick();
+  return async () => ({
+    open: Number((await f.db.queryOne<{ count: string }>(
+      "SELECT count(*) AS count FROM neo_cost_reservations WHERE settled_at IS NULL"))!.count),
+    lines: (await f.lines()).map((line) => [line.state, line.amount]),
+  });
+}
+
+test("Meta's charge in the delivery receipt settles the held line once, however often it is repeated", () => withDb(async (f) => {
+  const now = await heldSend(f, "wamid.billed");
+  await webhook(f, "delivered", "wamid.billed", regular);
+  await webhook(f, "delivered", "wamid.billed", regular);
+  await webhook(f, "read", "wamid.billed", regular);
+  assert.deepEqual(await now(), { open: 0, lines: [["actual", 7]] });
+  const stored = JSON.stringify(await f.db.query("SELECT * FROM neo_cost_events"));
+  assert.ok(!stored.includes("wamid.billed"));
+}));
+
+test("Meta's zero pricing releases the hold, also when it arrives before delivery", () => withDb(async (f) => {
+  const now = await heldSend(f, "wamid.free");
+  await webhook(f, "sent", "wamid.free", freeService);
+  assert.deepEqual(await now(), { open: 1, lines: [["pending", null]] });
+  await webhook(f, "delivered", "wamid.free");
+  assert.deepEqual(await now(), { open: 0, lines: [["actual", 0]] });
+}));
+
+test("pricing that arrives after delivery still settles the line", () => withDb(async (f) => {
+  const now = await heldSend(f, "wamid.late");
+  await webhook(f, "delivered", "wamid.late");
+  assert.deepEqual(await now(), { open: 1, lines: [["pending", null]] });
+  await webhook(f, "read", "wamid.late", regular);
+  assert.deepEqual(await now(), { open: 0, lines: [["actual", 7]] });
+}));
+
+test("unclear or contradicting pricing keeps the hold", () => withDb(async (f) => {
+  const now = await heldSend(f, "wamid.unclear");
+  await webhook(f, "sent", "wamid.unclear", { category: "service", type: "a_new_type" });
+  await webhook(f, "delivered", "wamid.unclear", regular);
+  await webhook(f, "read", "wamid.unclear", freeService);
+  assert.deepEqual(await now(), { open: 1, lines: [["pending", null]] });
+}));
+
+test("a charge stated for another category is not priced at this line's rate", () => withDb(async (f) => {
+  const now = await heldSend(f, "wamid.category");
+  await webhook(f, "delivered", "wamid.category", { ...regular, category: "marketing" });
+  assert.deepEqual(await now(), { open: 1, lines: [["pending", null]] });
+}));
+
+test("pricing signed for another number never prices this one", () => withDb(async (f) => {
+  const now = await heldSend(f, "wamid.other");
+  await webhook(f, "sent", "wamid.other", freeService, otherNumber);
+  await webhook(f, "delivered", "wamid.other");
+  assert.deepEqual(await now(), { open: 1, lines: [["pending", null]] });
+}));
+
+test("a template Meta says was free is not priced", () => withDb(async (f) => {
+  await f.allow();
+  await f.template();
+  await f.rate("utility", "25");
+  f.setSend(sent("wamid.entry"));
+  await f.publish();
+  await f.tick();
+  await webhook(f, "delivered", "wamid.entry", { type: "free_entry_point", category: "utility", billable: false });
+  assert.deepEqual([(await f.line()).state, (await f.line()).amount], ["actual", 0]);
+}));
+
+/** One delivered-or-not service send that shares a hard limit with later work, with or without its own hold. */
+async function limitedSend(f: Fixture, reference: string, held: boolean) {
+  await f.allow();
+  await f.openWindow();
+  await f.rate("service", "7", "1000");
+  f.runtime.whatsappAccountTimeZone = "Africa/Lagos";
+  const payer = (await createNeoWorkspace(f.db, { actorUserId: f.participantId, name: "Payer", environment: "test" })).id;
+  await f.db.execute(`INSERT INTO neo_cost_budget_limits (id,workspace_id,environment,period,effective_at,hard_ngn_minor)
+    VALUES ($1,$2,'test','month','2026-12-01',100)`, [randomUUID(), payer]);
+  const reserve = async (sourceOperationId: string, attemptId: string) => (await reserveOperatingCost(f.db, {
+    workspaceId: payer, environment: "test", sourceOperationId, attemptId, category: "service",
+    capability: "notifications", provider: "meta", occurredAt: new Date(start), estimateNgnMinor: "7" })).kind;
+  // The provider call times out, so the outcome is unknown until a receipt.
+  f.setSend(async () => {
+    if (held) {
+      const { deliveryId } = (await f.db.queryOne<{ deliveryId: string }>(
+        'SELECT delivery_id AS "deliveryId" FROM neo_notification_attempts WHERE id=$1', [f.attemptId]))!;
+      assert.equal(await reserve(deliveryId, f.attemptId), "reserved");
+    }
+    throw new AmbiguousProviderError("timeout");
+  });
+  await f.publish(held ? {} : { workspaceId: payer });
+  await f.tick();
+  const recorded = () => f.db.queryOne<{ state: string; outcome: string; amount: number | null }>(
+    "SELECT state,outcome,amount_minor::float8 AS amount FROM neo_current_cost_events");
+  assert.deepEqual(await recorded(), { state: "pending", outcome: "unknown", amount: null });
+  await webhook(f, "delivered", reference);
+  const openHolds = async () => (await f.db.query("SELECT 1 FROM neo_cost_reservations WHERE settled_at IS NULL")).length;
+  // An unpriced line with its own hold counts at the estimate. Without one it is unknown spend and pauses the limit.
+  return { recorded, openHolds, unpriced: held ? "reserved" : "paused", next: () => reserve(randomUUID(), "next") };
+}
+
+for (const held of [true, false]) {
+  const kind = held ? "held" : "unheld";
+  for (const [name, pricing, amount] of [["billed", regular, 7], ["free", freeService, 0]] as const) {
+    test(`a ${kind} send settled as ${name} by later pricing lets the next send reserve`, () => withDb(async (f) => {
+      const send = await limitedSend(f, "wamid.next", held);
+      assert.deepEqual(await send.recorded(), { state: "pending", outcome: "unknown", amount: null });
+      assert.equal(await send.openHolds(), held ? 1 : 0);
+      if (!held) assert.equal(await send.next(), "paused");
+      await webhook(f, "read", "wamid.next", pricing);
+      assert.deepEqual(await send.recorded(), { state: "actual", outcome: "success", amount });
+      assert.equal(await send.openHolds(), 0);
+      assert.equal(await send.next(), "reserved");
+    }));
+  }
+  test(`a ${kind} delivered send that Meta never prices stays unknown spend`, () => withDb(async (f) => {
+    const send = await limitedSend(f, "wamid.never", held);
+    await webhook(f, "read", "wamid.never");
+    assert.deepEqual(await send.recorded(), { state: "pending", outcome: "unknown", amount: null });
+    assert.equal(await send.openHolds(), held ? 1 : 0);
+    assert.equal(await send.next(), send.unpriced);
+  }));
+}
+
+test("a notification priced by its receipt stays one line, with no reply line beside it", () => withDb(async (f) => {
+  await heldSend(f, "wamid.once");
+  await webhook(f, "delivered", "wamid.once", regular);
+  await webhook(f, "read", "wamid.once", regular);
+  assert.deepEqual(await f.db.query("SELECT capability, count(DISTINCT coalesce(corrects_id,id))::int AS lines FROM neo_cost_events GROUP BY capability"),
+    [{ capability: "notifications", lines: 1 }]);
 }));

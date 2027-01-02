@@ -1,10 +1,12 @@
+import "./support/block-network";
+import type { WhatsAppOutboundMessage } from "../src/shared/whatsapp-contracts";
 import assert from "node:assert/strict";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test, { afterEach, beforeEach, mock } from "node:test";
 
-import { authorizeClosedBetaInbound, prepareClosedBetaInbound } from "../src/shared/closed-beta";
+import { authorizeClosedBetaInbound, commerceWhatsAppAccessPolicy, homesClosedBetaPolicy, prepareClosedBetaInbound } from "../src/shared/closed-beta";
 import { openDatabase, openTestDatabase, testPostgresDatabaseUrl, runMigrations, type AppDatabase } from "../src/shared/db";
 import { receiveInboxEvent } from "../src/shared/durable-queue";
 import type { PaymentProvider } from "../src/shared/payments";
@@ -138,6 +140,7 @@ test("certified wrappers block new side effects while leaving callbacks, reads, 
     assert.equal((await storage.get("existing")).toString(), "safe-read");
     await storage.remove("cleanup");
     await assert.rejects(async () => await payment.initiatePayment({ orderId: "order", orderNumber: "NEO-1", amount: 100, currency: "NGN", method: "payment_link" }), /disabled because/);
+    assert.equal(await payment.acceptsPayment!("+2348000000001"), false);
     await assert.rejects(() => storage.put("new", { contentType: "image/png", data: Buffer.from("x") }), /disabled because/);
     assert.equal(paymentCalls, 0);
     assert.equal(storagePuts, 0);
@@ -145,6 +148,9 @@ test("certified wrappers block new side effects while leaving callbacks, reads, 
     assert.equal(storageRemoves, 1);
 
     await recordProviderCertification(db, passedInput(target, "cert-wrapper"));
+    // Asking whether a payment would be let through never starts one.
+    assert.equal(await payment.acceptsPayment!("+2348000000001"), true);
+    assert.equal(paymentCalls, 0);
     await payment.initiatePayment({ orderId: "order", orderNumber: "NEO-1", amount: 100, currency: "NGN", method: "payment_link" });
     assert.equal(paymentCalls, 1);
   });
@@ -179,6 +185,7 @@ test("closed beta bypasses missing certification only for invited test writes", 
       uploadMedia() { whatsappUploads += 1; return { mediaId: `beta-media-${whatsappUploads}` }; },
     }, { required: true, target: { ...target, capability: "whatsapp", provider: "meta", adapterVersion: "meta-v1" } }, beta);
 
+    assert.deepEqual([await payment.acceptsPayment!("+2348000000001"), await payment.acceptsPayment!("+2348000000002"), paymentCalls], [true, false, 0]);
     await payment.initiatePayment({ orderId: "order", orderNumber: "NEO-BETA", amount: 100, currency: "NGN", method: "payment_link", customerPhone: "+2348000000001" });
     await payment.createRefund!({ providerTransactionId: "1", providerReference: "pay", amount: 100, currency: "NGN", reason: "beta", idempotencyKey: "refund-beta" });
     await whatsapp.sendMessage({ toPhoneNumber: "+2348000000001", messageType: "text", body: "Beta" });
@@ -305,3 +312,94 @@ async function withDatabase(fn: (db: AppDatabase) => Promise<void>): Promise<voi
     rmSync(directory, { recursive: true, force: true });
   }
 }
+
+test("public staging access does not authorize unrelated templates or uploads", async () => {
+  await withDatabase(async db => {
+    const env = { APP_ENV: "staging", STAGING_OPEN_ACCESS_ENABLED: true, STAGING_PERSONAL_ITEMS_ENABLED: true,
+      STAGING_OWNER_AUTH_TEMPLATE: "owner_auth:en" } as RuntimeEnv;
+    const toPhoneNumber = "+447700900123";
+    for (const policy of [commerceWhatsAppAccessPolicy(env), homesClosedBetaPolicy(env)]) {
+      const provider = createCertifiedWhatsAppProvider(db, {
+        ...mockWhatsAppProvider,
+        uploadMedia() { throw new Error("unexpected upload"); },
+      }, { required: true, target: { ...target, capability: "whatsapp", provider: "meta", adapterVersion: "meta-v1" } }, policy);
+      await assert.rejects(async () => provider.prepareMessageSend!({ toPhoneNumber, messageType: "text", body: "unsolicited" }), /disabled because/);
+      await assert.rejects(async () => provider.prepareMessageSend!({ toPhoneNumber, messageType: "image", mediaUrl: "https://example.test/photo" }), /disabled because/);
+      await assert.rejects(async () => provider.prepareMessageSend!({ toPhoneNumber, messageType: "template",
+        template: { name: "owner_auth", languageCode: "en" } }), /disabled because/);
+      await assert.rejects(async () => provider.uploadMedia!({ toPhoneNumber, data: Buffer.from("test"),
+        contentType: "image/jpeg", fileName: "test.jpg" }), /disabled because/);
+    }
+  });
+});
+
+test("public staging delivers a registration reply only for the message it answers", async () => {
+  const { enqueueOutboxCommand, receiveInboxEvent } = await import("../src/shared/durable-queue");
+  await withDatabase(async db => {
+    const env = { APP_ENV: "staging", STAGING_OPEN_ACCESS_ENABLED: true } as RuntimeEnv;
+    const phone = "+2348100101299";
+    const provider = createCertifiedWhatsAppProvider(db, mockWhatsAppProvider,
+      { required: true, target: { ...target, capability: "whatsapp", provider: "meta", adapterVersion: "meta-v1" } }, commerceWhatsAppAccessPolicy(env));
+    let n = 0;
+    // This file's clock is not the database's, and the reply window is judged by the database's.
+    const inbound = async (patch: { tenantId?: string; domain?: string; conversationKey?: string; minutes?: number } = {}) => {
+      const { event } = await receiveInboxEvent(db, { provider: "meta", eventType: "whatsapp_message", providerEventId: "reg-" + ++n,
+        conversationKey: patch.conversationKey ?? "route-a:" + phone, domain: patch.domain ?? "neo-registration",
+        tenantId: patch.tenantId ?? "tenant-a", payload: {} });
+      await db.execute(`UPDATE inbox_events SET occurred_at = to_char((now() - make_interval(mins => $2::int)) AT TIME ZONE 'UTC',
+        'YYYY-MM-DD"T"HH24:MI:SS.MS"Z"') WHERE id=$1`, [event.id, patch.minutes ?? 1]);
+      return event.id;
+    };
+    const queued = async (source: string, payloadSource = source) => {
+      const key = "neo-registration-reply:" + source + (payloadSource === source ? "" : "");
+      const { command } = await enqueueOutboxCommand(db, { tenantId: "tenant-a", domain: "neo-registration", commandType: "whatsapp_send",
+        aggregateType: "neo_registration_delivery", aggregateId: key, payload: { kind: "help", sourceId: payloadSource },
+        idempotencyKey: key, orderingSequence: 0, provider: "meta", traceId: key });
+      await db.execute("UPDATE outbox_commands SET status='processing' WHERE id=$1", [command.id]);
+      return { commandId: command.id, idempotencyKey: key, attempt: 1, timeoutMs: 1000, traceId: key };
+    };
+    const send = async (commandContext: Awaited<ReturnType<typeof queued>>, patch: object = {}) => await provider.prepareMessageSend!({
+      messageType: "text", body: "asked for", toPhoneNumber: phone, channelAddress: { businessAccountId: "a", phoneNumberId: "p", routeId: "route-a" },
+      commandContext, ...patch } as WhatsAppOutboundMessage);
+    const refused = /disabled because/;
+
+    const asked = await queued(await inbound());
+    await send(asked);
+    await assert.rejects(send(asked, { toPhoneNumber: "+2348100101300" }), refused, "wrong recipient");
+    await assert.rejects(send(asked, { toPhoneNumber: "8100101299" }), refused, "a suffix is not the number");
+    await assert.rejects(send(asked, { channelAddress: { businessAccountId: "a", phoneNumberId: "p", routeId: "route-b" } }), refused, "cross route");
+    await assert.rejects(send(asked, { channelAddress: undefined }), refused, "no route");
+    await assert.rejects(send(asked, { messageType: "template", template: { name: "other", languageCode: "en" } }), refused);
+    for (const [label, patch] of [["another tenant", { tenantId: "tenant-b" }], ["another domain", { domain: "commerce" }],
+      ["another route", { conversationKey: "route-b:" + phone }], ["window closed", { minutes: 25 * 60 }]] as const) {
+      await assert.rejects(send(await queued(await inbound(patch))), refused, label);
+    }
+    await assert.rejects(send(await queued(await inbound(), await inbound())), refused, "payload answers a different message");
+  });
+});
+
+test("open staging keeps chat files only in isolated staging storage, and only on the chat path", async () => {
+  const { createChatUploadStorage, createCertifiedUploadStorage } = await import("../src/shared/provider-certification");
+  const { closedBetaPolicy: policyFor } = await import("../src/shared/closed-beta");
+  await withDatabase(async db => {
+    const stored: string[] = [];
+    const memory = { put(key: string) { stored.push(key); }, get() { throw new Error("unused"); }, remove() {} } as unknown as import("../src/shared/uploads").UploadStorage;
+    const gate = { required: true, target: { ...target, capability: "object_storage" as const } };
+    const open = { APP_ENV: "staging", STAGING_OPEN_ACCESS_ENABLED: true, CLOSED_BETA_PROVIDER_WRITES_ENABLED: true,
+      MOCK_UPLOAD_PROVIDER: false, MINIO_BUCKET: "neo-staging", PRODUCTION_FORBIDDEN_STORAGE_BUCKETS: ["neo-production"] } as RuntimeEnv;
+    const file = { contentType: "image/jpeg", data: Buffer.from("x") };
+    const put = async (env: RuntimeEnv) => await createChatUploadStorage(db, memory, gate, env, policyFor(env)).put("k", file);
+    await put(open);
+    await put({ ...open, MINIO_BUCKET: undefined, MOCK_UPLOAD_PROVIDER: true });
+    assert.equal(stored.length, 2);
+    for (const [label, patch] of [["closed staging", { STAGING_OPEN_ACCESS_ENABLED: false }],
+      ["the production bucket", { MINIO_BUCKET: "Neo-Production" }], ["no forbidden list", { PRODUCTION_FORBIDDEN_STORAGE_BUCKETS: [] }],
+      ["no bucket named", { MINIO_BUCKET: undefined }], ["local disk that also names the production bucket", { MOCK_UPLOAD_PROVIDER: true, MINIO_BUCKET: "neo-production" }],
+      ["provider writes off", { CLOSED_BETA_PROVIDER_WRITES_ENABLED: false }]] as const) {
+      await assert.rejects(put({ ...open, ...patch } as RuntimeEnv), /disabled because/, label);
+    }
+    // Web and staff uploads are composed as before: certification still required in staging.
+    await assert.rejects(async () => await createCertifiedUploadStorage(db, memory, gate, undefined).put("k", file), /disabled because/);
+    assert.equal(stored.length, 2);
+  });
+});

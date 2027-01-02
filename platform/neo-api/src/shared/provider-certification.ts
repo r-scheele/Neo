@@ -2,6 +2,11 @@ import { createHash, randomUUID } from "node:crypto";
 
 import { insertAuditLogAsync, type AuditActor } from "./audit";
 import type { AppDatabase } from "./db";
+import { pendingAdminSignInChallengeId } from "../commerce/admin-auth";
+import { pendingBuyerOrderSignInChallengeId } from "../commerce/buyer-auth";
+import { pendingSellerSignInChallengeId } from "../commerce/seller-auth";
+import { pendingCreatorSignInChallengeId } from "./creator-auth";
+import { canonicalParticipantPhoneKeyOf } from "./identity";
 import { apiUrl, isRemoteDeployedEnv, type RuntimeEnv } from "./env";
 import { isClosedBetaPhoneAuthorized, type ClosedBetaPolicy } from "./closed-beta";
 import type { PaymentProvider } from "./payments";
@@ -348,9 +353,120 @@ export function assertProviderCertificationEvidenceTarget(
   }
 }
 
-export function createCertifiedWhatsAppProvider(db: AppDatabase, provider: WhatsAppProvider, gate: ProviderCertificationGate, closedBeta?: ClosedBetaPolicy): WhatsAppProvider {
+// Public access covers the customer's own recent conversation, never arbitrary outbound work.
+async function isPublicStagingReply(db: AppDatabase, message: WhatsAppOutboundMessage) {
+  if (message.messageType === "template") return false;
+  const context = message.commandContext;
+  if (!context) return false;
+  // The suffixes name the queue's own copies of one reply: a Flow's fallback, then a plain text copy of a rejected one.
+  if (!/^[^:]+:whatsapp_response:\d+(:flow_failure_fallback)?(:text_fallback)?$/.test(context.idempotencyKey)) return await isQueuedAnswer(db, message);
+  const route = message.channelAddress?.routeId;
+  const conversation = route ? `${route}:${message.toPhoneNumber}` : message.toPhoneNumber;
+  return !!await db.queryOne(
+    `SELECT 1 FROM outbox_commands o JOIN inbox_events i
+       ON i.id = split_part(o.idempotency_key, ':', 1) AND i.tenant_id = o.tenant_id AND i.domain = o.domain
+     WHERE o.id = $1 AND o.idempotency_key = $2 AND o.status = 'processing'
+       AND o.command_type = 'whatsapp_send' AND o.aggregate_type = 'conversation'
+       AND o.aggregate_id = i.conversation_key AND i.conversation_key = $3 AND i.event_type = 'whatsapp_message'
+       AND i.occurred_at::timestamptz > now() - interval '24 hours' AND i.occurred_at::timestamptz <= now()`,
+    [context.commandId, context.idempotencyKey, conversation]);
+}
+
+// Two answers leave through their own queues. Each must lead back, by stored ids, to the one signed message that asked
+// for it: same tenant, same route, same number, inside 24 hours. Anything else still needs certification.
+async function isQueuedAnswer(db: AppDatabase, message: WhatsAppOutboundMessage) {
+  const context = message.commandContext!;
+  const route = message.channelAddress?.routeId;
+  if (!route) return false;
+  const values = [context.commandId, context.idempotencyKey, route, message.toPhoneNumber];
+  const queued = `o.id = $1 AND o.idempotency_key = $2 AND o.status = 'processing'`;
+  const asked = `i.tenant_id = o.tenant_id AND i.domain = o.domain AND i.provider = o.provider AND i.event_type = 'whatsapp_message'
+    AND i.conversation_key = $3 || ':' || $4
+    AND i.occurred_at::timestamptz > now() - interval '24 hours' AND i.occurred_at::timestamptz <= now()`;
+  // A registration reply names the message it answers.
+  const registration = `SELECT 1 FROM outbox_commands o
+    JOIN inbox_events i ON i.id = o.canonical_payload_json::jsonb ->> 'sourceId' AND ${asked}
+    WHERE ${queued} AND o.domain = 'neo-registration' AND o.command_type = 'whatsapp_send'
+      AND o.aggregate_type = 'neo_registration_delivery' AND o.idempotency_key = 'neo-registration-reply:' || i.id`;
+  // A Homes photo follows the seeker's confirmed interest in that exact match, and nobody else's.
+  const homesPhoto = `SELECT 1 FROM outbox_commands o
+    CROSS JOIN LATERAL (SELECT o.canonical_payload_json::jsonb AS p) c
+    JOIN homes_interests h ON h.tenant_id = o.tenant_id AND h.match_id = c.p ->> 'matchId'
+      AND h.seeker_participant_id = c.p ->> 'seekerParticipantId' AND h.status = 'expressed'
+    JOIN homes_participants s ON s.tenant_id = o.tenant_id AND s.id = h.seeker_participant_id AND s.canonical_phone = $4
+    JOIN platform_pending_confirmations a ON a.tenant_id = o.tenant_id AND a.domain = 'homes'
+      AND a.action_type = 'express_interest' AND a.subject_id = h.id AND a.status = 'completed'
+    JOIN inbox_events i ON i.id = a.confirmation_event_id AND ${asked}
+    WHERE ${queued} AND o.domain = 'homes' AND o.command_type = 'domain_notification'
+      AND c.p ->> 'kind' = 'match_media' AND c.p ->> 'routeId' = $3 AND c.p ->> 'toPhoneNumber' = $4
+      AND o.idempotency_key = 'homes-match-media:' || (c.p ->> 'matchId') || ':' || (c.p ->> 'mediaId')`;
+  return !!await db.queryOne(`${registration} UNION ALL ${homesPhoto} LIMIT 1`, values);
+}
+
+// Web sign-in links are queued by their claim pages, so they are not replies. Each owning auth module confirms its
+// own live challenge and exact link; no other command, template or text passes this way.
+const SIGN_IN_CHALLENGES = new Map([
+  ["admin-challenge", pendingAdminSignInChallengeId],
+  ["seller-challenge", pendingSellerSignInChallengeId],
+  ["buyer-order-challenge", pendingBuyerOrderSignInChallengeId],
+  ["creator-challenge", pendingCreatorSignInChallengeId],
+]);
+
+async function isSignInDelivery(db: AppDatabase, message: WhatsAppOutboundMessage, signIn: { origin: string; phoneNumberId: string }) {
+  const context = message.commandContext;
+  const cta = message.interactive;
+  if (!context || message.messageType !== "interactive" || cta?.type !== "cta_url" || message.channelAddress || message.template || message.mediaUrl) return false;
+  const source = context.idempotencyKey.split(":")[0]!;
+  const pending = SIGN_IN_CHALLENGES.get(source);
+  if (!pending || message.body !== cta.body) return false;
+  const challengeId = await pending(db, cta, message.toPhoneNumber, signIn.origin);
+  if (!challengeId || context.idempotencyKey !== `${source}:${challengeId}:whatsapp_response:0`) return false;
+  if (!await db.queryOne(
+    "SELECT 1 FROM outbox_commands WHERE id = $1 AND idempotency_key = $2 AND status = 'processing' AND command_type = 'whatsapp_send' AND domain = 'commerce'",
+    [context.commandId, context.idempotencyKey])) return false;
+  return await messagedNumberToday(db, message.toPhoneNumber, signIn.phoneNumberId);
+}
+
+/** Whether this phone messaged this Neo number in the last 24 hours. */
+async function messagedNumberToday(db: AppDatabase, phoneNumber: string, phoneNumberId: string) {
+  const phone = canonicalParticipantPhoneKeyOf(phoneNumber);
+  if (!phone) return false;
+  const inbound = await db.query<{ payload_json: string }>(
+    `SELECT payload_json FROM inbox_events WHERE domain = 'commerce' AND event_type = 'whatsapp_message' AND conversation_key LIKE $1
+       AND occurred_at::timestamptz > now() - interval '24 hours' AND occurred_at::timestamptz <= now()`,
+    ["%" + phone.replace(/\D/g, "")]);
+  return inbound.some(({ payload_json }) => {
+    const event = JSON.parse(payload_json) as { fromPhoneNumber?: string; channelAddress?: { phoneNumberId?: string } };
+    return event.channelAddress?.phoneNumberId === phoneNumberId
+      && canonicalParticipantPhoneKeyOf(event.fromPhoneNumber ?? "") === phone;
+  });
+}
+
+/**
+ * Whether a sign-in link to this phone could pass the send guard now, so one that is certain to be refused is not
+ * queued. It grants nothing: the send guard repeats every check when the link is dispatched.
+ */
+export async function canQueueSignInLink(db: AppDatabase, gate: ProviderCertificationGate, phoneNumberId: string, phoneNumber: string): Promise<boolean> {
+  if (await messagedNumberToday(db, phoneNumber, phoneNumberId)) return true;
+  try {
+    await assertProviderCertification(db, gate);
+    return true;
+  } catch (error) {
+    if (error instanceof ProviderCertificationRequiredError) return false;
+    throw error;
+  }
+}
+
+export function createCertifiedWhatsAppProvider(db: AppDatabase, provider: WhatsAppProvider, gate: ProviderCertificationGate, closedBeta?: ClosedBetaPolicy,
+  isSignInReply?: (message: WhatsAppOutboundMessage) => Promise<boolean>): WhatsAppProvider {
   const prepareMessageSend = async (message: WhatsAppOutboundMessage) => {
-    if (!await isClosedBetaPhoneAuthorized(db, closedBeta, message.toPhoneNumber)) await assertProviderCertification(db, gate);
+    const authorized = await isClosedBetaPhoneAuthorized(db, closedBeta, message.toPhoneNumber);
+    const open = closedBeta?.openStaging;
+    if (!authorized || (open && !await isPublicStagingReply(db, message)
+        && !await isSignInReply?.(message)
+        && !(open.signIn && await isSignInDelivery(db, message, open.signIn)))) {
+      await assertProviderCertification(db, gate);
+    }
     return provider.prepareMessageSend ? await provider.prepareMessageSend(message) : () => provider.sendMessage(message);
   };
   return {
@@ -360,7 +476,7 @@ export function createCertifiedWhatsAppProvider(db: AppDatabase, provider: Whats
     parseInboundWebhookBatch: provider.parseInboundWebhookBatch ? (rawBody) => provider.parseInboundWebhookBatch!(rawBody) : undefined,
     downloadMedia: provider.downloadMedia ? (media) => provider.downloadMedia!(media) : undefined,
     uploadMedia: provider.uploadMedia ? async (file) => {
-      if (!file.toPhoneNumber || !await isClosedBetaPhoneAuthorized(db, closedBeta, file.toPhoneNumber)) await assertProviderCertification(db, gate);
+      if (closedBeta?.openStaging || !file.toPhoneNumber || !await isClosedBetaPhoneAuthorized(db, closedBeta, file.toPhoneNumber)) await assertProviderCertification(db, gate);
       return await provider.uploadMedia!(file);
     } : undefined,
     prepareMessageSend,
@@ -371,10 +487,22 @@ export function createCertifiedWhatsAppProvider(db: AppDatabase, provider: Whats
 }
 
 export function createCertifiedPaymentProvider(db: AppDatabase, provider: PaymentProvider, gates: { payment: ProviderCertificationGate; refund: ProviderCertificationGate }, closedBeta?: ClosedBetaPolicy): PaymentProvider {
+  const assertPayment = async (phone?: string) => {
+    if (!await isClosedBetaPhoneAuthorized(db, closedBeta, phone)) await assertProviderCertification(db, gates.payment);
+  };
   return {
     name: provider.name,
+    async acceptsPayment(phone) {
+      try {
+        await assertPayment(phone);
+        return true;
+      } catch (error) {
+        if (error instanceof ProviderCertificationRequiredError) return false;
+        throw error;
+      }
+    },
     async initiatePayment(request) {
-      if (!await isClosedBetaPhoneAuthorized(db, closedBeta, request.customerPhone)) await assertProviderCertification(db, gates.payment);
+      await assertPayment(request.customerPhone);
       return await provider.initiatePayment(request);
     },
     createRefund: provider.createRefund ? async (request) => {
@@ -433,6 +561,26 @@ export function createCertifiedUploadStorage(db: AppDatabase, storage: UploadSto
     },
     remove: (key) => storage.remove(key),
   };
+}
+
+/** Staging keeps files either on its own disk or in a bucket that is provably not one of production's. */
+function isolatedStagingStorage(env: RuntimeEnv) {
+  if (env.APP_ENV !== "staging") return false;
+  if ((env.MOCK_UPLOAD_PROVIDER || env.UPLOAD_PROVIDER === "local") && !env.MINIO_BUCKET && !env.MINIO_ENDPOINT) return true;
+  const bucket = env.MINIO_BUCKET?.trim().toLowerCase();
+  const forbidden = env.PRODUCTION_FORBIDDEN_STORAGE_BUCKETS?.map(name => name.trim().toLowerCase()) ?? [];
+  return !!bucket && forbidden.length > 0 && !forbidden.includes(bucket);
+}
+
+/**
+ * The storage for what a customer hands over: chat files in the WhatsApp worker and a signed-in owner's listing photos.
+ * While staging is open they are kept without object-storage certification, only in isolated staging storage. Other web
+ * and staff uploads keep their own gate.
+ */
+export function createChatUploadStorage(db: AppDatabase, storage: UploadStorage, gate: ProviderCertificationGate, env: RuntimeEnv,
+  closedBeta: ClosedBetaPolicy): UploadStorage {
+  const openChat = env.STAGING_OPEN_ACCESS_ENABLED === true && isolatedStagingStorage(env);
+  return createCertifiedUploadStorage(db, storage, gate, env.APP_ENV === "staging" && !openChat ? undefined : closedBeta);
 }
 
 function normalizeTarget(input: ProviderCertificationTarget): ProviderCertificationTarget {

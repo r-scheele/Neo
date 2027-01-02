@@ -8,7 +8,7 @@ import { sealNeoDocumentPolicy } from "../src/neo-core/document-collection";
 import { createProgrammeInstance, transitionProgrammeInstanceStatus } from "../src/neo-core/programme-runtime";
 import { issueNeoPublicAccessToken } from "../src/neo-core/public-access";
 import { createNeoWorkspace } from "../src/neo-core/workspaces";
-import { type AppDatabase, testPostgresDatabaseUrl } from "../src/shared/db";
+import { openDatabase, type AppDatabase, testPostgresDatabaseUrl } from "../src/shared/db";
 
 const documentPort = process.env.NEO_TEST_DOCUMENT_PORT ?? "9447";
 export const documentOrigin = `http://127.0.0.1:${documentPort}`;
@@ -19,7 +19,11 @@ export const secret = "synthetic-public-registration-session-key";
 
 export async function startSyntheticDocumentServer(schema: string, privateUploads: string, scannerPath?: string) {
   const databaseUrl = new URL(documentDatabase);
-  // The caller owns this disposable schema across multiple normal server starts.
+  // The caller owns this disposable schema across multiple normal server starts. Under the test
+  // runner it lives in its own database, so ask which one before building the server's URL.
+  const owner = openDatabase(documentDatabase, { schema, dropSchemaOnClose: false });
+  try { databaseUrl.pathname = `/${(await owner.queryOne<{ name: string }>("SELECT current_database() AS name"))!.name}`; }
+  finally { await owner.close(); }
   databaseUrl.searchParams.set("options", `-c search_path=${schema}`);
   const child = spawn(process.execPath, ["--import", "tsx", "src/entry/dev-server.ts"], {
     env: {

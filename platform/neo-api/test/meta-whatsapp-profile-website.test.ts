@@ -26,6 +26,7 @@ test("Homes profile website uses its route-scoped token instead of Commerce cred
   };
   const result = spawnSync(process.execPath, [
     "--import", "tsx",
+    "--import", "./test/support/block-network.ts",
     "--import", "./test/support/mock-meta-profile-website-fetch.mjs",
     "./scripts/meta-whatsapp-profile-website.ts",
     "--route=homes-primary",

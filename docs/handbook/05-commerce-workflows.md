@@ -4,6 +4,123 @@ Conversation helps a person move through a workflow. Domain services decide whet
 
 This chapter explains the main commerce lifecycles and why their boundaries exist.
 
+On a local, test or staging Commerce chat with no pending step, send “abeg check am” or “any update?”.
+If no other reply is ready, Neo asks once what to check. After a customer list access refusal,
+“ok thanks” gets a simple acknowledgment. A confused follow-up still gets help clarifying the request.
+Run `node --import tsx --test test/unknown-text.test.ts` from `platform/neo-api` with isolated PostgreSQL.
+
+## Private reminder reviews
+
+On an enabled private test route, send “Remind me in 2 minutes to drink water.”
+Check the time in the saved notification time zone (Africa/Lagos by default).
+Choose **Confirm reminder**, **Change time** or **Cancel**. The current review accepts
+the same words in text. Changing the time replaces the previous buttons. Reviews
+expire after 15 minutes and belong to one participant, tenant and route.
+After switching topics, type **Show pending reminders** to return to the open review.
+**Cancel review** discards only that review. Buttons from a discarded review cannot
+change a newer reminder or cancel a listing.
+
+One confirmation saves the task and its schedule together and allows WhatsApp task updates.
+“In two minutes” counts from the request. Confirming at or after the due time asks
+for a new time. A second complete request tells you that it replaces the previous
+unsaved reminder. Only the latest buttons work.
+A prior STOP remains in effect. A delivery warning means the reminder can be saved
+but messaging is unavailable for that time. A saved reminder does not prove delivery.
+The worker checks permission again when it runs. If the provider times out,
+**Show my reminders** and **My activity** say “delivery unconfirmed”.
+When changing the time in a review, a clock reply such as “9 am” keeps the
+original day and repeat schedule, including when rescheduling a saved repeat.
+A later “stop task updates” takes precedence over a queued confirmation.
+Snoozing and resuming do not grant notification permission.
+
+“Remind me on Tuesday at 8pm to watch the match” runs once. If today is
+Tuesday, Neo uses today’s 8pm if still ahead, otherwise next Tuesday’s.
+You can also reply “Tuesday at 8pm” when Neo asks for a time.
+Use a full weekday name or an ISO date such as “2027-01-12”. Neo does not
+guess a date from “Tue at 8pm”, “Tuesday the 12th” or “Tuesday 12 January”.
+For “12 January”, “January 12” or “12/01”, resend the reminder with a full
+date such as “2027-01-12” and a time. Ending a request with “. Never mind”
+leaves any earlier review unchanged and opens no new review.
+
+“Remind me tomorrow at 8pm to check the next match” uses the time you give.
+“In an hour” and “in a minute” count from when Neo receives the message.
+Use “in 90 minutes” for an hour and a half.
+Neo does not guess kick-off times for reminders before or after a match.
+
+For repeats, try “Every Friday at 6pm, remind me to send my report.” If the day
+is known but the time is missing, supply it in the next reply. **Show my reminders**
+lists reminders. Choose one to pause, resume, reschedule, snooze, finish or cancel.
+After discussing a sale or a home, “Pause that reminder”, “Change that reminder”
+or “Cancel that reminder” opens the list. Choose the reminder and then the action.
+“Cancel only my reminder” also opens the list, even after a restart.
+A saved reminder only changes time when you confirm the new time.
+**Forget this** discards the open reminder review without cancelling saved tasks.
+When a question offers **Cancel**, it still works if the reminder changed while the question was open.
+It closes the question and changes no reminder. **Confirm reminder** and **Change time** stay out of date.
+If the reminder changes after you choose **Reschedule**, Neo says so when you send a new time, does not save it, and offers **Show my reminders**.
+**My activity** includes reminders only on eligible routes. These commands do not
+grant permanent profile memory or cancel unrelated searches.
+
+With an isolated PostgreSQL test database and the reminder scheduler and notification
+changes applied, run `node --import tsx --test test/task-conversation.test.ts test/activity-turn.test.ts`
+from `platform/neo-api`. Use captured messages only.
+
+## Private saved requests
+
+In the local WhatsApp Lab a buyer can keep a private request for something nobody is selling yet: it is shown back,
+saved only on confirmation (a search that finds nothing offers **Save request**), and can be edited, paused, resumed, marked found or cancelled. Pausing, resuming, marking found and cancelling
+are confirmed first. Only a tap on Neo's current button acts. It grants no alert consent. It is not
+available on staging or production. See [private product requests](../neo-core/PRIVATE-DEMAND-REQUESTS.md).
+
+A buyer can say it in one sentence, such as “I’m looking for a used iPhone 13 under ₦370k around Tanke. Let me
+know when you find one.”, and can pause, change the budget, set quiet hours, limit alerts to weekends or stop looking in the same plain words.
+
+Match alerts for a saved request are a separate, per-request choice with their own consent, given by tapping **Turn on
+alerts** after reading what will be sent. No running server offers them yet, so the chat says alerts are not open.
+“Track the price” straight after a search with a naira limit offers to save that request; nothing watches one item’s
+price. Where alerts are open, they include a matching Neo listing whose price comes down into the budget. See
+[price follow-ups](../neo-core/PRIVATE-DEMAND-REQUESTS.md#track-the-price-after-a-search-961-686).
+STOP silences every request, and consenting again restores none.
+For older saved search alerts the final send claim is the cutoff: a STOP saved after it cannot recall that one
+attempt, but nothing is sent again, and an unknown result is settled only by WhatsApp's signed delivery receipt, and otherwise stays unknown.
+See [turning alerts on](../neo-core/PRIVATE-DEMAND-REQUESTS.md#turning-alerts-on).
+
+## Personal items
+
+In WhatsApp, send “I want to start selling” for private guidance. An uncaptioned photo outside an active task prompts Buy or Sell. When Sell opens the owner sign-in link, upload photos separately on the site. The original chat photo stays out of the listing. For voice notes, type the request instead. Receipts, returns and existing merchant uploads stay in their own workflows. Cancel closes the personal prompt and leaves shopping choices available. The session keeps only the prompt type for this step. Ordinary chat history still applies. No listing or photo transfer is created. A configured owner site can supply a plain sign-in link. Check this in WhatsApp Lab by sending Publish and Cancel, then selecting a result from the earlier search.
+
+For an existing shop owner, “abeg i wan sell product now now” starts a product draft and asks for the name. Without a shop, the same message offers a private listing and opens no shop.
+
+On enabled private routes, “Show my listings” opens your own items in chat. “I’ve sold the phone” opens the owner page when available. Select the item there and review any change. Commands such as “pause it” and “edit this item” open personal controls only on an enabled private Commerce WhatsApp route with a matching owner sign-in. Otherwise they stay in the usual conversation. “I no want again” asks which task to cancel. STOP turns off proactive notifications. If a signed STOP arrives after a newer message, the reply confirms notifications are off only once the opt-out has been applied. Other late messages still cannot change commerce records.
+
+With private saves, a matching route and public links configured, try “Find me a fairly used iPhone 13, 128GB, under 370k around Tanke.” Neo checks up to two pages of twelve candidates and shows one eligible listing with its price and versioned public link. If more candidates remain, Neo says the check was partial. A search never authorizes alerts. “Tell me when you find one” opens a private review. “Can the owner accept 330k?” directs the buyer to the private offer page when available. The owner receives nothing from this message alone.
+
+On staging with personal items and saved requests enabled, either the buyer or owner can ask “Can you deliver it to me?” after accepting a price. For one current delivery-eligible conversation, open the private conversation link and choose **Simulate delivery quote**. If signed out, use the sign-in link first. With multiple accepted conversations, choose one from the inbox. Chat never asks for an address or starts a booking.
+
+On a configured local or test site the question can open a separate test delivery page. The chat never books a courier. “Test delivery status” shows a test booking when available. Only the current booking’s Cancel test delivery button can request cancellation.
+
+“Find me a self-contained apartment around Tanke” checks only the configured public rental catalogue in the same chat. “Save request: apartment, Tanke only, under ₦500k” keeps Tanke as the neighbourhood. Without a catalogue Neo names the area and says it cannot check. With a catalogue, include the rent period to filter by price. Neither path saves a home search or shares contact details. Run `node --import tsx --test test/personal-whatsapp-entry.test.ts` from `platform/neo-api` with a private test database and mock providers.
+
+The backend service in `platform/neo-api/src/commerce/personal-items.ts` uses the verified participant's user ID. It requires no shop or financial onboarding. No customer channel or alert sender is connected by this change.
+
+1. Use `savePersonalItemDraft` to save supplied facts privately. Pass the previous reference and version to update a draft. `readPersonalItem` returns the owner's draft and missing fields.
+2. Publication and price changes require complete, separately collected web facts and a one-use server receipt. The trusted web publisher must bind the submission digest, owner, listing, version and action. Never copy chat data or attachments into that form. The tests mock the publisher. No live publisher is connected.
+3. Use `reviewPersonalItem` and show the proposed terms before calling `confirmPersonalItem` with the owner's token. A review lasts 15 minutes. A new review or draft edit invalidates the previous one.
+4. Publish once. The owner can change the price, pause, resume, withdraw or mark the whole item sold. Each change creates a new version. Resuming preserves the original deadline. Expired, sold and withdrawn items cannot reopen.
+
+Use `getPublicPersonalItem` for a current card. It excludes the owner ID, description, upload IDs and review data. Only eligible product images included in the confirmed listing receive version-specific references. Those references do not grant file access.
+
+Matching relies on #975's staff approval of the exact published version; the server's matching queue is given `isApprovedPublication`. A web receipt alone does not establish approval. For matching and dispatch, follow #959 in one short transaction on every attempt.
+
+1. Take the buyer's canonical participant advisory lock with `withNotificationParticipant` before any row lock.
+2. Call `lockCurrentDemand` to lock the buyer's user row and check the current request.
+3. Call `lockCurrentPersonalItem(tx, reference, expectedVersion, excludeParticipantId)` with the buyer's canonical user ID. Lock the listing owner, item and eligible media in that order with `NOWAIT`.
+4. Call #975's `isApprovedPublication(tx, reference, version)` in the same transaction. Suppress the match if any check is missing, stale or denied. Recheck consent and eligibility. Lock the pair and notification rows last.
+
+On PostgreSQL error `55P03`, roll back and retry the whole transaction. Suspension invalidates previous reviews and versions. A pending deletion request immediately hides the item, even before erasure starts or if final deletion is blocked.
+
+Check with `node --import tsx --test test/personal-items.test.ts` from `platform/neo-api` using a private local `NEO_TEST_POSTGRES_URL` and mock providers.
+
 ## Catalogue and inventory
 
 ### Problem
@@ -14,13 +131,17 @@ A product page is useful only when its seller, publication state, variant, price
 
 `src/catalog.ts` owns products, variants, public search, seller catalogue reads, publication, and inventory changes.
 
-Discovery returns only published, active, currently available variants. Search facts are backend results, not model knowledge.
+Discovery returns only published, active, currently available variants. Search facts are backend results, not model knowledge. Every search word must match a product. A delivery day somebody mentioned is saved, but only “today” and “tomorrow” join the search, where they rank results and exclude nothing. “Yesterday” or “by Friday” never joins it, and search does not check delivery dates. `platform/neo-api/test/search-delivery-time.test.ts` checks this.
 
 Inventory uses an append-only ledger. Reservations, releases, dispatches, returns, and manual adjustments record deltas rather than rewriting history.
 
 ### Why append-only inventory
 
 If a quantity is simply overwritten, Neo cannot explain why stock changed or compensate safely after cancellation. A ledger preserves cause and actor.
+
+### Changes that arrive together
+
+A seller edit, a checkout, a cancellation and a payment can reach the same stock or order at the same moment. Each one locks the row before it reads the value it will change, and always in this order: payment, order, product, then its variants. Orders with several items lock their stock in one fixed order. A writer that skips the lock can undo another writer's change; one that locks in another order makes deadlocks likely. The fixed order makes them rare, not impossible: Postgres then rolls one writer back completely and nothing is half saved.
 
 ### Publication boundary
 
@@ -42,7 +163,9 @@ Adding an image, saving a form, or typing “publish” outside the current conf
 
 ### Existing-shop import
 
-Seller entry can offer `Connect shop` or `Start fresh`. The connection path deliberately crosses from WhatsApp into the protected seller workspace because authorization, catalog selection, conflict review, and hundreds of product rows are persistent multi-record work.
+WhatsApp uses existing shop permissions. A sale request or old signup button grants no merchant role and creates no merchant or store. In the mock WhatsApp Lab, search for black loafers, send “I want to start selling”, then select from the original list. Check that the buyer stays a buyer and the existing owner can still use `View orders`.
+
+An existing owner can use `Connect shop`. The connection path deliberately crosses from WhatsApp into the protected seller workspace because authorization, catalog selection, conflict review, and hundreds of product rows are persistent multi-record work.
 
 ```mermaid
 flowchart LR
@@ -63,9 +186,146 @@ A forwarded seller text/photo is only draft input. A structured referred product
 
 ### Continuous merchant-system connections
 
-A continuous merchant-system connection is different from the one-time Meta import above. Fisco, and a future Bumpa adapter, keep authority over their products, variants, inventory, orders, customers, and payment state. Neo stores only bounded projections, external-ID mappings, cursors, freshness, pending confirmations, idempotency mappings, and redacted evidence.
+A continuous merchant-system connection is different from the one-time Meta import above. No live adapter exists and no partner integration is planned. Under this contract a connected system keeps authority over its products, variants, inventory, orders, customers, and payment state. Neo stores only bounded projections, external-ID mappings, cursors, freshness, pending confirmations, idempotency mappings, and redacted evidence.
 
 The existing registered seller catalogue, attention, and order reads can receive provider-grounded facts without adding provider-specific conversation tools. Discovery reads synchronized current projections through the normal catalogue search. A projected provider variant is rejected by Neo's native order authority; provider price, stock, customer, connection, and variant must instead be re-read through the exact provider action before confirmation. See [Merchant-system connectors](../MERCHANT_SYSTEM_CONNECTORS.md).
+
+## Selling one personal item
+
+A person without a shop can sign in on the web, prepare an item and send it for staff review. Staff can approve, reject or withdraw approval. The owner then publishes and manages it on the same pages. Sharing is available only with the local public site configured (see Personal item links in local tests). Chat alone cannot publish an item.
+
+`/sell` is served only when all of these hold, and is otherwise the ordinary not-found page:
+
+- `APP_ENV` is `local` or `test`, `MOCK_WHATSAPP_PROVIDER` is on and `AUTH_SESSION_SECRET` is set;
+- the composition supplies an owner-session delivery adapter and channel routes, with exactly one enabled Commerce WhatsApp route for that environment;
+- that route's tenant belongs to the canonical participant set.
+
+On a private Commerce route with owner sign-in enabled, try “I want to sell my iPhone 13, 128GB, fairly used, for ₦350,000 around Tanke, Ilorin.” Neo shows a private preview. **Save private draft** creates a 30-day draft from the displayed fields. Before consent, the prompt points to the existing messages in this chat. No listing record exists yet. “Fairly used” maps to used, and the area includes the city. You can also start with “I want to sell my phone” and then send “iPhone 13, 128GB, used, ₦350,000”. Each fault you add before saving stays in the preview. If sign-in becomes unavailable before saving, Neo says the draft wasn’t saved.
+
+Try “Actually make it ₦330k”, “It’s 256GB”, “The battery health is 89%” and “There’s a small crack at the back.” Check the updated preview after each message. When photo intake is enabled, select **Add photos** before sending each image. After two uploads, try “Use the second photo as the main picture.” **Review listing** opens the saved item after owner sign-in. Chat never submits for review or publishes. **Cancel listing** asks before discarding a saved draft. Old buttons cannot change a newer revision.
+
+A preview or draft stays open for 30 minutes after Neo last showed it, whatever else the person talks about. Saving the preview, **Cancel listing**, starting another sale or the time limit closes it. Its newest buttons keep working, and typing a button’s exact label does the same as tapping it.
+
+While another step waits for the person, such as a checkout address, the **Compare offers** form or a payment, sale buttons do not act. Neo says that something else is waiting first and that the sale is still open, and the waiting step stays as it was. If that step’s question is still being sent, it normally arrives first and the reason follows. Known limit: if WhatsApp rejects the question’s form, its text version arrives after the reason. When Neo asks which product you mean, before any checkout, sale buttons and their exact labels work as usual. Known limit: if that question has not been sent yet, the sale’s reply can replace it. The product list is kept. The **Compare offers** form takes no typed answer, so there a sale button’s typed label waits too. Everywhere else typed text, including a bare “cancel”, belongs to the waiting step: “cancel” leaves the step without asking, and the sale, any reminder and the cart stay as they were.
+
+Otherwise, a typed change such as “make it 330k”, or a bare “cancel”, goes to the sale after a greeting, small talk or a reminder. It does not once anything else came up, such as a question Neo asked, an answer Neo looked up, a product or home search, a question about where to get something, an order, a saved request, a request for a person, or a list such as **My listings**, because it may belong to that. Using a sale button makes the sale the subject again. If a reminder is also waiting for an answer, a bare “cancel” asks which one. If a saved request is waiting for details, using the buttons of a sale that was already open leaves it waiting. Starting a new sale ends that unfinished request, and the person has to send it again. A message Neo removes because it may hold a password or PIN changes nothing, so the sale keeps waiting for the same answer. A photo or a bare “yes” answers the sale only straight after it was shown, never after the question about which one to cancel. Known limit: after an out-of-date notice, the next photo can still join a draft that was waiting for one. Check this with `test/open-sale-interruption.test.ts`.
+
+While a preview or draft is open, the site's entry page never takes its place. A message that starts another item, such as “I want to sell my laptop”, replaces it. Known bug: “I want to sell it for 345k” does too, as a new item named “it”. A message that Neo's sale code can't read as a detail, such as “Actually, I would take 345k for it”, “Actually, I want to sell it for 345k” or “Correction: 345k”, is understood like any other message, and the item stays open with its buttons working. Known limit: Neo doesn't change the item from such a message. Send the detail as “Price 345k”. If Neo has asked a question since, or something else came up, tap a button on the item first, as described above. After Neo has answered “I want to sell” and before there is an item, those messages still get the link to enter the details on the site.
+
+With a saved draft and nothing else in progress, “Hello” gets a plain greeting and never a prompt to add shop products.
+
+After “I want to sell my phone”, send “iPhone 12, used, 250000, Tanke”. Neo links back to owner sign-in for review. The chat leaves any existing web draft unchanged. Tap **Cancel listing** or type “Cancel listing” to close only the chat prompt. Each button belongs to that chat and prompt for up to 30 minutes. To check the overlap, start a reminder review before selling and type “Cancel”. Neo asks which to close. **Cancel review** discards the pending reminder review, while **Cancel listing** leaves it available through “Show pending reminders”. Neither deletes a web draft.
+Try “iPhone 12, tokunbo, 250k” or “used 3 bedroom furniture set, 80k” during the prompt. Both lead to private review. A year in a greeting or spending on data or airtime, like “I used 5000 naira for data yesterday”, should not trigger the seller reply. If Neo has no other answer to that change of subject, it asks what you need help with now. It does not repeat your item details.
+
+In a loopback WhatsApp Lab test, pass a mock delivery adapter through `startWhatsAppLab({ ownerSession: { delivery } })`. Send “I want to sell my iPhone 13 for ₦350k.” The matching Commerce route offers only the ordinary `/sell` address. Sign in separately and enter the public details again. No chat text, photos, codes or account identifiers travel in the link. Without the adapter the Lab keeps the private preparation prompt. Verify with `test/owner-handoff.test.ts`.
+
+The ordinary dev server supplies no composition, so `/sell` is absent there, in staging and in production. There is no real code delivery.
+
+The person enters a WhatsApp number, then a 6-digit code. Signing in uses the existing Neo account and creates no account, shop, seller role or Homes participant. `src/commerce/owner-session.ts` owns the rules:
+
+| Case | Result |
+| --- | --- |
+| Number with no eligible account (unknown, suspended, with an open deletion request or erased) | The same code page and limits as an eligible number. No code is delivered. |
+| Second code within 60 seconds, or a sixth within 15 minutes | Refused; try again later. |
+| Wrong, old, used or expired code (10 minutes), a sixth attempt, or a deletion request filed after the code was sent | One common "that code did not work" answer. |
+| Cross-site, unsigned, repeated, unknown or oversized form fields | Refused before anything changes. |
+
+#### Confirming sign-in through WhatsApp
+
+Open staging sends no sign-in code, because any browser could ask for one and each would cost money. `/sell` and `/interest` there work like this (`src/commerce/whatsapp-sign-in.ts`):
+
+1. The person enters their number. Nothing is sent. The page sets a browser cookie and offers a signed WhatsApp message valid for 10 minutes. Starting again in the same browser for the same number and destination keeps an unsent draft until its original expiry. After a link is issued, a new request is available after the one-minute cooldown. Opening another browser cannot use up the number’s allowance or replace an issued link.
+2. The person sends it from that number. Only a matching direct message can issue a link. Selling and buying share a one-minute cooldown and five issues per 15 minutes. Neo replies once with a link that lasts up to 5 minutes. The message and the reply are not stored in chat.
+3. The person opens the link in the same browser and presses **Sign in**. It needs both the cookie and the link, so a forwarded link does nothing. Opening the link alone signs nobody in.
+
+A number with no eligible account, a forwarded message, another sender or an older attempt gets no reply. A first-time person sends Neo “hello” first. `PUBLIC_WHATSAPP_PHONE_NUMBER` must be the staging number; without it these pages stay off on open staging. Staging with a tester list keeps the code sign-in.
+
+A session lasts 12 hours, in a cookie limited to `/sell`. It ends on sign-out, on a new sign-in in the same browser, when the account's phone number or state changes and when the account is erased. It is also refused while a deletion request is open. It grants nothing in Homes or the seller pages, and their sessions grant nothing here.
+
+Erasure deletes both the codes and the sessions (migration 198). The identity purge removes expired codes after one day and expired sessions after seven.
+
+### Preparing and reviewing an item
+
+The signed-in `/sell` page lists the person's web items and adds new ones. The personal item service stores the draft. Chat cannot edit drafts started on the website. A draft saved with consent in chat can be finished on the website after sign-in.
+
+**Listings in chat.** `whatsapp/neo-commerce/src/listing-view.ts` answers whole messages such as “Show my listings” with the sender's own drafts and listings: a native list, then one record with what is saved, its review state, what is still missing and, for a web draft, its page. It reads only, re-checks ownership on every tap or typed “listing 2”, and hides sold, withdrawn and lapsed drafts. A number stays with its item: it is assigned by when the item was first saved, counting hidden ones, so adding or removing an item never renumbers another. Names are shortened until the message fits, the row titles also work as typed replies, and faults are always shown as a list, “none” or still needed. Opening My listings or a listing ends the previous draft’s photo and edit prompts. It leaves the saved draft unchanged. Type the full row title starting with “Listing” to select it. An unrelated numbered message stays in the conversation. Expired controls cannot change a draft. Sign-in returns the owner to the selected item if the link is still valid. Run `node --import tsx --test --test-concurrency=1 test/chat-photo.test.ts test/listing-view.test.ts` against isolated PostgreSQL. The signed test uses mock storage and delivery. It checks that photo downloads start only after a request, then opens the draft by tap and text. If the save rolls back, a separate cleanup reservation covers the uploaded file.
+
+| Step | Rule |
+| --- | --- |
+| New item | The form carries a server-issued key. Sending it again returns the same draft; sending it with other details is refused. |
+| Faults | One per step, up to 20. |
+| Private description | Added up to 400 characters at a time, 2000 in all. A repeat is ignored; a gap, a changed repeat or overflow is refused. |
+| Photos | One binary JPEG, PNG or WebP per request, up to 5 MB and 16 million pixels, ten per item. Only where the composition supplies a decoder. |
+| Removing a photo | The photo leaves the draft. Its original and processed copy stay stored until account erasure. An item keeps at most 30 photos in all, removed ones included. |
+| Review | The owner sends the saved content. Without photos they must choose to continue without them. Every saved edit starts a new revision: it drops a pending request and ends any earlier approval, even if the edit is later undone. |
+
+**Drafts saved from chat.** `src/commerce/chat-item-draft.ts` creates a private web draft from structured fields the owner confirmed in chat: name, condition, area, price, quantity, offers, handover, days, faults, model, variant, size, storage and battery. Chat text, descriptions and anything else are refused, and it never asks for review or publishes. Save only after explicit consent; the consent's id makes a repeated tap save once. Every change, including a photo, moves the draft's version, and an old version changes nothing. Chat can read, correct, reorder photos in and discard only drafts it created. A discarded draft is marked withdrawn and stays private until erasure; an unsent draft lapses after 30 days.
+
+**Faults are an answer, not a default.** A draft, whether started in chat or on the web, has no fault list until the owner gives one, replies “No faults” in chat or presses “No faults” on the page. Chat then shows “Faults: none” and stops asking, the draft page shows “Not answered” with a “No faults” button, listings show it as still needed, and staff review is refused until it is answered. Removing the last fault makes it unanswered again. On the page, “No faults” is refused while faults are listed. Records already saved with an empty list are left as answered, including older web items that received it by default.
+
+**Finishing a draft on the web.** A draft's page has an “Item details” form filled with what is saved. Anything never answered starts empty and can be saved that way: only the name is required, an emptied box removes that detail, and staff review still needs the complete set. Opening `/sell/items/<reference>` while signed out remembers only that reference for ten minutes and returns there after sign-in; another account sees “That item is not available”, and the remembered item is cleared. After a chat draft's 30 days its owner cannot open, list or change it, including from a form already on screen. Check with `node --import tsx --test test/chat-item-draft.test.ts test/owner-publication.test.ts`.
+
+`/admin/personal-items` lists up to 50 waiting reviews, oldest first, and the approvals in force, newest first, 20 to a page. It shows only what buyers would see and leaves out stale, expired or superseded reviews. A reviewer needs an active super admin session and an unexpired, unrevoked row in `personal_review_grants` for the item's tenant. Nothing grants one automatically: a super admin gives it at `/admin/personal-items/access` to an existing super admin for 8 hours, or removes it, and both are audited. On staging only, one account named in the deployment settings may instead review at `/sell/review`, without an admin role, using an operator-given grant and a `/sell` sign-in verified after that grant and within the last hour ([Runbook](../RUNBOOK.md)). Nobody reviews their own item. The reviewer and the owner must both be active with no erasure under way; this is checked for the queue, each photo and each decision, and again under the decision's locks. Every approval, rejection and withdrawal that a staff member makes writes an audit log entry that keeps the earlier reviewer. Suspending an owner revokes approvals automatically: that changes the state of the review and records no staff decision entry. When two staff members review each other's items at the same moment, one is told to retry.
+
+### Publication needs a current approval
+
+`src/commerce/publication-approval.ts` is checked by the item service itself, so a direct service call cannot skip it. Publish, price change and resume need the newest review request to be an unexpired approval of the current revision, under the current policy, of exactly those facts and photos; the check binds it to the new version. An older approval never stands in for a newer request that is pending, rejected, expired or withdrawn, so a resume while a price is unapproved needs that price discarded or a new review. A live version also disappears when any later review is withdrawn. A staff withdrawal also withdraws every other approval and waiting request for that item. Public reads, photo references and `lockCurrentPersonalItem` (matching and dispatch) return nothing without that binding. `isApprovedPublication(tx, reference, version)` answers the same question for a caller already holding the item lock; contention raises `55P03` and the whole transaction must retry.
+
+An approval lasts 90 days. A paused item keeps it, and an unchanged confirmed resume binds it again. Withdrawing approval or its expiry hides the item. Suspending the owner pauses published items and withdraws every approval: coming back needs a new review and a confirmed resume.
+
+The plan asked for the check to be injected into the item service. It is a separate module imported directly instead, so there is no cycle and no caller can supply a weaker check.
+
+### Publishing and managing
+
+Every change is put up first and then confirmed or cancelled. Nothing changes on the first click.
+
+| Action | From | Needs | Result |
+| --- | --- | --- | --- |
+| Review and publish | Draft | A current approval and a draft less than 30 days old | Listed for the chosen number of days; Neo may match it with buyers. |
+| Pause, Resume | Published, paused | Resume needs a current approval | Hidden, or shown again. The expiry date does not move. |
+| Mark as sold, Withdraw | Published, paused | Nothing more | Closed for good. |
+| Change price | Published, paused | Staff approval of the new price, then the owner's confirmation | Until both, buyers keep the old price. **Discard new price** drops the unconfirmed one. |
+
+The confirmation page shows what buyers would see, the approved photos and the expiry date, with **Publish** (or the action's name), **Cancel** and a link back to edit. It lasts 15 minutes. It stops working if the item, its photos, its approval or the proposed price changes. For publish and price changes the server issues the single-use receipt itself, only after approval, tied to the owner, item, version and exact facts.
+
+The answer is stored in `personal_web_decisions` in the same transaction as the change, keyed by a digest of the confirmation token; the token itself is not stored there. Sending the same answer again, also after a restart, returns the stored result and changes nothing. When Publish and Cancel arrive together, one wins and both requests report it. A failed write leaves the item as it was. Cancelling is audited as `personal_item.cancelled`.
+
+A published item hidden by a withdrawn or expired approval shows again only after a new staff approval, a pause and a resume. The page says so.
+
+Only the price of a listed item can change. The proposed price is held in `personal_web_submissions.proposed_price_kobo` (migration 207), classified as sensitive in the data registry until it is published, and erased with the submission. While it waits, the staff queue shows the request with the published price beside it, and keeps the approval behind the published or paused listing so it can still be withdrawn. A paused listing does not resume after that withdrawal, even once the price is discarded, and no earlier approval takes its place.
+
+With a matching local public site, the `links` flag enables an unticked choice at publication to let a shared link say for a limited time that the item sold or expired. It is off by default. This choice is separate from sharing. With a matching local public site and links enabled, the owner can choose **Share** on an approved, published item and then **Copy link**. Each click checks the signed-in owner and current listing again. The copied address contains only the public alias and version. Neo cannot recall copies already shared.
+
+For an approved photo, choose **Prepare card** and check the preview or open **Card details**. **Download card** saves the picture. **Share card** appears on browsers that support file sharing. The card shows the first approved photo, advertised date, price, condition, area, faults and a link to that version. If the photo cannot load or the text will not fit, use **Copy link**. Leaving the page clears the preview. A changed or expired listing cannot be downloaded from an old preview.
+
+### Personal item links in local tests
+
+Confirming an independently approved publication issues a random link. Opening it does not save a request, grant permission or contact anyone. The stable link follows approved price changes and resumes. A link to a particular version shows a change notice instead of a different price. A pause hides the listing. Withdrawal, a withdrawn approval or a deletion request revokes the link.
+
+Only an explicit choice at publication permits a sold or expired notice. That notice shows no item details and lasts at most seven days, subject to continuing approval. Open pages recheck at the earlier cutoff using elapsed time, even if the device clock is wrong. The page shows no contact, chat, raw description or upload reference. On a current listing, **Ask to connect** opens separate buyer sign-in only when the local interest service is configured for this site and tenant. Only the public alias and version travel in the link. Opening it does not contact the owner. Changed, sold and expired pages omit the link. With the same local setup, sold and expired notices offer **Find another**. Buyers sign in separately and enter a new item, condition, area and maximum price in whole naira. Nothing carries over from the listing. **Discard** cancels the draft. **Confirm** saves a private request with alerts off. Repeating a request leaves the original and its alert settings alone. General publication remains off.
+
+### Photos and the decoder
+
+`src/commerce/personal-image-processor.ts` uses `sharp` 0.35.6 (pinned; libvips 8.18.8). It blocks every libvips loader except JPEG, PNG and WebP for the whole process, refuses animated, damaged and oversized images, applies orientation and writes a copy without EXIF, XMP or colour profile. The original upload is kept privately and can never be published.
+
+No application entry builds this decoder: only the test composition does. `sharp` is Apache-2.0, and its prebuilt libvips packages are LGPL-3.0-or-later. Licence and redistribution review, with notices retained, is required before any external delivery or production use.
+
+If `sharp` or its native library cannot load, every photo is refused and nothing is stored; the server still starts and text-only items still work.
+
+Before a photo is written, `personal_web_upload_intents` records its storage key in its own committed transaction. The upload removes the record as it commits. A failed second write or a rollback removes the objects at once. If that removal fails, the dev server retries while photos are composed, with a growing delay; if the process stops, the retry starts after 15 minutes. Account erasure removes anything still recorded. A committed upload is never removed by this cleanup.
+
+Not built: cleanup of abandoned drafts after their 30 days, and a limit on drafts per person.
+
+### Before real code delivery
+
+Mock delivery is not evidence that `/sell` is safe to open to real numbers. Each of these is unmet and needs its own review first:
+
+| Gate | What is missing |
+| --- | --- |
+| Response timing | An eligible number waits for delivery and others do not, so timing can reveal an account. Delivery must be queued outside the request, with comparable timing for both. |
+| Throttling | Limits are per number only. Add limits per source and in total, to bound message cost and the rows a flood across many numbers creates. |
+| Sibling-domain cookies | Another host under the same parent domain can plant a cookie with these names. Bind or prefix the cookies (`__Host-` requires `Path=/`) or control every sibling host, and test a planted nonce and session. |
+| Failure visibility | A failed delivery is silently discarded. Record it without the number or code, alert on it and define retries, while keeping the page answer unchanged. |
 
 ## Discovery and offer selection
 
@@ -74,6 +334,26 @@ A normal successful search sends one current Meta product list with the best thr
 Before checkout, offers may span sellers. Selecting one offer locks the later cart to one store. This avoids pretending that unrelated sellers share one fulfilment and payment contract.
 
 Unsafe or unavailable product images fall back to the Neo placeholder. Image availability never changes price, stock, or selection authority.
+
+### After someone picks a product
+
+A picked product stays picked until the person asks for something else. The decision comes from the plan, not from the words:
+
+- A plan that names a product, colour, size or price starts a new search. If nothing matches, Neo says so for that product.
+- A plan that names none of these does not search the catalogue at all. "Ok thanks" keeps the pick, even when an item in stock is called "OK Thanks Mug".
+  Neo says which product is still chosen and asks whether to go on or look for something else.
+- A message that is only a position picks again from the same list: "2", "option 1" or "the first one, please". A sentence that
+  mentions one, such as "was the first one I bought refunded?", keeps the pick, and Neo says which number would switch.
+  A position only the planner supplies never switches the pick.
+- "That one" means the pick. Neo looks it up again, so its price and stock are current.
+- Typing "add it to my cart" does not fill a cart. Neo explains how to add the chosen product. "Continue checkout" opens checkout with it where checkout is switched on.
+
+The offline rule planner has no model to name a product. There, a request such as "find black shoes" counts as naming one, and a
+bare "black shoes" after a pick gets the question instead. That rule is not used with a live model.
+
+Two limits remain. A live plan that wrongly names a product still starts a search. An outside shop's offer is not kept this way.
+
+Test: `platform/neo-api/test/selection-follow-up.test.ts`. It uses scripted plans, so it does not measure a live model.
 
 ### Hybrid supply fallback
 
@@ -89,6 +369,67 @@ flowchart LR
 ```
 
 An external selection never creates a Neo cart, order, payment, reservation, shipment, or delivery promise. The handoff URL is generated from a fresh persisted offer, accepts only its approved HTTPS provider host, records the click, and expires with the offer. The default configuration has no live external adapter. The current external-supplier adapter is a non-networked fixture only; see [Hybrid supply routing](../NEO_HYBRID_SUPPLY_ROUTING.md) for the controls and approval gate.
+
+## Adding an outside shop's item to a cart
+
+Neo has no cart or checkout at Jumia or any other shop. When a chat that named another shop (Jumia, Konga, Jiji,
+Temu, AliExpress, Amazon or SHEIN) asks to add the item to a cart, `outside-shop-turn.ts` answers from the last
+24 hours of that person's own chat, without a model or a catalogue search:
+
+- nothing has been added to any cart;
+- what they asked for, quoted, with any price limit, and that the photo they sent is in the chat;
+- the last step they can do on the shop's site, with the quantity they gave. One Jumia address ending `.html` is
+  passed on as the item page; category and search pages are not.
+- for footwear with no size given, a list of sizes 38 to 45. A tap, or a typed “size 43”, is answered with the size
+  and quantity to choose. Sizes are not checked against stock.
+
+The search is used only while it is still the topic. A later message naming something the search does not
+have, or a new photo, ends it; delivery questions and remarks about “it” do not. When unsure, the usual replies answer.
+A typed size counts only while Neo's size question is its last message, and a question about a cart is not a request.
+
+It only reads. A tap from another person or from an older request does nothing. A request that says “Neo”, a
+forwarded message and a chat that named no other shop are left to the usual replies. No price or stock watch exists,
+so none is offered.
+
+The quantity is repeated back, whether it was said as “add two”, “quantity 2” or “two pairs”.
+
+Neo also cannot watch a price at another shop. “Track the price” or “tell me when it gets cheaper” after such a search
+is answered with that: nothing is tracked and no alert will be sent, followed by where to check it. Alone, the request
+must open the message, so a new search that mentions tracking still searches; asked together with a cart request, both
+are answered. A request naming another item, order tracking and stopping Neo's own alerts are left to their owners.
+
+The same request straight after a search on Neo that named no shop is answered too: a search is not price-watched, so
+nothing is tracked and no alert will be sent. Price-drop alerts for items saved on Neo are unchanged.
+Searches that start with “I need” or “show me” count too. Delivery, shipping and payment prices are not treated as
+item price watches.
+
+Straight after the cart reply, “x2”, “two please” or “make it 2” sets the quantity and keeps a size already chosen.
+“43 please” answers the size question. Model names such as “Poco X6” and phrases such as “black one please” are not
+counts. An item price asked together with its delivery fee is still answered.
+
+While the cart reply is Neo's last message, naming the item again (“The black sneakers?”, “those ones”) gets the same
+reply with the search, photo, quantity and size choices kept. The words must already be in that search or Neo's answer
+to it; a colour or fit Neo never saw is repeated back for the person to check. Delivery and order words are left alone.
+
+When the search answer held two to ten Jumia item pages and none is chosen, the reply numbers them and offers them as
+choices. A tap, or “the second one” when all the pages came in one message, returns that one page with the quantity
+kept, and then the size list for footwear. Nothing is added to a cart.
+
+A new search, another item or a new photo retires the earlier item and size choices and follow-ups. A button ID counts
+only when tapped, never when typed. A photo sent before a search counts for it only if the search points at it.
+
+`shopping-photo-reference.ts` holds the rule for when a typed request such as “shoes like this on Jumia” points at the
+person's own recent photo (same person, business and number, not expired or forwarded). The whole message has to be one short request to shop for what is shown, such as
+“shoes like this on Jumia”, “how much is this” or “find similar ones”. A refusal, a link, another named thing or a second
+sentence gets no photo. The router calls it, only while private turns are
+on, for a typed
+request that goes to the assistant, and sends the photo with that request. Neo keeps the photo only across turns that
+use it, or that the cart reply answers for a search that itself points at the photo. A cart or price request
+about another item forgets it. A photo button, a sale, “my listings”, a cancel or any other message forgets it.
+To check this, run `test/shopping-photo-reference.test.ts` and `test/shopping-photo-route.test.ts`.
+
+The router registers it through `outsideShopIntent` and `outsideShopTurn`. To check it, send “Find black shoes on
+Jumia” and then “Please add two to my cart” on a test number, or run `test/outside-shop-turn.test.ts`.
 
 ## Cart and checkout
 
@@ -174,6 +515,9 @@ Provider confirmation must match:
 
 Uploaded payment evidence is private review material. It never confirms payment by itself.
 
+When someone asks what Neo can do, it lists paying in WhatsApp only while the payment provider is certified and checkout is open to
+them. The messages inside checkout do not read the certification; the payment itself is stopped by it. Asked to confirm a payment that was not made, it answers "No" and changes nothing.
+
 The buyer receives `Payment confirmed` only after the provider evidence passes. The order is then confirmed and an order-bound tracking action is shown.
 
 ### Idempotency
@@ -189,6 +533,47 @@ Neo never derives delivery speed from catalogue copy or stock. A delivery claim 
 Courier booking happens after the relevant confirmation and through the provider command boundary. Unknown outcomes reconcile rather than blindly booking again.
 
 Address-change and rescheduling requests in post-purchase support are human-reviewed support subjects. They do not directly mutate a live courier booking.
+
+## Simulated delivery quotes on staging
+
+With staging personal items enabled, the signed-in buyer and owner can open **Simulate delivery quote**
+from their accepted conversation with an agreed price and delivery available. Use fictional details.
+Either person saves the parcel size, weight, payer and collection window. Each saves their own test address
+and contact. Even the area stays private. Both review and confirm before either can get a simulated quote.
+Changing an address or terms invalidates both approvals and the quote.
+
+Check with 500 g and a ₦330,000 item paid by the buyer, with the buyer covering delivery. The in-process
+simulation shows ₦2,000 delivery and ₦332,000 total. No courier, payment, booking or dispatch is available.
+Stop arranging delivery to clear the details. Staging also removes abandoned details after 24 hours
+without running the test booking worker. Production does not serve this page.
+
+## Delivery between two people (local and test booking)
+
+`platform/neo-api/src/commerce/personal-delivery.ts` lets the buyer and owner of a personal item agree delivery
+terms, compare test prices and run a test booking (ENG-PLAN-0967). The private pages are at
+`/interest/delivery?conversation=<id>`, behind the `/interest` sign-in, in local and test compositions that set
+`testDelivery`; no shipped composition sets it yet. The only courier is an in-process test one: nothing is booked,
+paid or sent. The chat router does not offer the page yet.
+
+- The owner writes the pickup and the buyer writes the destination. Each sees their own details and only the other
+  person's area. Addresses go to the test couriers and are not copied into receipts, audit rows or messages.
+- Either person proposes quantity, item total, delivery payer, package and collection window. Both approve the
+  same terms before any courier is asked. Changing a term or an address voids approvals and prices.
+- A price counts only with every charge stated in NGN, a future expiry and a collection window still open. A
+  guaranteed arrival counts only if it is after both now and the first pickup time. A courier that fails or does not answer
+  within 10 seconds is left out and not retried. With no price the two people arrange delivery themselves.
+- `checkDeliveryQuote` is the read-only check for saved requests (#976). It fails closed.
+- Closing, a changed listing or conversation, account erasure and `purgeAbandonedDeliveries` (24 hours) remove the
+  private details. The worker runs the purge only where the test pages are composed.
+- A test booking needs the payer's choice, both people's approval of that exact price and the owner's separate
+  confirmation (`personal-delivery-booking.ts`). One unit can be in only one live booking across all buyers.
+- A repeated press or restart does not book twice. A lost reply stays unknown and counted until the courier answers
+  for the same reference. A sale or withdrawal before dispatch books nothing.
+- Either person can cancel before collection. A request is shown as unconfirmed until the courier accepts it.
+  Tracking accepts signed events once and forwards only. Neither marks the item sold or moves money.
+- The item price is the one agreed in the conversation, for one unit. With no agreed amount there is no delivery;
+  the listed price is not assumed. A pickup-only item cannot be delivered. An old page changes nothing newer.
+- Chat never takes an address or books. Return legs, proof files and an outbox command are not built.
 
 ## Seller fulfilment
 
@@ -285,6 +670,10 @@ A payout requires:
 
 Neo commits a marker immediately before it calls the provider. If delivery stops after that point, Neo checks the original transfer through a signed callback, provider lookup, or audited operations resolution. A restart, expired worker lease, or provider lookup that finds no transfer cannot send it again, even with the same transfer key. A new attempt is allowed only when every earlier attempt provably stopped before the provider call.
 
+Before recording the marker, Neo locks the seller’s or creator’s debt balance and repeats the payout checks. Outstanding debt stops the transfer. A new seller hold, operations block or failed books check is saved either before the last check, which stops the transfer, or after the marker. Once Neo records the marker, a later hold cannot stop that transfer. Servers from before this change can still save a seller hold between the last check and the marker, so stop them first. If a lock that these checks need is not free, nothing is sent and Neo tries the same transfer again after about five seconds, for as long as the lock is held. After 15 minutes the payout operations page lists the payout as still waiting, and the operations scan opens a case that stays open until the payout leaves the queue. Neither stops the payout or sends an alert.
+
+When a later sale repays a debt, only the remainder can be released. If overlapping updates leave the recorded debt too low, Neo raises it only when the payment records support the amount and the original sale has no money left. An unexplained shortage blocks payouts for review.
+
 A confirmed payout remains visible in the owner’s Paid history if a refund or chargeback reverses the underlying payment. The reversal and any money to recover appear separately.
 
 When a check or the kill switch stops a transfer before the marker, an operations admin can allow a new attempt on the payout operations page, with a note. That sends nothing: the payout is checked again and its owner must confirm it again. The operations scan reports any payout that is processing without an active attempt.
@@ -303,3 +692,70 @@ Retention capabilities remain Commerce features behind independent flags.
 - Personalisation cannot override the current explicit request or infer sensitive traits.
 
 Next: [Reliability, safety, and operations](06-reliability-safety-operations.md).
+
+### Private item proposals (#960)
+
+With a configured private site, send “Can the owner accept 330k?” with the versioned Neo
+listing link or tap **Ask to connect** on the listing. Enter and confirm the price privately.
+Without the link Neo asks for the listing. “My offers” opens the private inbox. Sign in,
+choose the conversation, then use **Counteroffer**, **Agree to discuss** or **Decline**.
+“Withdraw permission” and “Block buyer” guide you to the corresponding private controls.
+A WhatsApp message alone never changes a proposal or grants permission.
+
+A signed-in buyer can ask to connect or propose a price on an approved item that allows offers.
+The private inbox checks up to 20 conversations at a time. Follow its next cursor even on an
+empty page, since newer items can become unavailable. Only the signed-in parties can page through
+their conversations. A failed confirmation leaves the existing review in place.
+The owner may agree to discuss, decline or counter. Agreement creates no order or payment.
+Only in local tests can each party verify a separate contact with a test adapter. Both must review
+and approve the same pair of verified contacts before either can see the other’s detail.
+Changing a contact or revoking permission removes both approvals. Someone may keep a detail
+already seen. Blocking closes exchanges between the two people and suppresses their matches.
+Reporting is independent of blocking. Private outcomes do not change stock.
+
+In the local test site, open /interest and sign in separately from /sell. Choose a conversation
+to reply, verify a contact or review sharing. Confirm each decision on its review page. Reopen
+the conversation to see a mutually approved contact. An old conversation link still lets its
+participants report, block or revoke after a sale, without showing the item or contact.
+Staging sign-in is restricted to approved test participants. Contact sharing is unavailable there.
+
+## Football fixture questions
+
+No fixtures source is approved ([#688](https://github.com/r-scheele/Neo/issues/688)), so `fixture-turn.ts` answers a question
+such as “When is the next Champions League match?” by saying so. It gives no date or kickoff time, offers no View fixtures,
+Follow a team or postponement alerts, and, only where reminders work, shows how to set one with the person's own date and
+time. That reminder does not move if the match does. This reply is available only on enabled private routes. A message that opens with a
+reminder request stays with reminders; a later “remind me” gets this reply only when the time still depends on the fixture,
+and nothing is scheduled. “Can you remind me” followed
+directly by a time (“in 2 hours”, “tomorrow”, “at 8pm”) opens the ordinary reminder review, saved only on confirmation. The suggestion says times are Lagos time unless the person saved another zone. Video game and
+shopping messages are not fixture questions. To check it, run
+`test/fixture-turn.test.ts`.
+
+## "What are you currently doing for me?"
+
+`activityReply` in `whatsapp/neo-commerce/src/activity-turn.ts` answers this from stored records.
+The read-only reply is available on enabled Commerce WhatsApp routes in local, test and staging when private saved requests are enabled for this sender. Asking about activity preserves an unfinished personal sale or saved request, so the next answer still belongs to that task.
+
+Accepted messages, as the whole message, in any case: "what are you (currently) doing for me",
+"what are you working on / tracking / monitoring for me", "my activity" and "show my activity".
+Forwarded and non-text messages are ignored.
+
+| Section | What is listed |
+| --- | --- |
+| Saved requests | Open requests: waiting for confirmation, paused, or saved with the alert choice on record. An alert choice is not proof that an alert was sent. |
+| Your personal listings | Draft, paused and published items. A published item counts as live only if the public reader shows it. |
+| Home searches and home listings | Unfinished, active or paused searches and draft, in review or published homes. Both disappear at their expiry time, even if the stored status has not changed. |
+| Offer conversations | Counts only: waiting for your reply, waiting for the other person, agreed to discuss. Blocked and unavailable ones are left out. |
+
+Each section names at most five records and says how many more there are. The reply says that it
+does not cover orders, shop stock or support cases. The sender must be the active canonical
+participant on an enabled Commerce WhatsApp route. To check it, run
+`node --import tsx --test test/activity-turn.test.ts test/personal-whatsapp-entry.test.ts` from `platform/neo-api` with a test database.
+
+## Typed secrets
+
+A message that names a PIN, password, passcode, card code or similar, and holds a number or any word outside a short everyday list, is withheld whole: it is stored and sent on as `[REDACTED SECRET: …]`, the person is asked to send the request again without it, and nothing is done with the altered text. Questions and plain descriptions such as “my password is wrong” pass unchanged. Neo’s own button ids (property watch, reminder, notification, checkout, order acceptance and dispatch) are kept exactly, including digits that resemble a card number, only when the current reply itself carries them as its id. A reply label is never read as a button id, and a typed checkout, acceptance or dispatch id is removed. Pasted JSON fields, links and card numbers are cut precisely (`platform/neo-api/src/shared/secret-redaction.ts`).
+
+A withheld message reaches no model: not the planner, the reply writer, the checker, the assistant or offline replay, and not later as chat history, where Neo’s reply to it is left out as well. Offline quality grading skips these turns too. An attachment sent with it is never downloaded, even when a sale draft, product, return, receipt or Homes listing is waiting for one. A button title, file name or place name is cleaned the same way before the message is stored. `platform/neo-api/test/withheld-turn.test.ts` and `chat-photo.test.ts` check this beside ordinary messages and photos. Homes uses no model and answers a withheld message itself: nothing is saved and its current question stays open (`whatsapp/neo-homes/test/homes-conversation.test.ts`).
+
+This errs toward withholding: a product name or price beside the word “password” can be withheld too. It still misses a secret sent on its own in a later message, one named by a word the list does not cover, and one that is itself an everyday word. Photos are not read, and rows stored before this rule are not rewritten.

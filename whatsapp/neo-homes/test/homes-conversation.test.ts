@@ -1,6 +1,8 @@
+import "../../../platform/neo-api/test/support/block-network";
 import { confirmFixtureRentalCosts } from "../../../platform/neo-api/test/homes-rental-cost-fixture";
 import assert from "node:assert/strict";
 import test from "node:test";
+import { WITHHELD_MESSAGE, WITHHELD_IDENTITY_MESSAGE } from "../../../platform/neo-api/src/shared/secret-redaction";
 
 import { openTestDatabase, runMigrations } from "../../../platform/neo-api/src/shared/db";
 import type { UploadStorage } from "../../../platform/neo-api/src/shared/uploads";
@@ -275,4 +277,63 @@ test("a template quick reply normalises to interactive and is accepted by the Ho
   } finally {
     await db.close();
   }
+});
+
+test("Homes withheld answers leave the listing, photo request and renter search intact", async t => {
+  const db = openTestDatabase();
+  t.after(() => db.close());
+  await runMigrations(db);
+  let downloads = 0, saves = 0, sequence = 0;
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 0xdb]);
+  const owner = "+2348000000052", renter = "+2348000000053";
+  const turn = (phone: string, body: string, kind?: "image" | "video" | "location") => {
+    const id = "intake-" + ++sequence;
+    return processHomesConversation(db, {
+      tenantId: "neo-homes", routeId: "homes-primary", conversationIdentity: "homes-primary:" + phone,
+      sourceEventId: id, traceId: id, now: "2026-08-03T12:00:00.000Z",
+      event: { eventId: id, providerMessageId: id, fromPhoneNumber: phone, body, messageType: kind ?? "text",
+        location: kind === "location" ? { latitude: 9.08, longitude: 7.48 } : undefined,
+        media: kind && kind !== "location" ? { id, kind } : undefined, rawPayload: {} },
+      provider: { ...mockWhatsAppProvider, async downloadMedia() {
+        downloads++;
+        return { data: jpeg, contentType: "image/jpeg", fileName: "inside.jpg" };
+      } },
+      uploadStorage: { async get() { return jpeg; }, async put() { saves++; }, async remove() {} },
+    });
+  };
+  const snapshot = async () => [
+    await db.query("SELECT * FROM homes_listings"),
+    await db.query("SELECT * FROM homes_listing_media"),
+    await db.query("SELECT * FROM homes_search_subscriptions"),
+  ];
+  const withheld = async (phone: string, kind?: "image" | "video") => {
+    const before = await snapshot();
+    for (const marker of [WITHHELD_MESSAGE, WITHHELD_IDENTITY_MESSAGE]) {
+      const reply = await turn(phone, marker, kind);
+      assert.equal(downloads, 0);
+      assert.equal(saves, 0);
+      assert.equal(reply.writes, 0);
+      assert.match(reply.message.body!, /send.*again.*without/i);
+      assert.deepEqual(await snapshot(), before);
+    }
+  };
+  await turn(owner, "I'm moving out");
+  await withheld(owner);
+  await turn(owner, "Wuse 2, Abuja");
+  assert.equal((await snapshot())[0]![0]?.area_label, "Wuse 2, Abuja");
+  await turn(owner, "", "location");
+  for (const answer of ["Studio", "₦500,000 monthly", "1 month upfront", "No fees"]) await turn(owner, answer);
+  assert.match((await turn(owner, "2026-10-01")).message.body!, /interior photo/i);
+  await turn(owner, "Add photo");
+  await withheld(owner, "image");
+  await withheld(owner, "video");
+  assert.match((await turn(renter, "Find an apartment")).message.body!, /what type of apartment/i);
+  await withheld(renter);
+  assert.match((await turn(renter, "Studio")).message.body!, /which area/i);
+  await turn(renter, "Gwarinpa, Abuja");
+  assert.equal((await snapshot())[2]![0]?.area_label, "Gwarinpa, Abuja");
+  assert.match((await turn(owner, "inside", "image")).message.body!, /exterior|surroundings/i);
+  assert.equal(downloads, 1);
+  assert.equal(saves, 1);
+  assert.equal((await snapshot())[1]!.length, 1);
 });
