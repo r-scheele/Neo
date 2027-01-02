@@ -93,7 +93,7 @@ import { bindChoices, choiceSubjectVersion, isBoundControlId, resolveBoundChoice
 import { AsyncLocalStorage } from "node:async_hooks";
 
 const CONVERSATION_HISTORY_MAX_AGE_MS = 90 * 86_400_000;
-export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v22" as const;
+export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v24" as const;
 
 const SHOP_PRODUCTS_CHOICE: FeatureChoice = { feature: "shopping", id: "Shop products", title: "Shop products" };
 
@@ -864,14 +864,14 @@ export async function ingestWhatsAppWebhook(
   const canStartPrivateTurn = canRoutePrivateTurn && privateEnabled;
   const ordinaryPrivateTurn = (turn: WhatsAppInboundWebhookEvent) => preparePrivateTurn(db, turn, now, {
     ...input, focus: existingSession && { sessionId: existingSession.id, current: sale?.commerceState?.focus },
-    // The planner only says whether the person is leaving their home search for later. Otherwise, or when it fails, the home answer stands.
-    leavesHome: async () => {
-      if (conversationSupportHold || lexicalSupportRequested || input.lateEvent || event.forwarded || hasSensitiveIdentityEvent(event)) return false;
+    // The planner only says whether the person is leaving their home search for later or ending it. Otherwise, or when it fails, the home answer stands.
+    setsHomeAside: async () => {
+      if (conversationSupportHold || lexicalSupportRequested || input.lateEvent || event.forwarded || hasSensitiveIdentityEvent(event)) return;
       try {
         await readOpenItems();
         const plan = withinCapabilities(await conversationPlanner.plan({ ...plannerInput, body: turn.body }), offered);
-        return plan.purpose === "leave_home" && choosesOnlyPurpose(plan);
-      } catch { return false; }
+        return (plan.purpose === "leave_home" || plan.purpose === "stop_home") && choosesOnlyPurpose(plan) ? { purpose: plan.purpose, item: plan.openItem } : undefined;
+      } catch { return; }
     },
   });
   let privateTurn = canStartPrivateTurn && !cancelSale && !ownListing
@@ -1133,8 +1133,8 @@ export async function ingestWhatsAppWebhook(
   const sellerContact = openTurn && !event.forwarded
     && /^(?:(?:please|can you|could you|abeg|help me) )*(?:contact|message|ask|call) (?:the |this |that )?(?:seller|vendor)\b/i.test(event.body?.trim().replace(/\s+/g, " ") ?? "");
   // Only an unclaimed text turn can use this hint. Never pass a predicted action to a writer.
-  // With no home open there is none to change, so a plan that says so gets an ordinary answer.
-  const purpose = TURN_PURPOSES.find(value => value === plan.purpose && (value !== "change_home" || plannerInput.openItems?.length));
+  // With no home open there is none to change or stop, so a plan that says so gets an ordinary answer.
+  const purpose = TURN_PURPOSES.find(value => value === plan.purpose && (!["change_home", "stop_home"].includes(value) || plannerInput.openItems?.length));
   // Asked to confirm a payment or order that did not happen: code says no, so no draft, list of abilities or step stands in for it.
   const unprovenPayment = purpose === "unproven_payment" && openTurn && !event.forwarded && !navigation && !itemSearch
     && plan.intent === "unknown" && plan.action === "none" && plan.selectionIndex === 0 && !plan.semanticDelta && !plannerRecovery
@@ -1144,7 +1144,7 @@ export async function ingestWhatsAppWebhook(
       && !savedRequestOwned && !privateReply && !jobTurn && !sellerContact && !priceSearch && !savedRequestPrompt
       && !requestedOrderRemedy && !nativeReturnContinuation && !nativePaymentReceipt && !explicitOrderTracking
       && !plannerRecovery) {
-    if (purpose === "resume_home" || purpose === "leave_home" || purpose === "change_home" || purpose === "request_home_alert") {
+    if (purpose === "resume_home" || purpose === "leave_home" || purpose === "change_home" || purpose === "stop_home" || purpose === "request_home_alert") {
       const { location: area, size: kind, maximumPriceNaira, otherWishes: others } = plan.extractedEntities ?? {};
       privateTurn = await preparePrivateTurn(db, event, now, input, purpose, { item: plan.openItem, area, kind, others, rent: maximumPriceNaira && maximumPriceNaira * 100 });
     }
@@ -10002,11 +10002,11 @@ function buyerReturnLaterRecapMessage(session: ChatSessionRecord, metadata: Chat
 /** The plan names a purpose and asks for nothing else: no task, tool, change, choice or question. */
 function choosesOnlyPurpose(plan: ConversationPlan): boolean {
   // Neo answers this one with its own question, so the planner may also say that something is missing or needs a yes.
-  const asksAnyway = plan.purpose === "change_home";
+  const asksAnyway = plan.purpose === "change_home" || plan.purpose === "stop_home";
   return plan.intent === "unknown" && !plan.semanticDelta && !plan.requiredTools?.length
     && !plan.intents?.some(intent => intent.type !== "unknown" && intent.type !== "general_conversation")
     && (!plan.conversationalAct || plan.conversationalAct === "none" || plan.conversationalAct === "chat"
-      || (plan.purpose === "leave_home" && plan.conversationalAct === "closing"))
+      || ((plan.purpose === "leave_home" || plan.purpose === "stop_home") && plan.conversationalAct === "closing"))
     && (asksAnyway || plan.defaultedClarification || (!plan.needsClarification && !plan.clarificationQuestion?.trim()))
     && (asksAnyway || (!plan.missingInformation?.length && !plan.requiresConfirmation)) && !plan.confirmationProvided && !plan.proposedStateChanges?.length
     && plan.action === "none" && plan.selectionIndex === 0;
@@ -13018,7 +13018,7 @@ function conversationPlannerMessages(input: ConversationPlannerInput): Array<{ r
           requiresConfirmation: "boolean for consequential actions",
           confirmationProvided: "boolean; true only when the latest user message explicitly confirms the consequential action",
           responsePlan: "short factual reply plan after tool results",
-          purpose: "Use resume_home only to explicitly return to a rental search now, leave_home when they want to leave a rental search for another time and ask for nothing else, such as a reminder (stopping or pausing alerts is not leave_home), change_home when openItems shows a home and they say what area, size or rent they want for it now, however they put it, including as an answer to what Neo is waiting for (ending the search is not change_home), request_home_alert to ask for future rental matches, request_reminder for a timed reminder, unclear_action for an unresolved request to change a saved activity or arrange future contact, unproven_payment when they ask Neo to confirm, approve, mark or record a payment or order that they say did not happen or cannot show, or ask whether Neo would. Someone who says they paid and wants it checked is not unproven_payment. Use answer for advice, status, quoted text and all other turns. Never infer confirmation from a purpose.",
+          purpose: "Use resume_home only to explicitly return to a rental search now, leave_home when they want to leave a rental search for another time and ask for nothing else, such as a reminder (stopping or pausing alerts is not leave_home), change_home when openItems shows a home and they say what area, size or rent they want for it now, however they put it, including as an answer to what Neo is waiting for (ending the search is not change_home), stop_home when openItems shows a home and they no longer want Neo to look for it or message them about it, whatever the reason, such as having found a place or staying where they are (leaving it for another time is leave_home, and taking back only a change they asked for is not stop_home), request_home_alert to ask for future rental matches, request_reminder for a timed reminder, unclear_action for an unresolved request to change a saved activity or arrange future contact, unproven_payment when they ask Neo to confirm, approve, mark or record a payment or order that they say did not happen or cannot show, or ask whether Neo would. Someone who says they paid and wants it checked is not unproven_payment. Use answer for advice, status, quoted text and all other turns. Never infer confirmation from a purpose.",
           openItem: "id of the openItems entry the message is about, or an empty string when it is about none of them or you cannot tell. When Neo waits to hear which home a change is for, the id of the home they choose",
           conversationalAct: "about_neo for questions about Neo itself, chat for any other conversation that is not a task (including questions about the user themself), closing when the user is wrapping up, otherwise none; with buyer_discovery, about_neo or chat when the buying message also asks a question the search will not answer",
           catalogueOverview: "true when a buyer wants to see what is on Neo in general without naming a product or category",
