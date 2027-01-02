@@ -748,6 +748,8 @@ Refunds, reversals, and chargebacks trace back to the original allocation. Neo c
 
 Opening a refund or chargeback, or a question about one, holds the payout and cancels a transfer that has not started, in one transaction. The seller sees the payout as held, with the reason, on the web and in WhatsApp. A transfer that may have reached the provider keeps its state until the provider's result is known. If it was paid after all, the amount no longer covered becomes a negative balance for the seller.
 
+A Paystack dispute that nobody answers in time comes back as `auto-accepted` and counts as lost.
+
 Winning a chargeback returns the order to its earlier status only when no other chargeback, refund, or return holds it. The payout then goes through the normal checks again. Neo sends nothing until the owner asks for it again.
 
 ### Payouts
