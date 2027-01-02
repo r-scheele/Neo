@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import { execFile } from 'node:child_process';
 import { createHash, randomUUID } from 'node:crypto';
 import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
@@ -11,41 +12,44 @@ import { HOMES_MAX_VIDEO_BYTES } from './homes-listings';
 const run = promisify(execFile);
 const IMAGE_LIMIT = 5_000_000;
 const VIDEO_LIMIT = 16_000_000;
+const COPY_EDGE = 1_600;
+const COPY_STEP_MS = 5_000;
+// Each copy may hold a database connection while it is stored, so a rush must not take the whole pool.
+const MAX_COPIES_AT_ONCE = 3;
+let copiesInProgress = 0;
+const COPY_PAUSE_MS = 60_000;
+let copiesPausedAt = 0;
+const LATE_WRITE_MS = 60 * 60_000;
+const MAX_REMEMBERED_ORIGINALS = 5_000;
+// Photos whose copy is not better, by content hash, so they are not converted again on every view.
+const bestAsStored = new Set<string>();
+const COPY_RETRY_MS = 10 * 60_000;
+// When converting a photo last failed, by content hash, so one bad photo cannot slow every view of it.
+const conversionFailedAt = new Map<string, number>();
+// Turns the pixels the way the EXIF orientation tag asks, because copies carry no metadata.
+const UPRIGHT: Record<number, string> = { 2: 'hflip', 3: 'hflip,vflip', 4: 'vflip', 5: 'transpose=0', 6: 'transpose=1', 7: 'transpose=3', 8: 'transpose=2' };
 const CHAPTER_SECONDS = 60;
 const MAX_CHAPTERS = 20;
 export const chapterCount = (seconds: number) => Math.ceil(seconds / CHAPTER_SECONDS);
-export function photoCaptureDate(data: Buffer, type: string, now = new Date().toISOString()): string | undefined {
-  const dates = new Set<string>();
-  const readExif = (raw: Buffer) => {
-    try {
-      const tiff = raw.subarray(raw.subarray(0, 6).equals(Buffer.from('Exif\0\0')) ? 6 : 0);
-      if (tiff.length < 8 || tiff.length > 65_536) return;
-      const order = tiff.subarray(0, 2).toString('latin1');
-      if (order !== 'II' && order !== 'MM') return;
-      const u16 = (offset: number) => order === 'II' ? tiff.readUInt16LE(offset) : tiff.readUInt16BE(offset);
-      const u32 = (offset: number) => order === 'II' ? tiff.readUInt32LE(offset) : tiff.readUInt32BE(offset);
-      if (u16(2) !== 42) return;
-      const entry = (offset: number, tag: number) => {
-        if (offset < 8) return undefined;
-        const count = u16(offset);
-        if (count > 128 || offset + 2 + count * 12 > tiff.length) return undefined;
-        for (let i = 0; i < count; i++) { const at = offset + 2 + i * 12; if (u16(at) === tag) return at; }
-        return undefined;
-      };
-      const pointer = entry(u32(4), 0x8769);
-      if (pointer === undefined || u16(pointer + 2) !== 4 || u32(pointer + 4) !== 1) return;
-      const date = entry(u32(pointer + 8), 0x9003);
-      if (date === undefined || u16(date + 2) !== 2 || u32(date + 4) !== 20) return;
-      const at = u32(date + 8);
-      if (at < 8 || at + 20 > tiff.length || tiff[at + 19] !== 0) return;
-      const value = tiff.subarray(at, at + 19).toString('latin1');
-      if (!/^\d{4}:\d{2}:\d{2} \d{2}:\d{2}:\d{2}$/.test(value)) return;
-      const iso = value.slice(0, 10).replaceAll(':', '-') + 'T' + value.slice(11) + 'Z';
-      const parsed = new Date(iso);
-      if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 19) !== iso.slice(0, 19) || iso < '1900' || iso.slice(0, 10) > now.slice(0, 10)) return;
-      dates.add(iso.slice(0, 10));
-    } catch { /* Missing or malformed metadata leaves the capture date unknown. */ }
+function readTiff(raw: Buffer) {
+  const tiff = raw.subarray(raw.subarray(0, 6).equals(Buffer.from('Exif\0\0')) ? 6 : 0);
+  if (tiff.length < 8 || tiff.length > 65_536) return undefined;
+  const order = tiff.subarray(0, 2).toString('latin1');
+  if (order !== 'II' && order !== 'MM') return undefined;
+  const u16 = (offset: number) => order === 'II' ? tiff.readUInt16LE(offset) : tiff.readUInt16BE(offset);
+  const u32 = (offset: number) => order === 'II' ? tiff.readUInt32LE(offset) : tiff.readUInt32BE(offset);
+  if (u16(2) !== 42) return undefined;
+  const entry = (offset: number, tag: number) => {
+    if (offset < 8) return undefined;
+    const count = u16(offset);
+    if (count > 128 || offset + 2 + count * 12 > tiff.length) return undefined;
+    for (let i = 0; i < count; i++) { const at = offset + 2 + i * 12; if (u16(at) === tag) return at; }
+    return undefined;
   };
+  return { tiff, u16, u32, entry };
+}
+
+function eachExif(data: Buffer, type: string, readExif: (raw: Buffer) => void): void {
   if (type === 'image/jpeg' && data[0] === 255 && data[1] === 216) {
     for (let offset = 2; offset + 4 <= data.length;) {
       if (data[offset] !== 255) break;
@@ -67,13 +71,47 @@ export function photoCaptureDate(data: Buffer, type: string, now = new Date().to
       offset = end + (png ? 4 : length % 2);
     }
   }
+}
+
+function photoOrientation(data: Buffer, type: string): number {
+  let orientation = 1;
+  eachExif(data, type, raw => {
+    try {
+      const exif = readTiff(raw), at = exif?.entry(exif.u32(4), 0x0112);
+      if (exif && at !== undefined && exif.u16(at + 2) === 3 && exif.u16(at + 8) in UPRIGHT) orientation = exif.u16(at + 8);
+    } catch { /* Malformed metadata leaves the photo as stored. */ }
+  });
+  return orientation;
+}
+
+export function photoCaptureDate(data: Buffer, type: string, now = new Date().toISOString()): string | undefined {
+  const dates = new Set<string>();
+  eachExif(data, type, raw => {
+    try {
+      const exif = readTiff(raw);
+      if (!exif) return;
+      const { tiff, u16, u32, entry } = exif;
+      const pointer = entry(u32(4), 0x8769);
+      if (pointer === undefined || u16(pointer + 2) !== 4 || u32(pointer + 4) !== 1) return;
+      const date = entry(u32(pointer + 8), 0x9003);
+      if (date === undefined || u16(date + 2) !== 2 || u32(date + 4) !== 20) return;
+      const at = u32(date + 8);
+      if (at < 8 || at + 20 > tiff.length || tiff[at + 19] !== 0) return;
+      const value = tiff.subarray(at, at + 19).toString('latin1');
+      if (!/^\d{4}:\d{2}:\d{2} \d{2}:\d{2}:\d{2}$/.test(value)) return;
+      const iso = value.slice(0, 10).replaceAll(':', '-') + 'T' + value.slice(11) + 'Z';
+      const parsed = new Date(iso);
+      if (Number.isNaN(parsed.getTime()) || parsed.toISOString().slice(0, 19) !== iso.slice(0, 19) || iso < '1900' || iso.slice(0, 10) > now.slice(0, 10)) return;
+      dates.add(iso.slice(0, 10));
+    } catch { /* Missing or malformed metadata leaves the capture date unknown. */ }
+  });
   return dates.size === 1 ? [...dates][0] : undefined;
 }
 type SourceMedia = { id: string; tenant_id: string; storage_key: string; content_type: string; byte_size: number; content_sha256: string };
 export type MediaChapter = { id: string; chapter_index: number; start_seconds: number; duration_seconds: number; total_duration_seconds: number; storage_key: string; byte_size: number; content_sha256: string };
 
-async function registerDerivedKey(db: AppDatabase, media: SourceMedia, key: string): Promise<void> {
-  await db.execute('INSERT INTO homes_media_cleanup (storage_key,tenant_id,media_id,created_at) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING', [key, media.tenant_id, media.id, new Date().toISOString()]);
+async function registerDerivedKey(db: AppDatabase, media: SourceMedia, key: string, delayMs = 0): Promise<void> {
+  await db.execute('INSERT INTO homes_media_cleanup (storage_key,tenant_id,media_id,created_at) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING', [key, media.tenant_id, media.id, new Date(Date.now() + delayMs).toISOString()]);
 }
 
 async function retireDerivedKey(db: AppDatabase, media: SourceMedia, key: string): Promise<void> {
@@ -183,51 +221,158 @@ async function probe(path: string, format = 'mov'): Promise<{ duration: number; 
   return { duration, videoCodec: video.codec_name ?? '', audioCodec: audio?.codec_name, width: video.width, height: video.height };
 }
 
-async function validatePhoto(data: Buffer, type: 'image/jpeg' | 'image/png'): Promise<void> {
-  await withMediaFile(data, type === 'image/jpeg' ? 'jpg' : 'png', async input => {
-    const { stdout } = await run('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=codec_name,width,height', '-of', 'json', input], { timeout: 10_000, maxBuffer: 64_000, windowsHide: true });
-    const stream = (JSON.parse(stdout) as { streams?: { codec_name?: string; width?: number; height?: number }[] }).streams?.[0];
-    if (stream?.codec_name !== (type === 'image/jpeg' ? 'mjpeg' : 'png') || !stream.width || !stream.height || stream.width > 8192 || stream.height > 8192) throw new Error('Photo dimensions or codec unavailable');
-    await run('ffmpeg', ['-nostdin', '-v', 'error', '-xerror', '-i', input, '-frames:v', '1', '-f', 'null', '-'], { timeout: 10_000, maxBuffer: 64_000, windowsHide: true });
+type StillType = 'image/jpeg' | 'image/png';
+const stillExtension = (type: StillType) => type === 'image/jpeg' ? 'jpg' : 'png';
+
+async function probePhoto(input: string, type: StillType): Promise<{ width: number; height: number; pixels: string }> {
+  const { stdout } = await run('ffprobe', ['-v', 'error', '-select_streams', 'v:0', '-show_entries', 'stream=codec_name,width,height,pix_fmt', '-of', 'json', input], { timeout: 10_000, maxBuffer: 64_000, windowsHide: true });
+  const stream = (JSON.parse(stdout) as { streams?: { codec_name?: string; width?: number; height?: number; pix_fmt?: string }[] }).streams?.[0];
+  if (stream?.codec_name !== (type === 'image/jpeg' ? 'mjpeg' : 'png') || !stream.width || !stream.height || stream.width > 8192 || stream.height > 8192) throw new Error('Photo dimensions or codec unavailable');
+  return { width: stream.width, height: stream.height, pixels: stream.pix_fmt ?? '' };
+}
+
+async function decodePhoto(input: string): Promise<void> {
+  await run('ffmpeg', ['-nostdin', '-v', 'error', '-xerror', '-i', input, '-frames:v', '1', '-f', 'null', '-'], { timeout: 10_000, maxBuffer: 64_000, windowsHide: true });
+}
+
+async function validatePhoto(data: Buffer, type: StillType): Promise<void> {
+  await withMediaFile(data, stillExtension(type), async input => {
+    await probePhoto(input, type);
+    await decodePhoto(input);
   });
 }
 
-export async function preparedPhoto(db: AppDatabase, storage: UploadStorage, media: SourceMedia): Promise<{ storageKey: string; contentType: string; captureDate?: string }> {
+async function writeCopy(input: string, directory: string, format: string, timeout: number, turn?: string): Promise<Buffer> {
+  const output = join(directory, 'converted.jpg');
+  await run('ffmpeg', ['-nostdin', '-v', 'error', '-xerror', '-threads', '1', '-protocol_whitelist', 'file', '-f', format, '-i', input, '-frames:v', '1', '-vf', `scale='min(${COPY_EDGE},iw)':'min(${COPY_EDGE},ih)':force_original_aspect_ratio=decrease${turn ? `,${turn}` : ''}`, '-q:v', '5', '-y', output], { timeout, maxBuffer: 64_000, windowsHide: true });
+  const copy = safePhoto(await readFile(output), 'image/jpeg');
+  await validatePhoto(copy, 'image/jpeg');
+  return copy;
+}
+
+/** An upright copy of a sanitized JPEG or PNG, or nothing when the photo, now fully decoded, is better sent as it is. */
+async function smallerCopy(sanitized: Buffer, type: StillType, orientation: number): Promise<Buffer | undefined> {
+  return await withMediaFile(sanitized, stillExtension(type), async (input, directory) => {
+    const photo = await probePhoto(input, type);
+    // A JPEG copy cannot keep transparency, and palette or CMYK pixels may change colour.
+    const convertible = /^(?:yuvj?4(?:20|22|44|40)p|gray|rgb24)$/.test(photo.pixels);
+    if (!convertible || (Math.max(photo.width, photo.height) <= COPY_EDGE && orientation === 1)) {
+      await decodePhoto(input);
+      return undefined;
+    }
+    const copy = await writeCopy(input, directory, type === 'image/jpeg' ? 'jpeg_pipe' : 'png_pipe', COPY_STEP_MS, UPRIGHT[orientation]);
+    // A turned photo is shown upright even in the rare case that its copy is not smaller.
+    return orientation !== 1 || copy.length < sanitized.length ? copy : undefined;
+  });
+}
+
+/**
+ * The write happens while a database connection is held, so a silent object store must not keep it. A write that failed or
+ * was given up may still land, also after an error, so only `onLateSuccess` tells that the file exists. Storage trouble
+ * pauses new copies for a minute.
+ */
+async function putWithin(storage: UploadStorage, key: string, image: Buffer, limitMs: number, onLateSuccess: () => Promise<unknown>): Promise<void> {
+  const write = storage.put(key, { contentType: 'image/jpeg', data: image });
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([write, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error('Photo copy storage timed out')), limitMs); })]);
+  } catch (error) {
+    copiesPausedAt = Date.now();
+    void write.then(onLateSuccess).catch(() => undefined);
+    throw error;
+  } finally { clearTimeout(timer); }
+}
+
+function rememberBestAsStored(contentHash: string): void {
+  const [oldest] = bestAsStored;
+  if (bestAsStored.size >= MAX_REMEMBERED_ORIGINALS && oldest) bestAsStored.delete(oldest);
+  bestAsStored.add(contentHash);
+}
+
+function rememberFailedConversion(contentHash: string): void {
+  conversionFailedAt.delete(contentHash);
+  const [oldest] = conversionFailedAt.keys();
+  if (conversionFailedAt.size >= MAX_REMEMBERED_ORIGINALS && oldest) conversionFailedAt.delete(oldest);
+  conversionFailedAt.set(contentHash, Date.now());
+}
+
+/**
+ * Checks a stored photo and names the bytes to show. WebP always gets a JPEG copy. With `renterCopy`, a large or turned
+ * JPEG or PNG gets one too; if that copy cannot be made, the original is checked and shown. Leave it off where the
+ * original is needed, as inspectors and staff do.
+ */
+export async function preparedPhoto(db: AppDatabase, storage: UploadStorage, media: SourceMedia, renterCopy = false): Promise<{ storageKey: string; contentType: string; captureDate?: string }> {
   const original = await storage.get(media.storage_key);
   if (original.length !== Number(media.byte_size) || original.length > IMAGE_LIMIT || createHash('sha256').update(original).digest('hex') !== media.content_sha256) throw new Error('Photo bytes changed');
   const captureDate = photoCaptureDate(original, media.content_type);
   if (media.content_type !== 'image/webp') {
-    const sanitized = safePhoto(original, media.content_type);
-    await validatePhoto(sanitized, media.content_type as 'image/jpeg' | 'image/png');
-    return { captureDate, storageKey: media.storage_key, contentType: media.content_type };
+    const type = media.content_type as StillType, sanitized = safePhoto(original, type);
+    const unchanged = { captureDate, storageKey: media.storage_key, contentType: type };
+    if (renterCopy && !bestAsStored.has(media.content_sha256)) {
+      let started = false;
+      try {
+        const copy = await storedCopy(db, storage, media, async () => {
+          if (copiesInProgress >= MAX_COPIES_AT_ONCE || Math.abs(Date.now() - copiesPausedAt) < COPY_PAUSE_MS || Math.abs(Date.now() - (conversionFailedAt.get(media.content_sha256) ?? 0)) < COPY_RETRY_MS) throw new Error('No photo copy can be made now');
+          started = true;
+          copiesInProgress++;
+          try {
+            const copy = await smallerCopy(sanitized, type, photoOrientation(original, type));
+            conversionFailedAt.delete(media.content_sha256);
+            return copy;
+          } catch (error) { rememberFailedConversion(media.content_sha256); throw error; }
+        }, COPY_STEP_MS);
+        if (!copy) rememberBestAsStored(media.content_sha256);
+        return copy ? { captureDate, ...copy } : unchanged;
+      } catch { /* Without a copy, the original is checked and shown. */
+      } finally { if (started) copiesInProgress--; }
+    }
+    await validatePhoto(sanitized, type);
+    return unchanged;
   }
   if (original.length < 16 || original.toString('ascii', 0, 4) !== 'RIFF' || original.toString('ascii', 8, 12) !== 'WEBP') throw new Error('Invalid WebP');
+  const copy = await storedCopy(db, storage, media, () => withMediaFile(original, 'webp', (input, directory) => writeCopy(input, directory, 'webp_pipe', 10_000)));
+  return { captureDate, ...copy! };
+}
+
+/**
+ * With `putLimitMs` the caller has the original to fall back on, so nothing may keep it waiting. The cleanup row of its
+ * file then starts an hour ahead: a cleanup that ran before a slow write landed would drop the row and lose the file.
+ */
+async function storedCopy(db: AppDatabase, storage: UploadStorage, media: SourceMedia, make: () => Promise<Buffer | undefined>, putLimitMs?: number): Promise<{ storageKey: string; contentType: string } | undefined> {
+  const key = `homes/${media.tenant_id}/native/${media.id}/${randomUUID()}.jpg`;
+  let isStored = false;
+  // The file exists now, so the cleanup worker may take it if it is not used.
+  const dueNow = () => db.execute('UPDATE homes_media_cleanup SET created_at=$1 WHERE storage_key=$2 AND created_at>$1', [new Date().toISOString(), key]);
+  const removeLeftovers = async () => {
+    // Removing files can take seconds each, so this caller leaves them to the cleanup worker.
+    if (putLimitMs === undefined) await drainHomesMediaCleanup(db, storage, 20, 0);
+    else if (isStored) await dueNow();
+  };
   const existing = await db.queryOne<{ storage_key: string; content_sha256: string }>('SELECT storage_key,content_sha256 FROM homes_media_images WHERE tenant_id=$1 AND media_id=$2', [media.tenant_id, media.id]);
   if (existing) {
     try {
       const bytes = safePhoto(await storage.get(existing.storage_key), 'image/jpeg');
+      // The recorded hash is of bytes that were fully decoded before they were stored.
       if (createHash('sha256').update(bytes).digest('hex') !== existing.content_sha256) throw new Error('Converted photo changed');
-      await validatePhoto(bytes, 'image/jpeg');
-      return { captureDate, storageKey: existing.storage_key, contentType: 'image/jpeg' };
+      return { storageKey: existing.storage_key, contentType: 'image/jpeg' };
     } catch {
       await db.transaction(async tx => {
         await registerDerivedKey(tx, media, existing.storage_key);
         await tx.execute('DELETE FROM homes_media_images WHERE tenant_id=$1 AND media_id=$2', [media.tenant_id, media.id]);
       });
-      await drainHomesMediaCleanup(db, storage, 20, 0).catch(() => undefined);
+      await removeLeftovers().catch(() => undefined);
     }
   }
-  const image = await withMediaFile(original, 'webp', async (input, directory) => {
-    const output = join(directory, 'converted.jpg');
-    await run('ffmpeg', ['-nostdin', '-v', 'error', '-xerror', '-threads', '1', '-protocol_whitelist', 'file', '-f', 'webp_pipe', '-i', input, '-frames:v', '1', '-vf', "scale='min(1600,iw)':'min(1600,ih)':force_original_aspect_ratio=decrease", '-q:v', '5', '-y', output], { timeout: 10_000, maxBuffer: 64_000, windowsHide: true });
-    return safePhoto(await readFile(output), 'image/jpeg');
-  });
-  await validatePhoto(image, 'image/jpeg');
-  const key = `homes/${media.tenant_id}/native/${media.id}/${randomUUID()}.jpg`;
+  const image = await make();
+  if (!image) return undefined;
+  // Work that starts after the lock is released must not use the lock's database session.
+  const afterLock = AsyncLocalStorage.snapshot();
   try {
     const inserted = await db.withAdvisoryLock(`homes-derived:${key}`, async () => {
-      await registerDerivedKey(db, media, key);
-      await storage.put(key, { contentType: 'image/jpeg', data: image });
+      await registerDerivedKey(db, media, key, putLimitMs === undefined ? 0 : LATE_WRITE_MS);
+      if (putLimitMs === undefined) await storage.put(key, { contentType: 'image/jpeg', data: image });
+      else await putWithin(storage, key, image, putLimitMs, () => afterLock(dueNow));
+      isStored = true;
       return await db.transaction(async tx => {
         const current = await tx.queryOne<{ status: string }>('SELECT status FROM homes_listing_media WHERE tenant_id=$1 AND id=$2 FOR UPDATE', [media.tenant_id, media.id]);
         if (current?.status !== 'approved') throw new Error('Photo permission was revoked');
@@ -235,17 +380,19 @@ export async function preparedPhoto(db: AppDatabase, storage: UploadStorage, med
       });
     });
     if (inserted.changes !== 1) {
-      await drainHomesMediaCleanup(db, storage, 20, 0);
+      await removeLeftovers();
       const winner = await db.queryOne<{ storage_key: string }>('SELECT storage_key FROM homes_media_images WHERE tenant_id=$1 AND media_id=$2', [media.tenant_id, media.id]);
       if (!winner) throw new Error('Photo preparation changed');
-      return { captureDate, storageKey: winner.storage_key, contentType: 'image/jpeg' };
+      return { storageKey: winner.storage_key, contentType: 'image/jpeg' };
     }
     await retireDerivedKey(db, media, key);
+    // Erased in the meantime: the row is still there and should not wait.
+    if (putLimitMs !== undefined) await dueNow().catch(() => undefined);
   } catch (error) {
-    await drainHomesMediaCleanup(db, storage, 20, 0).catch(() => undefined);
+    await removeLeftovers().catch(() => undefined);
     throw error;
   }
-  return { captureDate, storageKey: key, contentType: 'image/jpeg' };
+  return { storageKey: key, contentType: 'image/jpeg' };
 }
 
 export async function preparedChapters(db: AppDatabase, storage: UploadStorage, media: SourceMedia, requestedIndex?: number): Promise<MediaChapter[]> {

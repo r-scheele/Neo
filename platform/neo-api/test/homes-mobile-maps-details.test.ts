@@ -9,9 +9,11 @@ import {
   addHomesListingMedia,
   createOrResumeHomesListingDraft,
   publishHomesListing,
+  rejectHomesListing,
   setHomesListingLocation,
   stageHomesListingPublication,
   updateHomesListingDetails,
+  withdrawHomesListing,
 } from "../src/homes/homes-listings";
 import {
   createOrResumeHomesSearchDraft,
@@ -37,6 +39,14 @@ import {
 import { homesMobileMapsDetailsHandler } from "../src/homes/mobile-maps-details/handler";
 import { homesMapPinDistanceCard, homesRouteDistanceAmenitiesCard } from "../src/homes/mobile-maps-details/cards";
 import type { HomesAmenitiesProviderAdapter, HomesRoutingProviderAdapter } from "../src/homes/mobile-maps-details/types";
+import { execFileSync } from "node:child_process";
+import { chmodSync, existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { homesNativeMediaResponse } from "../src/homes/homes-native-media";
+import { drainHomesMediaCleanup, preparedPhoto, safePhoto } from "../src/homes/homes-media-variants";
+import { deleteHomesParticipantData } from "../src/homes/homes-privacy";
+import { homesErasureAuthority } from "./homes-erasure-fixture";
 
 const TENANT = "neo-homes";
 const LISTING_PHONE = "+2348000000901";
@@ -670,6 +680,250 @@ test("MDP-CORR-03 fresh approved WebP and video prepare without a prior WhatsApp
     assert.ok((await db.query("SELECT id FROM homes_media_chapters")).length > 0);
     await db.execute("UPDATE homes_listings SET matched_video_permission = FALSE WHERE id = $1", [draft.id]);
     await assert.rejects(() => homesPrepareApartmentMedia(db, renter, match.id, ids[1]!, env, mediaStorage), /not available/);
+  } finally { await db.close(); }
+});
+
+
+/** Pictures with a red, green, blue and white corner (top left, top right, bottom left, bottom right). */
+function cornerPhoto(directory: string, name: string, width: number, height: number, pixels: string): Buffer {
+  const path = join(directory, name), w = width / 2, h = height / 2;
+  execFileSync("ffmpeg", ["-nostdin", "-v", "error", "-f", "lavfi", "-i", `color=c=red:s=${width}x${height},format=rgb24,drawbox=x=${w}:y=0:w=${w}:h=${h}:c=lime:t=fill,drawbox=x=0:y=${h}:w=${w}:h=${h}:c=blue:t=fill,drawbox=x=${w}:y=${h}:w=${w}:h=${h}:c=white:t=fill,noise=alls=12:allf=u`, "-frames:v", "1", "-pix_fmt", pixels, "-q:v", "2", "-y", path]);
+  return readFileSync(path);
+}
+
+/** Size and the corner colours in reading order, for example "RGBW". */
+function look(directory: string, data: Buffer): { width: number; height: number; corners: string } {
+  const path = join(directory, "look.img"); writeFileSync(path, data);
+  const [width, height] = execFileSync("ffprobe", ["-v", "error", "-show_entries", "stream=width,height", "-of", "csv=p=0", path]).toString().trim().split(",").map(Number);
+  const raw = execFileSync("ffmpeg", ["-nostdin", "-v", "error", "-noautorotate", "-i", path, "-vf", "format=gbrp,scale=2:2:flags=area", "-pix_fmt", "rgb24", "-f", "rawvideo", "-"]);
+  const corners = [0, 3, 6, 9].map((at) => { const [r, g, b] = [raw[at]! > 128, raw[at + 1]! > 128, raw[at + 2]! > 128]; return r && g && b ? "W" : r ? "R" : g ? "G" : b ? "B" : "?"; }).join("");
+  return { width: width!, height: height!, corners };
+}
+
+function withOrientation(photo: Buffer, orientation: number): Buffer {
+  const tiff = Buffer.alloc(26 + 24); tiff.write("MM"); tiff.writeUInt16BE(42, 2); tiff.writeUInt32BE(8, 4); tiff.writeUInt16BE(1, 8);
+  tiff.writeUInt16BE(0x0112, 10); tiff.writeUInt16BE(3, 12); tiff.writeUInt32BE(1, 14); tiff.writeUInt16BE(orientation, 18); tiff.write("PRIVATE_GPS_MARKER", 26);
+  const exif = Buffer.concat([Buffer.from("Exif\0\0"), tiff]), header = Buffer.from([255, 225, 0, 0]); header.writeUInt16BE(exif.length + 2, 2);
+  return Buffer.concat([photo.subarray(0, 2), header, exif, photo.subarray(2)]);
+}
+
+/** A PNG keeps the same tag in its own chunk, before the pixels. The checksum is not read. */
+function pngWithOrientation(photo: Buffer, orientation: number): Buffer {
+  const tiff = Buffer.alloc(26); tiff.write("MM"); tiff.writeUInt16BE(42, 2); tiff.writeUInt32BE(8, 4); tiff.writeUInt16BE(1, 8);
+  tiff.writeUInt16BE(0x0112, 10); tiff.writeUInt16BE(3, 12); tiff.writeUInt32BE(1, 14); tiff.writeUInt16BE(orientation, 18);
+  const start = Buffer.alloc(8); start.writeUInt32BE(tiff.length, 0); start.write("eXIf", 4);
+  return Buffer.concat([photo.subarray(0, 33), start, tiff, Buffer.alloc(4), photo.subarray(33)]);
+}
+
+/** Counts media processes and can break only the step that makes a copy. */
+function watchMediaTools(directory: string) {
+  const log = join(directory, "calls.log"), mode = join(directory, "mode"), previous = process.env.PATH;
+  writeFileSync(log, ""); writeFileSync(mode, "work");
+  for (const tool of ["ffmpeg", "ffprobe"]) {
+    const real = execFileSync("/bin/sh", ["-c", `command -v ${tool}`]).toString().trim();
+    writeFileSync(join(directory, tool), `#!/bin/sh\necho ${tool} >> "${log}"\ncase "$*" in *force_original_aspect_ratio*) case "$(cat "${mode}")" in fail) exit 1;; hang) exec sleep 60;; esac;; esac\nexec "${real}" "$@"\n`);
+    chmodSync(join(directory, tool), 0o755);
+  }
+  process.env.PATH = `${directory}:${previous}`;
+  return {
+    calls: () => { const count = readFileSync(log, "utf8").split("\n").length - 1; writeFileSync(log, ""); return count; },
+    set: (value: "work" | "fail" | "hang") => writeFileSync(mode, value),
+    restore: () => { process.env.PATH = previous; },
+  };
+}
+
+async function photoFixture(db: AppDatabase, person: string, files: { name: string; type: "image/jpeg" | "image/png"; data: Buffer }[]) {
+  const blobs = new Map<string, Buffer>();
+  const mediaStorage: UploadStorage = {
+    async get(key) { const data = blobs.get(key); if (!data) throw new Error("Missing photo"); return data; },
+    async put(key, input) { blobs.set(key, input.data); }, async remove(key) { blobs.delete(key); },
+  };
+  const lister = `+23480000093${person}`;
+  let draft = await seedListingDraft(db, lister);
+  const scope = { tenantId: TENANT, actorId: lister, ownerParticipantId: draft.ownerParticipantId, listingId: draft.id, conversationIdentity: `homes-primary:${lister}` };
+  const ids: Record<string, string> = {};
+  for (const [index, file] of files.entries()) {
+    const added = await addHomesListingMedia(db, mediaStorage, { ...scope, expectedVersion: draft.version, classification: index ? "interior" : "exterior", provider: "mock", providerMediaId: `${person}-${file.name}`, providerMessageId: file.name, sourceEventId: file.name, traceId: file.name, file: { data: file.data, contentType: file.type, fileName: file.name }, now: "2026-08-03T10:04:00.000Z" });
+    draft = { ...added.listing, ownerParticipantId: draft.ownerParticipantId }; ids[file.name] = added.media.id;
+  }
+  draft = { ...await confirmFixtureRentalCosts(db, scope), ownerParticipantId: draft.ownerParticipantId };
+  const review = await stageHomesListingPublication(db, { ...scope, expectedVersion: draft.version, sourceEventId: "media-review", traceId: "media-review", expiresAt: "2026-08-03T10:30:00.000Z", now: "2026-08-03T10:05:00.000Z" });
+  await publishHomesListing(db, { ...scope, token: review.token, confirmationEventId: "media-publish", traceId: "media-publish", now: "2026-08-03T10:06:00.000Z" });
+  const search = await seedSearch(db, `+23480000094${person}`); const match = await createMatch(db, draft.id, search.id);
+  await db.execute("UPDATE homes_listings SET expires_at = $1, matched_media_permission = TRUE WHERE id = $2", ["2030-01-01T00:00:00.000Z", draft.id]);
+  await db.execute("UPDATE homes_search_subscriptions SET expires_at = $1 WHERE id = $2", ["2030-01-01T00:00:00.000Z", search.id]);
+  const env = { ...readEnv({ APP_ENV: "test", APP_URL: "http://127.0.0.1:9093", DATABASE_URL: process.env.NEO_TEST_POSTGRES_URL, AUTH_SESSION_SECRET: "maps-media-test-only-signing-key" }), HOMES_ENABLED: true };
+  const prepare = async (name: string, from = mediaStorage) => new URL((await homesPrepareApartmentMedia(db, { tenantId: TENANT, participantId: search.participantId }, match.id, ids[name]!, env, from))[0]!.signedUrl!);
+  const open = async (url: URL) => { const response = await homesNativeMediaResponse(db, env, url, mediaStorage); return { ...response, body: response.body as Buffer }; };
+  const media = async (name: string) => (await db.queryOne<{ id: string; tenant_id: string; storage_key: string; content_type: string; byte_size: number; content_sha256: string }>("SELECT id, tenant_id, storage_key, content_type, byte_size, content_sha256 FROM homes_listing_media WHERE id = $1", [ids[name]!]))!;
+  const copies = async () => await db.query<{ media_id: string; storage_key: string }>("SELECT media_id, storage_key FROM homes_media_images WHERE media_id = ANY($1::text[])", [Object.values(ids)]);
+  const copyKeys = () => [...blobs.keys()].filter((key) => key.includes("/native/"));
+  return { blobs, mediaStorage, scope, ids, listingId: draft.id, prepare, open, media, copies, copyKeys };
+}
+
+test("Renter photos: copies for JPEG and PNG", { timeout: 240_000 }, async (t) => {
+  const db = openTestDatabase(); await runMigrations(db);
+  try {
+    await t.test("large JPEG and PNG are sent as one upright 1600 px copy, checked once; others stay as they are", async () => {
+      const directory = mkdtempSync(join(tmpdir(), "neo-photo-copies-"));
+      let tools: ReturnType<typeof watchMediaTools> | undefined;
+      try {
+        const large = cornerPhoto(directory, "large.jpg", 2400, 1800, "yuvj420p"), small = cornerPhoto(directory, "small.jpg", 1600, 1200, "yuvj420p");
+        execFileSync("ffmpeg", ["-nostdin", "-v", "error", "-i", join(directory, "large.jpg"), "-vf", "scale=1700:1275", "-q:v", "31", "-y", join(directory, "squeezed.jpg")]);
+        const squeezed = readFileSync(join(directory, "squeezed.jpg"));
+        const files = [
+          { name: "squeezed.jpg", type: "image/jpeg" as const, data: squeezed },
+          { name: "large.jpg", type: "image/jpeg" as const, data: withOrientation(large, 1) },
+          { name: "large.png", type: "image/png" as const, data: cornerPhoto(directory, "large.png", 1800, 1000, "rgb24") },
+          { name: "small.jpg", type: "image/jpeg" as const, data: withOrientation(small, 1) },
+          { name: "clear.png", type: "image/png" as const, data: cornerPhoto(directory, "clear.png", 1800, 200, "rgba") },
+        ];
+        const f = await photoFixture(db, "10", files);
+        tools = watchMediaTools(directory);
+        for (const [name, width, height] of [["large.jpg", 1600, 1200], ["large.png", 1600, 889]] as const) {
+          const original = files.find((file) => file.name === name)!.data;
+          const url = await f.prepare(name); assert.equal(tools.calls(), 4, "probe and convert, then check the copy");
+          const first = await f.open(url);
+          assert.equal(first.status, 200); assert.equal(first.contentType, "image/jpeg");
+          assert.equal(first.headers?.["Cache-Control"], "private, no-store");
+          assert.ok(first.body.length < original.length);
+          assert.equal(first.body.includes(Buffer.from("PRIVATE_GPS_MARKER")), false); assert.equal(first.body.includes(Buffer.from("Exif")), false);
+          assert.deepEqual(look(directory, first.body), { width, height, corners: "RGBW" }); tools.calls();
+          assert.ok((await f.open(await f.prepare(name))).body.equals(first.body));
+          assert.equal(tools.calls(), 0, "a checked copy is not decoded again");
+          const staff = await preparedPhoto(db, f.mediaStorage, await f.media(name));
+          assert.equal(staff.storageKey, (await f.media(name)).storage_key, "inspectors and staff keep the original");
+          tools.calls();
+        }
+        for (const name of ["small.jpg", "clear.png"]) {
+          const served = await f.open(await f.prepare(name));
+          assert.equal(tools.calls(), 2, "the same two checks as before");
+          assert.equal(served.contentType, files.find((file) => file.name === name)!.type);
+          assert.ok(served.body.equals(safePhoto(files.find((file) => file.name === name)!.data, served.contentType)), "the same bytes, not encoded again");
+          assert.deepEqual(look(directory, served.body).corners, "RGBW"); tools.calls();
+        }
+        for (const processes of [4, 2, 2]) {
+          const served = await f.open(await f.prepare("squeezed.jpg"));
+          assert.equal(tools.calls(), processes, "a photo whose copy is not smaller is converted once, then only checked");
+          assert.ok(served.body.equals(safePhoto(squeezed, "image/jpeg")));
+        }
+        assert.equal((await f.copies()).length, 2);
+      } finally { tools?.restore(); rmSync(directory, { recursive: true, force: true }); }
+    });
+
+    await t.test("every EXIF orientation comes out the right way up", async () => {
+      const directory = mkdtempSync(join(tmpdir(), "neo-photo-turns-"));
+      try {
+        const stored = cornerPhoto(directory, "stored.jpg", 1200, 900, "yuvj420p");
+        // How a viewer must show stored corners R G / B W for each tag, from the EXIF definition of row 0 and column 0.
+        const upright: Record<number, string> = { 2: "GRWB", 3: "WBGR", 4: "BWRG", 5: "RBGW", 6: "BRWG", 7: "WGBR", 8: "GWRB" };
+        const f = await photoFixture(db, "20", Object.keys(upright).map((tag) => ({ name: `turn-${tag}.jpg`, type: "image/jpeg" as const, data: withOrientation(stored, Number(tag)) })));
+        for (const [tag, corners] of Object.entries(upright)) {
+          const served = await f.open(await f.prepare(`turn-${tag}.jpg`));
+          const turned = Number(tag) >= 5;
+          assert.deepEqual(look(directory, served.body), { width: turned ? 900 : 1200, height: turned ? 1200 : 900, corners }, `orientation ${tag}`);
+        }
+        const png = await photoFixture(db, "21", [{ name: "turn.png", type: "image/png", data: pngWithOrientation(cornerPhoto(directory, "turn.png", 1200, 900, "rgb24"), 6) }]);
+        assert.deepEqual(look(directory, (await png.open(await png.prepare("turn.png"))).body), { width: 900, height: 1200, corners: upright[6] }, "a PNG is turned too");
+      } finally { rmSync(directory, { recursive: true, force: true }); }
+    });
+
+    await t.test("a copy that cannot be made or read falls back to the original, and two first views store one copy", async (part) => {
+      const directory = mkdtempSync(join(tmpdir(), "neo-photo-faults-"));
+      let tools: ReturnType<typeof watchMediaTools> | undefined;
+      try {
+        const large = cornerPhoto(directory, "large.jpg", 2400, 1800, "yuvj420p");
+        const f = await photoFixture(db, "30", [{ name: "large.jpg", type: "image/jpeg", data: large }]);
+        tools = watchMediaTools(directory);
+        const original = async (from = f.mediaStorage) => {
+          const served = await f.open(await f.prepare("large.jpg", from));
+          assert.equal(served.status, 200); assert.equal(look(directory, served.body).width, 2400);
+          assert.equal((await f.copies()).length, 0);
+        };
+        part.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+        const minutesLater = (minutes: number) => part.mock.timers.setTime(Date.now() + minutes * 60_000 + 1);
+        tools.set("fail"); await original();
+        minutesLater(10); tools.set("hang"); const started = performance.now(); await original(); assert.ok(performance.now() - started < 30_000, "a conversion that hangs for 60 seconds is stopped after 5");
+        minutesLater(9); tools.calls(); await f.prepare("large.jpg"); assert.equal(tools.calls(), 2, "the next view only checks the original, as before copies existed");
+        minutesLater(1); tools.set("work");
+        let removals = 0, tries = 0;
+        const full: UploadStorage = { ...f.mediaStorage, async put() { tries += 1; throw new Error("Storage is full"); }, async remove() { removals += 1; await new Promise(() => undefined); } };
+        await original(full); await original(full); assert.equal(tries, 1, "after storage trouble no copy is tried for a minute");
+        minutesLater(1); await original(full); assert.equal(tries, 2, "and then it is tried again");
+        assert.equal(removals, 0, "a viewer never waits for files to be removed");
+        const cleanUp = async () => await drainHomesMediaCleanup(db, f.mediaStorage, 20, 0);
+        const registered = async () => Boolean(await db.queryOne("SELECT storage_key FROM homes_media_cleanup WHERE storage_key = $1", [f.copyKeys()[0]!]));
+        // The answer is lost, but the file is there.
+        minutesLater(1); await original({ ...f.mediaStorage, async put(key, input) { await f.mediaStorage.put(key, input); throw new Error("Connection lost"); } });
+        await cleanUp(); assert.equal(f.copyKeys().length, 1); assert.ok(await registered(), "a failed write may still land, so its file stays registered");
+        minutesLater(61); await cleanUp(); assert.deepEqual(f.copyKeys(), [], "and is removed within the hour");
+        let land: () => Promise<void> = async () => undefined, end: () => void = () => undefined;
+        await original({ ...f.mediaStorage, put: (key, input) => new Promise<void>((resolve) => { land = () => f.mediaStorage.put(key, input); end = resolve; }) });
+        await cleanUp(); await land(); assert.equal(f.copyKeys().length, 1, "the write landed after a cleanup that came too early");
+        await cleanUp(); assert.ok(await registered(), "the file is still registered, also if this process stops now");
+        end(); for (let round = 0; round < 50 && f.copyKeys().length; round += 1) { await new Promise((resolve) => setTimeout(resolve, 100)); await cleanUp(); }
+        assert.deepEqual(f.copyKeys(), [], "and it is removed soon after the write ends");
+        minutesLater(1);
+        await Promise.all([f.prepare("large.jpg"), f.prepare("large.jpg")]);
+        const [copy, ...others] = await f.copies(); assert.ok(copy); assert.equal(others.length, 0);
+        await cleanUp(); assert.deepEqual(f.copyKeys(), [copy.storage_key], "the losing copy is removed by the cleanup job");
+        const url = await f.prepare("large.jpg");
+        assert.equal(look(directory, (await f.open(url)).body).width, 1600);
+        f.blobs.set(copy.storage_key, cornerPhoto(directory, "other.jpg", 1600, 1200, "yuvj420p"));
+        assert.equal(look(directory, (await f.open(url)).body).width, 2400, "another valid photo in its place is not served");
+        await db.execute("DELETE FROM homes_media_images WHERE media_id = $1", [f.ids["large.jpg"]!]); f.blobs.delete(copy.storage_key);
+        let writes = 0;
+        const rush = await Promise.all(Array.from({ length: 8 }, () => f.prepare("large.jpg", { ...f.mediaStorage, async put(key, input) { writes += 1; await new Promise((resolve) => setTimeout(resolve, 1_500)); await f.mediaStorage.put(key, input); } })));
+        assert.equal(rush.length, 8); assert.ok(writes >= 1 && writes <= 3, `${writes} of 8 viewers made a copy`);
+        const [winner, ...rest] = await f.copies(); assert.ok(winner); assert.equal(rest.length, 0);
+        // Losers that finish together can skip each other's rows, so a file may wait for the worker, but never unregistered.
+        for (const key of f.copyKeys()) if (key !== winner.storage_key) assert.ok(await db.queryOne("SELECT storage_key FROM homes_media_cleanup WHERE storage_key = $1", [key]), "a losing copy waits for the cleanup job");
+        await drainHomesMediaCleanup(db, f.mediaStorage, 20, 0);
+        const kept = winner.storage_key; assert.deepEqual(f.copyKeys(), [kept], "and the job removes it");
+        f.blobs.set(kept, Buffer.from("damaged"));
+        assert.equal(look(directory, (await f.open(url)).body).width, 2400, "an open link shows the original meanwhile");
+        assert.equal(look(directory, (await f.open(await f.prepare("large.jpg"))).body).width, 1600);
+        await cleanUp(); assert.equal(f.copyKeys().length, 1); assert.notEqual(f.copyKeys()[0], kept);
+        const damaged = large.subarray(0, large.length / 2);
+        f.blobs.set((await f.media("large.jpg")).storage_key, damaged);
+        await assert.rejects(() => f.prepare("large.jpg"), /bytes changed/, "a changed original is refused even when a copy exists");
+      } finally { tools?.restore(); rmSync(directory, { recursive: true, force: true }); }
+    });
+
+    await t.test("withdrawing, hiding, moderation and erasure block the copy, and erasure removes it", async () => {
+      const directory = mkdtempSync(join(tmpdir(), "neo-photo-privacy-"));
+      try {
+        const f = await photoFixture(db, "40", [{ name: "large.jpg", type: "image/jpeg", data: cornerPhoto(directory, "large.jpg", 2400, 1800, "yuvj420p") }]);
+        const url = await f.prepare("large.jpg"); assert.equal((await f.open(url)).status, 200);
+        const refused = async (reason: string) => {
+          const response = await f.open(url); assert.equal(response.status, 404, reason);
+          assert.equal(response.headers?.["Cache-Control"], "private, no-store");
+          await assert.rejects(() => f.prepare("large.jpg"), Error, reason);
+        };
+        await db.execute("UPDATE homes_listings SET matched_media_permission = FALSE WHERE id = $1", [f.listingId]); await refused("photo permission withdrawn");
+        await db.execute("UPDATE homes_listings SET matched_media_permission = TRUE WHERE id = $1", [f.listingId]); assert.equal((await f.open(url)).status, 200);
+        const [copy] = await f.copies();
+        for (const status of ["removed", "rejected"]) {
+          await db.execute("UPDATE homes_listing_media SET status = $1 WHERE id = $2", [status, f.ids["large.jpg"]!]); await refused(`photo ${status}`);
+          await db.execute("UPDATE homes_listing_media SET status = 'approved' WHERE id = $1", [f.ids["large.jpg"]!]);
+        }
+        const before = await db.queryOne<{ status: string }>("SELECT status FROM homes_listings WHERE id = $1", [f.listingId]);
+        for (const [end, name] of [[withdrawHomesListing, "listing withdrawn"], [rejectHomesListing, "listing rejected by staff"]] as const) {
+          await end(db, { ...f.scope, sourceEventId: name, traceId: name }); await refused(name);
+          await db.execute("UPDATE homes_listings SET status = $1 WHERE id = $2", [before!.status, f.listingId]);
+        }
+        // Erase the lister while another first view is storing its copy.
+        await db.execute("DELETE FROM homes_media_images WHERE media_id = $1", [f.ids["large.jpg"]!]); f.blobs.delete(copy!.storage_key);
+        let entered: () => void = () => undefined, release: () => void = () => undefined;
+        const writing = new Promise<void>((resolve) => { entered = resolve; }), hold = new Promise<void>((resolve) => { release = resolve; });
+        const pending = preparedPhoto(db, { ...f.mediaStorage, async put(key, file) { entered(); await hold; await f.mediaStorage.put(key, file); } }, await f.media("large.jpg"), true);
+        await writing;
+        await deleteHomesParticipantData(db, { tenantId: TENANT, participantId: f.scope.ownerParticipantId, actorId: f.scope.actorId, sourceEventId: "erase", traceId: "erase", authority: await homesErasureAuthority(db, TENANT, f.scope.ownerParticipantId) });
+        release(); await pending;
+        await drainHomesMediaCleanup(db, f.mediaStorage, 20, 0);
+        assert.equal((await f.copies()).length, 0); assert.deepEqual(f.copyKeys(), []); await refused("lister erased");
+      } finally { rmSync(directory, { recursive: true, force: true }); }
+    });
   } finally { await db.close(); }
 });
 
