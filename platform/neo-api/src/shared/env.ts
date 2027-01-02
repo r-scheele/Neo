@@ -114,6 +114,7 @@ export type RuntimeEnv = {
   STAGING_ALLOWED_RECIPIENT_PHONES?: string[];
   STAGING_OPEN_ACCESS_ENABLED?: boolean;
   STAGING_SAVED_REQUESTS_ENABLED?: boolean;
+  STAGING_NATIVE_PLANNER_ENABLED?: boolean;
   STAGING_PRIVATE_TURNS_ENABLED?: boolean;
   STAGING_PRIVATE_HOMES_ROUTE?: string;
   STAGING_REMINDER_ZERO_CHARGE?: string;
@@ -469,6 +470,7 @@ export function readEnv(source: EnvSource = envSourceFromDotEnv()): RuntimeEnv {
     CLOSED_BETA_PROVIDER_WRITES_ENABLED: closedBetaProviderWritesEnabled,
     STAGING_OPEN_ACCESS_ENABLED: stagingOpenAccessEnabled,
     STAGING_SAVED_REQUESTS_ENABLED: readBoolean(source.STAGING_SAVED_REQUESTS_ENABLED, false, "STAGING_SAVED_REQUESTS_ENABLED", issues),
+    STAGING_NATIVE_PLANNER_ENABLED: readBoolean(source.STAGING_NATIVE_PLANNER_ENABLED, false, "STAGING_NATIVE_PLANNER_ENABLED", issues),
     STAGING_PRIVATE_TURNS_ENABLED: readBoolean(source.STAGING_PRIVATE_TURNS_ENABLED, false, "STAGING_PRIVATE_TURNS_ENABLED", issues),
     STAGING_PERSONAL_ITEMS_ENABLED: stagingPersonalItemsEnabled,
     COMMERCE_OPEN_BETA_ENABLED: commerceOpenBetaEnabled,
@@ -767,6 +769,7 @@ export function hasStagingEnvironmentMarkers(source: EnvSource): boolean {
     || source.STAGING_ALLOWED_RECIPIENT_PHONES?.trim()
     || source.STAGING_ACKNOWLEDGED_SHARED_WABA_ID?.trim()
     || source.STAGING_SAVED_REQUESTS_ENABLED?.trim().toLowerCase() === "true"
+    || readBoolean(source.STAGING_NATIVE_PLANNER_ENABLED, false, "STAGING_NATIVE_PLANNER_ENABLED", [])
     || readBoolean(source.STAGING_PRIVATE_TURNS_ENABLED, false, "STAGING_PRIVATE_TURNS_ENABLED", [])
     || source.STAGING_OPEN_ACCESS_ENABLED?.trim().toLowerCase() === "true"
     || source.STAGING_PERSONAL_ITEMS_ENABLED?.trim().toLowerCase() === "true"
@@ -892,6 +895,7 @@ export function validateEnvironmentIsolation(env: RuntimeEnv): string[] {
     if (env.STAGING_ALLOWED_RECIPIENT_PHONES?.length) issues.add("STAGING_ALLOWED_RECIPIENT_PHONES");
     if (env.STAGING_ACKNOWLEDGED_SHARED_WABA_ID) issues.add("STAGING_ACKNOWLEDGED_SHARED_WABA_ID");
     if (env.STAGING_SAVED_REQUESTS_ENABLED) issues.add("STAGING_SAVED_REQUESTS_ENABLED");
+    if (env.STAGING_NATIVE_PLANNER_ENABLED) issues.add("STAGING_NATIVE_PLANNER_ENABLED");
     if (env.STAGING_PRIVATE_TURNS_ENABLED) issues.add("STAGING_PRIVATE_TURNS_ENABLED");
     if (env.STAGING_OPEN_ACCESS_ENABLED) issues.add("STAGING_OPEN_ACCESS_ENABLED");
     if (env.STAGING_PERSONAL_ITEMS_ENABLED) issues.add("STAGING_PERSONAL_ITEMS_ENABLED");
@@ -916,6 +920,7 @@ export function validateEnvironmentIsolation(env: RuntimeEnv): string[] {
   if (!env.STAGING_OPEN_ACCESS_ENABLED
     && !env.CLOSED_BETA_PHONE_NUMBERS?.some(phone => env.STAGING_ALLOWED_RECIPIENT_PHONES?.includes(phone))) {
     if (env.STAGING_SAVED_REQUESTS_ENABLED) issues.add("STAGING_SAVED_REQUESTS_ENABLED");
+    if (env.STAGING_NATIVE_PLANNER_ENABLED) issues.add("STAGING_NATIVE_PLANNER_ENABLED");
     if (env.STAGING_PRIVATE_TURNS_ENABLED) issues.add("STAGING_PRIVATE_TURNS_ENABLED");
   }
   if ((!env.STAGING_OPEN_ACCESS_ENABLED && !env.STAGING_ALLOWED_RECIPIENT_PHONES?.length)
