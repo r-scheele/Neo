@@ -342,7 +342,7 @@ export const TURN_PURPOSES = ["answer", "resume_home", "leave_home", "change_hom
 
 export type ConversationPlan = {
   purpose?: typeof TURN_PURPOSES[number];
-  /** The `OpenItem.id` the message is about. A hint like the rest of the plan: code checks it against what is open. */
+  /** The `OpenItem.id` the message is about. A hint like the rest of the plan: an id that is not open counts as none. */
   openItem?: string;
   /** Set locally when the unknown-intent rule alone supplied the question. */
   defaultedClarification?: true;

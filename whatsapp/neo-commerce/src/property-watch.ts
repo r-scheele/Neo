@@ -116,6 +116,16 @@ const searchChange = defineDomainConfirmationRegistration<"homes", "change_searc
 const editButtons = (token: string) => ["Confirm change", "Keep old search"].map(title => ({
   title, id: "pw:edit:" + hash(token, title).slice(0, 32),
 }));
+// A change waits here while Neo asks which home it is for.
+const whichAnswer = /^(the new one|my saved search)[.!]?$/i;
+const whichHome = defineDomainConfirmationRegistration<"homes", "which_home", HomeDetails>({
+  schemaVersion: "neo-domain-confirmation-registration-v1", domain: "homes", actionContractVersion: "property-which-home-v1",
+  codecs: { which_home: { payloadSchemaVersion: "property-which-home-v1", validate({ areaLabel, maxRentMinorUnits }) {
+    if (isExactAddress(areaLabel) || (maxRentMinorUnits !== undefined && (!Number.isSafeInteger(maxRentMinorUnits) || maxRentMinorUnits <= 0))) throw new Error("Invalid property change.");
+  } } },
+});
+const whichScope = (input: Intent | Turn, userId: string) => ({ ...kindScope(input, userId), actionType: "which_home" as const });
+const whichButtons = (token: string) => ["The new one", "My saved search"].map(title => ({ title, id: "pw:which:" + hash(token, title).slice(0, 32) }));
 const namesHome = /\b(?:apartment|flat|house|home|rental|property|duplex|bungalow|studio|bed(?:room)?s?)\b/i;
 /** “Actually in Lekki” and “I meant Lekki” correct the area when what follows is written as a name. */
 function corrected(text: string) {
@@ -288,17 +298,25 @@ function merged(given: HomeDetails, { areaLabel, apartmentType, maxRentMinorUnit
   return { ...given, ...(areaLabel ? { areaLabel } : {}), ...(maxRentMinorUnits ? { maxRentMinorUnits } : {}), ...(preferences ? { preferences } : {}),
     ...(apartmentType ? { apartmentType: given.apartmentType ? changedHomeType(given.apartmentType, apartmentType) : apartmentType } : {}) };
 }
-/** What the planner understood, checked and without what is already known. */
-function wantedNow({ area, kind, rent }: HomeChange, known: HomeDetails, text: string, now: string): { said: HomeDetails; note: string } {
-  const said: HomeDetails = {}, notes: string[] = [];
-  if (/\s(?:or|and)\s|[/&;]/i.test(area ?? "")) notes.push("I can only check one area at a time. ");
-  else if (isExactAddress(area)) notes.push(noExactAddress);
-  else if (area && area.length <= 60 && !sameArea(area, known.areaLabel)) said.areaLabel = publicHomesAreaLabel(area);
-  const home = homeKind(kind), apartmentType = home && changedHomeType(known.apartmentType, home);
-  if (apartmentType && !sameArea(apartmentType, known.apartmentType)) said.apartmentType = apartmentType;
-  if (rent && rent !== known.maxRentMinorUnits) said.maxRentMinorUnits = rent;
-  if (extractHomesFollowUpDemandCriteria(text, now).criteria.hardRequirements) notes.push("I can’t save must-haves on this number yet. ");
-  return { said, note: notes.join("") };
+/** What the planner understood, checked. `note` says what was left out. */
+function checkedChange({ area, kind, rent }: HomeChange, text: string, now: string): { wanted: HomeDetails; note: string } {
+  const wanted: HomeDetails = {}, notes: string[] = [], place = area?.replace(/\s+/g, " ").trim(), home = homeKind(kind);
+  if (/ (?:or|and) |[/&;]/i.test(place ?? "")) notes.push("I can only check one area at a time. ");
+  else if (isExactAddress(place)) notes.push(noExactAddress);
+  else if (place && place.length <= 60) wanted.areaLabel = publicHomesAreaLabel(place);
+  if (home) wanted.apartmentType = home;
+  else if (kind?.trim()) notes.push("I don’t know that kind of home, so I left it out. ");
+  if (rent) wanted.maxRentMinorUnits = rent;
+  const { preferences, hardRequirements } = extractHomesFollowUpDemandCriteria(text, now).criteria;
+  if (preferences) wanted.preferences = preferences;
+  if (hardRequirements) notes.push("I can’t save must-haves on this number yet. ");
+  return { wanted, note: notes.join("") };
+}
+/** The part of `wanted` that is new for a home with these details. “Apartment” alone leaves the number of bedrooms open. */
+function newDetails(known: HomeDetails, wanted: HomeDetails): HomeDetails {
+  const type = wanted.apartmentType && changedHomeType(known.apartmentType, wanted.apartmentType);
+  const details = { ...wanted, apartmentType: type && !/^(?:flat|apartment|house|home)$/i.test(type) ? type : undefined };
+  return Object.fromEntries(Object.entries(details).filter(([key, value]) => value && String(value).toLowerCase() !== String(known[key as keyof HomeDetails]).toLowerCase()));
 }
 /** What a yes to Neo's question adds. */
 const confirmedBy = ({ area, other }: PromptPayload): Added => other ? { criteria: other, fresh: true, areaToConfirm: other.areaLabel ? undefined : area } : { criteria: area ? { areaLabel: area } : {} };
@@ -544,6 +562,7 @@ export async function propertyWatchIntent(db: AppDatabase, input: Intent): Promi
   if (supply(text) && isHousing(text)) return false;
   if (begins(text) || catalogue.test(text) || newRentalIntent(text)) return true;
   if (await nearbyAnswer(db, input)) return true;
+  if (whichAnswer.test(text)) return !!input.userId && !!input.homesBrowseTenantId && !!await findOpenDomainConfirmation(db, whichHome, whichScope(input, input.userId));
   if (!input.homesBrowseTenantId || !text || ![watch, cancel, updates, pause, resume, editRent, rentAnswer, editAnswer, /^(rent|buy|short stay|edit search|nearby areas|flexible|confirm watch|allow alerts|cancel watch|\d{4}-\d{2}-\d{2})$|\b(?:bedroom|flat|apartment|rent|budget)\b/i].some(r => r.test(text)) && !editsSearch(text, input.now)
     && !yes.test(text) && !no.test(text) && !refusesSave.test(text) && !readHomesDetails(text, input.now) && !shorterRent(text, input.now)) return false;
   const userId = input.userId ?? (await db.queryOne<{id:string}>("SELECT id FROM users WHERE phone_number=$1 AND identity_state='active'", [input.phone]))?.id;
@@ -592,15 +611,15 @@ const homeLimits = (home: HomeDetails) => [[home.apartmentType, home.areaLabel].
  */
 export async function openHomes(db: AppDatabase, input: Intent & { userId: string; now: string }): Promise<OpenItem[]> {
   const row = await current(db, input);
-  const latest = await db.query<{ action_type: string; payload: string; created_at: string; expires_at: string }>(`SELECT DISTINCT ON (action_type) action_type, canonical_payload_json AS payload, created_at, expires_at
+  const latest = await db.query<{ id: string; action_type: string; payload: string; created_at: string; expires_at: string }>(`SELECT DISTINCT ON (action_type) id, action_type, canonical_payload_json AS payload, created_at, expires_at
     FROM platform_pending_confirmations WHERE tenant_id=$1 AND domain='homes' AND actor_id=$2 AND session_id=$3 AND status='awaiting_confirmation'
-      AND subject_id=CASE WHEN action_type='property_kind' THEN $4 ELSE $5 END ORDER BY action_type, created_at DESC, id DESC`,
+      AND subject_id=CASE WHEN action_type IN ('property_kind','which_home') THEN $4 ELSE $5 END ORDER BY action_type, created_at DESC, id DESC`,
     [input.homesBrowseTenantId, input.userId, propertyWatchIdentity(input, input.userId), input.routeId, row && !row.ambiguous ? row.id : ""]);
   const choice = row && !row.ambiguous && row.step !== "results" ? await alertChoice(db, input.userId, input.now) : undefined;
   const asked = <T extends { version: number }>(action: string) => {
     const question = latest.find(({ action_type, expires_at }) => action_type === action && expires_at > input.now);
     const payload = question && JSON.parse(question.payload) as T;
-    return payload && (action === "property_kind" || payload.version === row?.version) ? payload : undefined;
+    return payload && (["property_kind", "which_home"].includes(action) || payload.version === row?.version) ? payload : undefined;
   };
   const items: OpenItem[] = [];
   const add = (id: string, label: string, waitingFor?: string) => items.push({ id, kind: "home_search", label, ...(waitingFor ? { waitingFor } : {}) });
@@ -620,17 +639,22 @@ export async function openHomes(db: AppDatabase, input: Intent & { userId: strin
         : kind.area ? "whether " + kind.area + " is the area" : missing.length ? "the " + listed.format(missing) : "whether to search for it");
   }
   const replace = asked<PromptPayload>("replace_search");
-  // “Don’t save it” ends this question, as it does when the answer comes.
-  const since = replace && latest.find(({ action_type }) => action_type === "replace_search")!.created_at;
-  if (replace && !(await previousTurns(db, input, 16)).some(turn => turn.created_at > since! && (!turn.body || refusesSave.test(turn.body)))) add("replacement_home", "another home they asked about, not saved: " + homeLimits(replace.given ?? {}), "whether it replaces the saved search");
+  if (replace && !await refusedSince(db, input, latest.find(({ action_type }) => action_type === "replace_search")!.created_at)) add("replacement_home", "another home they asked about, not saved: " + homeLimits(replace.given ?? {}), "whether it replaces the saved search");
   const rent = asked<{ version: number; amount: number }>("change_rent");
   if (rent) add("rent_change", "a change to the saved search, not made yet", "whether to change the rent limit to " + formatNaira(rent.amount) + " a year");
   const change = asked<{ version: number; edit: SearchEdit }>("change_search");
   if (change) add("search_change", "a change to the saved search, not made yet", "whether to change it to " + homeLimits(change.edit) + (change.edit.preferences ? ", with other preferences" : ""));
   const review = row?.step === "review" && choice !== "stopped" ? asked<PromptPayload>("property_watch") : undefined;
   if (review) add("home_alerts", "alerts for the saved search, not on yet", review.askPermission ? "whether to allow apartment alerts" : "whether to start the alerts");
+  // Right after “Which home do you mean?” Neo waits for one of these homes, and the change waits with the question.
+  const which = latest.find(({ action_type }) => action_type === "which_home"), unplaced = asked<HomeDetails & { version: number }>("which_home");
+  if (which && unplaced && await justAsked(db, input, questionMark(which.id))) for (const item of items)
+    if (["saved_home", "new_home", "replacement_home"].includes(item.id)) item.waitingFor = `whether the change they just asked for${homeLimits(unplaced) && ` (${homeLimits(unplaced)})`} is for this home`;
   return items;
 }
+/** “Don’t save it” ends the question whether another home replaces the saved search, as it does when the answer comes. */
+const refusedSince = async (db: AppDatabase, input: Intent, since: string) =>
+  (await previousTurns(db, input, 16)).some(turn => turn.created_at > since && (!turn.body || refusesSave.test(turn.body)));
 
 /** Neo is waiting for an answer about another home: its details, or whether it replaces the saved search. */
 function asksAboutHome(db: AppDatabase, input: Intent, userId: string, now: string) {
@@ -793,6 +817,112 @@ export async function propertyWatch(db: AppDatabase, input: Turn): Promise<Reply
   return reply;
 }
 
+type Row = Awaited<ReturnType<typeof current>>;
+type HomeQuestion = { area?: string; other?: HomeDetails; note?: string; first?: string };
+/** The question for the details of a home. What was given waits with it for a day, and no search is saved or changed. */
+async function askHome(db: AppDatabase, input: Turn, row: Row, given: HomeDetails, { area, other, note = "", first }: HomeQuestion = {}): Promise<Reply> {
+  const list = (home: HomeDetails) => [home.apartmentType, home.areaLabel, home.maxRentMinorUnits && "up to " + formatNaira(home.maxRentMinorUnits) + " a year", home.preferences && "preferably " + home.preferences].filter(Boolean).join(", ");
+  const kind = kindScope(input, input.userId), missing = missingDetails(given), confirms = !!area || !!other || !missing.length;
+  const question = other ? "Should I look for this: " + list(other) + "?" : area ? "Is “" + area + "” the area?" : missing.length ? "What " + listed.format(missing) + " should I check?" : note ? "Should I search without that?" : "Should I search for this?";
+  const body = first ?? (list(given) ? "So far I have: " + list(given) + ". " : "") + note + question;
+  const pending = await createDomainConfirmation(db, prompts, { ...kind, payload: { version: 1, given, ...(area ? { area } : {}), ...(other ? { other } : {}) }, displayedSummary: body,
+    expiresAt: new Date(Date.parse(input.now) + 24 * 60 * 60_000).toISOString(), now: input.now, idempotencyKey: kind.sessionId + ":" + input.eventId });
+  return { body: body + (row?.complete ? " Your " + row.area + " search is unchanged." : ""), choices: confirms ? [yesButton(pending.token)] : undefined };
+}
+
+const savedScope = (input: Turn, search: { id: string }) => ({ tenantId: input.homesBrowseTenantId!, actorId: input.userId, subjectId: search.id, sessionId: propertyWatchIdentity(input, input.userId), now: input.now });
+const inMinutes = (now: string, minutes: number) => new Date(Date.parse(now) + minutes * 60_000).toISOString();
+async function offerHomeChange(db: AppDatabase, input: Turn, search: HomesSearchSubscription, change: SearchEdit, leftOut = ""): Promise<Reply> {
+  const body = await browse(db, { ...search, ...change, maxRentPeriod: "annual" }, input.now)
+    + leftOut + " Change your search from " + search.areaLabel + " to this one? Reply “Confirm change” or “Keep old search”. Nothing has changed yet.";
+  const pending = await createDomainConfirmation(db, searchChange, { ...savedScope(input, search), actionType: "change_search", subjectType: "homes_search",
+    payload: { version: search.version, edit: change }, displayedSummary: body, expiresAt: inMinutes(input.now, 15),
+    idempotencyKey: "property-edit:" + search.id + ":" + input.eventId });
+  return { body, choices: editButtons(pending.token) };
+}
+/** A “keep” answer ends every change that waits for the saved search, so a later change does not bring one back. */
+async function dropChanges(db: AppDatabase, scope: ReturnType<typeof savedScope>) {
+  const rent = { ...scope, actionType: "change_rent" as const }, search = { ...scope, actionType: "change_search" as const };
+  const [rents, searches] = [await findOpenDomainConfirmation(db, rentChange, rent), await findOpenDomainConfirmation(db, searchChange, search)];
+  if (rents) await cancelDomainConfirmation(db, rentChange, { ...rent, token: rents.token });
+  if (searches) await cancelDomainConfirmation(db, searchChange, { ...search, token: searches.token });
+}
+function rememberHome(input: Turn, search: HomesSearchSubscription) {
+  if (!input.focus) return;
+  const expiry = Date.parse(input.now) + 24 * 60 * 60_000;
+  input.focus.next = recordFocus({ actorUserId: input.userId, chatSessionId: input.focus.sessionId, tenantId: input.homesBrowseTenantId!, routeId: input.routeId },
+    { kind: "home", id: search.id, version: search.version },
+    new Date(search.expiresAt ? Math.min(expiry, Date.parse(search.expiresAt)) : expiry).toISOString());
+}
+
+const severalSearches = { body: "You have more than one apartment search. I can’t select one here. Nothing changed. Say “Show me everything I’m tracking” to review them." };
+/**
+ * New details for a home Neo has open, as the planner understood them, or the answer to “Which home do you mean?” (`chosen`).
+ * It finds the home, adds what is new, shows the result and asks. Nothing is saved or changed here. Undefined when no home is open.
+ * There is the saved search and there is the other home: one Neo is still asking about, or one that may replace the saved search.
+ */
+async function changeHome(db: AppDatabase, input: Turn & { phone: string }, chosen: boolean, shown: { saved: boolean }): Promise<Reply | undefined> {
+  const text = input.text?.trim() ?? "", { userId, now } = input, tenantId = input.homesBrowseTenantId!;
+  const open = <T extends { confirmation: { expiresAt: string } }>(question: T | undefined) => question && question.confirmation.expiresAt > now ? question : undefined;
+  const which = open(await findOpenDomainConfirmation(db, whichHome, whichScope(input, userId)));
+  const answer = chosen && which ? whichButtons(which.token).find(c => input.choiceId ? c.id === input.choiceId : text.toLowerCase().startsWith(c.title.toLowerCase())) : undefined;
+  if (chosen && !answer) return stale;
+  const row = await current(db, input);
+  if (row?.ambiguous) return severalSearches;
+  const search = row?.complete ? await getHomesSearchOwned(db, { tenantId, actorId: userId, participantId: row.participant_id, subscriptionId: row.id, conversationIdentity: propertyWatchIdentity(input, userId) }) : undefined;
+  const scope = search && savedScope(input, search);
+  const live = <T extends { version: number }, Q extends { confirmation: PlatformConfirmation<"homes", string, T> }>(question: Q | undefined) =>
+    open(question)?.confirmation.payload.version === search?.version ? question : undefined;
+
+  const item = answer ? (answer.title === "The new one" ? "new_home" : "saved_home") : input.homeChange?.item ?? "";
+  const aboutSaved = ["saved_home", "search_change", "rent_change", "home_alerts"].includes(item), aboutOther = ["new_home", "replacement_home"].includes(item);
+  const prompt = await openPrompt(db, input, userId);
+  const replaceScope = scope && { ...scope, actionType: "replace_search" as const };
+  const offer = replaceScope && live(await findOpenDomainConfirmation(db, prompts, replaceScope));
+  const replacement = offer && !await refusedSince(db, input, offer.confirmation.createdAt) ? offer : undefined;
+  const replaces = !!replacement && (!prompt || item === "replacement_home"), other = replaces ? replacement : prompt;
+
+  const { wanted: saidNow, note } = checkedChange(answer ? {} : input.homeChange ?? {}, answer ? "" : text, now);
+  const kept = which && (answer || await justAsked(db, input, questionMark(which.confirmation.id))) ? which.confirmation.payload : {};
+  const wanted = merged(kept, saidNow);
+  if (search && other && !aboutSaved && !aboutOther && !(prompt && await justAsked(db, input, questionMark(prompt.confirmation.id)))) {
+    const { given, other: offered } = other.confirmation.payload, place = offered?.areaLabel ?? given?.areaLabel;
+    const body = note + "Which home do you mean: the new one" + (place ? " in " + place : "") + ", or your saved search in " + search.areaLabel + "? Nothing changed.";
+    const pending = await createDomainConfirmation(db, whichHome, { ...whichScope(input, userId), payload: wanted, displayedSummary: body, expiresAt: inMinutes(now, 15), now,
+      idempotencyKey: "property-which:" + propertyWatchIdentity(input, userId) + ":" + input.eventId });
+    return { body, choices: whichButtons(pending.token) };
+  }
+  if (which) await cancelDomainConfirmation(db, whichHome, { ...whichScope(input, userId), token: which.token, now });
+  if (answer && aboutOther && !other) return stale;
+
+  if (other && !(search && aboutSaved)) {
+    const { given: before = {}, area, other: offered } = other.confirmation.payload, question = other.confirmation;
+    // A complete home is only offered, so a correction changes the offer and a no keeps the details given before.
+    const offering = offered ?? (missingDetails(before).length ? undefined : before), said = newDetails(offering ?? before, wanted), home = merged(offering ?? before, said);
+    // From here this home has one question, like any other home that is not saved.
+    if (replaces) await cancelDomainConfirmation(db, prompts, { ...replaceScope!, token: other.token });
+    if (Object.keys(said).length) return offering || !missingDetails(home).length ? askHome(db, input, row, before, { area, other: home, note })
+      : askHome(db, input, row, home, { area: said.areaLabel ? undefined : area, note });
+    if (replaces) return askHome(db, input, row, before, { note });
+    const asksKind = question.payload.version === 0;
+    return { body: (note && question.displayedSummary.includes(note) ? "" : note || "I couldn’t tell what to add from that. ") + question.displayedSummary,
+      choices: asksKind ? buttons({ id: question.id, version: 0 }, "kind") : area || offering ? [yesButton(other.token)] : undefined };
+  }
+  if (!search || !scope) return;
+  if (await otherHomeSearch(db, userId, now)) return { body: "Which home search do you mean? Nothing changed." };
+  shown.saved = true;
+  rememberHome(input, search);
+  // “Three bedrooms”, then “and raise it to 1.5m”: the second adds to the change that still waits for an answer.
+  const searches = live(await findOpenDomainConfirmation(db, searchChange, { ...scope, actionType: "change_search" })), rents = live(await findOpenDomainConfirmation(db, rentChange, { ...scope, actionType: "change_rent" }));
+  const waiting = [searches && { at: searches.confirmation.createdAt, edit: searches.confirmation.payload.edit }, rents && { at: rents.confirmation.createdAt, edit: { maxRentMinorUnits: rents.confirmation.payload.amount } }]
+    .filter(change => change !== undefined).sort((a, b) => a.at.localeCompare(b.at)).reduce<HomeDetails>((home, { edit }) => ({ ...home, ...edit }), {});
+  const edit = merged(waiting, newDetails({ ...search, ...waiting }, wanted)), saved = summary(search);
+  if (Object.keys(newDetails(search, edit)).length) return offerHomeChange(db, input, search, { areaLabel: search.areaLabel!, ...edit }, note && " " + note.trim());
+  await dropChanges(db, scope);
+  return { body: note + (Object.keys(wanted).length ? "Your search has that already. Nothing changed. It is for a " + saved
+    : "What should I change: the area, number of bedrooms or yearly rent limit? Nothing has changed yet. Your search is for a " + saved) };
+}
+
 async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boolean }): Promise<Reply | undefined> {
   let text = input.text?.trim() ?? "";
   const tenantId = input.homesBrowseTenantId;
@@ -802,8 +932,11 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
   if (!tenantId && stopping) return { body: "I can’t check property watches on this number. Nothing was changed." };
   if (!tenantId) return begins(text) || catalogue.test(text) || newRentalIntent(text) ? { body: "I can’t check rentals on this number yet. Nothing was saved." } : undefined;
   const person = await notificationParticipant(db, input.userId);
-  if (!person || (!input.choiceId && supply(text) && isHousing(text))) return;
-  if (!input.choiceId && !input.homeChange && refusesSave.test(text)) {
+  if (!person) return;
+  const chosen = input.choiceId?.startsWith("pw:which:") || (!input.choiceId && whichAnswer.test(text));
+  if (input.homeChange || chosen) return changeHome(db, { ...input, phone: person.phone }, chosen, shown);
+  if (!input.choiceId && supply(text) && isHousing(text)) return;
+  if (!input.choiceId && refusesSave.test(text)) {
     const waiting = await openPrompt(db, input, input.userId);
     if (waiting) await cancelDomainConfirmation(db, prompts, { ...kindScope(input, input.userId), token: waiting.token, now: input.now });
     return { body: "Nothing was saved. Your searches and alerts are unchanged." };
@@ -841,7 +974,7 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
   const about = added ? "current" : await quotedSearch(db, { ...owner, text }, row);
   if (interest && about !== "other" && !await rentalContext(db, owner, row)) return;
   const editing = !added && await editsSaved(db, { ...owner, text }, row);
-  if (row?.ambiguous) return { body: "You have more than one apartment search. I can’t select one here. Nothing changed. Say “Show me everything I’m tracking” to review them." };
+  if (row?.ambiguous) return severalSearches;
   if (about === "elsewhere") return;
   if (about === "other") {
     shown.saved = true;
@@ -904,32 +1037,7 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
       expiresAt, now: input.now, idempotencyKey: kind.sessionId + ":" + input.eventId });
     return { body, choices: buttons({ id: pending.confirmation.id, version: 0 }, "kind") };
   }
-  // The question for the details of a home. What was given waits with it for a day, and no search is saved or changed.
-  const askDetails = async (given: HomeDetails, { area, other, note = "", first }: { area?: string; other?: HomeDetails; note?: string; first?: string } = {}): Promise<Reply> => {
-    const list = (home: HomeDetails) => [home.apartmentType, home.areaLabel, home.maxRentMinorUnits && "up to " + formatNaira(home.maxRentMinorUnits) + " a year", home.preferences && "preferably " + home.preferences].filter(Boolean).join(", ");
-    const missing = missingDetails(given), confirms = !!area || !!other || !missing.length;
-    const question = other ? "Should I look for this: " + list(other) + "?" : area ? "Is “" + area + "” the area?" : missing.length ? "What " + listed.format(missing) + " should I check?" : note ? "Should I search without that?" : "Should I search for this?";
-    const body = first ?? (list(given) ? "So far I have: " + list(given) + ". " : "") + note + question;
-    const pending = await createDomainConfirmation(db, prompts, { ...kind, payload: { version: 1, given, ...(area ? { area } : {}), ...(other ? { other } : {}) }, displayedSummary: body,
-      expiresAt: new Date(Date.parse(input.now) + 24 * 60 * 60_000).toISOString(), now: input.now, idempotencyKey: kind.sessionId + ":" + input.eventId });
-    return { body: body + (row?.complete ? " Your " + row.area + " search is unchanged." : ""), choices: confirms ? [yesButton(pending.token)] : undefined };
-  };
-  // The planner understood this as new details for an open home. Neo checks them, shows the result and asks. Nothing is saved or changed here.
-  const change = input.homeChange, aboutSaved = ["saved_home", "search_change", "rent_change", "home_alerts"].includes(change?.item ?? "");
-  const which = (place = "") => ({ body: "Which home do you mean: the new one" + place + ", or your saved search in " + row!.area + "? Nothing changed." });
-  if (change && prompt && !(row?.complete && (aboutSaved || change.item === "replacement_home"))) {
-    if (row?.complete && change.item !== "new_home" && !await justAsked(db, owner, questionMark(prompt.confirmation.id))) return which();
-    const { version, given: before = {}, area, other: offered } = prompt.confirmation.payload;
-    // A complete home is only offered, so a correction changes the offer and a no keeps the details given before.
-    const other = offered ?? (missingDetails(before).length ? undefined : before);
-    const { said, note } = wantedNow(change, other ?? before, text, input.now), home = merged(other ?? before, said);
-    if (Object.keys(said).length) {
-      if (other || !missingDetails(home).length) return askDetails(before, { area, other: home, note });
-      return askDetails(home, { area: said.areaLabel ? undefined : area, note });
-    }
-    return { body: (note || "I couldn’t tell what to add from that. ") + prompt.confirmation.displayedSummary,
-      choices: version === 0 ? buttons({ id: prompt.confirmation.id, version: 0 }, "kind") : area || other ? [yesButton(prompt.token)] : undefined };
-  }
+  const askDetails = (given: HomeDetails, question?: HomeQuestion) => askHome(db, input, row, given, question);
   let newSearch = !input.choiceId && !editing && begins(text);
   let given: HomeDetails = {};
   if (prompt) {
@@ -976,8 +1084,7 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
     criteria = { ...have, maxRentPeriod: "annual" };
   }
   if (!row && input.choiceId && !newSearch) return stale;
-  if (change && !row?.complete) return;
-  if (!replacing && !newSearch && !change && !input.choiceId && !stopping && !following && !interest && !editing && !editsNow
+  if (!replacing && !newSearch && !input.choiceId && !stopping && !following && !interest && !editing && !editsNow
       && (!row || !follows(row.step, text))) return;
   const conversationIdentity = propertyWatchIdentity(input, input.userId);
   const event = { tenantId, conversationIdentity, actorId: input.userId, sourceEventId: input.eventId, traceId: input.eventId, now: input.now };
@@ -1017,41 +1124,8 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
     !quoted || (quoted.marks.includes(questionMark(confirmation.id)) && quoted.body?.includes(confirmation.displayedSummary)) ? undefined
       : { body: "The message you replied to doesn’t show the open question, so nothing changed. This is the question:\n" + confirmation.displayedSummary, choices };
   const resultChoices = () => buttons(search, "results").filter(choice => delivery || choice.title !== "Notify me");
-  const remember = () => {
-    if (!input.focus) return;
-    const expiry = Date.parse(input.now) + 24 * 60 * 60_000;
-    input.focus.next = recordFocus({ actorUserId: input.userId, chatSessionId: input.focus.sessionId, tenantId, routeId: input.routeId },
-      { kind: "home", id: search.id, version: search.version },
-      new Date(search.expiresAt ? Math.min(expiry, Date.parse(search.expiresAt)) : expiry).toISOString());
-  };
-  const offerChange = async (change: SearchEdit, leftOut = ""): Promise<Reply> => {
-    const body = await browse(db, { ...search, ...change, maxRentPeriod: "annual" }, input.now)
-      + leftOut + " Change your search from " + search.areaLabel + " to this one? Reply “Confirm change” or “Keep old search”. Nothing has changed yet.";
-    const pending = await createDomainConfirmation(db, searchChange, { ...rentScope, actionType: "change_search", subjectType: "homes_search",
-      payload: { version: search.version, edit: change }, displayedSummary: body, expiresAt,
-      idempotencyKey: "property-edit:" + search.id + ":" + input.eventId });
-    return { body, choices: editButtons(pending.token) };
-  };
-  if (change) {
-    if (await otherHomeSearch(db, input.userId, input.now)) return { body: "Which home search do you mean? Nothing changed." };
-    const live = <T extends { version: number }>(open: { confirmation: PlatformConfirmation<"homes", string, T> } | undefined) =>
-      open && open.confirmation.expiresAt > input.now && open.confirmation.payload.version === search.version ? [open.confirmation] : [];
-    // Another home that may replace the saved one is offered again with the change.
-    const [replacing] = aboutSaved ? [] : live(await findOpenDomainConfirmation(db, prompts, { ...rentScope, actionType: "replace_search" }));
-    if (replacing) {
-      const home = replacing.payload.given!, { said, note } = wantedNow(change, home, text, input.now);
-      return change.item === "replacement_home" ? askDetails({}, { other: merged(home, said), note }) : which(" in " + home.areaLabel);
-    }
-    remember();
-    // “Three bedrooms”, then “and raise it to 1.5m”: the second adds to the change that still waits for an answer.
-    const changes = live(await findOpenDomainConfirmation(db, searchChange, { ...rentScope, actionType: "change_search" }));
-    const rents = live(await findOpenDomainConfirmation(db, rentChange, { ...rentScope, actionType: "change_rent" }));
-    const waiting: HomeDetails = Object.assign({}, ...[...changes, ...rents].sort((a, b) => a.createdAt.localeCompare(b.createdAt))
-      .map(({ payload }) => "edit" in payload ? payload.edit : { maxRentMinorUnits: payload.amount }));
-    const { said, note } = wantedNow(change, { ...search, ...waiting }, text, input.now), edit = merged(waiting, said);
-    if (!Object.keys(edit).length) return { body: note + "What should I change: the area, number of bedrooms or yearly rent limit? Nothing has changed yet. Your search is for a " + summary(search) };
-    return offerChange({ areaLabel: search.areaLabel!, ...edit }, note && " " + note.trim());
-  }
+  const remember = () => rememberHome(input, search);
+  const offerChange = (change: SearchEdit, leftOut?: string) => offerHomeChange(db, input, search, change, leftOut);
   if (input.choiceId?.startsWith("pw:rent:") || (!input.choiceId && rentAnswer.test(text))) {
     const pending = await findOpenDomainConfirmation(db, rentChange, { ...rentScope, actionType: "change_rent" });
     remember();
@@ -1062,7 +1136,7 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
     if (!choice) return stale;
     const bound = { ...rentScope, token: pending.token };
     if (choice.title === "Keep old rent") {
-      await cancelDomainConfirmation(db, rentChange, bound);
+      await dropChanges(db, rentScope);
       const back = await backToResults(["details"]);
       return { body: "I kept the original rent limit. " + summary(search), choices: back ? resultChoices() : undefined };
     }
@@ -1086,7 +1160,7 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
     if (!choice) return stale;
     const bound = { ...rentScope, token: pending.token };
     if (choice.title === "Keep old search") {
-      await cancelDomainConfirmation(db, searchChange, bound);
+      await dropChanges(db, rentScope);
       const back = await backToResults(["details"]);
       return { body: "I kept your search as it was. " + summary(search), choices: back ? resultChoices() : undefined };
     }
