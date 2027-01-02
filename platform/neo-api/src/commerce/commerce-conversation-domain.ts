@@ -157,7 +157,7 @@ export const COMMERCE_CONVERSATION_DOMAIN_REGISTRATION = defineDomainRuntimeRegi
   tools: COMMERCE_CONVERSATION_TOOL_REGISTRATION,
   capabilities: {
     planner: {
-      version: "neo-whatsapp-conversation-plan-v4",
+      version: COMMERCE_CONVERSATION_STATE_CONTRACT.plannerContractVersion,
       contract: {
         decision: "commerce_conversation_plan",
         authority: "proposal_only",

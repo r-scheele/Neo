@@ -17,7 +17,7 @@ const text=(message:string):HomesSupplyConversationResult=>({outcome:'homes_phot
    const permission = await reviewHomesMatchedMediaPermission(db,input,scope,actionType,body);
    if(!permission)return text('No published listing found in this chat.');
    if (permission.kind === 'confirmed') return {outcome:'homes_photos',writes:1,message:homesReply(actionType==='permit_matched_videos'?'Permission recorded for approved walkthrough videos, including their audio, to current matched renters.':'Permission recorded for approved photos only. You can separately allow approved walkthrough videos, including audio.',actionType==='permit_matched_videos'?[]:[{id:'share listing videos with matched renters',title:'Allow videos'}])};
-   return {outcome:'homes_media_permission_review',writes:1,message:{messageType:'interactive',body:permission.summary,interactive:{type:'button',body:permission.summary,buttons:[{id:permission.token,title:'Confirm permission'},{id:'homes:connection:not-now',title:'Not now'}]}}};
+   return {outcome:'homes_media_permission_review',writes:1,message:{messageType:'interactive',body:permission.summary,interactive:{type:'button',body:permission.summary,buttons:[{id:permission.token,title:'Confirm permission'},{id:`homes:connection:not-now:${permission.token.split(':')[3]}`,title:'Not now'}]}}};
   } catch{return text('This permission is stale, expired or not yours. No permission changed.');}
  }
  return await homesNativeMediaConversation(db,input,scope,matchId);

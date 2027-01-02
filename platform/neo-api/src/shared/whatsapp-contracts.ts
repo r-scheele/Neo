@@ -103,6 +103,8 @@ export type WhatsAppOutboundMessage = WhatsAppOutboundMessagePayload & {
   channelAddress?: { businessAccountId: string; phoneNumberId: string; routeId?: string };
   commandContext?: { commandId: string; idempotencyKey: string; attempt: number; timeoutMs: number; traceId: string; statusCallbackData?: string };
   deliveryFailureFallback?: WhatsAppOutboundMessagePayload;
+  /** The turn this reply joins, when it must not replace a reply of that turn which is still queued. */
+  alongsideEventId?: string;
 };
 
 export type WhatsAppOutboundDelivery = {

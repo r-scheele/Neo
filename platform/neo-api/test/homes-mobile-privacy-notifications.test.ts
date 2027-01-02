@@ -1,3 +1,4 @@
+import "./support/block-network";
 import { AsyncLocalStorage } from "node:async_hooks";
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";

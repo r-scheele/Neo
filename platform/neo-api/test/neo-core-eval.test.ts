@@ -43,7 +43,7 @@ test("programme pull requests evaluate Neo Core with mock providers and upload i
   assert.doesNotMatch(postgresJob, /\bsecrets\./);
   assert.ok(postgresJob.includes([
     "        id: neo-core-eval",
-    "        if: ${{ github.event_name == 'pull_request' && github.base_ref == 'programme/neo-core' }}",
+    "        if: ${{ matrix.shard == 1 && github.event_name == 'pull_request' && github.base_ref == 'programme/neo-core' }}",
     "        env:",
     "          NEO_TEST_POSTGRES_URL: ${{ env.POSTGRES_DATABASE_URL }}",
     "        run: npm run ai:eval:neo-core",

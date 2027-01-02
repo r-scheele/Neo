@@ -1,3 +1,4 @@
+import "./support/block-network";
 import { createPlatformLifecycleRecorder } from "../src/shared/platform/domain-observability";
 import { readQueueTrace } from "../src/shared/queue-observability";
 import assert from "node:assert/strict";

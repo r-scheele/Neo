@@ -13,6 +13,14 @@ One workspace, two products that share one identity and one database.
 
 WhatsApp is source in the backend TypeScript project, not separate runnable packages. Channel code uses platform domain services; canonical domain rules do not import channel rendering or state. Mobile uses authenticated HTTP. `mobile/neo-commerce` is a README-only placeholder excluded from workspaces and builds. Shared infrastructure and compositions remain under `platform/neo-api/src/shared` and `src/entry`. See `docs/SEPARATION.md`.
 
+## Public WhatsApp staging (#953, #1012)
+
+Standing decision, 31 December 2026. Everyone who messages Neo Test can use customer features.
+Keep Neo Test open as saved requests and personal items roll out. Never require a
+tester list, invitation, customer registration or staff grant for ordinary access. Keep ownership
+checks, listing moderation, staff permissions, consent, abuse controls and provider limits. Public
+access grants no spending or broadcast permission. Keep production and real transactions separate.
+
 ## Current local setup
 
 Local email/password accounts from the scaffold are gone. Sign-in is the canonical WhatsApp
@@ -67,6 +75,8 @@ Workspace shortcuts: `npm run dev:api`, `npm run dev:mobile`, `npm run typecheck
 - Notifications and payments are idempotent; provider callbacks are signature-verified before any write.
 - No secret in the app bundle. Keep values out of `EXPO_PUBLIC_*`, `.env` files are gitignored.
 - Migrations are additive and numbered; the canonical identity/data model is not duplicated.
+- Standing grant (2026-12-28): an agent may commit, push, open and merge its own pull request into
+  `programme/neo-core` once every CI check passes. `main` deploys production and stays outside this grant.
 - Never commit, push, open/ready/merge a PR, deploy, charge money, send real WhatsApp messages, or
   dispatch a real inspector without explicit human authorization covering the action. Record any
   applicable standing programme grant and preserve its limits.
@@ -86,3 +96,16 @@ The current acceptance matrix, native screenshots, check logs and independent re
 `/Users/Abdul/Desktop/code/task-evidence/neo-homes-resume-20261026/execution/`. The pre-move
 worktrees are preserved at `/Users/Abdul/.t3/worktrees/airbnb-clone/feat-neo-homes-mobile` and
 `/Users/Abdul/Desktop/code/worktrees/neo-homes-mobile` as history, not as the working tree.
+
+## One conversation across capabilities (#94, #509, #953)
+
+Neo owns the conversation. A capability cannot assign a general identity or take over ambiguous
+messages. Ask for clarification when several activities fit. Keep stored facts separate from current
+focus. Reuse authorised information and support interruption and resumption for every capability.
+A refused or failed operation must leave unrelated work intact and must never grant a role.
+
+Resolve buttons and typed replies through the same owner, record, version and expiry checks.
+Render only executable actions and require confirmation before consequential changes. Turn every
+confirmed incident into a regression test that checks the customer outcome and final provider payload.
+Compare maintained open-source alternatives before building new infrastructure. Keep public staging
+open and record real journey evidence separately from merges and simulated results.

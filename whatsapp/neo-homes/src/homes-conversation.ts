@@ -1,5 +1,6 @@
 import { formatNaira } from "../../../platform/neo-api/src/homes/homes-costs";
 import { amountUncertainty, localMoneyTokens, maskPeriods, negation, scanLocalValues, parseLocalDate } from "../../../platform/neo-api/src/shared/local-values";
+import { isWithheldMessage } from "../../../platform/neo-api/src/shared/secret-redaction";
 import { neoBrand } from "../../../platform/neo-api/src/shared/brand";
 import { confirmedChoices, neoIntroduction } from "../../../platform/neo-api/src/shared/confirmed-features";
 import { processHomesRenterConversation } from "./homes-renter-conversation";
@@ -11,6 +12,8 @@ import type { WhatsAppInboundWebhookEvent, WhatsAppOutboundMessagePayload, Whats
 import { processHomesDemandConversation, resolveHomesOfferTap } from "./homes-demand-conversation";
 import { processHomesConnectionConversation } from "./homes-connection-conversation";
 import { resolveHomesJourneyReply } from "./homes-offer-replies";
+import { routeHomesDecline } from "./homes-refusals";
+import { HOMES_ALERTS_PURPOSE, passHomesScreen, readHomesScreen, recordHomesReviewShown, retireHomesReview } from "./homes-offers";
 import { offerIdFromControlId } from "../../../platform/neo-api/src/shared/presentation";
 import { evaluateHomesListingMatches } from "../../../platform/neo-api/src/homes/homes-matching";
 import {
@@ -59,11 +62,36 @@ export type HomesConversationFeatures = {
   urgencyAccess?: boolean;
 };
 
-export async function processHomesConversation(
-  db: AppDatabase,
-  input: Parameters<typeof processHomesSupplyConversation>[1] & { features?: HomesConversationFeatures },
-): Promise<HomesSupplyConversationResult> {
+type HomesConversationInput = Parameters<typeof processHomesSupplyConversation>[1] & { features?: HomesConversationFeatures };
+
+function withheldReply() {
+  return result("homes_message_withheld", text("Please send your message or attachment again without passwords, PINs or verification codes. Nothing was saved."), undefined, 0);
+}
+
+export async function processHomesConversation(db: AppDatabase, input: HomesConversationInput): Promise<HomesSupplyConversationResult> {
+  if (isWithheldMessage(input.event.body)) return withheldReply();
+  const result = await routeHomesConversation(db, input);
+  // Whichever handler sent a review, a typed refusal can now answer it.
+  await recordHomesReviewShown(db, input, result.message, input.now ?? new Date().toISOString());
+  return result;
+}
+
+async function routeHomesConversation(db: AppDatabase, input: HomesConversationInput): Promise<HomesSupplyConversationResult> {
   input = { ...input, canonical: homesCanonicalEntry(input) };
+  const now = input.now ?? new Date().toISOString();
+  const screen = await readHomesScreen(db, input);
+  // The journey resolver retires its own offers on every turn; the alerts question is moved on here.
+  if (screen?.kind === "offer" && screen.offer.offer.purpose === HOMES_ALERTS_PURPOSE) await passHomesScreen(db, input, screen.offer, now);
+  // A review's buttons do not depend on this note, so any later turn retires it.
+  if (screen?.kind === "review") await retireHomesReview(db, input, screen.review, now);
+  const declined = await routeHomesDecline(db, input, screen, now);
+  if (declined) {
+    const next = { ...input, event: { ...input.event, body: declined.body } };
+    const answered = declined.owner === "supply" ? await processHomesSupplyConversation(db, next)
+      : declined.owner === "connection" ? await processHomesConnectionConversation(db, next)
+        : await processHomesDemandConversation(db, { ...next, skipOfferResolution: true });
+    if (answered) return answered;
+  }
   // Consume an engine-rendered offer tap before any vertical routing so a stale/foreign tap is
   // never read as free text by the supply, connection, or renter handlers.
   const journey = await resolveHomesJourneyReply(db, input);
@@ -77,6 +105,8 @@ export async function processHomesConversation(
   if (renter) return renter;
   const features = input.features ?? { supply: true, demand: true, matching: true };
   const body = input.event.body?.trim() ?? "";
+  // A publish review's own buttons belong to the listing even when a newer search draft is open.
+  if (features.supply && /^confirm:homes:publish_listing:/.test(body)) return await processHomesSupplyConversation(db, input);
   if (features.supply && (body.startsWith("homes:listing-relationship:") || (!isHomesDemandIntent(body) && isRentalListingDescription(body)))) return await processHomesSupplyConversation(db, input);
   if (features.matching) {
     const connection = await processHomesConnectionConversation(db, input);
@@ -124,6 +154,7 @@ export async function processHomesSupplyConversation(
     canonical?: CanonicalParticipantContext;
   },
 ): Promise<HomesSupplyConversationResult> {
+  if (isWithheldMessage(input.event.body)) return withheldReply();
   const now = input.now ?? new Date().toISOString();
   const body = input.event.body?.trim() ?? "";
   const existingParticipant = await findParticipant(db, input.tenantId, input.event.fromPhoneNumber);

@@ -1,3 +1,4 @@
+import "../../../platform/neo-api/test/support/block-network";
 import assert from "node:assert/strict";
 import test from "node:test";
 import { openTestDatabase, runMigrations } from "../../../platform/neo-api/src/shared/db";

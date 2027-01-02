@@ -28,14 +28,25 @@ All Neo-owned surfaces use the same parent Neo logo and mark. The adjacent produ
 
 ## Web design language
 
-Neo has two looks: one for pages people read, and one for shops, orders and tools.
+Neo has two looks: one for pages people read, and one for shops, orders and tools. Both use one type system.
+
+### Typography
+
+`platform/neo-api/src/shared/typography.ts` is the only place fonts and the type scale are defined. Every page puts `TYPOGRAPHY_CSS` first in its style block; the two landing files carry a `/* __NEO_TYPOGRAPHY__ */` line that the server replaces. The public registration form has a byte budget, so it takes only `NEO_FONT_SANS`.
+
+- Font: `-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, system-ui, "Helvetica Neue", Arial, sans-serif`. Apple devices show San Francisco with its optical sizes, Windows shows Segoe UI and Android shows Roboto. Nothing is downloaded, and no Apple font file is copied or served. Code uses the system monospace face.
+- Weights: 400 for text, 600 for headings, actions and emphasis.
+- Sizes follow apple.com: hero 40 to 80px, page titles 36 to 56px, section headings 32 to 48px, subheadings 20 to 24px, body 17px, secondary text 14px, captions 12px.
+- Letter spacing: at most -0.015em. System faces already adjust spacing by size.
+
+To check: `node --import tsx --test test/typography.test.ts` from `platform/neo-api`. It fails if a page declares its own web font, a heavier weight or tighter spacing. A new page with a style block must be added to its list.
 
 ### Public pages
 
 The homepage, the privacy, terms and data-deletion pages, and the docs guide share one look. `landing/landing-parent.html` holds it for the homepage. `platform/neo-api/src/shared/public-page.ts` holds the same values for `legal-pages.ts` and `documentation.ts`. Change both together. The rules are:
 
 - white page, near-black text, and space instead of boxes, dividers, shadows or panels;
-- Ojuju for the Neo name and page titles only, Source Sans 3 for everything else, and Geist Mono for code only;
+- the shared type system above, with the Neo name set in the same face beside the mark;
 - no small labels above headings, no all-capitals text, no number strips, no card grids and no blue;
 - one highlight: words a person would send to Neo sit in a green message bubble;
 - on wide screens a legal page puts each heading beside its text; on phones they stack;
@@ -48,7 +59,7 @@ The wording of the privacy policy and terms is legal text. A design change never
 Public store, product, checkout and order pages, protected buyer, seller and operations pages, and the local WhatsApp Lab use the shared primitives in `assets/web/neo-web-system.css`. Each surface keeps its own information architecture and functional controls; the shared file owns the visual contract, which is:
 
 - bright white and soft-grey surfaces with fine neutral borders and restrained shadows;
-- self-hosted Geist Sans and Geist Mono under the SIL Open Font License, medium-weight headings, compact uppercase labels, and a clear hierarchy;
+- the shared type system above, semibold headings, compact uppercase labels, and a clear hierarchy;
 - pill navigation and actions where the control is short, with larger cards reserved for real product proof or working tools;
 - Neo blue, Commerce orange, and Homes teal used as identity signals rather than full-page decoration;
 - functional screenshots, conversations, state, and evidence instead of decorative mock dashboards or invented proof;

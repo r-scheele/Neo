@@ -125,6 +125,12 @@ export async function boundOperatingCost(db: AppDatabase, input: RateKey & { occ
   [rate.id, input.quantity, fx]))!.bound;
 }
 
+/** Only for an attempt whose transport was never invoked: the hold is returned and no cost is recorded. */
+export async function releaseUnsentCostReservation(db: AppDatabase, sourceOperationId: string, attemptId: string) {
+  await db.execute(`UPDATE neo_cost_reservations SET settled_at=clock_timestamp(), released_at=clock_timestamp(),
+    release_reason='not_sent' WHERE source_operation_id=$1 AND attempt_id=$2 AND settled_at IS NULL`, [sourceOperationId, attemptId]);
+}
+
 export function reconcileOperatingReservation(db: AppDatabase, input: CostAttempt) {
   return db.transaction(async (tx) => {
     await lockCostScope(tx, input);
