@@ -271,13 +271,15 @@ A deletion can be blocked while it waits for something, usually the provider evi
 until the identity step finishes. So each run checks the steps that already completed again (`leftSinceCompleted`), and repeats one when
 chat, shopping records, preferences or a provider connection came back in the meantime. Files added later get their own step. A repeated
 step leaves a message in someone else's conversation alone, also when it mentions the number. Only the run that first erases the chat
-clears such mentions, also when a legal hold delayed it. If another request already erased the account, the number may belong to someone
+clears such mentions, also when a legal hold delayed it and the request was still open. If another request already erased the account, the number may belong to someone
 else by now, so the run does not use it. A message that arrives while the last run is working can still be kept; the run does not see it.
 
 A legal hold belongs to one request and one scope. A hold on the chat (`user:<id>`), the shopping records or the identity also covers what is
 added later. A hold on a file covers that file only, so a file added later needs its own hold. When a hold expires while the request is
 still open, the next run deletes what it kept. When the request is already completed, nothing happens until staff release the hold and run
-the request again. Provider evidence is not asked for again: it covers what the provider held when staff reviewed it, so staff check the
+the request again. For a chat that run is not enough yet: the account no longer has the number, so incoming messages, queued replies and
+mentions that are stored by number stay, although the request says completed (issue #1129). Staff do not treat such a chat as deleted.
+Provider evidence is not asked for again: it covers what the provider held when staff reviewed it, so staff check the
 provider shortly before the run that finishes the request.
 
 ### Ownership
