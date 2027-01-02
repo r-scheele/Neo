@@ -5,8 +5,10 @@ import { join } from "node:path";
 import test from "node:test";
 
 import { auditLogsForEntity } from "../src/shared/audit";
+import { attributeOrderToAffiliateLink, createAffiliateCampaign, createAffiliateLink } from "../src/commerce/affiliates";
 import { createProduct, createProductVariant, publishProduct } from "../src/commerce/catalog";
-import { createMerchant, createStore, createUser } from "../src/commerce/commerce";
+import { createMerchant, createStore, createUser, getMerchant, getUser } from "../src/commerce/commerce";
+import { createCreatorProfile } from "../src/commerce/creators";
 import { openDatabase, openTestDatabase, testPostgresDatabaseUrl, runMigrations, type AppDatabase } from "../src/shared/db";
 import {
   backfillConfirmedPaymentLedger,
@@ -18,6 +20,7 @@ import {
 import { createOrderFromVariant, transitionOrderStatus, type OrderRecord } from "../src/commerce/orders";
 import { initiatePayment, processPaymentWebhook, type PaymentRecord } from "../src/shared/payments";
 import { payoutLedgerForMerchant } from "../src/commerce/payouts";
+import { getSellerPayoutsPage } from "../src/entry/web";
 
 test("posts balanced capture allocation and derives payout only from released ledger balance", async () => {
   await withLedgerFixture(async (db, fixture) => {
@@ -64,6 +67,146 @@ test("posts balanced capture allocation and derives payout only from released le
     await assert.rejects(db.execute("DELETE FROM financial_journal_entries WHERE id = $1", [capture.entries[0]?.id]), /immutable/i);
     await assert.rejects(db.execute("UPDATE financial_accounts SET account_code = 'changed' WHERE id = $1", [capture.entries[0]?.account.id]), /immutable/i);
     await assert.rejects(db.execute("DELETE FROM financial_journal_transactions WHERE id = $1", [capture.id]), /immutable/i);
+  });
+});
+
+test("a repeat payouts view reads every order together and writes nothing", async () => {
+  await withLedgerFixture(async (db, fixture) => {
+    const merchant = await getMerchant(db, fixture.merchantId);
+    const session = { merchant, user: await getUser(db, merchant.ownerUserId) };
+    const repeatView = async () => {
+      const first = await getSellerPayoutsPage(db, session);
+      const before = await moneyRows(db);
+      const counted = countStatements(db);
+      assert.deepEqual(await getSellerPayoutsPage(counted.db, session), first);
+      assert.deepEqual(await moneyRows(db), before);
+      return counted.statements();
+    };
+    await confirmFixturePayment(db, fixture.order);
+    const one = await repeatView();
+    for (let index = 0; index < 3; index += 1) {
+      const { order } = await confirmFixturePayment(db, await createFixtureOrder(db, fixture));
+      if (index > 0) await completeOrder(db, order.id);
+    }
+    assert.equal(await repeatView(), one);
+  });
+});
+
+test("a payouts view syncs only the order that changed", async () => {
+  await withLedgerFixture(async (db, fixture) => {
+    const orders = [fixture.order, await createFixtureOrder(db, fixture), await createFixtureOrder(db, fixture)];
+    for (const order of orders) {
+      await confirmFixturePayment(db, order);
+      await completeOrder(db, order.id);
+    }
+    await payoutLedgerForMerchant(db, fixture.merchantId);
+    const changed = orders[1]!.id;
+    const changes: Array<[string, string]> = [
+      ["wording", "UPDATE payouts SET reason = 'older wording' WHERE order_id = $1"],
+      ["amount", "UPDATE payouts SET amount = amount + 1 WHERE order_id = $1"],
+      ["missing payout", "DELETE FROM payouts WHERE order_id = $1"],
+      ["missing audit row", "DELETE FROM audit_logs WHERE entity_type = 'payout' AND entity_id = (SELECT id FROM payouts WHERE order_id = $1)"],
+      ["older policy", "UPDATE audit_logs SET after_snapshot = replace(after_snapshot, 'platform-collected-ngn-v1', 'older') WHERE entity_id = (SELECT id FROM payouts WHERE order_id = $1)"],
+      ["return case", `INSERT INTO return_cases (id, order_id, buyer_id, merchant_id, type, status, buyer_claim, evidence_urls_json, created_at, updated_at)
+        SELECT 'case-' || id, id, buyer_id, merchant_id, 'damaged', 'closed', 'Broken', '[]', created_at, updated_at FROM orders WHERE id = $1`],
+    ];
+    for (const [name, sql] of changes) {
+      await db.execute(sql, [changed]);
+      const counted = countStatements(db);
+      const { items } = await payoutLedgerForMerchant(counted.db, fixture.merchantId);
+      const locked = new Set(counted.locks().filter((key) => key.startsWith("payout:")));
+      assert.deepEqual([...locked], [`payout:merchant:${fixture.merchantId}:${changed}`], name);
+      const payout = items.find((item) => item.order.id === changed)!.payout;
+      assert.deepEqual([payout.status, payout.amount], name === "return case" ? ["held", 0] : ["eligible", 10_000_00], name);
+      const settled = countStatements(db);
+      await payoutLedgerForMerchant(settled.db, fixture.merchantId);
+      assert.deepEqual(settled.locks(), [], `${name} is settled by one view`);
+    }
+  });
+});
+
+test("a payouts view still rejects damaged settlement records", async () => {
+  const journal = "(SELECT id FROM financial_journal_transactions WHERE idempotency_key = 'payment:' || $1 || ':KIND')";
+  const capture = journal.replace("KIND", "capture-allocation");
+  const release = journal.replace("KIND", "payable-release");
+  const damage: Array<[string, RegExp]> = [
+    [`UPDATE financial_journal_transactions SET policy_version = 'older' WHERE id = ${capture}`, /different posting/],
+    [`UPDATE financial_journal_transactions SET source_id = 'other' WHERE id = ${release}`, /different posting/],
+    [`UPDATE financial_journal_entries SET amount = amount + 1 WHERE entry_index = 2 AND journal_transaction_id = ${capture}`, /different posting/],
+    [`UPDATE financial_journal_entries SET direction = 'credit' WHERE entry_index = 0 AND journal_transaction_id = ${release}`, /different posting/],
+    [`DELETE FROM financial_journal_entries WHERE entry_index = 3 AND journal_transaction_id = ${capture}`, /different posting/],
+    [`UPDATE financial_accounts SET normal_side = 'debit' WHERE account_code = 'merchant_payable_held' AND $1 <> ''`, /different posting/],
+    [`INSERT INTO settlement_recovery_allocations SELECT 'damage', 'merchant', orders.merchant_id, 'NGN', payments.id, payments.id, 1, 'none', 'now'
+      FROM payments INNER JOIN orders ON orders.id = payments.order_id WHERE payments.id = $1`, /does not reconcile/],
+    ["UPDATE payments SET amount = amount + 1 WHERE id = $1", /does not match the order total/],
+    ["UPDATE payments SET currency = 'USD' WHERE id = $1", /transaction currency/],
+    ["UPDATE orders SET currency = 'USD' WHERE id = (SELECT order_id FROM payments WHERE id = $1)", /supports NGN only/],
+    ["UPDATE payouts SET currency = 'XXX' WHERE payment_id = $1", /Unsupported currency/],
+  ];
+  await withLedgerFixture(async (db, fixture) => {
+    const { order, payment } = await confirmFixturePayment(db, fixture.order);
+    await completeOrder(db, order.id);
+    const { items } = await payoutLedgerForMerchant(db, fixture.merchantId);
+    for (const [sql, error] of damage) {
+      await assert.rejects(db.transaction(async (transaction) => {
+        // Turns the immutability triggers off for this transaction only.
+        await transaction.execute("SET LOCAL session_replication_role = replica");
+        assert.ok((await transaction.execute(sql, [payment.id])).changes > 0, sql);
+        await transaction.execute("SET LOCAL session_replication_role = origin");
+        await payoutLedgerForMerchant(transaction, fixture.merchantId);
+      }), error, sql);
+      assert.deepEqual((await payoutLedgerForMerchant(db, fixture.merchantId)).items, items);
+    }
+  });
+});
+
+test("a payouts view notices every reason to sync again", async () => {
+  await withLedgerFixture(async (db, fixture) => {
+    const { order, payment } = await confirmFixturePayment(db, fixture.order);
+    await completeOrder(db, order.id);
+    await confirmFixturePayment(db, await createFixtureOrder(db, fixture));
+    const view = async (sql: string, id: string) => {
+      let seen: string[] = [];
+      await db.transaction(async (tx) => {
+        await tx.execute("SET LOCAL session_replication_role = replica");
+        assert.ok((await tx.execute(sql, [id])).changes > 0, sql);
+        await tx.execute("SET LOCAL session_replication_role = origin");
+        seen = (await payoutLedgerForMerchant(tx, fixture.merchantId)).items.map((item) => `${item.payout.status} ${item.payout.amount}`).sort();
+        throw new Error("undo");
+      }).catch((error: Error) => { if (error.message !== "undo") throw error; });
+      return seen;
+    };
+    await payoutLedgerForMerchant(db, fixture.merchantId);
+    assert.deepEqual(await view("UPDATE merchants SET status = 'suspended' WHERE id = $1", fixture.merchantId), ["held 0", "held 0"]);
+    assert.deepEqual(await view("UPDATE payments SET status = 'refunded' WHERE id = $1", payment.id), ["pending 0"]);
+    assert.deepEqual(await view(`INSERT INTO payments (id, order_id, provider, method, status, amount, currency, provider_reference, neo_reference, created_at, updated_at)
+      SELECT 'newer', order_id, provider, method, 'pending', amount, currency, 'newer', 'newer', '2999-01-01T00:00:00.000Z', updated_at FROM payments WHERE id = $1`, payment.id), ["pending 0"]);
+    await assert.rejects(view("UPDATE financial_journal_transactions SET policy_version = 'older' WHERE idempotency_key = 'payment:' || $1 || ':payable-release'", payment.id), /different posting/);
+    await assert.rejects(view("INSERT INTO settlement_negative_balances VALUES ('merchant', $1, 'NGN', 500, 'now', 'now')", fixture.merchantId), /no immutable source adjustment/);
+  });
+});
+
+test("a payouts view still checks the creator's debt on a commission order", async () => {
+  await withLedgerFixture(async (db, fixture) => {
+    const merchant = await getMerchant(db, fixture.merchantId);
+    const actor = { actorType: "user" as const, actorId: merchant.ownerUserId };
+    const user = await createUser(db, { phoneNumber: "+2348033333303", roles: ["buyer"] });
+    const creator = await createCreatorProfile(db, { actor: { actorType: "user", actorId: user.id }, displayName: "Creator", handle: "ledger-creator", userId: user.id });
+    await db.execute("UPDATE creators SET verification_status = 'verified' WHERE id = $1", [creator.id]);
+    const campaign = await createAffiliateCampaign(db, {
+      actor,
+      merchantId: merchant.id,
+      title: "Kettles",
+      productIds: [fixture.order.items[0]!.productId],
+      commissionType: "fixed",
+      commissionValue: 1_000_00,
+    });
+    const link = await createAffiliateLink(db, { actor, campaignId: campaign.id, creatorId: creator.id, code: "ledger-creator" });
+    await attributeOrderToAffiliateLink(db, { actor: { actorType: "user", actorId: fixture.buyerId }, affiliateLinkId: link.id, orderId: fixture.order.id, buyerId: fixture.buyerId });
+    await confirmFixturePayment(db, fixture.order);
+    assert.equal((await payoutLedgerForMerchant(db, merchant.id)).items.length, 1);
+    await db.execute("INSERT INTO settlement_negative_balances VALUES ('creator', $1, 'NGN', 500, 'now', 'now')", [creator.id]);
+    await assert.rejects(payoutLedgerForMerchant(db, merchant.id), /no immutable source adjustment/);
   });
 });
 
@@ -198,6 +341,40 @@ async function withLedgerFixture(fn: (db: AppDatabase, fixture: { buyerId: strin
     });
     await fn(db, { buyerId: buyer.id, merchantId: merchant.id, order });
   });
+}
+
+async function createFixtureOrder(db: AppDatabase, fixture: { merchantId: string; order: OrderRecord }): Promise<OrderRecord> {
+  return await createOrderFromVariant(db, {
+    buyerId: fixture.order.buyerId,
+    merchantId: fixture.merchantId,
+    storeId: fixture.order.storeId,
+    productVariantId: fixture.order.items[0]!.productVariantId,
+    quantity: 1,
+    actor: { actorType: "user", actorId: fixture.order.buyerId },
+  });
+}
+
+async function moneyRows(db: AppDatabase) {
+  return {
+    payouts: await db.query("SELECT * FROM payouts ORDER BY id"),
+    journals: await db.query("SELECT id FROM financial_journal_transactions ORDER BY id"),
+    audit: await db.query("SELECT id FROM audit_logs ORDER BY id"),
+  };
+}
+
+function countStatements(target: AppDatabase): { db: AppDatabase; statements: () => number; locks: () => string[] } {
+  let statements = 0;
+  const locks: string[] = [];
+  const db: AppDatabase = {
+    dialect: target.dialect,
+    query: (sql, params) => { statements += 1; return target.query(sql, params); },
+    queryOne: (sql, params) => { statements += 1; return target.queryOne(sql, params); },
+    execute: (sql, params) => { statements += 1; return target.execute(sql, params); },
+    transaction: (work, options) => target.transaction(() => work(db), options),
+    withAdvisoryLock: (key, work) => { locks.push(key); return target.withAdvisoryLock(key, work); },
+    close: () => target.close(),
+  };
+  return { db, statements: () => statements, locks: () => locks };
 }
 
 async function confirmFixturePayment(db: AppDatabase, order: OrderRecord): Promise<{ order: OrderRecord; payment: PaymentRecord }> {
