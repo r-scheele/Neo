@@ -398,6 +398,10 @@ test("signed planner hints can open a review but never grant consent", async t =
   await tell(moving, question);
   await tell(moving, "Edit search");
   assert.equal(await tell(moving, later, "leave_home"), savedSearch);
+  // The edit question is closed too: a later mention of an apartment is ordinary talk, and the search can still be edited.
+  assert.equal(await tell(moving, "I saw a nice apartment near my office", "answer"), draft);
+  generated.length = 0;
+  assert.match(await tell(moving, "Change the apartment area to Jabi"), /Jabi/);
   const watching = "+2348019700065";
   await tell(watching, question);
   await tell(watching, "Notify me");

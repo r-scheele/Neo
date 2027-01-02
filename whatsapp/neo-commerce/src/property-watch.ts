@@ -600,7 +600,8 @@ export async function reviewHomeFocus(db: AppDatabase, input: Intent & { userId:
   if (search.version !== row.version || search.status !== row.status || !search.areaLabel
       || !search.apartmentType || !search.maxRentMinorUnits) return clarify;
   const body = "Your home search is for a " + summary(search);
-  focus.shows = [homeMark(row)];
+  // After “Edit search” a reply that shows the search counts as Neo’s question, and leaving closes that question.
+  if (!(leaving && row.step === "details")) focus.shows = [homeMark(row)];
   if (purpose === "resume_home") {
     const expiry = Date.parse(now) + 24 * 60 * 60000;
     focus.next = recordFocus(scope, reference, new Date(search.expiresAt ? Math.min(expiry, Date.parse(search.expiresAt)) : expiry).toISOString());
