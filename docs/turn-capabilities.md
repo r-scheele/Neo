@@ -94,6 +94,20 @@ Offering a capability is not permission to act. Each handler checks ownership, v
 7. One transaction reads the session again, saves the inbound message, runs the handler, saves the reply and the decision, and
    updates the session. A `seller` label is not saved for someone without a shop.
 
+The planner also gets `openItems`: what this person has open with Neo on this number, read from their own records, and what Neo is
+waiting for. For now that is the home search they saved in this chat, and each question about a home while Neo still takes its answer.
+A search made only in the app is not listed.
+
+- **Written from the home's own fields** (type, area, rent limit). Neo's messages are not copied, because they can hold a lister's words
+  or the person's preferences. Labels are redacted, long numbers are hidden, and there are no database ids.
+- **Data only.** It is never a request or a confirmation.
+- **Not stored.** The replay record leaves it out, so a replayed turn is planned without it. The planner can still repeat part of it
+  in its own `reason` and `responsePlan`, which are stored.
+- **Read only when a plan is about to be asked for**, once in a turn. PostgreSQL stops any of its queries after 150 ms. If it cannot be read, the
+  planner works without it and `whatsapp.open_items.unread` is logged, with no content.
+
+Code: `openItemsFor` in `private-turn.ts` and `openHomes` in `property-watch.ts`.
+
 ### What the model reads from earlier messages
 
 Before an earlier message goes back to a model, links become `[link]` and long numbers (six digits or more, however they are spaced)

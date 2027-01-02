@@ -1,7 +1,11 @@
+import { operationErrorMetadata } from "../../../platform/neo-api/src/neo-core/operation-telemetry";
+import { maskLongNumbers } from "../../../platform/neo-api/src/shared/conversation-about-neo";
 import { fixtureIntent, fixtureReply } from "./fixture-turn";
 import { simulatedWatchRegistration } from "./property-watch-worker";
-import { type TurnFocus, mayLeaveHome, reviewHomeFocus, propertyWatch, propertyWatchIntent, stopMonitoring } from "./property-watch";
+import { type TurnFocus, mayLeaveHome, openHomes, reviewHomeFocus, propertyWatch, propertyWatchIntent, stopMonitoring } from "./property-watch";
 import { taskConversation, taskConversationIntent } from "./task-conversation";
+import { redactSecretsDeep } from "../../../platform/neo-api/src/shared/secret-redaction";
+import type { OpenItem } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
 import type { RuntimeEnv } from "../../../platform/neo-api/src/shared/env";
 import { canonicalEntryFromVerifiedRoute, canonicalParticipantPhoneKeyOf, isCanonicalParticipantTenant, resolveCanonicalParticipant, type CanonicalParticipantContext } from "../../../platform/neo-api/src/shared/identity";
@@ -39,6 +43,33 @@ export function privateRouteAllowed(route: ChannelRoute, phone: string, staging?
   if (route.environment !== "staging" || staging.APP_ENV !== "staging" || staging.STAGING_PRIVATE_TURNS_ENABLED !== true) return false;
   if (staging.STAGING_OPEN_ACCESS_ENABLED === true) return /^\+[1-9]\d{7,14}$/.test(phone);
   return staging.STAGING_ALLOWED_RECIPIENT_PHONES?.includes(phone) === true && staging.CLOSED_BETA_PHONE_NUMBERS?.includes(phone) === true;
+}
+
+/**
+ * What the verified sender has open on this number. The planner works without it, so a failed or slow read never stops a turn.
+ * PostgreSQL ends a slow query itself: a turn holds one connection, so a query left running would keep the reply waiting.
+ * The read is rolled back, never committed: after a lost connection the worker retries a message only while its turn has saved nothing.
+ */
+export async function openItemsFor(db: AppDatabase, event: WhatsAppInboundWebhookEvent, now: string, homesBrowseTenantId: string,
+  chat: { sessionId?: string; inboundEventId?: string } = {}): Promise<OpenItem[] | undefined> {
+  const route = event.channelRoute, phone = canonicalParticipantPhoneKeyOf(event.fromPhoneNumber);
+  if (!route || !phone || event.messageType !== "text") return;
+  try {
+    let items: OpenItem[] | undefined;
+    const done = new Error("Open items were read.");
+    await db.transaction(async tx => {
+      await tx.execute("SET LOCAL statement_timeout = '150ms'");
+      const user = await tx.queryOne<{ id: string }>("SELECT id FROM users WHERE phone_number=$1 AND identity_state='active'", [phone]);
+      items = user && await openHomes(tx, { tenantId: route.tenantId, routeId: route.routeId, phone, userId: user.id, homesBrowseTenantId, now,
+        focus: chat.sessionId ? { sessionId: chat.sessionId } : undefined, inboundEventId: chat.inboundEventId });
+      throw done;
+    }, { requireTopLevel: true }).catch(error => { if (error !== done) throw error; });
+    return items?.length ? redactSecretsDeep(items).map(item => ({ ...item, label: maskLongNumbers(item.label),
+      ...(item.waitingFor ? { waitingFor: maskLongNumbers(item.waitingFor) } : {}) })) : undefined;
+  } catch (error) {
+    console.warn("whatsapp.open_items.unread", operationErrorMetadata(error));
+    return;
+  }
 }
 
 // Only an intent read may run before the inbox duplicate check. A tap is never inferred from typed text.

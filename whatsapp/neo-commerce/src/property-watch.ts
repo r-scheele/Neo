@@ -1,3 +1,4 @@
+import type { OpenItem } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
 import { recordFocus, resolveFocus, type ConversationFocus } from "../../../platform/neo-api/src/shared/conversation-focus";
 import { createHash } from "node:crypto";
 import { isCanonicalParticipantContext, type CanonicalParticipantContext } from "../../../platform/neo-api/src/shared/identity";
@@ -323,8 +324,8 @@ async function detailsAdded(db: AppDatabase, input: Intent, text: string, prompt
 }
 
 async function current(db: AppDatabase, input: Intent, target?: HomeTarget) {
-  const rows = await db.query<{ id: string; participant_id: string; step: Step; status: string; user_id: string; version: number; updated_at: string; complete: boolean; home: string; area: string | null }>(
-    `SELECT s.apartment_type||' in '||s.area_label AS home, s.area_label AS area, s.area_label IS NOT NULL AND s.apartment_type IS NOT NULL AND s.max_rent_minor_units IS NOT NULL AS complete,s.id,s.version,s.status,s.updated_at,s.participant_id,s.commerce_watch_step AS step,u.id AS user_id
+  const rows = await db.query<{ id: string; participant_id: string; step: Step; status: string; user_id: string; version: number; updated_at: string; complete: boolean; home: string; area: string | null; rent: number | string | null }>(
+    `SELECT s.apartment_type||' in '||s.area_label AS home, s.area_label AS area, s.max_rent_minor_units AS rent, s.area_label IS NOT NULL AND s.apartment_type IS NOT NULL AND s.max_rent_minor_units IS NOT NULL AS complete,s.id,s.version,s.status,s.updated_at,s.participant_id,s.commerce_watch_step AS step,u.id AS user_id
      FROM users u JOIN homes_participants p ON p.canonical_phone=u.phone_number
      JOIN homes_search_subscriptions s ON s.participant_id=p.id AND s.tenant_id=p.tenant_id
      WHERE u.identity_state='active' AND u.phone_number=$1 AND s.tenant_id=$2 AND (p.user_id IS NULL OR p.user_id=u.id) AND s.source_route_id=$3
@@ -553,11 +554,64 @@ export function propertyActivityChoices(search: { id: string; version: number; s
   return titles.map(title => ({ title, id: "pw:activity:" + hash(search.id, String(search.version), search.status, search.step!, title).slice(0, 32) }));
 }
 
-export async function propertyAlertsPaused(db: AppDatabase, userId: string, now: string): Promise<boolean> {
+/** What the person has chosen for apartment alerts. A stop also ends any question about turning them on. */
+async function alertChoice(db: AppDatabase, userId: string, now: string): Promise<"stopped" | "paused" | undefined> {
   const prefs = await getNotificationPreferences(db, userId);
   const permission = await getNotificationPermission(db, userId, "purpose", "apartment_match_alerts");
-  return prefs.optedOut || prefs.marketingOptedOut || permission?.granted === false
-    || [prefs.pausedUntil, permission?.pausedUntil].some(until => Boolean(until && Date.parse(until) > Date.parse(now)));
+  if (prefs.optedOut || prefs.marketingOptedOut || permission?.granted === false) return "stopped";
+  return [prefs.pausedUntil, permission?.pausedUntil].some(until => Boolean(until && Date.parse(until) > Date.parse(now))) ? "paused" : undefined;
+}
+
+export async function propertyAlertsPaused(db: AppDatabase, userId: string, now: string): Promise<boolean> {
+  return await alertChoice(db, userId, now) !== undefined;
+}
+
+const homeLimits = (home: HomeDetails) => [[home.apartmentType, home.areaLabel].filter(Boolean).join(" in "),
+  home.maxRentMinorUnits && "up to " + formatNaira(home.maxRentMinorUnits) + " a year"].filter(Boolean).join(", ");
+/**
+ * What this person has open about homes, for the planner to read: the saved search, and each question while Neo still takes its answer.
+ * Written from the home's own fields. Neo's messages are not copied, because they can hold a lister's words or the person's preferences.
+ */
+export async function openHomes(db: AppDatabase, input: Intent & { userId: string; now: string }): Promise<OpenItem[]> {
+  const row = await current(db, input);
+  const latest = await db.query<{ action_type: string; payload: string; created_at: string; expires_at: string }>(`SELECT DISTINCT ON (action_type) action_type, canonical_payload_json AS payload, created_at, expires_at
+    FROM platform_pending_confirmations WHERE tenant_id=$1 AND domain='homes' AND actor_id=$2 AND session_id=$3 AND status='awaiting_confirmation'
+      AND subject_id=CASE WHEN action_type='property_kind' THEN $4 ELSE $5 END ORDER BY action_type, created_at DESC, id DESC`,
+    [input.homesBrowseTenantId, input.userId, propertyWatchIdentity(input, input.userId), input.routeId, row && !row.ambiguous ? row.id : ""]);
+  const choice = row && !row.ambiguous && row.step !== "results" ? await alertChoice(db, input.userId, input.now) : undefined;
+  const asked = <T extends { version: number }>(action: string) => {
+    const question = latest.find(({ action_type, expires_at }) => action_type === action && expires_at > input.now);
+    const payload = question && JSON.parse(question.payload) as T;
+    return payload && (action === "property_kind" || payload.version === row?.version) ? payload : undefined;
+  };
+  const items: OpenItem[] = [];
+  const add = (id: string, label: string, waitingFor?: string) => items.push({ id, kind: "home_search", label, ...(waitingFor ? { waitingFor } : {}) });
+  if (row?.ambiguous) add("saved_home", "more than one saved home search");
+  else if (row) {
+    const alerts = row.status === "draft" || choice === "stopped" ? "off" : row.status === "paused" || choice ? "paused" : "on";
+    // Leaving the search after “Edit search”, or any other topic, closes that question.
+    const editing = row.step === "details" && (!row.complete || await justAsked(db, input, homeMark(row)));
+    add("saved_home", row.complete ? `saved search: ${row.home}, up to ${formatNaira(Number(row.rent))} a year, alerts ${alerts}` : "a home search without all its details",
+      editing ? "the area, number of bedrooms and yearly rent limit, or one of them to change" : row.step === "move" && choice !== "stopped" ? "a move-in date, or that it is flexible" : undefined);
+  }
+  const kind = asked<PromptPayload>("property_kind");
+  if (kind) {
+    const given = kind.given ?? {}, missing = missingDetails(given);
+    add("new_home", homeLimits(given) ? "a home they asked about, not saved: " + homeLimits(given) : "a home they asked about, not saved",
+      kind.version === 0 ? "whether they want to rent, buy or a short stay" : kind.other ? "whether to look for " + homeLimits(kind.other) + " instead"
+        : kind.area ? "whether " + kind.area + " is the area" : missing.length ? "the " + listed.format(missing) : "whether to search for it");
+  }
+  const replace = asked<PromptPayload>("replace_search");
+  // “Don’t save it” ends this question, as it does when the answer comes.
+  const since = replace && latest.find(({ action_type }) => action_type === "replace_search")!.created_at;
+  if (replace && !(await previousTurns(db, input, 16)).some(turn => turn.created_at > since! && (!turn.body || refusesSave.test(turn.body)))) add("replacement_home", "another home they asked about, not saved: " + homeLimits(replace.given ?? {}), "whether it replaces the saved search");
+  const rent = asked<{ version: number; amount: number }>("change_rent");
+  if (rent) add("rent_change", "a change to the saved search, not made yet", "whether to change the rent limit to " + formatNaira(rent.amount) + " a year");
+  const change = asked<{ version: number; edit: SearchEdit }>("change_search");
+  if (change) add("search_change", "a change to the saved search, not made yet", "whether to change it to " + homeLimits(change.edit) + (change.edit.preferences ? ", with other preferences" : ""));
+  const review = row?.step === "review" && choice !== "stopped" ? asked<PromptPayload>("property_watch") : undefined;
+  if (review) add("home_alerts", "alerts for the saved search, not on yet", review.askPermission ? "whether to allow apartment alerts" : "whether to start the alerts");
+  return items;
 }
 
 /** Neo is waiting for an answer about another home: its details, or whether it replaces the saved search. */
