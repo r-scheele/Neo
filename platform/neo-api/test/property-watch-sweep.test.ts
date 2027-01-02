@@ -30,6 +30,7 @@ import {
 } from "../src/homes/homes-listings";
 import { certifyPropertyRoute, propertyCertificationTarget } from "./property-certification-fixture";
 import { confirmFixtureRentalCosts } from "./homes-rental-cost-fixture";
+import { homeReading } from "./support/home-reading";
 
 const jpeg = readFileSync(new URL("../assets/lab/sample-room.jpg", import.meta.url));
 const storage: UploadStorage = { async get() { return jpeg; }, async put() {}, async remove() {} };
@@ -85,7 +86,7 @@ async function withWatchers(count: number,
           payload: { eventId, fromPhoneNumber: phone, channelRoute: { ...route }, body: text, messageType: "text" } });
         const context = canonicalEntryFromVerifiedRoute(route, phone, event.id)!;
         await db.transaction((tx) => propertyWatch(tx, { tenantId: "neo", routeId: route.routeId,
-          homesBrowseTenantId: "neo-homes", userId, context, now: registeredAt, text, deliveryAvailable: true,
+          homesBrowseTenantId: "neo-homes", userId, context, now: registeredAt, text, ...homeReading(text), deliveryAvailable: true,
           eventId, registerWatch: register }));
       }
       await db.execute(
@@ -426,13 +427,13 @@ function saying(db: AppDatabase, { userId, phone }: { userId: string; phone: str
       payload: { eventId, fromPhoneNumber: phone, channelRoute: { ...route }, body: text, messageType: "text" } });
     const context = canonicalEntryFromVerifiedRoute(route, phone, event.id)!;
     return (await db.transaction((tx) => propertyWatch(tx, { tenantId: "neo", routeId: route.routeId, homesBrowseTenantId: "neo-homes",
-      userId, context, now: at, text, deliveryAvailable: true, eventId, registerWatch: simulatedWatchRegistration({ ...target, userId }) })))!.body;
+      userId, context, now: at, text, ...homeReading(text, true), deliveryAvailable: true, eventId, registerWatch: simulatedWatchRegistration({ ...target, userId }) })))!.body;
   };
 }
 const setRent = async (say: (text: string) => Promise<string>, amount: string) => {
   await say(`Change my apartment budget to ${amount}`);
-  const reply = await say("Confirm rent");
-  assert.match(reply, /updated your rent limit/i);
+  const reply = await say("Confirm change");
+  assert.match(reply, /updated your search/i);
   assert.doesNotMatch(reply, /paused/i);
 };
 

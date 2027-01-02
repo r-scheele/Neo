@@ -8,20 +8,26 @@ import { openTestDatabase, runMigrations } from "../src/shared/db";
 import { readEnv } from "../src/shared/env";
 import type { WhatsAppOutboundMessage } from "../src/shared/whatsapp-contracts";
 import { createMetaWhatsAppProviderFromEnv } from "../src/shared/whatsapp-provider";
+import { offlineHomeReading } from "../../../whatsapp/neo-commerce/src/offline-home-reading";
 import { mockConversationPlanner } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
 import { channelRoutesById } from "../src/shared/platform/channel-routing";
 import { whatsappRouteDirectoryFromEnv } from "../src/shared/whatsapp-routing";
 import { certifyPropertyRoute } from "./property-certification-fixture";
 
 // Reproduce the wrong suggestion deterministically. No captured customer or model data.
-const adversePlanner: typeof mockConversationPlanner = {
+// A home someone asks for is always read. What they say later gets the mistaken plan, unless the test reads it as news about that home.
+const planner = (news: () => boolean): typeof mockConversationPlanner => ({
   ...mockConversationPlanner,
-  plan: () => ({
-    intent: "seller_customers", roleContext: "seller", confidence: 0.99, replyMode: "text", action: "none",
-    selectionIndex: 0, needsClarification: false, clarificationQuestion: "", language: "en-NG",
-    reason: "Simulated mistaken customer lookup", requiredTools: ["list_seller_customers"],
-  }),
-};
+  plan: ({ body, openItems }) => {
+    const words = offlineHomeReading(body ?? "", openItems);
+    const reading = words?.purpose === "start_home" ? words : news() && openItems?.length ? words ?? { purpose: "resume_home" as const } : undefined;
+    return {
+      ...(reading ? { intent: "unknown", roleContext: "unknown", requiredTools: [], ...reading } : { intent: "seller_customers", roleContext: "seller", requiredTools: ["list_seller_customers"] }),
+      confidence: 0.99, replyMode: "text", action: "none", selectionIndex: 0, needsClarification: false, clarificationQuestion: "", language: "en-NG",
+      reason: reading ? "Simulated reading" : "Simulated mistaken customer lookup",
+    };
+  },
+});
 
 const source = {
   ...Object.fromEntries(["PAYMENT", "LOGISTICS", "AI", "IDENTITY", "NIN", "UPLOAD"].map((name) => [`MOCK_${name}_PROVIDER`, "true"])),
@@ -65,9 +71,9 @@ async function replay(t: TestContext) {
   const route = channelRoutesById(whatsappRouteDirectoryFromEnv(env)).get("commerce-primary");
   assert.ok(route);
   await certifyPropertyRoute(connection, env, route, "meta", new Date().toISOString());
-  const sent: WhatsAppOutboundMessage[] = [];
+  const sent: WhatsAppOutboundMessage[] = [], state = { news: false };
   const { prepareMessageSend, verifyWebhookSignature, parseInboundWebhook, parseInboundWebhookBatch } = createMetaWhatsAppProviderFromEnv(env);
-  const server = createAppServer({ db: connection, env, conversationPlanner: adversePlanner, whatsappProvider: {
+  const server = createAppServer({ db: connection, env, conversationPlanner: planner(() => state.news), whatsappProvider: {
     name: "meta", verifyWebhookSignature, parseInboundWebhook, parseInboundWebhookBatch,
     sendMessage(message) {
       sent.push(message);
@@ -78,7 +84,7 @@ async function replay(t: TestContext) {
   const port = (server.address() as { port: number }).port;
   close = () => new Promise<void>(resolve => server.close(() => resolve()));
   return {
-    db: connection,
+    db: connection, state,
     async send(phone: string, input: string | { id: string; title: string }) {
       t.mock.timers.tick(1000);
       const payload = typeof input === "string" ? { type: "text", text: { body: input } }
@@ -109,7 +115,7 @@ async function replay(t: TestContext) {
 
 for (const incident of ["A", "B"]) {
   test(incident + " keeps a saved rental in focus despite a mistaken merchant plan", async t => {
-    const { db, send } = await replay(t);
+    const { db, send, state } = await replay(t);
     const phone = "+2348100101201";
     const turn = async (input: Parameters<typeof send>[1]) => {
       const reply = await send(phone, input);
@@ -127,13 +133,12 @@ for (const incident of ["A", "B"]) {
     assert.equal(saved[0]?.status, "draft");
     if (incident === "A") {
       t.mock.timers.tick(52 * 60_000);
-      const check = await turn("Can you check?");
-      const correction = await turn("Which customer pleaden");
-      for (const reply of [check, correction]) {
-        assert.doesNotMatch(reply.text, /open that customer|shop.owner|merchant|buyer chat/i);
-        assert.match(reply.text, /Karsana/i);
+      for (const words of ["Can you check?", "Which customer pleaden"]) {
+        assert.doesNotMatch((await turn(words)).text, /open that customer|shop.owner|merchant|buyer chat/i);
       }
-      assert.match(correction.text, /sorry|misunderstood|meant|confusion/i);
+      state.news = true;
+      const check = await turn("Can you check?");
+      assert.match(check.text, /Karsana/i);
       assert.match(check.text, /no published|couldn.t verify|no matching|no .*available/i);
     } else {
       const activity = await turn("My activity");
@@ -142,6 +147,8 @@ for (const incident of ["A", "B"]) {
       assert.ok(details);
       assert.match((await turn(details)).text, /Karsana.*3,000,000/is);
       t.mock.timers.tick(60_000);
+      assert.doesNotMatch((await turn("Please create an alert for this")).text, /open that customer|shop.owner|merchant|buyer chat/i);
+      state.news = true;
       const alert = await turn("Please create an alert for this");
       assert.doesNotMatch(alert.text, /open that customer|shop.owner|merchant|buyer chat/i);
       assert.match(alert.text, /Karsana/i);
@@ -159,8 +166,8 @@ for (const incident of ["A", "B"]) {
   });
 }
 
-test("a delayed status question follows the selected search only until the topic changes", async t => {
-  const { db, send } = await replay(t);
+test("a delayed status question is about the home when the planner says so, and no word rule brings it back", async t => {
+  const { db, send, state } = await replay(t);
   const phone = "+2348100101202";
   await send(phone, "I’m looking for a one-bedroom apartment in Karsana under ₦3 million per year.");
   const selected = () => db.queryOne<{ id: string | null }>(
@@ -169,7 +176,9 @@ test("a delayed status question follows the selected search only until the topic
   assert.ok(search?.id);
   assert.equal((await selected())?.id, search.id);
   t.mock.timers.tick(65 * 60_000);
+  state.news = true;
   const update = await send(phone, "Anything new yet?");
+  state.news = false;
   assert.match(update.text, /Karsana.*3,000,000/is);
   await send(phone, "Remind me in two hours to call my mum");
   assert.equal((await selected())?.id, null);
@@ -191,13 +200,14 @@ for (const boundary of ["purchases", "expiry"]) {
 }
 
 test("the worker may save a search after the original message arrives", async t => {
-  const { db, send } = await replay(t);
+  const { db, send, state } = await replay(t);
   const phone = "+2348100101204";
   await send(phone, "I’m looking for a one-bedroom apartment in Karsana under ₦3 million per year.");
   // Simulate a worker starting one second after receipt, without changing the saved version.
   await db.execute("UPDATE inbox_events SET created_at=$1 WHERE event_type='whatsapp_message'", [new Date(Date.now() - 1000).toISOString()]);
+  state.news = true;
   assert.match((await send(phone, "Anything new yet?")).text, /Karsana/i);
-  assert.match((await send(phone, "Did you save my apartment search?")).text, /draft.*Karsana/i);
+  assert.match((await send(phone, "Did you save my apartment search?")).text, /Karsana.*Alerts are off/i);
   assert.match((await send(phone, "Please create an alert for this")).text, /Karsana/i);
   assert.deepEqual(await db.query("SELECT id FROM neo_notification_intents"), []);
 });

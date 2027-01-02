@@ -16,10 +16,11 @@ const phone = "+2348098000624";
 const route = { tenantId: "neo", routeId: "commerce-primary", domain: "commerce", environment: "test", enabled: true, channel: "whatsapp" } as ChannelRoute;
 const request = "Remind me in 2 minutes to drink water.";
 const count = async () => (await db.query("SELECT task_id FROM neo_reminders")).length;
-async function send(body: string, messageType: "text" | "interactive" | "image" = "text", fromPhoneNumber = phone, eventId = randomUUID()) {
+/** Reminders, buttons and exact commands need no planner. `planner` is given where the message needs one. */
+async function send(body: string, messageType: "text" | "interactive" | "image" = "text", fromPhoneNumber = phone, eventId = randomUUID(), planner = false) {
   const result = await ingestWhatsAppWebhook(db, {
     verifiedEvent: { eventId, providerMessageId: eventId, fromPhoneNumber, channelRoute: route, body, messageType, rawPayload: {} },
-    conversationPlanner: { ...mockConversationPlanner, plan() { throw new Error("unexpected planner"); } },
+    conversationPlanner: planner ? mockConversationPlanner : { ...mockConversationPlanner, plan() { throw new Error("unexpected planner"); } },
     privateTurnsEnabled: true, homesBrowseTenantId: "neo-homes",
     reminderDeliveryAvailable: async (channel, sender, dueAt, tx) => {
       assert.equal(channel.routeId, route.routeId);
@@ -88,13 +89,17 @@ test("review and save both explain when delivery is unavailable at the scheduled
 
 test("apartment choices return to the same search and unavailable alerts stay hidden", async () => {
   const other = "+2348098000627";
-  const review = await send("I’m looking for an apartment.", "text", other);
+  const review = await send("I’m looking for an apartment.", "text", other, randomUUID(), true);
   assert.ok(review.controls?.type === "button", review.body);
   assert.deepEqual(review.controls.buttons.map(b => b.title), ["Rent", "Buy", "Short stay"]);
   assert.match((await send(review.controls.buttons[0].id, "interactive", other)).body, /yearly rent/i);
-  const results = await send("I’m looking for a one-bedroom apartment in Karsana, preferably an estate. My budget is like 3m per year.", "text", other);
+  const results = await send("I’m looking for a one-bedroom apartment in Karsana, preferably an estate. My budget is like 3m per year.", "text", other, randomUUID(), true);
+  // There are no inbox records here, so Neo cannot tell that nothing came in between, and asks before it saves.
   assert.ok(results.controls?.type === "button", results.body);
-  assert.deepEqual(results.controls.buttons.map(b => b.title), ["Edit search", "Nearby areas"]);
+  assert.deepEqual(results.controls.buttons.map(b => b.title), ["Yes"]);
+  const saved = await send(results.controls.buttons[0].id, "interactive", other);
+  assert.ok(saved.controls?.type === "button", saved.body);
+  assert.deepEqual(saved.controls.buttons.map(b => b.title), ["Edit search", "Nearby areas"]);
 });
 
 test("an uncaptioned image offers chat-bound choices without creating a listing", async () => {

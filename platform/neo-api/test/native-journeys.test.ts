@@ -26,17 +26,17 @@ test("signed Native turns resume the right rental after shopping and review a ch
   const replies: string[] = [];
 
   const planner = createNativeConversationPlanner({ apiKey: "test", baseUrl: "https://model.invalid", maximumAttempts: 1 });
-  let purpose = "answer";
+  let purpose = "start_home";
   const decisions: string[] = [];
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
     const request = JSON.parse(String(init.body));
     const common = { confidence: 0.99, clarificationQuestion: "", language: "en-NG", purpose };
     const decision = purpose === "answer" || purpose === "unclear"
       ? { name: "conversation", args: { ...common, purpose: "answer", conversationalAct: "chat" } }
-      : { name: "homes", args: { ...common, openItem: "saved_home",
-          extractedEntities: { productQuery: "", productId: "", colour: "", size: "", quantity: 0,
-            location: purpose === "change_home" ? "Yaba" : "", deliveryTiming: "", minimumPriceNaira: 0,
-            maximumPriceNaira: 0, orderReference: "", otherWishes: "", requestedVariants: [] } } };
+      : { name: "homes", args: { ...common, openItem: purpose === "start_home" ? "" : "saved_home",
+          extractedEntities: { productQuery: "", productId: "", colour: "", size: purpose === "start_home" ? "two bedroom flat" : "", quantity: 0,
+            location: purpose === "change_home" ? "Yaba" : purpose === "start_home" ? "Lekki" : "", deliveryTiming: "", minimumPriceNaira: 0,
+            maximumPriceNaira: purpose === "start_home" ? 900_000 : 0, orderReference: "", otherWishes: "", saveHome: "", requestedVariants: [] } } };
     if (request.tools) {
       const record = request.tools[0].parameters.properties.record.enum.find((value: string) => value.startsWith("home search: "));
       const [name, args] = purpose === "resume_home" || purpose === "change_home"
@@ -44,7 +44,7 @@ test("signed Native turns resume the right rental after shopping and review a ch
         : purpose === "unclear" ? ["ask_which", { question: "Which one?" }] : ["talk", {}];
       return Response.json({ output: [{ type: "function_call", name, arguments: JSON.stringify(args) }] });
     }
-    if (decision.name === "homes") assert.match(JSON.stringify(request.input), /saved_home/);
+    if (decision.name === "homes" && purpose !== "start_home") assert.match(JSON.stringify(request.input), /saved_home/);
     if (purpose === "change_home") assert.match(JSON.parse(request.input[1].content).neoAsked, /say it another way/i);
     decisions.push(purpose);
     return Response.json({ output_text: JSON.stringify({ understood: purpose !== "unclear", decision }) });
@@ -80,6 +80,7 @@ test("signed Native turns resume the right rental after shopping and review a ch
   }
 
   assert.match(await send("I’m looking for a two bedroom flat in Lekki. My budget is 900k per year."), /Lekki/);
+  purpose = "answer";
   assert.doesNotMatch(await send("My purchases"), /Lekki/);
   decisions.length = 0;
   purpose = "resume_home";

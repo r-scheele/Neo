@@ -19,12 +19,12 @@ const records = [
   { id: "reminders", kind: "reminder" as const, label: "a reminder" },
 ];
 
-function fakeModel(t: test.TestContext, decide: (request: any) => [string, unknown?], route: () => unknown = () => ({})) {
+function fakeModel(t: test.TestContext, decide: (request: any) => [string, unknown?], route: (request: any) => unknown = () => ({})) {
   const asked: string[] = [];
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
     const request = JSON.parse(String(init.body));
     asked.push(request.tools ? "decision" : request.text.format.name);
-    if (!request.tools) return Response.json({ output_text: JSON.stringify(route()) });
+    if (!request.tools) return Response.json({ output_text: JSON.stringify(route(request)) });
     const [name, args = {}] = decide(request);
     return Response.json({ output: [{ type: "function_call", name, arguments: JSON.stringify(args) }] });
   });
@@ -81,7 +81,7 @@ test("Native reads a home change once more for its details, without changing the
   let location = "Yaba";
   const asked = fakeModel(t, () => pick("home search: 2 bedroom in Lekki", "revise"), () => ({ understood: false, decision: { name: "homes",
     args: { ...common, extractedEntities: { productQuery: "", productId: "", colour: "", size: "", quantity: 0, location, deliveryTiming: "",
-      minimumPriceNaira: 0, maximumPriceNaira: 0, orderReference: "", otherWishes: "", requestedVariants: [] } } } }));
+      minimumPriceNaira: 0, maximumPriceNaira: 0, orderReference: "", otherWishes: "", saveHome: "", requestedVariants: [] } } } }));
   const changed = await native().plan(input);
   assert.equal(changed.purpose, "change_home");
   assert.equal(changed.extractedEntities?.location, "Yaba");
@@ -91,6 +91,13 @@ test("Native reads a home change once more for its details, without changing the
   // With no new detail the card opens instead, and its own buttons ask.
   assert.equal((await native().plan(input)).savedRecord?.id, "record_1");
   assert.deepEqual(asked, ["decision", "neo_native_route", "decision", "neo_native_route"]);
+  // The first decision has no tool that starts a home search, so the full request reads a message that may want one.
+  asked.length = 0;
+  await native().plan({ ...input, body: "I need a flat in Yaba for my sister" });
+  await native().plan({ ...input, savedRecords: [], lastRecord: undefined, body: "I need a flat in Yaba" });
+  // Any other message goes to the first decision, which refuses a record it was not shown.
+  await assert.rejects(async () => native().plan({ ...input, savedRecords: [], lastRecord: undefined, body: "How you dey" }));
+  assert.deepEqual(asked.slice(0, 3), ["neo_native_route", "neo_native_route", "decision"]);
 });
 
 test("a change the safety rules read differently opens no record", async t => {
@@ -113,7 +120,7 @@ test("the two requests add their usage, and a failed second one keeps the decisi
     return Response.json({ usage, output_text: JSON.stringify({ understood: false, decision: { name: "homes", args: { confidence: 0.9,
       language: "en-NG", clarificationQuestion: "", purpose: "stop_home", openItem: "saved_home", extractedEntities: { productQuery: "",
         productId: "", colour: "", size: "", quantity: 0, location: "Yaba", deliveryTiming: "", minimumPriceNaira: 0,
-        maximumPriceNaira: 0, orderReference: "", otherWishes: "", requestedVariants: [] } } } }) });
+        maximumPriceNaira: 0, orderReference: "", otherWishes: "", saveHome: "", requestedVariants: [] } } } }) });
   });
   const both = await native().plan(input);
   assert.match(JSON.stringify(both.providerUsage), /220/);
@@ -153,8 +160,11 @@ test("signed Native turns open the sender's own records without changing them", 
     const record = want && listed.find(value => value.startsWith(want!.kind));
     sessions.push(JSON.stringify(request));
     return record ? pick(record, want!.operation, want!.words) : ["talk"];
-  }, () => ({ understood: true, decision: { name: "conversation", args: { confidence: 0.99, clarificationQuestion: "", language: "en-NG",
-    purpose: "answer", conversationalAct: "chat" } } }));
+  }, request => ({ understood: true, decision: JSON.stringify(request.input).includes("looking for a two bedroom flat in Lekki")
+    ? { name: "homes", args: { confidence: 0.99, clarificationQuestion: "", language: "en-NG", purpose: "start_home", openItem: "", extractedEntities: { productQuery: "",
+      productId: "", colour: "", size: "two bedroom flat", quantity: 0, location: "Lekki", deliveryTiming: "", minimumPriceNaira: 0, maximumPriceNaira: 900_000,
+      orderReference: "", otherWishes: "", saveHome: "", requestedVariants: [] } } }
+    : { name: "conversation", args: { confidence: 0.99, clarificationQuestion: "", language: "en-NG", purpose: "answer", conversationalAct: "chat" } } }));
   const replies: string[] = [];
   const handlers = createRuntimeWorkerHandlers(db, {
     whatsappProvider: { ...mockWhatsAppProvider, async sendMessage(message) {

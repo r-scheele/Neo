@@ -160,6 +160,50 @@ test("a home rule gives up a message the planner could not read", async () => {
   }
 });
 
+test("a message about a home is not taken by a watch rule", async () => {
+  const home = { purpose: "start_home", intent: "unknown", extractedEntities: { size: "2 bedroom flat", maximumPriceNaira: 2_000_000 } } as Partial<ConversationPlan>;
+  for (const body of ["Alert me when the price of a two bedroom flat drops", "Notify me when a 2 bedroom flat under 2m is available"])
+    assert.match((await send(person(), body, { plan: home })).text, /^So far I have: 2 bedroom flat, up to ₦2,000,000 a year\. What area/, body);
+});
+
+test("a word such as bed or home never stops a sale or saved request that the planner could not read", async () => {
+  for (const options of [{ fails: true }, { plan: UNCLEAR }]) {
+    for (const thing of ["bed frame", "home theatre"]) {
+      const sale = await send(person(), `I want to sell my ${thing}, fairly used, for 50k around Yaba`, options);
+      assert.match(sale.text, /Save these details as a private draft/, thing);
+      const wanted = await send(person(), `Find me a used ${thing} under 50k around Yaba and tell me when you find one`, options);
+      const plain = await send(person(), "Find me a used fridge under 50k around Yaba and tell me when you find one", options);
+      assert.equal(wanted.text, plain.text.replaceAll("fridge", thing), thing);
+    }
+  }
+});
+
+test("with the planner down, a message for a seller or about a job keeps its fixed answer", async () => {
+  assert.match((await send(person(), "Contact the seller of the bed frame", { fails: true })).text, /I haven’t contacted anyone/);
+  const phone = person();
+  await send(phone, "I need a two bedroom flat", { plan: { purpose: "start_home", intent: "unknown", extractedEntities: { size: "two bedroom flat" } } as Partial<ConversationPlan> });
+  assert.match((await send(phone, "I need a job in Lagos", { fails: true })).text, /can’t start a new job search/);
+});
+
+test("with the planner down, a word such as house or bed blocks no ordinary answer, and a request for a home is not guessed at", async () => {
+  const ordinary = (await send(person(), "How do I clean my car?", { fails: true })).text;
+  for (const body of ["How do I clean my house?", "My house is on fire, help", "Do you have bed sheets?", "I have a house party, any ideas?"]) assert.equal((await send(person(), body, { fails: true })).text, ordinary, body);
+  for (const body of ["I’m looking for an apartment", "two bedroom flat in Yaba, 2m a year", "Two bedroom flat in Yaba, 2m a year, but don’t save it"]) assert.match((await send(person(), body, { fails: true })).text, /^I couldn’t read that just now, so nothing changed\./, body);
+});
+
+test("a message with an identity number, or sent while a person is helping, starts no home search", async () => {
+  const seen: ConversationPlannerInput[] = [], home = { purpose: "start_home", intent: "unknown", extractedEntities: { location: "Yaba", size: "two bedroom flat" } } as Partial<ConversationPlan>;
+  assert.match((await send(person(), "I need a two bedroom flat in Yaba", { plan: home })).text, /So far I have: two bedroom flat, Yaba/);
+  const number = await send(person(), "I need a two bedroom flat in Yaba. My NIN is 12345678901", { plan: home, seen });
+  assert.doesNotMatch(number.text, /So far I have/);
+  assert.doesNotMatch(JSON.stringify(seen), /12345678901/);
+  const phone = person();
+  await send(phone, "I want to speak to a human agent");
+  // A person took the whole conversation over.
+  assert.equal((await db.query("UPDATE support_cases SET automation_scope='conversation' RETURNING id")).length, 1);
+  assert.doesNotMatch((await send(phone, "I need a two bedroom flat in Yaba", { plan: home })).text, /So far I have/);
+});
+
 test("a bare yes to Neo's question does not answer an earlier sale prompt", async () => {
   const phone = person();
   await send(phone, "I want to sell");

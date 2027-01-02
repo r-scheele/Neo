@@ -4,7 +4,7 @@ From `platform/neo-api`, set `NEO_TEST_POSTGRES_URL` to a private local test dat
 `node --import tsx --test test/proactive-rental-acceptance.test.ts`.
 
 The test certifies the mock Commerce route in the isolated test schema, signs requests to a loopback server and captures outgoing WhatsApp messages in memory.
-It follows a Karsana search through nearby areas and an Abuja question. Asking to hear about a
+It follows a Karsana search through nearby areas. Asking to hear about a
 match should leave alerts off until the customer explicitly allows them. The test publishes a
 matching rental with synthetic data, waits for the worker to send one alert, then opens another
 connection to the same schema and restarts the server. Replaying the consent webhook and checking
@@ -30,7 +30,7 @@ to the captured set and zero notices. This checks matching only, without registe
 ## Typed rental requests
 
 Run `node --import tsx --test test/property-interest.test.ts` with the private test database.
-A refusal to save leaves searches alone. Weekly and six-month budgets prompt for a yearly limit.
+A refusal to save leaves searches alone. A weekly or six-month budget is never saved as it stands: Neo asks for the yearly limit or shows the yearly amount for a yes.
 With a saved draft, another complete request previews the new search. Choose **Replace search**
 or **Keep search** within 15 minutes. A typed answer must immediately follow the preview.
 After starting a reminder, use the original search button to return. A bare “yes” approves
@@ -41,7 +41,6 @@ nor a typed approval can activate the old search. To start alerts after keeping 
 say “Notify me” and complete a fresh review. “Don't replace my search” cancels the offer.
 After replacing, “Are you watching for me?” describes the new draft with alerts off.
 
-After a typed or tapped replacement, “Let me know when you find one” refers to the newly
-confirmed search. The confirmation must match the person, conversation, event and current
-search version. “Notify me” starts the move-in question and still requires separate consent.
+After a typed or tapped replacement, “Let me know when you find one” shows the newly
+confirmed search with **Notify me**. “Notify me” starts the move-in question and still requires separate consent.
 Repeating identical criteria, including an omitted preference, needs no replacement.

@@ -2,7 +2,7 @@ import { operationErrorMetadata } from "../../../platform/neo-api/src/neo-core/o
 import { maskLongNumbers } from "../../../platform/neo-api/src/shared/conversation-about-neo";
 import { fixtureIntent, fixtureReply } from "./fixture-turn";
 import { simulatedWatchRegistration } from "./property-watch-worker";
-import { type HomeChange, type TurnFocus, maySetHomeAside, openHomes, reviewHomeFocus, propertyWatch, propertyWatchIntent, stopMonitoring } from "./property-watch";
+import { type HomeChange, type TurnFocus, homeQuestionAsked, openHomes, reviewHomeFocus, propertyWatch, propertyWatchIntent, stopMonitoring, noteSaving } from "./property-watch";
 import { taskConversation, taskConversationIntent } from "./task-conversation";
 import { redactSecretsDeep } from "../../../platform/neo-api/src/shared/secret-redaction";
 import type { OpenItem } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
@@ -14,7 +14,7 @@ import type { WhatsAppInboundWebhookEvent } from "../../../platform/neo-api/src/
 import { presentPrivateReply, recordPrivateTurn, type PrivateReply, type PrivateWorkflow } from "./private-presentation";
 
 type Probe = { focus?: TurnFocus; inboundEventId?: string; tenantId: string; routeId: string; phone: string; now: string; userId?: string; text?: string; choiceId?: string; homesBrowseTenantId?: string };
-type Turn = Probe & { homeChange?: HomeChange; homeStop?: { item?: string }; registerWatch?: ReturnType<typeof simulatedWatchRegistration>; context: CanonicalParticipantContext; userId: string; eventId: string; deliveryAvailableAt?: (dueAt: string) => Promise<boolean>; deliveryAvailable?: boolean };
+type Turn = Probe & { homeChange?: HomeChange; homeStop?: { item?: string }; unread?: boolean; registerWatch?: ReturnType<typeof simulatedWatchRegistration>; context: CanonicalParticipantContext; userId: string; eventId: string; deliveryAvailableAt?: (dueAt: string) => Promise<boolean>; deliveryAvailable?: boolean };
 type Handler = {
   accepts: (db: AppDatabase, input: Probe) => Promise<boolean>;
   reply: (tx: AppDatabase, input: Turn) => Promise<PrivateReply | undefined>;
@@ -45,6 +45,16 @@ export function privateRouteAllowed(route: ChannelRoute, phone: string, staging?
   return staging.STAGING_ALLOWED_RECIPIENT_PHONES?.includes(phone) === true && staging.CLOSED_BETA_PHONE_NUMBERS?.includes(phone) === true;
 }
 
+/** The same connection, which refuses another query after this time. Several slow queries together would otherwise keep a reply waiting. */
+function until(db: AppDatabase, milliseconds: number): AppDatabase {
+  const end = performance.now() + milliseconds;
+  return new Proxy(db, { get(target, key) {
+    if (performance.now() > end) throw new Error("Reading the open items took too long.");
+    const value = Reflect.get(target, key) as unknown;
+    return typeof value === "function" ? value.bind(target) : value;
+  } });
+}
+
 /**
  * What the verified sender has open on this number. The planner works without it, so a failed or slow read never stops a turn.
  * PostgreSQL ends a slow query itself: a turn holds one connection, so a query left running would keep the reply waiting.
@@ -57,8 +67,9 @@ export async function openItemsFor(db: AppDatabase, event: WhatsAppInboundWebhoo
   try {
     let items: OpenItem[] | undefined;
     const done = new Error("Open items were read.");
-    await db.transaction(async tx => {
-      await tx.execute("SET LOCAL statement_timeout = '150ms'");
+    await db.transaction(async connection => {
+      await connection.execute("SET LOCAL statement_timeout = '1s'");
+      const tx = until(connection, 1_500);
       const user = await tx.queryOne<{ id: string }>("SELECT id FROM users WHERE phone_number=$1 AND identity_state='active'", [phone]);
       items = user && await openHomes(tx, { tenantId: route.tenantId, routeId: route.routeId, phone, userId: user.id, homesBrowseTenantId, now,
         focus: chat.sessionId ? { sessionId: chat.sessionId } : undefined, inboundEventId: chat.inboundEventId });
@@ -74,8 +85,10 @@ export async function openItemsFor(db: AppDatabase, event: WhatsAppInboundWebhoo
 
 // Only an intent read may run before the inbox duplicate check. A tap is never inferred from typed text.
 export async function preparePrivateTurn(db: AppDatabase, event: WhatsAppInboundWebhookEvent, now: string,
-  options: PrivateTurnOptions & { focus?: TurnFocus; provider?: { name: string }; assistantToolsEnabled?: boolean; stagingCommerceEnv?: RuntimeEnv; homesBrowseTenantId?: string; inboxEvent?: { id: string }; setsHomeAside?: () => Promise<{ purpose: "leave_home" | "stop_home"; item?: string } | undefined> },
-  review?: "resume_home" | "leave_home" | "change_home" | "stop_home" | "request_home_alert", homeChange?: HomeChange,
+  options: PrivateTurnOptions & { focus?: TurnFocus; provider?: { name: string }; assistantToolsEnabled?: boolean; stagingCommerceEnv?: RuntimeEnv; homesBrowseTenantId?: string; inboxEvent?: { id: string } },
+  // `note_saving`: another answer goes out, and the open home only keeps the wish whether to save it.
+  // `unread_home`: the planner failed. Neo then only asks, and only when it just asked about a home or the message asks for one.
+  review?: "start_home" | "resume_home" | "leave_home" | "change_home" | "stop_home" | "request_home_alert" | "unread_home" | "note_saving", homeChange?: HomeChange & { mentioned?: boolean; unclear?: boolean },
 ): Promise<((tx: AppDatabase, userId: string, focus?: TurnFocus) => Promise<ReturnType<typeof presentPrivateReply>>) | undefined> {
   const route = event.channelRoute;
   const phone = canonicalParticipantPhoneKeyOf(event.fromPhoneNumber);
@@ -103,6 +116,7 @@ export async function preparePrivateTurn(db: AppDatabase, event: WhatsAppInbound
     : verifiedPrivateHomesRoute(options.privateHomesRoute, route)?.homesTenantId;
   const probe = { focus: options.focus, inboundEventId: options.inboxEvent?.id, tenantId: route.tenantId, routeId: route.routeId, phone, userId: sender?.id, now, text, choiceId,
     homesBrowseTenantId };
+  if (review === "unread_home" && !homeChange?.mentioned && !(homesBrowseTenantId && await homeQuestionAsked(db, probe))) return;
   for (const workflow of ["property", "reminder"] as const) {
     const handler = handlers[workflow];
     if (choiceId && !choiceId.startsWith(workflow === "property" ? "pw:" : "rt:")) continue;
@@ -112,10 +126,6 @@ export async function preparePrivateTurn(db: AppDatabase, event: WhatsAppInbound
         ? "I can’t check property watches on this number. Nothing was changed."
         : "I can’t check rentals on this number yet. Nothing was saved.";
       return async () => presentPrivateReply("property", { body });
-    }
-    if (workflow === "property" && !review && options.setsHomeAside && await maySetHomeAside(db, probe)) {
-      const aside = await options.setsHomeAside();
-      if (aside) { review = aside.purpose; homeChange = { item: aside.item }; }
     }
     return async (tx: AppDatabase, userId: string, focus?: TurnFocus) => {
       if (focus) focus.answeredBy = workflow;
@@ -141,10 +151,13 @@ export async function preparePrivateTurn(db: AppDatabase, event: WhatsAppInbound
             registerWatch = simulatedWatchRegistration({ route, homesTenantId: homesBrowseTenantId, userId });
         } catch { /* Keep alerts hidden when delivery cannot be verified. */ }
       }
-      if (review && review !== "change_home" && review !== "stop_home") return presentPrivateReply("property", await reviewHomeFocus(tx,
-        { ...probe, userId, focus }, review, !!registerWatch));
+      // A wish about saving holds whatever else the message is about.
+      if (review && review !== "start_home" && review !== "change_home" && homeChange?.save) await noteSaving(tx, { ...probe, userId, focus }, homeChange.save, homeChange.item, homeChange.unclear);
+      if (review === "note_saving") return presentPrivateReply("property", { body: "" });
+      if (review === "resume_home" || review === "leave_home" || review === "request_home_alert") return presentPrivateReply("property", await reviewHomeFocus(tx,
+        { ...probe, userId, focus }, review, !!registerWatch, undefined, homeChange?.item));
       const deliveryAvailableAt = async (dueAt: string) => await options.reminderDeliveryAvailable?.(route, phone, dueAt, tx) === true;
-      const reply = await handler.reply(tx, { ...probe, focus, userId, context, eventId: event.eventId, deliveryAvailable: !!registerWatch, registerWatch, deliveryAvailableAt, homeChange: review === "change_home" ? homeChange ?? {} : undefined, homeStop: review === "stop_home" ? { item: homeChange?.item } : undefined });
+      const reply = await handler.reply(tx, { ...probe, focus, userId, context, eventId: event.eventId, deliveryAvailable: !!registerWatch, registerWatch, deliveryAvailableAt, homeChange: review === "start_home" ? { ...homeChange, starts: true } : review === "change_home" ? homeChange ?? {} : undefined, homeStop: review === "stop_home" ? { item: homeChange?.item } : undefined, unread: review === "unread_home" });
       if (!reply && review) return presentPrivateReply("property", { body: "Which home search do you mean? Nothing changed." });
       return reply ? presentPrivateReply(workflow, reply) : expired(workflow);
     };

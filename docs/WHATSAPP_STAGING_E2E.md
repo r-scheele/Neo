@@ -377,60 +377,44 @@ The AI model works these values out from your words. Check them in the review be
 Give the details of a home in any order and over several messages: “I need an apartment”, **Rent**, “Apartment for Ilorin, two bedroom, 500k per annum”.
 Neo asks only for what is missing, for example “So far I have: two bedroom flat, Abuja. What yearly rent limit should I check?”.
 The details wait with that question for a day. Nothing is saved until the area, type and rent are there, and the saved search starts as a draft with no alerts.
-“I meant Ilorin” or “Change the area to Ilorin” corrects that home, also when another search is saved, and “don’t save this” drops the details.
-After “The flat in No 5 Allen Avenue was 3m” Neo says it can’t search by exact address, keeps what you gave before and asks its question again.
-“500k” or “Ilorin” alone counts only while the question is Neo’s last message, or as a reply to it, and only when the message says nothing else.
-So “Increase the second budget by ₦10,000” after two shopping budgets, “Samsung 500k”, “Pay Ojo 50k” and “Thanks, Ojo” never become home details. Neither does “I need 2 beds, 100k” after another topic; right after the home question “2 bed” is an answer.
-After another topic, name the home again (“two bedroom flat, 900k per annum”): Neo still has the area. A home in another area (“a duplex in Ojo”) is another home and starts again.
-When a message may be about something else, such as “Lekki, 900k” after Abuja was given, “the house rent is 500k” or “My friend has an apartment in Ikeja for 3m”, Neo asks
-“Should I look for this: two bedroom flat, Lekki, up to ₦900,000 a year?”. **Yes** uses exactly that. **No** keeps the home that was waiting. A detail or a correction instead of an answer, such as “1m” or “Change the area to Ikeja”, changes the home on offer, and Neo asks again.
+“I meant Ilorin” or “Abeg na Ilorin I talk” corrects that home, also when another search is saved.
+The AI model decides what each message means, in any wording. “Samsung 500k”, “Pay Ojo 50k” and “Does the apartment come with parking?” are not home details, and your home stays as it was.
+Report a message it read wrongly, with the words you sent.
+When you write a whole home plainly (“I need a two bedroom flat in Lekki, 900k a year”), Neo saves it as a draft. In every other case it first asks
+“Should I look for this: two bedroom flat, Lekki, up to ₦900,000 a year?”. **Yes** uses exactly that. **No** keeps the home that was waiting. A detail or a correction instead of an answer, such as “1m” or “Ikeja is better”, changes the home on offer, and Neo asks again.
+Add anything else, such as “150k pm”, “furnished” or “did you find…”, and Neo asks first.
+Say in any words that it should not be saved, also in a later message or together with something else (“don’t save it, I’ll come back later”). Neo shows the result with “Nothing was saved.”, and “Any updates on the apartment?” then finds no search.
+If Neo cannot read a message at that moment, it says “I couldn’t read that just now, so nothing changed” and repeats its question. Send the message again.
 
-Neo takes a name as the area when it is a known place (`nigerian-places.ts`) or the message says so (“in Zanguwa”). “Bodija, Ibadan” is one area. For another name beside a home
-(“two bedroom flat for Zanguwa”) it asks “Is “Zanguwa” the area?”, and uses it only after **Yes**, tapped or typed. An unknown name on its own goes to the normal assistant.
-Neo also says when it cannot use a must-have, a monthly rent, two areas (“Yaba or Surulere”) or two amounts.
+“Bodija, Ibadan” is one area. Neo says when it cannot use a wish such as a balcony, two areas (“Yaba or Surulere”) or an exact address. A rent per month is shown as the amount for a year, so check it before you say yes.
 With a saved search, details of another home add up the same way, and the saved search changes only after “Replace search”. An active watch is never changed this way.
 After “Edit search”, one or two details such as “650k” or “Abuja, 3 bedroom” offer only that change, for “Confirm change”.
 
 With a saved search, send “Change the area to Lekki”. “Change my search to a flat in Lekki for ₦5m per year”, “Actually in Lekki” and “I meant Lekki” work the same way.
-Neo shows the new search and asks for “Confirm change” or “Keep old search”. Check that nothing changes before the answer, and that the
+Neo shows the new search and asks for “Confirm change” or “Keep old search”. A plain “yes” or “no” right after the question answers it too. Check that nothing changes before the answer, and that the
 home type, rent limit and preference stay unless the message changed them. Neo names any part it did not use.
 A draft stays without alerts, an active search keeps its alerts only while permission and delivery still hold, and a paused one stays paused.
 A confirmed change ends an open alert question about the old search; choose “Notify me” again. The change also works after “Edit search”.
-“Change my budget to ₦200k” after another subject, such as a phone, is not about the rent, even after “Edit search”.
-If you change the rent while Neo is asking for the move-in date, Neo asks for the date again.
+A new rent alone, such as “Change my budget to ₦2m”, is confirmed the same way, with “Confirm change”.
 
-Reply to (quote) an older message to check that it never decides for a newer one. Ask for a ₦2.5m rent, then ₦2m, and send “Confirm rent” as a reply
-to the ₦2.5m question: nothing changes, and Neo shows the ₦2m question again. The same holds for “Confirm change”, “Replace search” and “Allow alerts”.
+Reply to (quote) an older message to check that it never decides for a newer one. Ask for a ₦2.5m rent, then ₦2m, and send “Confirm change” as a reply
+to the ₦2.5m question: nothing changes, and Neo shows the ₦2m question again. The same holds for “Replace search” and “Allow alerts”.
 After replacing a Karsana search with Jabi, “Change my apartment budget to ₦2.5m” as a reply to the old Karsana message gets “Which home search do you mean?”.
 This holds even when Neo asked the same question twice: only a reply to the newest one counts. “Cancel property watch”, pausing, resuming and “Notify me”
 as a reply to an older home message, or to a match alert, change nothing either. Neither does a reply to a preview of another area or home. Buttons, messages without a quote, replies to the open question and STOP work as before.
-The answer expires after 15 minutes. After another topic, name the home (“Change my apartment area to Lekki”).
+The answer expires after 15 minutes.
 Must-haves and move-in dates cannot be changed this way on the Commerce number yet.
 
-“Let me know when you find one” follows the last rental details, including a guided Rent reply,
-only when that message updated this search version on the same account and route within 15 minutes.
+“Let me know when you find one”, in any words, shows your one saved search with **Notify me**. No alert starts before you choose it and confirm.
 “Stop monitoring the apartment” pauses a single active watch or cancels a pending watch confirmation
 and keeps the draft. Other notification permissions stay unchanged. With multiple searches or a
 location-qualified stop, nothing changes. Say “Show me everything I’m tracking” to review the searches.
 Without a mapping neither request can change a search.
 
-Start “I want to sell my phone” before each of these checks. “New 3 bedroom flat in Wuse
-under 2m” and “New 3 bedroom flat in Wuse, budget 2,000,000” should preview rentals with
-a ₦2 million yearly limit. “New 2 bedroom flat for rent in Wuse” should ask whether the
-sender wants to rent or offer the flat. Verify no listing, search or alert was created.
-
-Tap **Nearby areas** or type it after rental results. The reply asks for an area or city.
-Within 15 minutes on the same route, ask “Is there any area listed in abuja?” Check an empty
-catalogue, then one with published rentals outside the budget and one with a matching rental
-labelled “Wuse, Abuja”. Only the last should name Wuse. The preview checks up to 100 eligible
-rentals in ascending rent order and uses explicit public location labels. Try “Abuja”, “What areas do you have in Abuja?”,
-“Wuse”, “Try Wuse instead” and “What about Wuse?” without tapping again. Up to six consecutive
-area replies share the original 15-minute window. A seventh needs a new prompt.
-A bare name must match a public location label. With an empty catalogue, an ambiguous
-single word can prompt a clarification. “Data”, “Bye” and product names must stay outside
-rental search. Check “Wuse 2, Abuja” against the same limits and exclude “No 5, Gwarinpa, Abuja”.
-Ask for updates again to verify the original area,
-bedrooms, yearly budget and preferences. A draft stays a draft and no alerts start.
+Tap **Nearby areas** or type it after rental results. The reply asks for an area or city. Name one in your own words, such as “check Wuse instead”.
+Neo shows what it has there and offers the change with **Confirm change** and **Keep old search**. Check an empty catalogue, then one with a matching
+rental labelled “Wuse 2, Abuja”. A rental labelled “No 5, Gwarinpa, Abuja” must not be listed with its address. “Data”, “Bye” and product names must stay
+outside rental search. Ask for updates again to verify the original area, bedrooms, yearly budget and preferences. A draft stays a draft and no alerts start.
 
 Leave both `STAGING_REMINDER_ZERO_CHARGE` and `STAGING_REMINDER_BUDGET_APPROVAL` empty to keep reminder delivery off. Only after confirming zero cost for
 the account and permitted use, record the exact `routeId`, `accountId`, `phoneNumberId`, `verifiedAt` and

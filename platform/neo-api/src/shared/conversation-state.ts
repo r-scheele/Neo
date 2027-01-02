@@ -141,6 +141,8 @@ export type ConversationEntities = {
   orderReference?: string;
   /** What else someone wants in a home, apart from its area, size and rent. */
   otherWishes?: string;
+  /** Whether they want the home they ask about to be saved, when they say so. */
+  saveHome?: "yes" | "no";
   requestedVariants?: Array<{
     size?: string;
     colour?: string;
@@ -287,7 +289,7 @@ export type ConversationReviewCase = {
   createdAt: string;
 };
 
-export const COMMERCE_PLANNER_SCHEMA_VERSION = "neo-whatsapp-conversation-plan-v7" as const;
+export const COMMERCE_PLANNER_SCHEMA_VERSION = "neo-whatsapp-conversation-plan-v8" as const;
 
 export const COMMERCE_CONVERSATION_STATE_CONTRACT = defineDomainConversationContract<
   "commerce",

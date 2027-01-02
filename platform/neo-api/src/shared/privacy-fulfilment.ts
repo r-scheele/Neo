@@ -123,7 +123,7 @@ export type RunPrivacyFulfilmentInput = {
  * What Neo asked this person about their home search on WhatsApp, answered or not. These rows are kept under the canonical user,
  * so Homes erasure, which looks for the participant, leaves them. Staff actions have other types and stay with Homes erasure.
  */
-export const HOMES_CHAT_QUESTIONS = `(domain = 'homes' AND action_type IN ('property_kind', 'which_home', 'stop_home', 'property_watch', 'replace_search',
+export const HOMES_CHAT_QUESTIONS = `(domain = 'homes' AND action_type IN ('property_kind', 'which_home', 'stop_home', 'ask_before_saving', 'property_watch', 'replace_search',
   'change_rent', 'change_search', 'activate_search', 'pause_search', 'resume_search', 'delete_search', 'complete_search'))`;
 
 /**

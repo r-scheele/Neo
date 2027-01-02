@@ -141,9 +141,9 @@ for (const staging of [false, true]) test(`signed Karsana watch sends one ${stag
   const registrations = () => db.query("SELECT actor_id FROM homes_search_events WHERE event_type='commerce_watch_registered'");
   assert.match(await send("I’m looking for a one-bedroom apartment in Karsana, preferably an estate. My budget is like 3m per year."), /Karsana/i);
   assert.match(await tap("Nearby areas"), /area or city/i);
-  assert.match(await send("Is there any area listed in abuja?"), /Karsana/i);
   const interest = "Okay, do you have my interest registered? And you message me when it becomes available";
-  assert.match(await send(interest), /draft.*Karsana.*3,000,000.*alerts.*off.*move in/is);
+  assert.match(await send(interest), /Karsana.*3,000,000.*Choose Notify me.*Alerts are still off/is);
+  assert.match(await tap("Notify me"), /move in/i);
   assert.match(await tap("Flexible"), /Allow alerts/i);
   assert.deepEqual(await registrations(), []);
   assert.deepEqual(await db.query("SELECT id FROM homes_search_subscriptions WHERE notification_consent OR status='active'"), []);
