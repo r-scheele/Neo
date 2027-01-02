@@ -83,7 +83,8 @@ Offering a capability is not permission to act. Each handler checks ownership, v
 3. `capabilitiesForTurn` builds the offered list. Exact controls and saved activities are handled before any model call.
 4. Otherwise the planner is called once. `plannerInstructions` writes the prompt and `offeredVocabulary` limits the answer.
 5. `withinCapabilities` and the remaining rules check the answer.
-6. An ordinary question is answered by the assistant turn, which has read-only tools.
+6. An ordinary question is answered by the assistant turn, which has read-only tools. The planner, the assistant, the chat writer and the
+   reply check all read the whole message, up to WhatsApp's own limit of 4,096 characters, so a correction in its last line counts.
 7. One transaction reads the session again, saves the inbound message, runs the handler, saves the reply and the decision, and
    updates the session. A `seller` label is not saved for someone without a shop.
 
@@ -124,6 +125,8 @@ measured: the tests use scripted plans.
 ```bash
 cd platform/neo-api
 npm run test:postgres:sharded -- test/turn-capabilities.test.ts
+# A correction at the end of a long message
+npm run test:postgres:sharded -- test/long-message.test.ts
 # The "No" to an unmade payment, and the payment offer before and after certification
 npm run test:postgres:sharded -- test/neutral-entry-boundary.test.ts test/reply-preferences-live.test.ts
 ```

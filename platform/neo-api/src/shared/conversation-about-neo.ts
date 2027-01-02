@@ -790,7 +790,7 @@ export function openAiConversationalReplyPayload(model: string, input: Conversat
       {
         role: "user",
         content: JSON.stringify({
-          message: Array.from(input.body.trim()).slice(0, 400).join(""),
+          message: input.body.trim(),
           ...(input.kind === "closing" ? {} : {
             aboutNeo,
             capabilities: input.capabilities.map((capability) => capability.summary),
@@ -859,7 +859,7 @@ export function openAiConversationalReplyCheckPayload(model: string, input: Para
           kind: input.kind,
           aboutNeo,
           capabilities: input.capabilities.map((capability) => capability.summary),
-          customerMessage: Array.from(input.body.trim()).slice(0, 400).join(""),
+          customerMessage: input.body.trim(),
           reply: input.reply,
           ...(input.history ? promptHistory(input.history) : {}),
         }),

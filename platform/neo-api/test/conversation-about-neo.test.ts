@@ -583,6 +583,15 @@ test("assistant capability replies cannot add promises and internet explanations
   }
 });
 
+test("the writer and the checker read a long message to its end", () => {
+  const body = `I want to plan my sister's birthday. ${"She likes music and good food. ".repeat(60)}Actually, it is my brother's birthday.`;
+  const sent = (payload: Record<string, unknown>) => JSON.parse((payload.input as { content: string }[])[1]!.content) as Record<string, unknown>;
+  for (const kind of ["chat", "about_neo", "closing"] as const) {
+    assert.equal(sent(openAiConversationalReplyPayload("gpt-test", { kind, body, capabilities: [] })).message, body);
+  }
+  assert.equal(sent(openAiConversationalReplyCheckPayload("gpt-test", { kind: "chat", body, reply: "Happy birthday to him!", capabilities: [] })).customerMessage, body);
+});
+
 test("chat prompts carry earlier messages without their links or long numbers", () => {
   const history = {
     firstMessage: "Call me on 0803 123 4567",

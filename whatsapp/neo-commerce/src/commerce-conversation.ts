@@ -9828,7 +9828,7 @@ async function answerWithAssistant(db: AppDatabase, assist: AssistantTurnRunner,
   replyPreferences?: AssistantTurnInput["replyPreferences"];
 }): Promise<AssistantTurnResult | undefined> {
   const message = turn.event.body?.trim() ?? "";
-  if ((!message && !turn.image) || message.length > 1_000) return undefined;
+  if (!message && !turn.image) return undefined;
   // A first message may need a search. Bind every read to its owner.
   const owner = await findOrCreateWhatsAppUser(db, turn.event.fromPhoneNumber, "assistant", turn.event.channelRoute);
   const identity = await db.queryOne<{ identity_state: string }>("SELECT identity_state FROM users WHERE id = $1", [owner.id]);
