@@ -13,6 +13,7 @@ import { whatsappRouteDirectoryFromEnv } from "../src/shared/whatsapp-routing";
 import { createMockWhatsAppSignature, createMetaWhatsAppProvider, mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 import { mockConversationPlanner, sendWhatsAppMessage } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
 import { type WhatsAppOutboundMessage, type WhatsAppProvider } from "../src/shared/whatsapp-contracts";
+import { answerJson, localProvider, stall } from "./helpers/local-provider";
 
 test("verified WhatsApp receipt survives a worker crash and outbox delivery remains duplicate-safe", async () => {
   const db = openTestDatabase();
@@ -1038,6 +1039,45 @@ test("a delayed WhatsApp reply is superseded after a newer buyer turn", async ()
     assert.equal(attemptedBodies.length, 3);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE status = 'completed'"))?.count, 3);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM chat_sessions"))?.count, 2);
+  } finally {
+    await db.close();
+  }
+});
+
+test("a WhatsApp send that stalls after its headers is never sent again and does not hold the next reply", async (t) => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const local = await localProvider(t, (response, _request, body) => body.includes("First reply")
+      ? stall(response) : answerJson(response, { messages: [{ id: "wamid.second" }] }));
+    const meta = createMetaWhatsAppProvider({ appSecret: "secret", accessToken: "token", phoneNumberId: "phone", graphApiBaseUrl: local.url });
+    const provider: WhatsAppProvider = {
+      ...meta,
+      sendMessage: (message) => meta.sendMessage({ ...message, commandContext: { ...message.commandContext!, timeoutMs: 200 } }),
+    };
+    const handlers = createRuntimeWorkerHandlers(db, {
+      whatsappProvider: provider, paymentProvider: mockPaymentProvider, logisticsProvider: mockLogisticsProvider,
+      conversationPlanner: mockConversationPlanner, whatsappDeliveryMode: "outbox", paymentDeliveryMode: "outbox", logisticsDeliveryMode: "outbox",
+      automatedCommerceWritesEnabled: true,
+    });
+    const ids: string[] = [];
+    for (const body of ["First reply", "Second reply"]) {
+      const { command } = await enqueueOutboxCommand<WhatsAppSendCommandPayload>(db, {
+        commandType: "whatsapp_send", aggregateType: "conversation", aggregateId: "+2348000000047", orderingSequence: ids.length, provider: "meta",
+        payload: { message: { toPhoneNumber: "+2348000000047", messageType: "text", body }, sourceEventId: `source-${body}` }, idempotencyKey: body,
+      });
+      ids.push(command.id);
+    }
+    const startedAt = performance.now();
+    await runDurableWorkerOnce(db, handlers, { now: "2099-07-16T10:00:00.000Z" });
+    assert.ok(await local.requests[0]!.closed - startedAt < 3_000, "the stalled send held the worker");
+    // Hours later nothing sends it again, and the person still gets the next reply.
+    for (const hour of [11, 12, 13]) await runDurableWorkerOnce(db, handlers, { now: `2099-07-16T${hour}:00:00.000Z` });
+
+    assert.deepEqual(local.requests.map(({ body }) => (JSON.parse(body) as { text: { body: string } }).text.body), ["First reply", "Second reply"]);
+    const [stalled, next] = await Promise.all(ids.map((id) => getOutboxCommand(db, id)));
+    assert.deepEqual([stalled!.status, stalled!.attempts, stalled!.errorMessage], ["dead_letter", 1, "WhatsApp answered the send but did not finish its answer."]);
+    assert.deepEqual([next!.status, next!.providerReference], ["completed", "wamid.second"]);
   } finally {
     await db.close();
   }

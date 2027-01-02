@@ -2,6 +2,7 @@ import { formatNaira } from "./homes-costs";
 import { localPeriod, negation, scanLocalValues, parseLocalDate } from "../shared/local-values";
 import { isKnownNigerianPlace, startsWithKnownPlace } from "./nigerian-places";
 import type { HomesPendingBudget, HomesSearchSubscription } from "./homes-searches";
+import { replacePeriods } from "../shared/local-values";
 
 // “5 bed sheets” are not a home, so five and more need “bedroom” or the home itself: “5 bed flat”.
 const bedrooms = String.raw`(?:(?:one|two|three|four|[1-4])[- ]*bed(?:room)?|(?<!\d\.)(?:five|six|seven|eight|nine|ten|10|[5-9])[- ]*(?:bedroom|bed(?=s?\s+(?:flat|apartment|house|home|duplex|bungalow)\b)))`;
@@ -323,10 +324,16 @@ export function extractHomesBrowseBudget(text: string, now: string, { budgetConf
 }
 
 const pay = String.raw`(?:pay|spend|afford|do|offer|manage|go)`;
-const canPay = new RegExp(String.raw`(?:\b(?:can|could|will|would|fit|ready to|willing to|able to|want to|wan)|(?<=\b(?:i|we))['’]ll)(?:\s+(?:only|even|fit|go))*\s+${pay}\b`, "i");
+const payHelper = String.raw`(?:\s+(?:only|even|fit|go))`;
+/** Group 1 is a phrase such as "can only pay". Without "pay", the helper words are taken together, so they are not read again from each "fit". */
+const payPhrase = new RegExp(String.raw`(?:\b(?:can|could|will|would|fit|ready to|willing to|able to|want to|wan)|(?<=\b(?:i|we))['’]ll)(?:(${payHelper}*\s+${pay}\b)|${payHelper}+)`, "gi");
+const canPay = {
+  find: (text: string) => [...text.matchAll(payPhrase)].find(phrase => phrase[1]),
+  test: (text: string) => canPay.find(text) !== undefined,
+};
 // Words that carry no meaning of their own beside an amount. Any other word means the amount may
 // belong to something else, so Neo asks. A missing word costs one question, never a wrong limit.
-const plainWords = new RegExp(String.raw`₦|\b(?:(?:can|could|will|would|fit|go|to|should|must|may|might|not|cannot|(?:ca|wo|do|does|did|could|should|would|must|is)n['’]?t)(?:\s+(?:not|only|even|fit|go|be able to|dey))*\s+(?:${pay}|have|cost|exceed|pass|be)`
+const plainWords = new RegExp(String.raw`₦|\b(?:(?:can|could|will|would|fit|go|to|should|must|may|might|not|cannot|(?:ca|wo|do|does|did|could|should|would|must|is)n['’]?t)(?:\s+(?:not|only|even|fit|go|be able to|dey))*\s+(?:${pay}|have|cost|exceed|pass|be)|((?:fit|go|not|to)(?:\s+(?:not|only|even|fit|go|be able to|dey))+)`
   + String.raw`|(?:make|keep|put)\s+(?:it|e|am|sure|(?:the |my )?(?:rent|budget|limit))|(?:change|update|raise|lower|increase|reduce|set)(?:\s+(?:it|my|the))?(?:\s+(?:budget|limit|rent|total))?|(?:it|that|this|what)['’]?s|correct|right|let['’]?s|let us|(?:call|text)(?: me)?|thank(?:s| you)|a lot|\d+\s+(?:years?|months?|people|persons|adults)|no (?:get|have)|i['’]?m`
   + String.raw`|i|we|me|us|my|our|own|it|it['’]s|e|the|a|an|this|that|what|which|is|na|be|are|am|will|would|should|must|can|could|fit|go|not|no|nothing|never|ready|willing|able|want|wan|need|have|looking|like|prefer|think|say|using|to|of|by|for|at|on|as|with|or|and`
   + String.raw`|ok|okay|yes|yeah|sure|alright|fine|abeg|please|pls|just|only|o|sir|ma|maybe|around|about|roughly|approximately|exactly|strictly|more|less|above|below|under|over|beyond|than|up|from|most|least|max|maximum|exceed(?:ing)?|pass|suppose|between|within`
@@ -337,7 +344,8 @@ const rentAnswer = /^(?:(?:my|the) )?rent(?: limit)?$/i;
 const dwelling = /\b(?:(?:one|two|three|four|five|six|seven|eight|nine|ten|\d+)[- ]*bed(?:room)?s?(?:\s+(?:flat|apartment|house|home|duplex|bungalow))?|flat|apartment|house|home|duplex|bungalow|studio|self[- ]?con\w*|place|room|something|somewhere)\b/i;
 /** A home the customer already has, as in "my flat" or "I rent a flat". */
 const ownHome = new RegExp(String.raw`\b(?:my|our|(?:i|we)\s+(?:have|rent)(?:\s+(?:an?|the))?)\s+${dwelling.source}|\b(?:i|we)\s+rent(?:\s+(?:for|at))?\s*\|`, "i");
-const wantedHome = new RegExp(String.raw`^.*\b(?:need|want|find|looking for|search(?:ing)? for|get me|show me|to rent)\b(?=.*${dwelling.source})`, "i");
+const upToLastHome = new RegExp(String.raw`^.*(?=${dwelling.source})`, "i");
+const wanted = /^.*\b(?:need|want|find|looking for|search(?:ing)? for|get me|show me|to rent)\b/i;
 const clauseBreak = /[;!?\n]|,(?!\s*(?:monthly|yearly|annual))|\.(?=\s|$)|\b(?:and|but|so|because|since|while|though|if|plus|then|where|with(?!\s*$))\b/i;
 const requirementBreak = /\b(?:no|not|without|excluding|including|direct|available|or|max(?:imum)?|from(?=\s+(?:\d+|next|this|january|february|march|april|may|june|july|august|september|october|november|december)\b))\b/i;
 
@@ -652,11 +660,21 @@ function directSearchTermsEnd(body: string, apartment: RegExpMatchArray | null, 
   return area.end;
 }
 
+/** The text up to the last request, such as "I need", that has a home after it. */
+function wantedHome(text: string): string {
+  return wanted.exec(upToLastHome.exec(text)?.[0] ?? "")?.[0] ?? "";
+}
+
+function withoutRequest(text: string): string {
+  const rest = text.slice(wantedHome(text).length), phrase = canPay.find(rest);
+  return phrase ? rest.slice(0, phrase.index) + rest.slice(phrase.index + phrase[0].length) : rest;
+}
+
 function hasOwnLabel(text: string, allowLocation = false): boolean {
-  let rest = text;
-  for (let period = localPeriod(rest); period; period = localPeriod(rest)) rest = `${rest.slice(0, period.start)}|${rest.slice(period.end)}`;
+  let rest = replacePeriods(text, () => "|");
   if (allowLocation) rest = rest.replace(/\b(?:in|around|near|close to|inside|within)\s+(?:(?:[A-Z\d][\w'-]*\s*){1,5}|(?:[\w'-]+\s*){1,2})/, "|");
-  return /[a-z\d]/i.test(rest.replace(plainWords, "|"));
+  // A run of helper words that leads to no verb is plain too, except for "even" and "dey".
+  return /[a-z\d]/i.test(rest.replace(plainWords, (_, run?: string) => run && /even|dey/i.test(run) ? "x" : "|"));
 }
 
 type BudgetReading = { amounts: ReturnType<typeof scanLocalValues>["amounts"]; budget: HomesInitialDemandCriteria; question?: string;
@@ -795,11 +813,11 @@ function readBudget(body: string, { allowBareBudget, budgetKnown, replacingBudge
     const bare = left.replace(/\b(?:for|at)\s*$/i, "");
     // The amount belongs to something else when the clause before or after it says so: "My salary, 300k monthly" or "500k yearly, that is my salary".
     const explained = amountExplanation.exec(following.slice(right.length))?.[1];
-    const introduced = !governed && alone && !!prior && !wantedHome.test(prior) && hasOwnLabel(prior.replace(dwelling, "|"), dwelling.test(prior));
+    const introduced = !governed && alone && !!prior && !wantedHome(prior) && hasOwnLabel(prior.replace(dwelling, "|"), dwelling.test(prior));
     const refused = (amount.qualifier === "exact" && negation.test(left)) || /\b(?:not|never|\w+n['’]?t)\s+(?:be\s+)?(?:my|our|the)\s+(?:budget|limit|max)/i.test(right);
     const amountTail = right.split(requirementBreak)[0]!;
     const plain = !refused && !introduced && !(explained && hasOwnLabel(explained)) && !ownHome.test(beside)
-      && !hasOwnLabel(left.replace(wantedHome, "").replace(canPay, "").replace(dwelling, "|"), dwelling.test(left))
+      && !hasOwnLabel(withoutRequest(left).replace(dwelling, "|"), dwelling.test(left))
       && !hasOwnLabel(amountTail.replace(dwelling, "|"), dwelling.test(amountTail));
     const evidence = allowBareBudget || total || governed || alone || /^\W*(?:change|update|raise|lower|increase|reduce|set)\b/i.test(left)
       || (bare !== left && (dwelling.test(left) || !/\w/.test(bare)));
@@ -876,11 +894,11 @@ export function rentPeriod(text: string, allowBare = false): "monthly" | "annual
 
 function rentPeriods(text: string): Set<"monthly" | "annual"> {
   const periods = new Set<"monthly" | "annual">();
-  for (let match = localPeriod(text); match; match = localPeriod(text)) {
-    if (match.unit === "month") periods.add("monthly");
-    if (match.unit === "year") periods.add("annual");
-    text = `${text.slice(0, match.start)}|${text.slice(match.end)}`;
-  }
+  replacePeriods(text, (_, unit) => {
+    if (unit === "month") periods.add("monthly");
+    if (unit === "year") periods.add("annual");
+    return "|";
+  });
   return periods;
 }
 
