@@ -215,20 +215,48 @@ export async function deleteHomesParticipantData(db: AppDatabase, input: {
     : await db.transaction(erase));
 }
 
-/** Erases the Homes participant linked to a canonical user, for canonical account erasure. */
-export async function eraseLinkedHomesParticipant(
+const chatSearch = (who: string) => `SELECT 1 FROM homes_search_subscriptions s JOIN homes_search_events e ON e.subscription_id = s.id AND e.tenant_id = s.tenant_id
+  JOIN users u ON u.id = e.actor_id WHERE s.tenant_id = p.tenant_id AND s.participant_id = p.id AND e.event_type = 'search_draft_created' AND ${who}`;
+/**
+ * Participants that hold a home search a user ($1) started in the WhatsApp chat, which does not link them. The first event of that search
+ * names the user who sent the signed message. The same number alone is not enough. While one is left, a deletion is not complete.
+ */
+export const CHAT_HOME_PARTICIPANTS = `FROM homes_participants p WHERE p.erased_at IS NULL AND EXISTS (${chatSearch("u.id = $1")})`;
+
+/**
+ * The Homes participants a canonical account deletion concerns: the linked one, and those from the user's WhatsApp chat. Erasure takes a
+ * whole participant, so `erasable` is false when another account that is not erased started a search on it, or when it is not linked to
+ * this user and is linked to someone else or no longer holds the user's number. Staff separate those first.
+ */
+export async function homesParticipantsOf(db: AppDatabase, userId: string): Promise<{ id: string; tenant_id: string; linked: boolean; erasable: boolean }[]> {
+  return await db.query<{ id: string; tenant_id: string; linked: boolean; erasable: boolean }>(
+    `SELECT p.id, p.tenant_id, p.user_id IS NOT DISTINCT FROM $1 AS linked, NOT EXISTS (${chatSearch("u.id <> $1 AND u.identity_state <> 'erased'")}) AND (p.user_id IS NOT DISTINCT FROM $1
+       OR (p.user_id IS NULL AND p.canonical_phone = (SELECT phone_number FROM users WHERE id = $1))) AS erasable
+     FROM homes_participants p WHERE p.erased_at IS NULL AND (p.user_id = $1 OR p.id IN (SELECT p.id ${CHAT_HOME_PARTICIPANTS}))
+     ORDER BY p.user_id NULLS LAST, p.tenant_id, p.id`,
+    [userId],
+  );
+}
+
+/**
+ * Erases the Homes participants of a canonical user that are only theirs. `shared` are those left for staff. `holds` counts held safety reports.
+ * Erasure needs the user's link and ends it, and a user has one link at a time. So while the linked participant is shared, the others wait too.
+ */
+export async function eraseHomesParticipants(
   db: AppDatabase,
   input: { userId: string; requestId: string; now: string },
-): Promise<HomesErasureResult | undefined> {
-  const linked = await db.queryOne<{ id: string; tenant_id: string }>(
-    "SELECT id, tenant_id FROM homes_participants WHERE user_id = $1 AND erased_at IS NULL",
-    [input.userId],
-  );
-  if (!linked) return undefined;
-  return await deleteHomesParticipantData(db, {
-    tenantId: linked.tenant_id, participantId: linked.id, actorId: "privacy-fulfilment", sourceEventId: `privacy:${input.requestId}`,
-    traceId: `privacy:${input.requestId}`, authority: { kind: "canonical_privacy_request", requestId: input.requestId }, now: input.now,
-  });
+): Promise<{ holds: number; shared: string[] }> {
+  const participants = await homesParticipantsOf(db, input.userId);
+  const linkTaken = participants.some(({ linked, erasable }) => linked && !erasable);
+  let holds = 0;
+  for (const participant of participants.filter(({ erasable }) => erasable && !linkTaken)) {
+    await db.execute("UPDATE homes_participants SET user_id = $1 WHERE id = $2 AND user_id IS NULL AND erased_at IS NULL", [input.userId, participant.id]);
+    holds += (await deleteHomesParticipantData(db, {
+      tenantId: participant.tenant_id, participantId: participant.id, actorId: "privacy-fulfilment", sourceEventId: `privacy:${input.requestId}`,
+      traceId: `privacy:${input.requestId}`, authority: { kind: "canonical_privacy_request", requestId: input.requestId }, now: input.now,
+    })).holds;
+  }
+  return { holds, shared: participants.filter(({ erasable }) => !erasable).map(({ id }) => id) };
 }
 
 function authorityReference(authority: HomesErasureAuthority): string {

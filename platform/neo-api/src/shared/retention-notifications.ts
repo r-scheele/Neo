@@ -1,8 +1,10 @@
 import { randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "./db";
-import { withLegacyNotificationPolicy } from "./notifications/preferences";
-import { enqueueOutboxCommand } from "./durable-queue";
+import { notificationRouteBinding, withLegacyNotificationPolicy } from "./notifications/preferences";
+import { enqueueOutboxCommand, getOutboxCommand, resolveOutboxReconciliation } from "./durable-queue";
+import type { ChannelRoute, ChannelRouteDirectory } from "./platform/channel-routing";
+import type { MetaWhatsAppStatusReceipt } from "./whatsapp-provider";
 import { notificationConsentForBuyer, type NotificationPurpose } from "./saved-intents";
 
 export type RetentionAlertTrigger = "restock" | "price" | "quote_expiry" | "seller_added_item";
@@ -132,12 +134,144 @@ export async function scheduleRetentionAlert(
   });
 }
 
+/**
+ * The last check before a queued alert reaches the provider, and the record that it is about to. It sends only
+ * on positive evidence: deleting a saved search or consent also deletes the delivery, while the queued command
+ * survives, and an earlier attempt without proof of non-delivery is never repeated.
+ */
+export async function claimRetentionSend(db: AppDatabase, command: {
+  id: string; aggregateId: string; idempotencyKey: string;
+  payload: { message: { toPhoneNumber: string; template?: { name: string } } };
+}): Promise<string | undefined> {
+  const token = randomUUID();
+  // One statement, so a delivery deleted, cancelled or claimed meanwhile cannot be marked or sent. A proven
+  // failure that an operator replays keeps 'reconciling' or 'failed' on the delivery.
+  const claimed = await db.execute(`UPDATE buyer_notification_deliveries delivery SET send_started_at = $1, send_token = $8
+    FROM users buyer, buyer_notification_consents consent
+    WHERE delivery.outbox_command_id = $2 AND delivery.buyer_id = $3
+      AND delivery.status IN ('queued', 'reconciling', 'failed') AND delivery.send_started_at IS NULL
+      AND 'notification:' || delivery.idempotency_key = $4 AND delivery.template_name = $5
+      AND buyer.id = delivery.buyer_id AND buyer.identity_state = 'active' AND buyer.phone_number = $6
+      AND consent.id = delivery.consent_id AND consent.buyer_id = delivery.buyer_id AND consent.status = 'granted'
+      AND consent.template_name = delivery.template_name AND consent.template_version = delivery.template_version
+      AND consent.purpose = $7::jsonb ->> delivery.trigger_type
+      AND (delivery.saved_intent_id IS NULL OR EXISTS (SELECT 1 FROM buyer_saved_intents intent
+        WHERE intent.id = delivery.saved_intent_id AND intent.buyer_id = delivery.buyer_id AND intent.status = 'active'))`,
+  [new Date().toISOString(), command.id, command.aggregateId, command.idempotencyKey,
+    command.payload.message.template?.name ?? null, command.payload.message.toPhoneNumber, JSON.stringify(PURPOSE_BY_TRIGGER), token]);
+  if (claimed.changes !== 1) return undefined;
+  // A reference left by an earlier, disproved attempt must not be compared with this attempt's receipt.
+  await db.execute("UPDATE outbox_commands SET provider_reference = NULL WHERE id = $1", [command.id]);
+  return token;
+}
+
+/** Checkout reminders are not saved search alerts and keep their own send rules. A missing delivery is not one. */
+export async function isCheckoutReminder(db: AppDatabase, outboxCommandId: string): Promise<boolean> {
+  return Boolean(await db.queryOne(
+    "SELECT 1 FROM buyer_notification_deliveries WHERE outbox_command_id = $1 AND trigger_type = 'quote_expiry'", [outboxCommandId]));
+}
+
+/** An earlier attempt may have reached the provider and nothing has proved otherwise. */
+export async function retentionSendUnproven(db: AppDatabase, outboxCommandId: string): Promise<boolean> {
+  return Boolean(await db.queryOne(
+    "SELECT 1 FROM buyer_notification_deliveries WHERE outbox_command_id = $1 AND send_started_at IS NOT NULL", [outboxCommandId]));
+}
+
+/** This attempt is proved not to have been sent. A later attempt has another token and is left alone. */
+export async function releaseRetentionSend(db: AppDatabase, outboxCommandId: string, token: string): Promise<void> {
+  await db.execute(`UPDATE buyer_notification_deliveries SET send_started_at = NULL, send_token = NULL
+    WHERE outbox_command_id = $1 AND send_token = $2`, [outboxCommandId, token]);
+}
+
+/** Random and meaningless outside this database: the callback carries nothing about the buyer or the search. */
+export const retentionCallbackData = (token: string) => `neo-retention:${token}`;
+
+/**
+ * Settles an unknown saved search alert from provider receipts. The caller has checked the webhook signature.
+ * A receipt counts only for the exact attempt it names, on the account and number the alert was queued for, to
+ * the same recipient, with a reference nothing else holds. `sent` only says WhatsApp accepted the message: it
+ * binds the reference and the outcome stays unknown. Anything else changes nothing. Consent is never touched.
+ */
+export async function receiveVerifiedRetentionStatuses(
+  db: AppDatabase, receipts: readonly MetaWhatsAppStatusReceipt[], routes: ChannelRouteDirectory | undefined,
+  environment: string | undefined, now: string,
+): Promise<boolean> {
+  if (!routes || !environment) return false;
+  const attempts = new Map<string, MetaWhatsAppStatusReceipt[]>();
+  for (const receipt of receipts) {
+    const token = /^neo-retention:([0-9a-f-]{36})$/.exec(receipt.callbackData)?.[1];
+    if (token) attempts.set(token, [...attempts.get(token) ?? [], receipt]);
+  }
+  let found = false;
+  for (const [token, matching] of attempts) {
+    const [receipt] = matching;
+    const failed = matching.some((item) => item.status === "failed");
+    const delivered = matching.some((item) => item.status === "delivered" || item.status === "read");
+    // One callback that says both failed and delivered, or names two messages or recipients, proves neither.
+    if ((failed && delivered) || matching.some((other) => other.providerReference !== receipt.providerReference
+      || other.recipient !== receipt.recipient || other.address.businessAccountId !== receipt.address.businessAccountId
+      || other.address.phoneNumberId !== receipt.address.phoneNumberId)) continue;
+    const route = [...routes.values()].find((candidate) => candidate.enabled && candidate.provider === "meta"
+      && candidate.channel === "whatsapp" && candidate.environment === environment
+      && candidate.accountId === receipt.address.businessAccountId && candidate.addressId === receipt.address.phoneNumberId);
+    if (!route) continue;
+    found = await db.transaction(async (tx) => {
+      // Receipts that name one message wait for each other, so only one attempt can ever take its reference.
+      await tx.execute("SELECT pg_advisory_xact_lock(hashtextextended($1, 0))", [`neo-retention:${receipt.providerReference}`]);
+      const attempt = [token, notificationRouteBinding(route)];
+      const named = await tx.queryOne<{ id: string; command_id: string }>(
+        `SELECT id, outbox_command_id AS command_id FROM buyer_notification_deliveries
+         WHERE send_token = $1 AND send_binding = $2 AND send_started_at IS NOT NULL`, attempt);
+      if (!named) return false;
+      await tx.queryOne("SELECT id FROM outbox_commands WHERE id = $1 FOR UPDATE", [named.command_id]);
+      // The attempt may have failed and a new one started while this waited.
+      if (!await tx.queryOne(`SELECT id FROM buyer_notification_deliveries
+        WHERE send_token = $1 AND send_binding = $2 AND send_started_at IS NOT NULL AND id = $3 AND outbox_command_id = $4
+        FOR UPDATE`, [...attempt, named.id, named.command_id])) return false;
+      const command = await getOutboxCommand(tx, named.command_id);
+      const { toPhoneNumber } = (command.payload as { message: { toPhoneNumber: string } }).message;
+      if (command.aggregateType !== "retention_notification" || command.provider !== route.provider
+        || toPhoneNumber !== `+${receipt.recipient}`
+        || (command.providerReference && command.providerReference !== receipt.providerReference)) return false;
+      if (await tx.queryOne(`SELECT 1 FROM buyer_notification_deliveries WHERE provider_reference = $1 AND id <> $2
+        UNION ALL SELECT 1 FROM outbox_commands WHERE provider_reference = $1 AND id <> $3
+        UNION ALL SELECT 1 FROM message_events WHERE provider_message_id = $1`,
+      [receipt.providerReference, named.id, command.id])) return false;
+      // The attempt has not recorded its own result yet. Failing the webhook makes the provider send it again.
+      if ((failed || delivered) && ["pending", "processing", "retry"].includes(command.status)) {
+        throw new Error("Saved search alert receipt arrived early.");
+      }
+      if (command.status !== "reconciling") return true;
+      if (!failed && !delivered) {
+        await tx.execute("UPDATE outbox_commands SET provider_reference = $1 WHERE id = $2", [receipt.providerReference, command.id]);
+        return true;
+      }
+      await resolveOutboxReconciliation(tx, command.id, {
+        outcome: failed ? "failed" : "succeeded", providerReference: receipt.providerReference,
+        evidence: { verified: true, contractVersion: command.commandContractVersion!, providerReference: receipt.providerReference },
+        actor: { actorType: "system", actorId: "neo-retention" }, note: "Verified WhatsApp saved search alert receipt", now,
+      });
+      if (failed) await releaseRetentionSend(tx, command.id, token);
+      return true;
+    }) || found;
+  }
+  return found;
+}
+
 export async function queueDueRetentionAlert(
   db: AppDatabase,
-  input: { deliveryId: string; provider: string; activation: RetentionAlertActivation; now?: string },
+  input: {
+    deliveryId: string; provider: string; activation: RetentionAlertActivation; now?: string;
+    /** The route that will send it. Without one no receipt can ever settle an unknown result. */
+    route?: ChannelRoute;
+  },
 ): Promise<{ delivery: NotificationDelivery; duplicate: boolean }> {
   const blockers = activationBlockers(input.activation);
   if (blockers.length) throw new Error(`Retention alert delivery is blocked: ${blockers.join(", ")}.`);
+  const { route } = input;
+  if (route && !(route.enabled && route.channel === "whatsapp" && route.domain === "commerce" && route.provider === input.provider)) {
+    throw new Error("The saved search alert route cannot send this alert.");
+  }
   const initial = await getNotificationDelivery(db, input.deliveryId);
   return await withLegacyNotificationPolicy(db, initial.buyerId, async (transaction, blocked) => {
     const before = await getNotificationDelivery(transaction, input.deliveryId);
@@ -166,6 +300,7 @@ export async function queueDueRetentionAlert(
           template: { name: before.templateName, languageCode: "en" },
         },
         sourceEventId: before.idempotencyKey,
+        ...(route ? { routeId: route.routeId } : {}),
       },
       idempotencyKey: `notification:${before.idempotencyKey}`,
       orderingSequence: 0,
@@ -173,8 +308,9 @@ export async function queueDueRetentionAlert(
       now,
     });
     await transaction.execute(
-      "UPDATE buyer_notification_deliveries SET status = 'queued', outbox_command_id = $1, updated_at = $2 WHERE id = $3 AND status = 'scheduled'",
-      [command.id, now, before.id],
+      `UPDATE buyer_notification_deliveries SET status = 'queued', outbox_command_id = $1, updated_at = $2, send_binding = $4
+       WHERE id = $3 AND status = 'scheduled'`,
+      [command.id, now, before.id, route ? notificationRouteBinding(route) : null],
     );
     return { delivery: await getNotificationDelivery(transaction, before.id), duplicate };
   });

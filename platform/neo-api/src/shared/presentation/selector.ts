@@ -110,6 +110,15 @@ function bodyTooLongText(total: number): SelectionDecision {
   return { component: "text", reason: "body_too_long", candidates: [], total, paginated: false };
 }
 
+/** Also used by workflows that already own their callback IDs and expiry checks. */
+export function choiceSurface(choices: readonly { label: string; description?: string }[],
+  capabilities = DEFAULT_PRESENTATION_ROUTE_CAPABILITIES): "buttons" | "list" | "text" {
+  if (!choices.length) return "text";
+  if (capabilities.supportsButtons && choices.length <= L.buttons
+    && choices.every(choice => choice.label.length <= L.buttonTitle && !choice.description?.trim())) return "buttons";
+  return capabilities.supportsLists && choices.every(choice => choice.label.length <= L.listRowTitle) ? "list" : "text";
+}
+
 export function selectPresentation(
   interaction: Interaction,
   capabilities: PresentationRouteCapabilities = DEFAULT_PRESENTATION_ROUTE_CAPABILITIES,
@@ -171,23 +180,14 @@ export function selectPresentation(
   }
 
   const choices = interaction.choices;
-  const hasDescriptions = choices.some((choice) => choice.description !== undefined && choice.description.trim() !== "");
-
-  // Reply buttons: up to 3, short labels, no descriptions. (Uniqueness is validated up front.)
-  const buttonsEligible = total <= L.buttons
-    && choices.every((choice) => choice.label.length <= L.buttonTitle)
-    && !hasDescriptions
-    && capabilities.supportsButtons;
-
-  if (buttonsEligible) {
+  const surface = choiceSurface(choices, capabilities);
+  if (surface === "buttons") {
     if (!bodyFits(interaction, L.body)) return bodyTooLongText(total);
     return { component: "buttons", reason: "short_buttons", candidates: range(0, total), total, paginated: false };
   }
 
   // List: labels up to the row-title limit (id-keyed, so labels need not be unique).
-  const listEligible = choices.every((choice) => choice.label.length <= L.listRowTitle) && capabilities.supportsLists;
-
-  if (listEligible) {
+  if (surface === "list") {
     if (!bodyFits(interaction, L.listBody)) return bodyTooLongText(total);
     if (total > L.listRows) {
       // More than one list page. Collapse to a single short summary message only when the

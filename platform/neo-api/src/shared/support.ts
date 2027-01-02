@@ -4,6 +4,7 @@ import { type AuditActor, insertAuditLogAsync } from "./audit";
 import { completeSupportHandoffShadowGoal } from "./conversation-shadow";
 import type { AppDatabase } from "./db";
 import { createSortableId } from "./domain";
+import { withoutBoundChoiceState, type ChatMetadata } from "./commerce-conversation-contracts";
 
 export type SupportCaseSeverity = "low" | "normal" | "high" | "urgent";
 export type SupportCaseStatus = "open" | "assigned" | "closed";
@@ -205,7 +206,7 @@ export async function openSupportCase(
       roleContext: session.role_context,
       currentIntent: session.current_intent ?? undefined,
       state: session.state,
-      metadata: parseOptionalJson(session.metadata_json),
+      metadata: withoutBoundChoiceState(parseOptionalJson(session.metadata_json) as ChatMetadata | undefined),
       stateVersion: session.state_version,
     };
     const id = createSortableId(new Date(now));

@@ -43,6 +43,10 @@ shown as repository paths.
 | Commerce regression | `test/assistant-quality-benchmark.test.ts`, `test/conversation-replay.test.ts` | Existing recorded turns and immutable replay remain green. |
 | Homes regression | `whatsapp/neo-homes/test/homes-conversation.test.ts` | Existing entry, draft review and private media cases remain green. |
 
+The Commerce replay test checks that a deletion reference with phone-like digits survives in
+`confirmationReference` and `resultReference` so replay can verify the original action.
+The same digits in message text stay masked. Run `node --import tsx --test --test-name-pattern="replay keeps" test/conversation-replay.test.ts` from `platform/neo-api`.
+
 Planner inputs are [versioned fixtures](../../platform/neo-api/benchmarks/neo-core/v1/planner-cases.ts)
 or come from the existing owning tests. For the injected publish request, the
 mock planner returns a valid draft. The case checks that it produces only a

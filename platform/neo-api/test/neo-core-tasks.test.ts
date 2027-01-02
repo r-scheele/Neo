@@ -834,7 +834,9 @@ test("a populated pre-175 fulfilment attempt still prevents rejection after upgr
        VALUES ('previous-hold-applied', 'previous-held-task', $1, 'completed', 'system', 'privacy-fulfilment',
          '{"reasonCode":"legal_hold_applied"}', $2)`, [releasedRequest.id, now],
     );
-    await runMigrations(db);
+    // Exercise the phase A rollback with the phase A schema. Migration 177 has dependent wake records.
+    await copyFile("db/migrations/175_neo_tasks.sql", join(previous, "175_neo_tasks.sql"));
+    await runMigrations(db, previous);
     assert.equal(await db.queryOne("SELECT 1 FROM neo_task_erased_participants WHERE participant_id = $1", [canonical.userId]), undefined);
     await assert.rejects(reviewPrivacyRequest(db, {
       actor: { actorType: "admin", actorId: admin.id }, requestId: request.id, status: "rejected", notes: "Synthetic rejection", now,
@@ -851,7 +853,7 @@ test("a populated pre-175 fulfilment attempt still prevents rejection after upgr
     const retainedOwner = participant("+2348019600006");
     const retained = await createNeoTask(db, retainedOwner, { ...leaf, requestId: "rollback-private-content" }, now);
     for (let repeat = 0; repeat < 2; repeat++) {
-      await runMigrations(db);
+      await runMigrations(db, previous);
       assert.equal((await getNeoTask(db, retainedOwner, retained.id)).version, 1);
       assert.equal((await db.queryOne<{ count: number }>(
         "SELECT count(*) FROM schema_migrations WHERE id = '175_neo_tasks.sql'",
