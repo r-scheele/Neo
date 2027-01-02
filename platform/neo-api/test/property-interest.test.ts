@@ -1157,7 +1157,7 @@ test("rent, buy or short stay is an answer only right after Neo asked it", async
 
 const inYaba = { location: "Yaba", size: "two bedroom flat", maximumPriceNaira: 2_000_000 };
 test("a wish not to save holds whatever else the message is about", async t => {
-  const { send, state, question } = await quoting(t);
+  const { send, state, question, buttons } = await quoting(t);
   const wish = "Don’t save it, I will come back to it later", restated = "Somewhere in Yaba for the two of us, 2 bed, 2m tops";
   understood.set(restated, { purpose: "start_home", extractedEntities: inYaba });
   understood.set("Back to that flat", { purpose: "resume_home" });
@@ -1177,9 +1177,12 @@ test("a wish not to save holds whatever else the message is about", async t => {
       await send(person, question);
       const saved = await state(person);
       assert.match(await send(person, ask), /Reply “/, purpose);
-      await send(person, wish);
+      const button = buttons.find(({ title }) => title === answer)!;
+      const reply = await send(person, wish);
+      if (purpose === "leave_home") assert.match(reply, /Your search is still saved: one-bedroom apartment in Karsana/, ask);
       if (purpose !== "stop_home") await send(person, "Yes");
       await send(person, answer);
+      await send(person, button.id, "interactive");
       assert.partialDeepStrictEqual(await state(person), { area: "Karsana", version: (saved as { version: number }).version }, purpose + " / " + ask);
     }
   }
@@ -1211,6 +1214,18 @@ test("a wish not to save belongs to one home, can be taken back, and is never re
   assert.equal(await state(third), undefined);
   await send(third, agreed);
   assert.partialDeepStrictEqual(await state(third), { area: "Yaba", rent: 2_000_000 });
+  // “Don’t save his” is about the brother's home only.
+  const brother = "My brother wants a one bedroom flat in Ikeja", fourth = "+2348019706503", fifth = "+2348019706504";
+  understood.set(brother, { purpose: "start_home", extractedEntities: { location: "Ikeja", size: "one bedroom flat" } });
+  understood.set("Don’t save his", { purpose: "change_home", openItem: "new_home", extractedEntities: { saveHome: "no" } });
+  for (const text of ["I need a two bedroom flat", brother, "Don’t save his", "No", "Yaba, 2m a year"]) await send(fourth, text);
+  assert.partialDeepStrictEqual(await state(fourth), { area: "Yaba", rent: 2_000_000 });
+  // A question about saving is not a yes, whatever the planner makes of it.
+  understood.set("Would it be okay to save it?", { purpose: "change_home", openItem: "new_home", extractedEntities: { saveHome: "yes" } });
+  understood.set("Somewhere in Yaba for us, 2 bed, 2m tops", { purpose: "start_home", extractedEntities: inYaba });
+  await send(fifth, "Somewhere in Yaba for us, 2 bed, 2m tops");
+  assert.match(await send(fifth, "Would it be okay to save it?"), /Should I look for this: two bedroom flat, Yaba, up to ₦2,000,000 a year\?$/);
+  assert.equal(await state(fifth), undefined);
   for (const [n, message] of ["I need a two bedroom flat in Yaba for 2m a year. Please don't forget to save it", "I don't want to keep living in Ikeja. I need a two bedroom flat in Yaba for 2m a year",
     "I need a two bedroom flat in Yaba for 2m a year so I don't have to keep renewing short lets"].entries()) {
     const phone = "+234801970651" + n;
@@ -1248,6 +1263,12 @@ test("a home the planner read is never taken by the words of an order, a job, a 
       assert.match(await send(phone, message), /Should I look for this: two bedroom flat, Yaba, up to ₦2,000,000 a year(?:, preferably .+)?\?$/, message);
     }
   }
+  const job = "I need a job in Lagos and a two bedroom flat in Yaba for 2m a year";
+  understood.set(job, { purpose: "start_home", extractedEntities: inYaba });
+  assert.match(await send("+2348019706621", job), /Should I look for this: two bedroom flat, Yaba/);
+  // “Home” is a shop category too.
+  understood.set("I need home", { purpose: "start_home" });
+  assert.match(await send("+2348019706622", "I need home"), /rent, buy or book a short stay|What area/);
   // The planner read one message as both: the order is not passed over.
   const both = "Refund my order and find me a two bedroom flat in Yaba for 2m a year";
   understood.set(both, { purpose: "start_home", intents: [{ type: "request_refund", confidence: 1 }], extractedEntities: inYaba });
