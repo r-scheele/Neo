@@ -110,6 +110,9 @@ also fails when this table and the code differ.
 | `creator_payouts` | Show what they have earned as a creator. | Commerce is on and they have a creator profile | The creator, for their own earnings. | Payout setup happens on a protected page. | Recorded earnings. | Say no payout was requested. |
 | `shopping_closed` | Recognise a request for shopping or selling while it is switched off, so Neo can say so. | Commerce is off | Anyone. | None. It changes nothing. | That shopping and selling are not available here. | The same answer. |
 
+`shown_photo` is switched off for now, so it is never offered to either planner. See “Any other message ends the photo” in
+`handbook/05-commerce-workflows.md`.
+
 Offering a capability is not permission to act. Each handler checks ownership, version and confirmation again when it runs.
 
 ## From a message to the reply

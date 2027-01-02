@@ -107,6 +107,24 @@ function otherWords(text: string, topic: string[]): string[] {
   return itemWords(text).filter(word => !known.has(word) && !(shoes && FOOTWEAR.test(word)));
 }
 
+const CART_WORDS = new Set([...QUANTITIES, ...DESCRIBES, ..."a an the it this that them these those both ones pair pairs of".split(" ")]);
+const WHOLE_CART = new RegExp(String.raw`^\s*${POLITE}(?:add|put)\s+([\p{L}\d\s]{1,60}?)\s+(?:to|in|into)\s+(?:my|the)\s+(?:(?:${Object.keys(SHOPS).join("|")})\s+)?(?:cart|basket)(?:[\s,]+(?:please|pls|plz|abeg|thanks|thank you))?\s*[.!?]*\s*$`, "iu");
+const WHOLE_REFERENCE = /^\s*(?:the|that|those|these)\s+([\p{L}\d\s-]{1,60}?)\s*[?.!]*\s*$/iu;
+
+/**
+ * Whether the photo may outlive a typed cart reply: all of it is one cart request, one item named again, a size, a count or a position,
+ * and every word is a known cart word or the searched item. A second sentence, a “no” or any other word ends the photo.
+ */
+function onlyAboutCart(typed: string, named: string): boolean {
+  if (TYPED_SIZE.test(typed) || QUANTITY_ONLY.test(typed)) return true;
+  if (ORDINAL.test(typed)) return !/^\s*no\b/i.test(typed);
+  const said = (WHOLE_CART.exec(typed) ?? WHOLE_REFERENCE.exec(typed))?.[1];
+  if (!said) return false;
+  const item = new Set(words(named).filter(word => !/^(?:my|photo|picture|pic|image)$/.test(word)));
+  return said.toLowerCase().split(/\s+/).every(word => CART_WORDS.has(word) || /^\d{1,2}$/.test(word)
+    || words(word).some(known => item.has(known)) || (FOOTWEAR.test(named) && FOOTWEAR.test(word)));
+}
+
 /** Item words in a price request, which its own wording does not count towards. */
 const watchedOtherWords = (text: string, topic: string[]) => otherWords(text, topic).filter(word => !WATCH_WORDS.has(word));
 
@@ -256,7 +274,8 @@ export async function outsideShopTurn(
   const said = current.rows.filter(row => row.direction === "inbound");
   const texts = [request.text, current.search, ...said.map(row => row.body ?? "")];
   const named = current.search;
-  const photoLinked = pointsAtPhoto(named);
+  // Only a size or item tap, or typed words that are all about the cart. A caption on another photo or file never keeps the earlier one.
+  const photoLinked = pointsAtPhoto(named) && (event.messageType === "interactive" || (event.messageType === "text" && onlyAboutCart(typed, named)));
   const shop = SHOPS[SHOP.exec(named)![1].toLowerCase()];
 
   const price = texts.map(text => PRICE_LIMIT.exec(text)?.[0]).find(Boolean);
@@ -309,7 +328,7 @@ export async function outsideShopTurn(
       "Check that your size is in stock on that page."].filter(Boolean).join("\n\n") };
   }
 
-  const photo = said.some(row => row.message_type === "image");
+  const photo = photoLinked && said.some(row => row.message_type === "image");
   const kept = [`You asked: “${short(named)}”.`, photo ? "I also have the photo you sent in this chat." : "",
     price && !named.includes(price) ? `Price limit you gave: ${price}.` : "",
     quantity ? `Quantity you want: ${quantity}.` : ""].filter(Boolean).join(" ");

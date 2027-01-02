@@ -608,7 +608,7 @@ export async function ingestWhatsAppWebhook(
     : { kind: "none" as const };
   if (boundChoice.kind === "stale_tap" || boundChoice.kind === "repeat_tap" || boundChoice.kind === "repeat_publication" || boundChoice.kind === "stale_publication" || boundChoice.kind === "expired_order_card") {
     return answerTapWithoutTurn(db, {
-      event: { ...event, body: boundChoice.label },
+      event: { ...event, body: boundChoice.label }, controlId: isBoundControlId(event.body?.trim() ?? ""),
       provider, now, routeConversationIdentity, inboxEvent: input.lateEvent ? undefined : input.inboxEvent,
       respond: boundChoice.kind === "repeat_tap"
         ? (transaction, session) => repeatLastChoiceReplies(transaction, session, { provider, appUrl: input.appUrl, now, eventId: event.eventId })
@@ -817,7 +817,8 @@ export async function ingestWhatsAppWebhook(
     savedItems: Boolean(input.retentionSavedIntentsEnabled),
     shopAttention: Boolean(input.retentionSellerAttentionEnabled),
     paymentPending: existingSession?.state === "buyer_order_payment_pending",
-    shownPhoto: Boolean(ownPhoto),
+    // `shown_photo` is switched off (#953): only a photo button or a short request such as “shoes like this on Jumia” uses an earlier photo.
+    shownPhoto: false,
   });
   // A shop command typed or tapped by name needs no model. The handler checks ownership and refuses everyone else.
   const shopCommand = commerceEnabled && !event.forwarded && (event.messageType === "text" || event.messageType === "interactive")
@@ -826,7 +827,6 @@ export async function ingestWhatsAppWebhook(
   const plannerInput: ConversationPlannerInput = {
     body: event.body,
     messageType: event.messageType,
-    mediaUrl: event.mediaUrl,
     // What someone is on record is not what they are doing now: a shop owner who is just talking has no seller task open.
     session: !commerceEnabled || !planningSession ? undefined
       : chatIntentValue(planningSession.currentIntent) && planningSession.currentIntent !== "unknown" ? planningSession
@@ -1246,8 +1246,8 @@ export async function ingestWhatsAppWebhook(
   // Exact commands, taps, waiting steps, support and protected requests are already decided above and stay as they are.
   const notUnderstood = openTurn && (Boolean(unreadHomeMessage) || (Boolean(planned.unclear) && !navigation && !itemSearch && !explicitOrderTracking));
   const directReply = withheld || notUnderstood || Boolean(navigation || itemSearch) || jobTurn || sellerContact || unprovenPayment || savedRequestOwned || Boolean(privateReply);
-  // “Shoes like this on Jumia”, or “any cheaper ones?” after it, means the photo this person sent on this number a little earlier.
-  const shownPhoto = ownPhoto && asksAboutPhoto(event, plan.intent === "buyer_discovery" && plan.aboutPhoto) ? ownPhoto : undefined;
+  // “Shoes like this on Jumia” means the photo this person sent on this number a little earlier. No planner decides it.
+  const shownPhoto = ownPhoto && asksAboutPhoto(event) ? ownPhoto : undefined;
   const assistantTurn = !directReply && openTurn && assistantMayAnswer && conversationPlanner.assist
     && plan.action === "none" && plan.selectionIndex === 0
     && (Boolean(plannerRecovery)
@@ -1418,7 +1418,8 @@ export async function ingestWhatsAppWebhook(
       return { session, message, duplicate: true };
     }
 
-    const session = recoverSession(await getOrCreateWhatsAppSession(transaction, event.fromPhoneNumber, now, routeConversationIdentity));
+    const opened = recoverSession(await getOrCreateWhatsAppSession(transaction, event.fromPhoneNumber, now, routeConversationIdentity));
+    const session = endsPhoto(event) && !shopKeepsPhoto ? await forgetPhoto(transaction, opened) : opened;
     // The reply was resolved before this transaction; retry if the conversation moved on since then.
     if (categoryResolution.kind === "matched" && !(await isCategoryBrowsePromptCurrent(transaction, session))) {
       throw new Error("Conversation state conflict; retry this inbox event.");
@@ -10039,7 +10040,7 @@ function conversationSessionForPlanning(
       roleContext: "unknown",
       currentIntent: "unknown",
       state: "identified",
-      metadata: withoutBoundChoiceState(resetEphemeralConversationMetadata(readChatMetadata(session))),
+      metadata: metadataForPlanning(resetEphemeralConversationMetadata(readChatMetadata(session))),
     };
   }
 
@@ -10047,7 +10048,7 @@ function conversationSessionForPlanning(
     roleContext: session.roleContext,
     currentIntent: session.currentIntent,
     state: session.state,
-    metadata: withoutBoundChoiceState(readChatMetadata(session)),
+    metadata: metadataForPlanning(readChatMetadata(session)),
   };
 }
 
@@ -10059,6 +10060,12 @@ function isInactiveConversation(lastMessageAt: string, now: string): boolean {
   const last = Date.parse(lastMessageAt);
   const current = Date.parse(now);
   return Number.isFinite(last) && Number.isFinite(current) && current - last > ACTIVE_CONVERSATION_TTL_MS;
+}
+
+/** What the planner may see of the stored chat: never which photo the person sent. */
+function metadataForPlanning(metadata: ChatMetadata): ChatMetadata {
+  const { pendingItemPhoto, ...rest } = withoutBoundChoiceState(metadata);
+  return rest;
 }
 
 function resetEphemeralConversationMetadata(metadata: ChatMetadata): ChatMetadata {
@@ -13687,6 +13694,8 @@ async function resolveTurnChoice(
   const choice = session && metadata && offer ? resolveBoundChoice(offer, { sessionId: session.id, metadata, body, now }) : undefined;
   if (choice?.status === "resolved" && choice.reply.startsWith("photo:")
       && (event.forwarded || (choice.tapped && event.messageType !== "interactive"))) return { kind: "stale_tap", label };
+  // Typing “Identify item” is not a tap, and not a short request for the photo as “Find similar” is.
+  if (choice?.status === "resolved" && !choice.tapped && choice.reply === "photo:Identify item") return { kind: "none" };
   // Delivery and saved request controls act on the chat's own tap only: typed titles stay ordinary words and commands, and a
   // forwarded tap changes nothing.
   if (choice?.status === "resolved" && TAP_ONLY_REPLY.test(choice.reply)) {
@@ -13916,6 +13925,17 @@ async function isCategoryBrowsePromptCurrent(db: AppDatabase, session: ChatSessi
   return latest !== undefined && latest !== null && latest.id === metadata.presentation?.categoryBrowseMessageId;
 }
 
+/** Anything sent but a button tap ends an earlier photo, a caption on another photo or file included, unless it is a typed short request to shop for what the photo shows. */
+const endsPhoto = (event: WhatsAppInboundWebhookEvent) => event.messageType !== "interactive" && !asksAboutPhoto(event);
+
+/** Before the message is answered, with or without a turn, so no branch of it leaves the photo, or a button that reads it, usable. */
+async function forgetPhoto(db: AppDatabase, session: ChatSessionRecord): Promise<ChatSessionRecord> {
+  const { pendingItemPhoto, ...metadata } = readChatMetadata(session);
+  if (!pendingItemPhoto) return session;
+  await db.execute("UPDATE chat_sessions SET metadata_json = (metadata_json::jsonb - 'pendingItemPhoto')::text WHERE id = $1", [session.id]);
+  return { ...session, metadata };
+}
+
 /** Records the inbound tap (for redelivery dedupe) and replies, leaving the conversation state untouched. */
 async function answerTapWithoutTurn(
   db: AppDatabase,
@@ -13925,6 +13945,8 @@ async function answerTapWithoutTurn(
     now: string;
     routeConversationIdentity?: string;
     inboxEvent?: { id: string; occurredAt: string; providerSequence?: string; receiptOrder: number };
+    /** The body was a button's own ID. Sent as text it is not something a person said, so it ends nothing. */
+    controlId?: boolean;
     respond?: (transaction: AppDatabase, session: ChatSessionRecord) => Promise<TapReply>;
   },
 ): Promise<{ session: ChatSessionRecord; message: MessageEventRecord; duplicate: boolean; outboundMessage?: MessageEventRecord }> {
@@ -13940,7 +13962,8 @@ async function answerTapWithoutTurn(
       const message = await getMessageEvent(transaction, duplicate.message_event_id);
       return { session: await getChatSession(transaction, message.chatSessionId), message, duplicate: true };
     }
-    const session = await getOrCreateWhatsAppSession(transaction, event.fromPhoneNumber, now, input.routeConversationIdentity);
+    const opened = await getOrCreateWhatsAppSession(transaction, event.fromPhoneNumber, now, input.routeConversationIdentity);
+    const session = endsPhoto(event) && !input.controlId ? await forgetPhoto(transaction, opened) : opened;
     const messageId = createSortableId(new Date(now));
     await transaction.execute(
       `INSERT INTO message_events (
