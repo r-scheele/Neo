@@ -355,7 +355,7 @@ reply. The two product beta flags alone cannot establish public staging access.
 
 ## WhatsApp assistant: what it remembers and sees
 
-The models that write and check a reply read this person's whole chat: both sides, every message in full, oldest first, for as
+The models that plan, write and check a reply read this person's whole chat: both sides, every message in full, oldest first, for as
 long as the messages are kept. There is no cut by number of messages, age, length or wording, so a name or a size said once, in any
 words, is still there many messages later (`readConversationHistory` in `whatsapp/neo-commerce/src/conversation-history.ts`).
 
@@ -373,8 +373,8 @@ words, is still there many messages later (`readConversationHistory` in `whatsap
   encoding (`src/shared/model-tokens.ts`); a provider with another encoding counts a little differently. An ordinary chat reaches
   the limit at roughly 5,300 messages. Past it the newest part is sent, the model is told older messages were left out, and the log
   says so without any message text. Every finished request is counted again before it is sent, and one over the limit is not sent
-  (`overRequestCeiling`; 10,000 tokens are kept free when there is a photo). When something is not in what the model was given, it is told to say it cannot
-  find it, never that it was not said.
+  (`overRequestCeiling`; 10,000 tokens are kept free when there is a photo). The planner then plans with the latest messages. When
+  something is not in what the model was given, it is told to say it cannot find it, never that it was not said.
 - **A slow or failed answer.** The next try gets only the latest messages, at most 30 and 10,000 tokens, so a long chat does not
   cost the person their reply. Planning gets at most 10 seconds with its retries (`PLAN_MS`). Planning, answering, checking and that
   second try share 26 seconds (`TURN_MODEL_MS`), because another worker may take the message after 30. Once they are used up no model
@@ -383,10 +383,17 @@ words, is still there many messages later (`readConversationHistory` in `whatsap
   `tool_results_json`: what was read from the chat, before masking, not the size of a request. `failed` means the chat could not be
   read. `retry` is the size the second try got, and is there only if a model was asked. The first try's time is in `assistant: {failed, latencyMs}` or
   `conversationalReply.firstTry`. None of it holds words.
-- **Storage at the provider.** The assistant, the writer and its check all send `store: false`. What the provider keeps beyond that
+- **Storage at the provider.** The planner, the assistant, the writer and its check all send `store: false`. What the provider keeps beyond that
   is set by its own terms and was not checked.
 
-The planner, which decides what a message is about, does not read the chat yet.
+The planner, which decides what a message asks for, gets the same chat, so "the other one" or a size given last month is
+understood without being repeated. It is told to plan only the current message: nothing in the chat counts as a new request or as a
+confirmation, and every action still goes through its own checks. A question it asks may repeat a size, number or amount the person
+gave earlier in the chat, and is checked against the same chat before it is sent. When its call fails on a long chat, or has not
+answered after five seconds, a second one with only the latest messages runs beside it and the first answer is used
+(`withShorterTry`). Both end within the 10 seconds planning has, and the one still running is stopped. `history.shorterPlan` in the
+decision record says the second one was started. The chat is not copied into the record kept for replay, so a replayed turn is
+planned without it.
 
 The assistant answers chat, any message the planner failed to read, and shopping requests Neo's catalogue cannot
 serve: no product named, nothing listed, or another shop (Jumia, Konga, Jiji, Temu, AliExpress, Amazon, Shein)

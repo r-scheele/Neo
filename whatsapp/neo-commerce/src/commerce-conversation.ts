@@ -63,7 +63,7 @@ import { COMMERCE_PLANNER_SCHEMA_VERSION, CONVERSATION_INTENT_TYPES, CONVERSATIO
 import type { ChatIntent, ChatRoleContext, ConversationReplyMode, ConversationAction, ConversationPlanner, ConversationPlannerInput, ConversationPlan, OpenAiConversationPlannerConfig, CatalogueAiProvider, ChatSessionRecord, MessageEventRecord, BuyerRecommendation, WebhookEventRow, BuyerReturnMetadata, ExternalBuyerRecommendation, BuyerDiscoveryMetadata, ChatMetadata, SellerRegistrationMetadata, ProductCreationMetadata, SellerOrdersMetadata, SellerCustomersMetadata, WhatsAppOutboundMessageContent, ChatSessionRow, MessageEventRow, ConversationToolExecutionSnapshot, CatalogueDraft } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
 import { optional, required, DEFAULT_OPENAI_API_BASE_URL, DEFAULT_OPENAI_CONVERSATION_MODEL, createOpenAiConversationPlannerProvider, mockWhatsAppProvider, verifyAndParseWhatsAppWebhook, redactSensitiveIdentityEvent, isSensitiveIdentityMessage, shortText, assertMessageType, requireMessageContent, outboundMessageBody, isSensitiveStructuredKey, stringValue, numberValue, arrayValue, recordValue, positiveInteger } from "../../../platform/neo-api/src/shared/whatsapp-provider";
 import { composeGreetingReply, createOpenAiGreetingWriter, fallbackGreeting, GREETING_REQUEST_TIMEOUT_MS, normalizeGreetingText, type GreetingReply } from "../../../platform/neo-api/src/shared/conversation-greeting";
-import { claimsFollowUp, UNSAVED_FOLLOW_UP, unprovenPaymentReply, asksAboutWebAccess, CONVERSATIONAL_ACTS, CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, CONVERSATIONAL_REPLY_PROMPT_VERSION, composeConversationalReply, CONVERSATIONAL_REPLY_MIN_MS, withinDeadline, createOpenAiConversationalReplyChecker, createOpenAiConversationalReplyWriter, fallbackConversationalReply, type ConversationalAct, type ConversationalReply, type ConversationalReplyContext, type ConversationHistory, type NeoCapability, checkClarificationQuestion, type ClarificationQuestionCheck } from "../../../platform/neo-api/src/shared/conversation-about-neo";
+import { claimsFollowUp, PLANNER_HISTORY_INSTRUCTION, promptHistory, UNSAVED_FOLLOW_UP, unprovenPaymentReply, asksAboutWebAccess, CONVERSATIONAL_ACTS, CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, CONVERSATIONAL_REPLY_PROMPT_VERSION, composeConversationalReply, CONVERSATIONAL_REPLY_MIN_MS, withinDeadline, createOpenAiConversationalReplyChecker, createOpenAiConversationalReplyWriter, fallbackConversationalReply, type ConversationalAct, type ConversationalReply, type ConversationalReplyContext, type ConversationHistory, type NeoCapability, checkClarificationQuestion, type ClarificationQuestionCheck } from "../../../platform/neo-api/src/shared/conversation-about-neo";
 import { composeWebLookupReply, detectWebLookupRequest, formatWebLookupUnavailableReply, type WebLookupProvider, type WebLookupReplyResult } from "../../../platform/neo-api/src/shared/conversation-web-lookup";
 import { commerceChatCapabilities } from "./commerce-capabilities";
 import { capabilitiesForTurn, offeredVocabulary, plannerInstructions, withinCapabilities } from "../../../platform/neo-api/src/shared/turn-capabilities";
@@ -74,7 +74,7 @@ import { isWatchRequest, outsideShopIntent, outsideShopTurn } from "./outside-sh
 import { listingIntent as ownListingIntent, listingView } from "./listing-view";
 import { privateSale, saleAction, saleFollowUp, saleFields, saleDescription, type SalePhoto } from "./private-sale";
 import { reminderReviewCancel } from "./task-conversation";
-import { historySize, latestHistory, readConversationHistory } from "./conversation-history";
+import { historySize, latestHistory, readConversationHistory, withShorterTry } from "./conversation-history";
 import { presentPrivateReply } from "./private-presentation";
 import { referencedPhoto } from "./shopping-photo-reference";
 import { expired as expiredPrivateReply, preparePrivateTurn, privateRouteAllowed, verifiedPrivateHomesRoute, type PrivateTurnOptions } from "./private-turn";
@@ -89,7 +89,7 @@ import { applyNotificationCommand, hasAppliedNotificationStop, notificationComma
 import { bindChoices, choiceSubjectVersion, isBoundControlId, resolveBoundChoice, tappedLabel, TAP_ONLY_REPLY } from "./commerce-bound-choices";
 import { AsyncLocalStorage } from "node:async_hooks";
 
-export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v11" as const;
+export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v15" as const;
 
 const SHOP_PRODUCTS_CHOICE: FeatureChoice = { feature: "shopping", id: "Shop products", title: "Shop products" };
 
@@ -935,7 +935,7 @@ export async function ingestWhatsAppWebhook(
     ? await input.ownerEntry?.(channel) : undefined;
   // Read once, and only on a turn in which a model gets the chat.
   let chatHistory: Promise<ConversationHistory | undefined> | undefined;
-  let historyTrace: (ReturnType<typeof historySize> & { readMs: number; failed?: true; retry?: ReturnType<typeof historySize> }) | undefined;
+  let historyTrace: (ReturnType<typeof historySize> & { readMs: number; failed?: true; shorterPlan?: true; retry?: ReturnType<typeof historySize> }) | undefined;
   const history = () => chatHistory ??= (async () => {
     const startedAt = performance.now();
     if (!existingSession) return undefined;
@@ -960,6 +960,8 @@ export async function ingestWhatsAppWebhook(
   }
   let plannerRecovery: { planner: string } | undefined;
   let planned: ConversationPlan;
+  /** The chat the plan was made with, so a question it asks is checked against the same words. */
+  let plannerChat: ConversationHistory | undefined;
   let proposedIntent: ChatIntent | undefined;
   const plannerStartedAt = performance.now();
   if (lexicalSupportRequested || explicitSupportInteraction || (conversationSupportHold && !pureGreetingRequested)) {
@@ -987,7 +989,13 @@ export async function ingestWhatsAppWebhook(
     try {
       const planMs = Math.min(PLAN_MS, timeLeftMs());
       if (planMs <= 0) throw new Error("No time left to plan.");
-      const proposed = await withinDeadline(async (signal) => conversationPlanner.plan(plannerInput, signal), planMs);
+      // Kept out of plannerInput, which is stored for replay: a chat must not be copied into every record about it.
+      const wholeChat = await history();
+      const { proposed, chat: chatPlannedWith } = await withShorterTry(wholeChat, async (chat, signal) => {
+        if (historyTrace && chat !== wholeChat) historyTrace.shorterPlan = true;
+        return { proposed: await conversationPlanner.plan(chat ? { ...plannerInput, history: chat } : plannerInput, signal), chat };
+      }, planMs);
+      plannerChat = chatPlannedWith;
       proposedIntent = proposed.intent;
       // Owning a shop is not asking about it. A shop read the planner did not spell out is ordinary conversation too.
       const within = withinCapabilities(proposed, offered);
@@ -1341,7 +1349,7 @@ export async function ingestWhatsAppWebhook(
     // A web lookup answer or the shopping-is-off reply replaces the question, so there is nothing to check.
     && !preparedWebLookupReply
     && (commerceEnabled || !isCommerceDisabledRequest({ body: event.body, routeIntent: route.intent, hasCommercePayload: Boolean(parsedEvent.flowResponse || event.catalogOrder || event.referredProduct) }))
-    ? { question: plannedClarificationQuestion, ...await checkClarificationQuestion(conversationPlanner.checkReply, { body: event.body ?? "", question: plannedClarificationQuestion, capabilities: chatCapabilities, seller: SELLER_INTENTS.has(plan.intent) }, timeLeftMs()) }
+    ? { question: plannedClarificationQuestion, ...await checkClarificationQuestion(conversationPlanner.checkReply, { body: event.body ?? "", history: plannerChat, question: plannedClarificationQuestion, capabilities: chatCapabilities, seller: SELLER_INTENTS.has(plan.intent) }, timeLeftMs()) }
     : undefined;
 
   const turnChoices: TurnChoices = { eventId: event.eventId, sends: 0, messageIds: [] };
@@ -12830,6 +12838,7 @@ function openAiConversationPlannerPayload(model: string, input: ConversationPlan
   const vocabulary = offeredVocabulary(plannerCapabilities(input));
   return {
     model,
+    store: false,
     input: conversationPlannerMessages(input),
     text: {
       format: {
@@ -12976,10 +12985,12 @@ function openAiConversationPlannerPayload(model: string, input: ConversationPlan
 
 function conversationPlannerMessages(input: ConversationPlannerInput): Array<{ role: "system" | "user"; content: string }> {
   return [
-    { role: "system", content: plannerInstructions(plannerCapabilities(input)) },
+    { role: "system", content: plannerInstructions(plannerCapabilities(input)) + (input.history ? PLANNER_HISTORY_INSTRUCTION : "") },
     {
       role: "user",
       content: JSON.stringify({
+        // First, so a provider can reuse the part that did not change since the last message.
+        ...(input.history ? promptHistory(input.history) : {}),
         message: input.body ?? "",
         messageType: input.messageType,
         mediaUrl: input.mediaUrl,

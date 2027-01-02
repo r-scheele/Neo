@@ -4,10 +4,10 @@ import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
 import { after, before, mock, test } from "node:test";
 import { createOpenAiConversationPlanner, ingestWhatsAppWebhook, mockConversationPlanner } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
-import { HISTORY_TOKEN_CEILING, latestHistory, messageTokens, readConversationHistory } from "../../../whatsapp/neo-commerce/src/conversation-history";
+import { HISTORY_TOKEN_CEILING, latestHistory, messageTokens, readConversationHistory, withShorterTry } from "../../../whatsapp/neo-commerce/src/conversation-history";
 import { createOpenAiAssistant, type AssistantTurnInput } from "../src/shared/assistant-turn";
-import type { ConversationPlan, ConversationPlanner } from "../src/shared/commerce-conversation-contracts";
-import { checkClarificationQuestion, createOpenAiConversationalReplyChecker, createOpenAiConversationalReplyWriter, openAiConversationalReplyCheckPayload, openAiConversationalReplyPayload, type ConversationalReplyContext } from "../src/shared/conversation-about-neo";
+import type { ConversationPlan, ConversationPlanner, ConversationPlannerInput } from "../src/shared/commerce-conversation-contracts";
+import { checkClarificationQuestion, createOpenAiConversationalReplyChecker, createOpenAiConversationalReplyWriter, openAiConversationalReplyCheckPayload, openAiConversationalReplyPayload, PLANNER_HISTORY_INSTRUCTION, type ConversationHistory, type ConversationalReplyContext } from "../src/shared/conversation-about-neo";
 import { openTestDatabase, runMigrations } from "../src/shared/db";
 import { modelTokens, overRequestCeiling } from "../src/shared/model-tokens";
 import { WITHHELD_IDENTITY_MESSAGE, WITHHELD_MESSAGE } from "../src/shared/secret-redaction";
@@ -20,13 +20,13 @@ let phones = 0;
 const person = () => "+23480111197" + String(phones++).padStart(2, "0");
 
 /** One turn of ordinary talk. `assistant` and `writer` stand in for the two models that can answer it. */
-async function say(phone: string, body: string, options: { assistant?: (turn: AssistantTurnInput) => void | "fails"; writer?: (input: ConversationalReplyContext, signal?: AbortSignal) => void | Promise<string>; planned?: () => void; greeter?: () => void; planMs?: number; never?: boolean; unwritten?: boolean } = {}) {
+async function say(phone: string, body: string, options: { assistant?: (turn: AssistantTurnInput) => void | "fails"; writer?: (input: ConversationalReplyContext, signal?: AbortSignal) => void | Promise<string>; planner?: (input: ConversationPlannerInput) => void | Partial<ConversationPlan>; check?: (input: Parameters<NonNullable<ConversationPlanner["checkReply"]>>[0]) => void; greeter?: () => void; planMs?: number; never?: boolean; unwritten?: boolean } = {}) {
   const eventId = randomUUID();
   const planner: ConversationPlanner = { ...mockConversationPlanner,
     plan: async input => {
-      options.planned?.();
+      const chosen = options.planner?.(input);
       if (options.planMs) await new Promise(done => setTimeout(done, options.planMs).unref());
-      return { ...(mockConversationPlanner.plan(input) as ConversationPlan), intent: "unknown", conversationalAct: "chat", needsClarification: false };
+      return { ...(mockConversationPlanner.plan(input) as ConversationPlan), intent: "unknown", conversationalAct: "chat", needsClarification: false, ...chosen };
     },
     greet: options.greeter && (async () => { options.greeter!(); return "Hello! Wetin you need today?"; }),
     assist: options.writer && !options.assistant ? undefined : async turn => {
@@ -34,14 +34,14 @@ async function say(phone: string, body: string, options: { assistant?: (turn: As
       if (options.assistant?.(turn) === "fails") return undefined;
       return { reply: "Alright.", toolsUsed: [], sourceUrls: [], latencyMs: 1 };
     },
-    converse: options.unwritten ? undefined : async (input, signal) => { if (options.never) return new Promise(() => {}); return await options.writer?.(input, signal) ?? "I hear you."; }, checkReply: async () => ({ grounded: true, violations: [] }),
+    converse: options.unwritten ? undefined : async (input, signal) => { if (options.never) return new Promise(() => {}); return await options.writer?.(input, signal) ?? "I hear you."; }, checkReply: async input => { options.check?.(input); return { grounded: true, violations: [] }; },
   };
   const result = await ingestWhatsAppWebhook(db, {
     verifiedEvent: { eventId, providerMessageId: eventId, fromPhoneNumber: phone, channelRoute: alertRoute, body, rawPayload: {}, messageType: "text" },
     conversationPlanner: planner, assistantToolsEnabled: true, identityHashSecret: "test-only-replay-key-of-enough-length",
   });
   const [decision] = await db.query<{ trace: string }>("SELECT tool_results_json AS trace FROM conversation_decisions WHERE message_event_id = $1", [result.message.id]);
-  return { session: result.session.id, text: result.outboundMessage?.body ?? "", trace: JSON.parse(decision.trace) as { history?: Record<string, unknown>; assistant?: { failed?: boolean }; conversationalReply?: { firstTry?: { failure?: string } } } };
+  return { session: result.session.id, message: result.message.id, text: result.outboundMessage?.body ?? "", trace: JSON.parse(decision.trace) as { history?: Record<string, unknown>; assistant?: { failed?: boolean }; conversationalReply?: { firstTry?: { failure?: string } } } };
 }
 /** Fills a chat without running turns: one message from the person and one from Neo for each pair. */
 const fill = (session: string, pairs: number, words: (index: number) => string, at: (index: number) => string) => db.execute(
@@ -291,9 +291,10 @@ test("with the fullest chat that is read, every finished request stays under 200
       await assistant({ message, history: { recent: history }, tools, now });
       await createOpenAiConversationalReplyWriter(config)({ ...input, history: { recent: history } }).catch(() => {});
       await createOpenAiConversationalReplyChecker(config)({ ...input, history: { recent: history }, reply: "word ".repeat(300) }).catch(() => {});
+      await Promise.resolve(createOpenAiConversationPlanner({ ...config, maximumAttempts: 1 }).plan({ body: message, messageType: "text", history: { recent: history } })).catch(() => {});
     };
     await ask(recent);
-    assert.equal(sent.length, 6, name);
+    assert.equal(sent.length, 7, name);
     for (const payload of sent.splice(0)) assert.ok(size(payload) > 120_000 && size(payload) < 200_000, `${name} ${size(payload)}`);
     await ask([...recent, ...recent]);
     assert.equal(sent.length, 0, name);
@@ -314,7 +315,7 @@ test("when earlier work has used up the time, no model is asked to plan or write
   const mock = t.mock.method(performance, "now", now);
   mock.mock.mockImplementationOnce(() => now() - 30_000);
   let asked = 0;
-  const turn = await say(phone, "How you see am?", { planned: () => { asked += 1; }, assistant: () => { asked += 1; }, writer: () => { asked += 1; } });
+  const turn = await say(phone, "How you see am?", { planner: () => { asked += 1; }, assistant: () => { asked += 1; }, writer: () => { asked += 1; } });
   assert.equal(asked, 0);
   assert.ok(turn.text);
   mock.mock.mockImplementationOnce(() => now() - 30_000);
@@ -323,4 +324,76 @@ test("when earlier work has used up the time, no model is asked to plan or write
   assert.ok(greeted.text);
   await say(phone, "Hello", { greeter: () => { asked += 1; } });
   assert.equal(asked, 1, "with time left, the greeting is written by the model");
+});
+
+test("the planner gets the same chat, a shorter one when it fails, and the chat is not copied into the record", async () => {
+  const phone = person();
+  const { session } = await say(phone, "my pikin dey wear size 32 o");
+  await backdate(phone, session);
+  await fill(session, 60, index => `Line ${index}`, index => daysAgo(0, -1000 + index));
+  const given: (ConversationHistory | undefined)[] = [];
+  const turn = await say(phone, "Any trainers wey go fit am?", { planner: input => { given.push(input.history); if (given.length === 1) throw new Error("too slow"); } });
+  assert.equal(given[0]!.recent[0]!.text, "my pikin dey wear size 32 o");
+  assert.equal(given[0]!.recent.length, 122);
+  assert.deepEqual([given[1]!.recent.length, given[1]!.olderLeftOut], [30, true]);
+  assert.equal(given.length, 2);
+  assert.equal(turn.trace.history!.messages, 122);
+  assert.equal(turn.trace.history!.shorterPlan, true);
+  const [stored] = await db.query<{ copies: string }>("SELECT count(*) AS copies FROM conversation_replay_envelopes e WHERE e.message_event_id = $1 AND e::text LIKE '%Line 5%'", [turn.message]);
+  assert.equal(Number(stored!.copies), 0);
+  // A chat short enough to be whole gets no second try, and a first message has no history.
+  const newcomer = person(); let calls = 0;
+  await say(newcomer, "Hello there my friend", { planner: input => { calls += 1; assert.equal(input.history, undefined); throw new Error("down"); } });
+  assert.equal(calls, 1);
+});
+
+test("a question may repeat a detail the person gave long ago, and still not one only Neo mentioned", async () => {
+  const ask = async (question: string) => {
+    const phone = person();
+    const { session } = await say(phone, "my pikin dey wear size 32 o");
+    await backdate(phone, session);
+    await fill(session, 60, index => index % 2 ? "We open by 45 past" : `Line ${index}`, index => daysAgo(0, -1000 + index));
+    const checked: (ConversationHistory | undefined)[] = [];
+    const turn = await say(phone, "Find am shoe", { writer: () => {}, check: input => { if (input.kind === "clarification") checked.push(input.history); },
+      planner: () => ({ intent: "buyer_discovery", roleContext: "buyer", confidence: 0.5, conversationalAct: "none", needsClarification: true, clarificationQuestion: question, missingInformation: ["type"] }) });
+    return { text: turn.text, checked };
+  };
+  const [known, neoOnly] = await Promise.all([ask("Which type of shoe, still size 32?"), ask("Which type of shoe, size 45?")]);
+  assert.match(known.text, /still size 32\?/);
+  assert.equal(known.checked[0]!.recent.length, 122);
+  assert.doesNotMatch(neoOnly.text, /45/);
+});
+
+test("the planner request puts the chat first, masks it, and says it is not what to act on", async (t) => {
+  const sent: { store: boolean; input: { role: string; content: string }[] }[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => { sent.push(JSON.parse(String(init.body))); return new Response("{}", { status: 400 }); });
+  const planner = createOpenAiConversationPlanner({ apiKey: "test", baseUrl: "https://model.invalid", maximumAttempts: 1 });
+  const recent = [{ from: "person" as const, text: "call me on 08012345678, size 32" }, { from: "neo" as const, text: "Alright." }];
+  await assert.rejects(async () => planner.plan({ body: "Any trainers?", messageType: "text", history: { recent } }));
+  await assert.rejects(async () => planner.plan({ body: "Any trainers?", messageType: "text" }));
+  const [withChat, without] = sent.map(({ input }) => ({ system: input[0]!.content, user: input[1]!.content }));
+  assert.ok(withChat!.user.startsWith('{"history":[{"from":"person","text":"call me on [number], size 32"}'));
+  assert.ok(withChat!.system.startsWith(without!.system) && withChat!.system.endsWith(PLANNER_HISTORY_INSTRUCTION));
+  assert.equal("history" in JSON.parse(without!.user), false);
+  assert.ok(sent.every(({ store }) => store === false));
+});
+
+test("a slow whole-chat plan is joined by a shorter one, and both end in the time one plan has", async () => {
+  const recent = Array.from({ length: 40 }, () => ({ from: "person" as const, text: "x" }));
+  const wait = (ms: number, value: string) => new Promise<string>((resolve) => { setTimeout(() => resolve(value), ms).unref(); });
+  const sizes: number[] = [];
+  const by = (whole: () => Promise<string>, short: () => Promise<string>) => async (history?: ConversationHistory) => { sizes.push(history!.recent.length); return history!.recent.length === 40 ? whole() : short(); };
+  assert.equal(await withShorterTry({ recent }, by(() => wait(1, "whole"), () => wait(1, "short")), 400, 200), "whole");
+  assert.deepEqual(sizes.splice(0), [40]);
+  assert.equal(await withShorterTry({ recent }, by(() => wait(5_000, "whole"), () => wait(1, "short")), 400, 20), "short");
+  assert.equal(await withShorterTry({ recent }, by(() => wait(60, "whole"), () => Promise.reject(new Error("down"))), 400, 20), "whole");
+  await assert.rejects(withShorterTry({ recent }, by(() => Promise.reject(new Error("down")), () => Promise.reject(new Error("down"))), 400, 20));
+  const startedAt = performance.now();
+  await assert.rejects(withShorterTry({ recent }, by(() => wait(5_000, "whole"), () => wait(5_000, "short")), 60, 20), /deadline/);
+  assert.ok(performance.now() - startedAt < 2_000);
+  // A chat sent whole is held to the same time, and a call nobody waits for any more is stopped.
+  const signals: AbortSignal[] = [];
+  await assert.rejects(withShorterTry({ recent: recent.slice(0, 3) }, async (_chat, signal) => { signals.push(signal); return wait(5_000, "late"); }, 20), /deadline/);
+  assert.equal(await withShorterTry({ recent }, async (chat, signal) => { signals.push(signal); return wait(chat!.recent.length === 40 ? 5_000 : 1, "done"); }, 400, 20), "done");
+  assert.deepEqual(signals.map(({ aborted }) => aborted), [true, true, true]);
 });

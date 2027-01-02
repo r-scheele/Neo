@@ -11,7 +11,7 @@ import { type CommerceSessionState, type ConversationEntities, type Conversation
 import type { MessageType, WhatsAppOutboundMessage, WhatsAppOutboundMessagePayload, MaybePromise } from "./whatsapp-contracts";
 import type { PresentationOffer } from "./presentation";
 import type { GreetingWriter } from "./conversation-greeting";
-import type { ConversationalAct, ConversationalReplyChecker, ConversationalReplyWriter } from "./conversation-about-neo";
+import type { ConversationalAct, ConversationalReplyChecker, ConversationalReplyWriter, ConversationHistory } from "./conversation-about-neo";
 
 export type ChatRoleContext = "buyer" | "seller" | "unknown";
 
@@ -387,6 +387,8 @@ export type ConversationPlannerInput = {
   commerceEnabled?: boolean;
   /** The capabilities this person may use on this turn, decided from records and switches. Left out, no shop is assumed. */
   offered?: readonly TurnCapabilityId[];
+  /** The chat so far, to understand what the message points to. It never goes into a stored record. */
+  history?: ConversationHistory;
 };
 
 export type ConversationPlannerCapture = {
