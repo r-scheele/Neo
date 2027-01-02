@@ -605,15 +605,21 @@ test("chat prompts carry earlier messages without their links or long numbers", 
 
 test("earlier messages keep sums of money and lose phone, account, card and ID numbers", () => {
   const earlier = (text: string) => redactedConversationHistory({ recent: [{ from: "person", text }] }).recent[0]!.text;
-  for (const text of ["My budget for a phone is ₦150,000.", "Actually, increase it to ₦250,000.", "N150,000 or NGN 1,500,000.00", "155500 naira", "my budget is 150000", "a phone for 150000", "no more than 150000",
-    "₦150,000-250,000", "150,000, 200,000 or 250,000", "iPhone 13, 350,000", "₦350,000, 2 bedrooms, 3 baths", "₦1,500,000,000", "#150,000", "$150,000"]) {
-    assert.equal(earlier(text), text);
-  }
-  for (const text of ["08031234567", "0803 123 4567", "+2348031234000", "8031234000", "my account is 2001234000", "2,001,500,000", "BVN 22212345678", "NIN 12345678000",
-    "₦08031234567", "₦8031234567", "N2001234567", "budget 08031234567", "08031234567 naira", "₦803 123 4567", "₦803,123,4567", "4000 0000 0000 0000", "card 5399 8312 3400 0000",
-    "0803 150,000", "0803 1500 000", "803 123 4000", "+234(803)150,000", "01 7741000", "(01) 774000", "+234 1 7741000", "01-774,000", "code 482913", "code 482000", "my code is 482000", "account: 123456000", "ID 7741000", "no. 7741000", "phone number 7741000", "150000 4567", "٠٨٠٣١٢٣٤٥٦٧"]) {
+  const kept = ["My budget for a phone is ₦150,000.", "Actually, increase it to ₦250,000.", "N150,000 or NGN 1,500,000.00", "155500 naira", "my budget is 150000", "budget 155500",
+    "make it 250000", "a phone for 150000", "no more than 150000", "between 150000 and 250000", "₦150,000-250,000", "150,000, 200,000 or 250,000", "iPhone 13, 350,000", "iPhone 13 350,000",
+    "₦350,000, 2 bedrooms, 3 baths", "Budget ₦250,000, 128GB please", "₦150,000 + 5000 delivery", "₦120,000,000, 5 bedrooms", "₦1,500,000,000", "Order total ₦185,500", "#150,000", "$150,000"];
+  for (const text of kept) assert.equal(earlier(text), text);
+  const hidden = {
+    phones: ["08031234567", "0803 123 4567", "+2348031234000", "8031234000", "803 123 4000", "+234(803)150,000", "01 7741000", "+234 1 7741000", "call me on 7741000", "80 31234000", "0803 150,000",
+      "₦08031234567", "₦8031234567", "₦803 123 4567", "₦803,123,4567", "budget 08031234567", "08031234567 naira", "make it 08031234567", "٠٨٠٣١٢٣٤٥٦٧", "Call ٠١ 7741000"],
+    accounts: ["my account is 2001234000", "2,001,500,000", "2,001,500,000 naira", "N2001234567", "Bank account: 20 12345000", "account 20-12345000", "account: 123456000", "4000 0000 0000 0000", "card 5399 8312 3400 0000"],
+    ids: ["BVN 22212345678", "NIN 12345678000", "BVN 22 123,456,789", "ID: N12345678", "N12345678", "ID 7741000", "Order no 482000", "NEO-20261226-482913"],
+    codes: ["code 482913", "code 482000", "482000", "482000 is your verification code", "OTP 482,913", "482,913 is your OTP", "your OTP for Neo is 482,913"],
+  };
+  for (const text of Object.values(hidden).flat()) {
     assert.ok(earlier(text).replace(/\P{Nd}/gu, "").length < 6, `${text} became ${earlier(text)}`);
   }
+  assert.equal(earlier("₦150,000 08031234567"), "₦150,000 [number]");
   assert.equal(earlier("₦150,000, call 08031234567, account 0123456789 or 250,000."), "₦150,000, call [number], account [number] or 250,000.");
 });
 

@@ -90,13 +90,17 @@ Offering a capability is not permission to act. Each handler checks ownership, v
 ### What the model reads from earlier messages
 
 Before an earlier message goes back to a model, links become `[link]` and long numbers (six digits or more, however they are spaced)
-become `[number]`. That covers phone, account, card, BVN and NIN numbers and codes. Sums of money stay readable, so Neo can use a
-budget somebody stated or corrected earlier. The rule is in `maskLongNumbers` in `platform/neo-api/src/shared/conversation-about-neo.ts`.
+become `[number]`. That covers phone, account, card, BVN, NIN and order numbers and codes. Sums of money stay readable, so Neo can use a
+budget somebody stated or corrected earlier. The rule is `maskLongNumbers` in `platform/neo-api/src/shared/number-mask.ts`.
 
-A number counts as money by its shape: after ₦, N, NGN, $, £ or €, before "naira", grouped with commas as in `150,000`, or a round figure
-ending in 000 such as `150000`. It has at most nine digits, or twelve when grouped after a sign. A number that starts with 0, follows a
-dialling code or belongs to a longer number is not money, so `₦08031234567` stays hidden. A round figure given as a code, account or ID
-is hidden too. An amount with no sign, no commas and no round ending, such as `155500`, is still hidden, and so is a date such as `2026-12-25`.
+Hiding is the default. A number stays only when it is written as money: after ₦, $, £, €, N or NGN, before "naira", grouped with commas as in
+`150,000`, or straight after words such as "budget", "price", "up to" or "make it". After "for", it must be a round figure, as in "a phone for 150000".
+
+Even then it is hidden when it starts with 0, follows a "+", sits beside other digits that make ten or more together, or is called a code,
+account, ID or order number. So `₦08031234567`, `20 12345000` and `OTP 482,913` are hidden.
+
+Some amounts are still hidden, such as the bare `350000` in "iPhone 13 350000". So are dates such as `2026-12-25`. In the other direction, a private
+number split so that its parts read as sums, such as `40,008 51,000`, would be shown. So would one written with a currency sign and commas.
 
 ## What assumed commerce before
 
