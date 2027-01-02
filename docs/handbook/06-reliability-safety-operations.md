@@ -290,9 +290,10 @@ the run deletes what is stored by number up to that time: incoming messages, que
 next owner and stays. An account that was erased under a chat hold by an older release has no such note: its run can say completed while
 messages stored by number remain, so an engineer checks that chat.
 
-WhatsApp messages to the person that were not sent yet are cancelled when the account loses its number. They stay in the kept chat, but the
-number's next owner never gets them, and staff cannot send them again. Messages to other people are still sent. A message that is being sent
-at that moment can still arrive or be tried again shortly after.
+When the account loses its number, every WhatsApp message to the person that is not settled is closed: one that waits, failed, is being sent,
+or has an unknown outcome. This includes replies about a registration. The messages stay in the kept chat, but nobody can send them again, no
+text copy takes their place, and they no longer hold back messages to the number's next owner. A send that WhatsApp already has can still
+arrive. Its result is recorded, without the WhatsApp reference. Messages to other people are still sent.
 
 One limit while such a chat is kept: if the number's next owner also asks for deletion, their run deletes the held messages that are
 stored by number, because a hold counts only for its own request (#1124).

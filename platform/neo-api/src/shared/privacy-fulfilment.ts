@@ -8,6 +8,7 @@ import { erasePersonalNeoTasks, hasPersonalNeoTasks, neoTaskPrivacyReference, st
 
 import { type AuditActor, insertAuditLogAsync } from "./audit";
 import type { AppDatabase } from "./db";
+import { RECIPIENT_PHONE } from "./durable-queue";
 import { canonicalParticipantPhoneKeyOf, homesErasurePhoneKey, withCanonicalParticipantLock } from "./identity";
 import { createPlatformLifecycleRecorder } from "./platform/domain-observability";
 import { fulfilRetentionPrivacyDeletion } from "./saved-intents";
@@ -278,10 +279,12 @@ const identityHandler = defineHandler({
       [subject.userId, JSON.stringify({ erasedNumber: subject.phoneNumber, erasedAt: clock?.() ?? now }), subject.requestId],
     );
     if (waiting.changes) {
-      // A message that was not sent yet is kept as part of the chat, but must not reach the number's next owner. Staff cannot send a cancelled one again.
+      // A message whose sending is not settled is kept as part of the chat, but must not reach the number's next owner. Once it is marked as erased, nobody
+      // can send it again, it holds no later message back, and only a result that still comes in is recorded.
       await db.execute(
-        `UPDATE outbox_commands SET status = 'cancelled', error_type = 'PrivacyDeletion', error_message = NULL, updated_at = $2
-         WHERE command_type = 'whatsapp_send' AND status IN ('pending', 'retry', 'dead_letter') AND ${QUEUED_FOR} = $1`,
+        `UPDATE outbox_commands command SET status = 'cancelled', privacy_erased_at = $2, lease_owner = NULL, lease_expires_at = NULL,
+           error_type = CASE WHEN status IN ('processing', 'reconciling') THEN 'privacy_erased_in_flight' ELSE 'privacy_erased' END, error_message = NULL, updated_at = $2
+         WHERE command_type = 'whatsapp_send' AND status NOT IN ('completed', 'cancelled') AND ${RECIPIENT_PHONE} = $1`,
         [subject.phoneNumber, now],
       );
       // The kept chat lets go of the number too. Otherwise the next owner of the number would continue in it.

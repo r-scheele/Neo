@@ -13,7 +13,8 @@ import { canonicalEntryFromVerifiedRoute, withCanonicalParticipantLock } from ".
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 import { confirmationWebHandoffStore } from "../src/shared/platform/web-handoff-store";
 import { issueScopedWebHandoff } from "../src/shared/presentation/web-handoff";
-import { claimNextOutboxCommand, enqueueOutboxCommand, receiveInboxEvent, replayOutboxCommand } from "../src/shared/durable-queue";
+import { claimNextOutboxCommand, completeOutboxCommand, enqueueOutboxCommand, failOutboxCommand, ProviderResponseError, receiveInboxEvent, replayOutboxCommand, TransientProviderError } from "../src/shared/durable-queue";
+import { createRuntimeWorkerHandlers } from "../src/shared/provider-runtime";
 import { evaluateOutcomeReleaseThresholds, loadOutcomeFunnelReport } from "../src/shared/outcome-funnels";
 import {
   applyPrivacyLegalHold,
@@ -772,18 +773,25 @@ for (const [ended, second, reused] of [["released", false, true], ["expired", fa
       const phone = "+2348011100016", friend = "+2348011100017", buyer = await createUser(db, { phoneNumber: phone, roles: ["buyer"], name: "Held Buyer" });
       const admin = { actorType: "admin", actorId: (await createAdmin(db, "11")).id } as const;
       await seedConversation(db, buyer.id, phone, "kept");
-      const message = (from: string, text: string, now: string) => receiveInboxEvent(db, { provider: "meta", eventType: "whatsapp_message", providerEventId: text, conversationKey: `commerce-primary:${from}`, payload: { from, text }, now });
+      const message = (from: string, text: string, now: string) => receiveInboxEvent(db, { provider: "meta", eventType: "whatsapp_message", providerEventId: text, conversationKey: `commerce-primary:${from}`, payload: { from, fromPhoneNumber: from, text }, now });
       const queue = (to: string, body: string, now: string) => enqueueOutboxCommand(db, { provider: "meta", orderingSequence: 1, commandType: "whatsapp_send", aggregateType: "conversation", aggregateId: `commerce-primary:${to}`,
         payload: { message: { body, toPhoneNumber: to } }, idempotencyKey: body, now });
       const before = "2026-07-28T00:00:00.000Z";
       await message(phone, "old own", before); await message(friend, `old mention ${phone}`, before); await queue(phone, "old reply", before); await queue(friend, `old answer ${phone}`, before);
-      // One that waits for another try, and one that failed.
-      const failed = (await queue(phone, "old failed", before)).command.id;
-      await db.execute("UPDATE outbox_commands SET status = 'dead_letter' WHERE id = $1", [failed]);
-      await db.execute("UPDATE outbox_commands SET status = 'retry' WHERE id = $1", [(await queue(phone, "old retry", before)).command.id]);
+      const { command: failed } = await queue(phone, "old failed", before), { command: retry } = await queue(phone, "old retry", before);
+      await db.execute("UPDATE outbox_commands SET status = CASE id WHEN $1 THEN 'dead_letter' ELSE 'retry' END WHERE id IN ($1, $2)", [failed.id, retry.id]);
+      // WhatsApp never answered about the first message of the chat. Two more are being sent while the account is deleted.
+      const { command: unknown } = await queue(phone, "old unknown", before), { command: refused } = await queue(phone, "old refused", before), { command: taken } = await queue(phone, "old taken", before);
+      await db.execute("UPDATE outbox_commands SET status = 'reconciling', reconciliation_status = 'pending', ordering_sequence = 0 WHERE id = $1", [unknown.id]);
+      await db.execute("UPDATE outbox_commands SET status = 'processing', lease_owner = 'sender', lease_expires_at = '2026-07-28T00:01:00.000Z' WHERE id IN ($1, $2)", [refused.id, taken.id]);
+      // A registration reply names only the message it answers. A payment is not a message.
+      const { event: form } = await message(phone, "old form", before);
+      const { command: registration } = await enqueueOutboxCommand(db, { provider: "meta", orderingSequence: 0, domain: "neo-registration", commandContractVersion: "neo-registration-provider-commands-v1", commandType: "whatsapp_send",
+        aggregateType: "neo_registration_delivery", aggregateId: "form", payload: { kind: "help", sourceId: form.id }, idempotencyKey: "form", now: before });
+      await enqueueOutboxCommand(db, { provider: "mock", orderingSequence: 0, commandType: "payment_initialize", aggregateType: "order", aggregateId: "order", payload: { message: { body: "old payment", toPhoneNumber: phone } }, idempotencyKey: "payment", now: before });
       const stored = async () => (await db.query<{ text: string }>(`SELECT substring(payload_json from '"text":"([a-z ]+)') AS text FROM inbox_events WHERE payload_json <> '{}'
         UNION ALL SELECT substring(canonical_payload_json from '"body":"([a-z ]+)') FROM outbox_commands WHERE command_type = 'whatsapp_send' AND canonical_payload_json ~ '"body":"(old|new) ' ORDER BY 1`)).map(row => row.text.trim());
-      const old = ["old answer", "old failed", "old mention", "old own", "old reply", "old retry"], fresh = reused ? ["new mention", "new own", "new reply"] : [];
+      const old = ["old answer", "old failed", "old form", "old mention", "old own", "old refused", "old reply", "old retry", "old taken", "old unknown"], fresh = reused ? ["new mention", "new own", "new reply"] : [];
       const ask = async () => (await createPrivacyDeletionRequest(db, { userId: buyer.id, phoneNumber: phone })).request.id;
       const review = async (requestId: string, now: string) => (await reviewPrivacyRequest(db, { actor: admin, requestId, status: "completed", notes: "Finish the deletion.", executionEnabled: true, uploadStorage: memoryStorage(), now })).status;
       const hold = (requestId: string, category: "conversation_records" | "identity_profile", scopeReference: string) => applyPrivacyLegalHold(db, { actor: admin, requestId, category, legalBasis: "court_order", scopeReference, notes: "Keep it.",
@@ -808,11 +816,14 @@ for (const [ended, second, reused] of [["released", false, true], ["expired", fa
       const chats = async () => (await db.query<{ id: string; messages: number }>(`SELECT s.id, COUNT(m.id)::int AS messages FROM chat_sessions s LEFT JOIN message_events m ON m.chat_session_id = s.id GROUP BY s.id`))
         .map(chat => chat.id === "privacy-session-kept" ? `kept ${chat.messages}` : "new").sort();
       assert.deepEqual(await chats(), ["kept 1", ...(reused ? ["new"] : [])]);
-      // The kept reply is not sent any more: the number may belong to someone else. The answer to the friend and the reply to the next owner are.
+      // WhatsApp refuses one of the two and takes the other. The refused one is not tried again.
+      assert.equal((await failOutboxCommand(db, refused, new TransientProviderError("Try later."))).status, "cancelled");
+      assert.equal((await completeOutboxCommand(db, taken.id, { providerReference: "wamid" })).status, "completed");
+      // No kept reply is sent any more: the number may belong to someone else. The payment, the answer to the friend and the reply to the next owner are.
       const sent: string[] = [];
-      for (let next; (next = await claimNextOutboxCommand(db, "worker", { now: "2026-07-28T04:00:00.000Z" }));) sent.push((next.payload as { message: { body: string } }).message.body);
-      await assert.rejects(replayOutboxCommand(db, failed, admin), /^Error: Only dead-letter/);
-      assert.deepEqual(sent.filter(body => /^(?:old|new) /.test(body)).sort(), [`old answer ${phone}`, ...(reused ? ["new reply"] : [])].sort());
+      for (let next; (next = await claimNextOutboxCommand(db, "worker", { now: "2026-07-28T04:00:00.000Z" }));) sent.push((next.payload as { message?: { body: string } }).message?.body ?? "old form reply");
+      for (const { id } of [failed, unknown, refused, registration]) await assert.rejects(replayOutboxCommand(db, id, admin), /^Error: (?:Only dead-letter|Outbox command is no longer)/);
+      assert.deepEqual(sent.filter(body => /^(?:old|new) /.test(body)).sort(), [`old answer ${phone}`, "old payment", ...(reused ? ["new reply"] : [])].sort());
 
       await release(...holds);
       assert.equal(await review(one, "2026-07-30T01:00:00.000Z"), "completed");
@@ -884,6 +895,37 @@ test("a hold released while the deletion is working opens the request again, and
     await released;
     assert.equal(await kept(), 1);
     assert.deepEqual([await review(), await kept()], ["completed", 0]);
+  });
+});
+
+test("a rejected message gets no stand-in once its person is deleted", async () => {
+  await withPrivacyDb(async (db) => {
+    const phone = "+2348011100020", handlers = createRuntimeWorkerHandlers(db, { whatsappProvider: { name: "mock" }, paymentProvider: { name: "mock" }, logisticsProvider: { name: "mock" } } as unknown as Parameters<typeof createRuntimeWorkerHandlers>[1]);
+    const reject = async (key: string) => {
+      const { command } = await enqueueOutboxCommand(db, { provider: "mock", orderingSequence: 0, commandType: "whatsapp_send", aggregateType: "conversation", aggregateId: key, idempotencyKey: key,
+        payload: { message: { toPhoneNumber: phone, messageType: "interactive", interactive: { type: "flow", body: "Form" } }, failureFallback: { toPhoneNumber: phone, messageType: "text", body: "Form as text" } } });
+      await db.execute("UPDATE outbox_commands SET status = 'dead_letter' WHERE id = $1", [command.id]);
+      return { id: command.id, replace: () => handlers.afterOutboxFailure({ ...command, status: "dead_letter" }, new ProviderResponseError("Rejected", {}, 400)) };
+    };
+    const standIns = async () => (await db.query<{ key: string }>("SELECT idempotency_key AS key FROM outbox_commands WHERE idempotency_key LIKE '%fallback'")).map(row => row.key);
+    await (await reject("kept")).replace();
+    assert.deepEqual(await standIns(), ["kept:flow_failure_fallback"]);
+    const deleted = await reject("deleted");
+    let locked = () => {}, goOn = () => {};
+    const working = new Promise<void>(resolve => { locked = resolve; }), gate = new Promise<void>(resolve => { goOn = resolve; });
+    // The deletion holds the person's lock. The stand-in waits for it, and then finds that the message is gone.
+    const deletion = withCanonicalParticipantLock(db, phone, async (transaction) => {
+      locked();
+      await gate;
+      await transaction.execute("UPDATE outbox_commands SET status = 'cancelled', privacy_erased_at = $2 WHERE id = $1", [deleted.id, new Date().toISOString()]);
+    });
+    await working;
+    const replaced = deleted.replace();
+    await Promise.race([replaced, new Promise(resolve => setTimeout(resolve, 500))]);
+    goOn();
+    await deletion;
+    await replaced;
+    assert.deepEqual(await standIns(), ["kept:flow_failure_fallback"]);
   });
 });
 
