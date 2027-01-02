@@ -1217,8 +1217,6 @@ async function settleOutboxClaim<T>(
   return await db.transaction(async (transaction) => {
     const leaseExpiresAt = await lockMessageClaim(transaction, command);
     if (leaseExpiresAt && (heldClaim || leaseExpiresAt > (time ?? new Date().toISOString()))) return await settle(transaction);
-    // A deletion closed it while it was being sent. Its result is still recorded.
-    if (await transaction.queryOne("SELECT id FROM outbox_commands WHERE id = $1 AND status = 'cancelled' AND error_type = 'privacy_erased_in_flight'", [command.id])) return await settle(transaction);
   });
 }
 

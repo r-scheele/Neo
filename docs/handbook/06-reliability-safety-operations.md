@@ -293,11 +293,14 @@ messages stored by number remain, so an engineer checks that chat.
 When the account loses its number, every WhatsApp message to the person that is not settled is closed: one that waits, failed, is being sent,
 or has an unknown outcome. This includes replies about a registration. The messages stay in the kept chat, but nobody can send them again, no
 text copy takes their place, and they no longer hold back messages to the number's next owner. A message that a worker already has can still
-be sent and arrive. Its queue row then records that it was sent, without the WhatsApp reference; a kept chat does store that reference.
+be sent and arrive. For an ordinary chat reply, its queue row then records that it was sent, without the WhatsApp reference; a kept chat does
+store that reference. For a registration reply, a saved search alert or a payment link, the row may only show that it was closed while it was
+being sent.
 Messages to other people are still sent. A payment request that staff run again after the deletion can still write to the number (#1140).
 
-A deletion that erases the chat closes these messages in the same way, before it empties them. It also takes the number out of their
-conversation key and removes the conversation's counter, unless the next owner already uses it.
+A deletion that erases the chat closes these messages in the same way, before it empties them. It also takes the number out of the
+conversation key of the messages that name it. The conversation's counter still holds the number. A message to another spelling of the number
+is closed but keeps its text.
 
 One limit while such a chat is kept: if the number's next owner also asks for deletion, their run deletes the held messages that are
 stored by number, because a hold counts only for its own request (#1124).

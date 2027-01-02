@@ -342,7 +342,7 @@ const identityHandler = defineHandler({
 
 /**
  * Closes every WhatsApp message to the number whose sending is not settled ($3: only what came before). It must not reach the number's next owner. Once it
- * is marked as erased, nobody can send it again, it holds no later message back, and only a result that still comes in is recorded. Its contents stay.
+ * is marked as erased, nobody can send it again and it holds no later message back. Its contents stay.
  */
 async function closeUnsettledMessages(db: AppDatabase, phone: string, now: string, until: string | null = null): Promise<void> {
   await db.execute(
@@ -407,7 +407,7 @@ const conversationHandler = defineHandler({
       `UPDATE outbox_commands
        SET canonical_payload_json = '{}', response_json = CASE WHEN response_json IS NULL THEN NULL ELSE '{}' END,
            error_message = NULL, trace_id = '[erased]',
-           aggregate_id = CASE WHEN position($5 in aggregate_id) > 0 THEN 'deleted:' || $1 || ':' || id ELSE aggregate_id END,
+           aggregate_id = CASE WHEN position($5 in aggregate_id) > 0 THEN 'erased:' || id ELSE aggregate_id END,
            idempotency_key = 'deleted:' || $1 || ':' || id
        WHERE aggregate_id IN (
          SELECT id FROM chat_sessions WHERE user_id = $2 OR phone_number = $3
@@ -415,11 +415,6 @@ const conversationHandler = defineHandler({
          OR position($5 in COALESCE(response_json, '')) > 0) AND ($6::text IS NULL OR created_at <= $6)
          AND NOT ($4::boolean AND ${othersConversation(QUEUED_FOR, "$5")}))`,
       [subject.requestId, subject.userId, subject.phoneNumber, again, phone, until],
-    );
-    await db.execute(
-      `DELETE FROM outbox_aggregate_sequences sequence WHERE position($1 in aggregate_id) > 0
-         AND NOT EXISTS (SELECT 1 FROM outbox_commands command WHERE command.aggregate_type = sequence.aggregate_type AND command.aggregate_id = sequence.aggregate_id)`,
-      [phone],
     );
     await db.execute(
       `UPDATE inbox_events

@@ -13,7 +13,7 @@ import { canonicalEntryFromVerifiedRoute, withCanonicalParticipantLock } from ".
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 import { confirmationWebHandoffStore } from "../src/shared/platform/web-handoff-store";
 import { issueScopedWebHandoff } from "../src/shared/presentation/web-handoff";
-import { claimNextOutboxCommand, completeOutboxCommand, enqueueOutboxCommand, failOutboxCommand, ProviderResponseError, receiveInboxEvent, replayOutboxCommand, runDurableWorkerOnce, TransientProviderError } from "../src/shared/durable-queue";
+import { claimNextOutboxCommand, completeOutboxCommand, enqueueOutboxCommand, failOutboxCommand, ProviderResponseError, receiveInboxEvent, replayOutboxCommand, TransientProviderError } from "../src/shared/durable-queue";
 import { createRuntimeWorkerHandlers } from "../src/shared/provider-runtime";
 import { evaluateOutcomeReleaseThresholds, loadOutcomeFunnelReport } from "../src/shared/outcome-funnels";
 import {
@@ -829,9 +829,8 @@ for (const [ended, second, reused] of [["released", false, true], ["expired", fa
       assert.equal(await review(one, "2026-07-30T01:00:00.000Z"), "completed");
       // The second request still has its own hold. A hold counts only for its own request today (issue #1124).
       assert.deepEqual([await stored(), await chats(), await numbers()], [fresh, reused ? ["new"] : [], two ? 1 : 0]);
-      // The next owner's reply, which a worker has by now, stays open, and so does the counter of their conversation.
-      assert.deepEqual(await db.query(`SELECT status, (SELECT COUNT(*)::int FROM outbox_aggregate_sequences WHERE aggregate_id = command.aggregate_id) AS counters
-        FROM outbox_commands command WHERE position($1 in aggregate_id) > 0`, [phone]), reused ? [{ status: "processing", counters: 1 }] : []);
+      // The next owner's reply, which a worker has by now, stays open.
+      assert.deepEqual(await db.query("SELECT status FROM outbox_commands WHERE position($1 in aggregate_id) > 0", [phone]), reused ? [{ status: "processing" }] : []);
       if (two) {
         // Only one request of a person can be open, so the other one is finished first.
         await db.execute("UPDATE privacy_requests SET status = 'fulfilment_blocked' WHERE id = $1", [one]);
@@ -920,9 +919,7 @@ test("a deletion without a hold leaves no message open, so the number's next own
     const messages = "SELECT status, COUNT(*)::int AS count FROM outbox_commands WHERE command_type = 'whatsapp_send' AND canonical_payload_json = '{}' GROUP BY 1 ORDER BY 1";
     assert.deepEqual(await db.query(messages), [{ status: "cancelled", count: 5 }, { status: "completed", count: 1 }]);
     assert.equal((await completeOutboxCommand(db, taken.id, { providerReference: `wamid ${phone}` })).status, "completed");
-    const numbers = async () => Number((await db.queryOne<{ count: number }>(`SELECT (SELECT COUNT(*) FROM outbox_commands command WHERE position($1 in command::text) > 0)
-      + (SELECT COUNT(*) FROM outbox_aggregate_sequences sequence WHERE position($1 in sequence::text) > 0) AS count`, [phone]))!.count);
-    assert.equal(await numbers(), 0);
+    assert.deepEqual(await db.query("SELECT id FROM outbox_commands command WHERE position($1 in command::text) > 0", [phone]), []);
     await queue(phone, "for the next owner", "pending", "2026-07-28T02:00:00.000Z");
     const sent: string[] = [];
     for (let next; (next = await claimNextOutboxCommand(db, "worker", { now: "2026-07-28T03:00:00.000Z" }));) sent.push((next.payload as { message: { body: string } }).message.body);
@@ -930,26 +927,40 @@ test("a deletion without a hold leaves no message open, so the number's next own
   });
 });
 
-test("a registration reply that WhatsApp takes while its person is deleted is recorded as sent", async () => {
+test("a deletion closes a registration reply, and a message to the number without its country code", async () => {
   await withPrivacyDb(async (db) => {
     const phone = "+2348011100023", buyer = await createUser(db, { phoneNumber: phone, roles: ["buyer"], name: "Registering Buyer" }), admin = { actorType: "admin", actorId: (await createAdmin(db, "16")).id } as const;
     const { event } = await receiveInboxEvent(db, { provider: "meta", eventType: "whatsapp_message", providerEventId: "form", conversationKey: `programme:${phone}`, payload: { fromPhoneNumber: phone } });
-    const { command: reply } = await enqueueOutboxCommand(db, { provider: "meta", orderingSequence: 0, domain: "neo-registration", commandContractVersion: "neo-registration-provider-commands-v1", commandType: "whatsapp_send",
+    await enqueueOutboxCommand(db, { provider: "meta", orderingSequence: 0, domain: "neo-registration", commandContractVersion: "neo-registration-provider-commands-v1", commandType: "whatsapp_send",
       aggregateType: "neo_registration_delivery", aggregateId: "form", payload: { kind: "help", sourceId: event.id }, idempotencyKey: "form" });
-    // The number without its country code is the same person.
-    const { command: local } = await enqueueOutboxCommand(db, { provider: "mock", orderingSequence: 0, commandType: "whatsapp_send", aggregateType: "conversation", aggregateId: "local",
+    await enqueueOutboxCommand(db, { provider: "mock", orderingSequence: 0, commandType: "whatsapp_send", aggregateType: "conversation", aggregateId: "local",
       payload: { message: { toPhoneNumber: "08011100023", body: "Local" } }, idempotencyKey: "local" });
-    await db.execute("UPDATE outbox_commands SET status = 'dead_letter' WHERE id = $1", [local.id]);
     const { request } = await createPrivacyDeletionRequest(db, { userId: buyer.id, phoneNumber: phone });
-    const { outbox } = await runDurableWorkerOnce(db, { inbox: async () => ({}), outbox: async (command) => {
-      assert.equal(command.id, reply.id);
-      assert.equal((await reviewPrivacyRequest(db, { actor: admin, requestId: request.id, status: "completed", notes: "Finish the deletion.", executionEnabled: true, uploadStorage: memoryStorage() })).status, "completed");
-      return { providerReference: "wamid", response: { accepted: true } };
-    } });
-    assert.deepEqual([outbox?.status, outbox?.providerReference ?? null], ["completed", null]);
-    await assert.rejects(replayOutboxCommand(db, local.id, admin), /^Error: Only dead-letter/);
+    assert.equal((await reviewPrivacyRequest(db, { actor: admin, requestId: request.id, status: "completed", notes: "Finish the deletion.", executionEnabled: true, uploadStorage: memoryStorage() })).status, "completed");
+    assert.deepEqual(await db.query("SELECT aggregate_id AS id, status, error_type FROM outbox_commands WHERE command_type = 'whatsapp_send' ORDER BY 1"),
+      ["form", "local"].map((id) => ({ id, status: "cancelled", error_type: "privacy_erased" })));
   });
 });
+
+for (const category of ["private_uploads", "commerce_records"] as const) {
+  test(`a deletion finishes once a hold on ${category} ends after the account was erased`, async () => {
+    await withPrivacyDb(async (db) => {
+      const phone = "+2348011100024", buyer = await createUser(db, { phoneNumber: phone, roles: ["buyer"], name: "Held Buyer" }), admin = { actorType: "admin", actorId: (await createAdmin(db, "17")).id } as const;
+      const uploadStorage = memoryStorage(), file = { contentType: "image/png", fileName: "held.png", data: minimalPng() };
+      const upload = await createPrivateUpload(db, uploadStorage, { ownerUserId: buyer.id, purpose: "dispute_evidence", file });
+      await seedConversation(db, buyer.id, phone, "gone");
+      await enqueueOutboxCommand(db, { provider: "mock", orderingSequence: 0, commandType: "whatsapp_send", aggregateType: "conversation", aggregateId: `commerce-primary:${phone}`,
+        payload: { message: { body: "Hello", toPhoneNumber: phone } }, idempotencyKey: "hello", now: "2026-07-28T00:00:00.000Z" });
+      const { request } = await createPrivacyDeletionRequest(db, { userId: buyer.id, phoneNumber: phone });
+      const hold = await applyPrivacyLegalHold(db, { actor: admin, requestId: request.id, category, legalBasis: "court_order", scopeReference: category === "private_uploads" ? upload.id : `user:${buyer.id}`, notes: "Keep it.", now: "2026-07-28T00:00:00.000Z" });
+      const review = async (now: string) => (await reviewPrivacyRequest(db, { actor: admin, requestId: request.id, status: "completed", notes: "Finish the deletion.", executionEnabled: true, uploadStorage, now })).status;
+      const first = await review("2026-07-28T01:00:00.000Z");
+      assert.notEqual((await getUser(db, buyer.id))!.phoneNumber, phone);
+      await releasePrivacyLegalHold(db, { actor: admin, holdId: hold.id, notes: "Ended.", now: "2026-07-28T02:00:00.000Z" });
+      assert.deepEqual([first, await review("2026-07-28T03:00:00.000Z")], ["partially_completed", "completed"]);
+    });
+  });
+}
 
 test("a rejected message gets no stand-in once its person is deleted", async () => {
   await withPrivacyDb(async (db) => {
