@@ -93,16 +93,19 @@ Before an earlier message goes back to a model, links become `[link]` and long n
 become `[number]`. That hides phone, account, card, BVN, NIN and order numbers and codes. Sums of money stay readable, so Neo can use a
 budget somebody stated or corrected earlier. The rule is `maskLongNumbers` in `platform/neo-api/src/shared/number-mask.ts`.
 
-Hiding is the default. A number stays only when it is written as money: after ₦, $, £, €, N or NGN, before "naira", grouped with commas as in
-`150,000`, or straight after a word such as "budget" or "price". After looser words such as "for", "up to" or "make it", it must be a round
-figure, as in "a phone for 150000".
+Hiding is the default. A number stays only when it is written as money:
 
-Unless it has a currency sign and commas, such a number is still hidden when it starts with 0, follows a "+", has ten or more digits with those
-beside it, or has a word such as "code", "account", "ID" or "number" shortly before or right after it.
+- with a sign: ₦, $, £, €, NGN or USD in front, or "naira" after it;
+- grouped with commas, as in `150,000`;
+- after "N", or after loose words such as "for", "up to" or "make it", when it is a round figure, as in "a phone for 150000";
+- after a word such as "budget", "price" or "rent", as in "my budget for a phone is 155500".
+
+A short amount with a currency sign stays whatever is near it. The others are hidden when they have ten or more digits with those beside them, start
+with 0, follow a "+", or have a word such as "code", "account", "ID" or "order number" near them.
 
 The rule reads the writing, not the meaning, so it makes mistakes both ways. Some amounts are hidden, such as the bare `350000` in
-"iPhone 13 350000", and so are dates such as `2026-12-25`. A private number that is written as money and not labelled is shown, such as
-`40,008 51,000` or `₦803,123 4567`.
+"iPhone 13 350000", and so are dates such as `2026-12-25`. A private number that is written as money can be shown when its label is unusual or
+missing, as in "call me on 482,913", `40,008 51,000` or `₦803,123 4567`.
 
 ## What assumed commerce before
 

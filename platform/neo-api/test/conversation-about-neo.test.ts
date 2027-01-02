@@ -23,6 +23,7 @@ import {
   type NeoCapability,
   redactedConversationHistory,
 } from "../src/shared/conversation-about-neo";
+import { maskLongNumbers } from "../src/shared/number-mask";
 import { commerceChatCapabilities, type CommerceCapabilitySwitches } from "../../../whatsapp/neo-commerce/src/commerce-capabilities";
 
 const allOff: CommerceCapabilitySwitches = {
@@ -625,6 +626,25 @@ test("earlier messages keep sums of money and lose phone, account, card and ID n
   assert.equal(earlier("My budget is ₦150,000\n0803 123 4567"), "My budget is ₦150,000\n[number]");
   assert.equal(earlier("Transfer ₦150,000 to 1234567 (wallet ID)"), "Transfer ₦150,000 to [number] (wallet ID)");
   assert.equal(earlier("₦150,000, call 08031234567, account 0123456789 or 250,000."), "₦150,000, call [number], account [number] or 250,000.");
+});
+
+test("a private label hides a number in any style, and a stated budget survives what follows it", () => {
+  const privateNumbers = ["482913", "N482913", "N12345678", "482000", "482 913", "482,913", "2012345000", "20 12345000", "08031234567", "0803 123 4567", "+2348031234567"];
+  for (const label of ["Order No", "Order number", "Order ID", "Account number", "Acct no", "BVN", "NIN", "Staff ID", "Passport", "Verification code", "OTP", "Meter number", "Tracking number", "Phone number"]) {
+    for (const link of [": ", " ", " is ", " na ", " is below:\n", ":\n", " #", ": *", ". "]) {
+      for (const number of privateNumbers) {
+        const text = label + link + number;
+        assert.ok(maskLongNumbers(text).replace(/[^0-9]/g, "").length < 6, `${text} became ${maskLongNumbers(text)}`);
+      }
+    }
+  }
+  const sums = ["₦150,000", "₦150000", "N150,000", "NGN 150000.00", "150,000", "150,000 naira", "₦1,250,000", "₦150,000-₦250,000", "₦150000-250000"];
+  const next = ["", "\nPhone number: 08031234567", "\n0803 123 4567", ", 128GB please", " 128GB please", " and my account number is 0123456789", "\nOrder No: 482913"];
+  for (const start of ["My phone budget is ", "I have ", "Actually, increase it to ", "My number one choice costs ", "An ID card costs "]) {
+    for (const sum of sums) for (const rest of next) assert.ok(maskLongNumbers(start + sum + rest).startsWith(start + sum), `${start + sum + rest} became ${maskLongNumbers(start + sum + rest)}`);
+  }
+  for (const text of ["My budget for a phone is 150000", "My salary is 450000 monthly"]) assert.equal(maskLongNumbers(text), text);
+  for (const text of ["Please track order #N482913", "482,913 is your one-time verification code"]) assert.doesNotMatch(maskLongNumbers(text), /482/);
 });
 
 test("questions about goods and services with web words are not questions about web access", () => {
