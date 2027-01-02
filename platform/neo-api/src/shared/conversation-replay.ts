@@ -448,6 +448,11 @@ function omitTopLevelKeys(value: unknown, keys: string[]): unknown {
   return Object.fromEntries(Object.entries(value as Record<string, unknown>).filter(([key]) => !omitted.has(key)));
 }
 
+/** The code Neo gives a product published in chat. */
+export function chatProductCode(merchantId: string, draftCheckpointId: string): string {
+  return `WA-${sha256(`${merchantId}:${draftCheckpointId}`).slice(0, 16).toUpperCase()}`;
+}
+
 function redactReplayValue(value: unknown, key = ""): unknown {
   if (value === null || value === undefined || typeof value === "number" || typeof value === "boolean") return value;
   if (typeof value === "string") {
@@ -457,9 +462,12 @@ function redactReplayValue(value: unknown, key = ""): unknown {
   }
   if (Array.isArray(value)) return value.map((item) => redactReplayValue(item, key));
   if (typeof value === "object") {
+    const { merchantId, draftCheckpointId } = value as Record<string, unknown>;
+    // A seller can type a code of any shape, so a product code is kept only when it is the one Neo makes from these IDs.
+    const ownCode = typeof merchantId === "string" && typeof draftCheckpointId === "string" ? chatProductCode(merchantId, draftCheckpointId) : undefined;
     return Object.fromEntries(Object.entries(value as Record<string, unknown>).map(([childKey, childValue]) => [
       childKey,
-      redactReplayValue(childValue, childKey),
+      childKey === "sku" && childValue === ownCode ? childValue : redactReplayValue(childValue, childKey),
     ]));
   }
   return String(value);
@@ -474,8 +482,6 @@ function isStructuralReplayString(key: string, value: string): boolean {
     || normalized === "orderreference"
     || ((normalized === "supportreference" || normalized === "resultreference") && /^NEO-SUP-[A-F0-9]{10}$/.test(value))
     || ((normalized === "confirmationreference" || normalized === "resultreference") && /^NEO-PRIV-[A-F0-9]{16}$/.test(value))
-    // The code Neo makes for a product published in chat. A seller's own code can hold anything, so it is not exempt.
-    || (normalized === "sku" && /^WA-[A-F0-9]{16}$/.test(value))
     || normalized === "actionkey"
     || normalized === "commandkey"
     || normalized === "idempotencykey"

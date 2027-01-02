@@ -61,13 +61,18 @@ test("replay keeps phone-like digits only in structured privacy references", () 
   });
 });
 
-test("replay keeps phone-like digits only in the exact product codes Neo makes", () => {
-  const sku = "WA-E0989815267C2E7A";
-  const other = ["08012345678", "WA-08012345678", "wa-e0989815267c2e7a", `${sku}0`, `${sku} 08012345678`, "SHOP-08012345678"];
-  assert.deepEqual(redactConversationReplayEvidence({ sku, variants: [{ sku }], message: sku, title: sku }), {
-    sku, variants: [{ sku }], message: "WA-E[redacted-phone]C2E7A", title: "WA-E[redacted-phone]C2E7A",
+test("replay keeps phone-like digits only in the product code Neo made for that draft", () => {
+  const made = { merchantId: "merchant-1", draftCheckpointId: "whatsapp-product-draft:session-1:event-104" };
+  const sku = "WA-2A0757351206D810";
+  const hidden = "WA-2A[redacted-phone]D810";
+  assert.deepEqual(redactConversationReplayEvidence({ result: { ...made, sku, title: sku }, message: sku }), {
+    result: { ...made, sku, title: hidden }, message: hidden,
   });
-  for (const value of other) assert.match((redactConversationReplayEvidence({ sku: value }) as { sku: string }).sku, /\[redacted-phone\]/, value);
+  // A seller can type a code of the same shape, and a code says nothing without the draft it was made for.
+  const sellerCode = "WA-A08012345678BCDE";
+  for (const value of [{ ...made, sku: sellerCode }, { sku: sellerCode }, { sku }, { ...made, merchantId: "merchant-2", sku }, { ...made, sku2: sku }, { ...made, sku: `${sku} 08012345678` }, { ...made, variants: [{ sku }] }]) {
+    assert.match(JSON.stringify(redactConversationReplayEvidence(value)), /\[redacted-phone\]/, JSON.stringify(value));
+  }
 });
 
 test("replay redaction preserves opaque action and order keys that resemble phone numbers", () => {

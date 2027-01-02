@@ -20,11 +20,12 @@ The envelope does not store private media bytes. Product and return images remai
 
 Envelopes are append-only and may be removed only through the owning privacy/retention deletion path. An integrity failure is an evidence failure, not an application bug.
 
-Digits that look like a phone, account or identity number are hidden in this copy. Neo's own references are kept, each only in its own field
-and exact shape: IDs, order numbers, support and privacy references, and the product codes Neo makes in chat (`WA-` and 16 letters or digits
-from A to F and 0 to 9, in `sku`). A code a seller typed is not exempt. Without this, a replay whose reference happened to contain such digits
-failed with "trusted receipt binding is invalid". `isStructuralReplayString` in `platform/neo-api/src/shared/conversation-replay.ts` holds the
-list, and `test/conversation-replay.test.ts` checks it.
+Digits that look like a phone, account or identity number are hidden in this copy. Neo's own references are kept in their own fields: IDs,
+order numbers, and support and privacy references of the exact shape (`isStructuralReplayString` in
+`platform/neo-api/src/shared/conversation-replay.ts`). The product code Neo makes for a product published in chat (`sku`) is kept only where
+the copy also holds the merchant and draft IDs it was made from and the code matches them (`chatProductCode`). Any other code is cleaned,
+because a seller can type one of any shape. Without this, a replay whose product code happened to contain such digits failed with "trusted
+receipt binding is invalid". `test/conversation-replay.test.ts` checks it.
 
 ## Interval audit
 
