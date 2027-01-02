@@ -277,8 +277,6 @@ const answersKind = (text: string, now: string | undefined) => kindAnswer.test(t
 
 /** `fresh`: another home, so nothing given before counts. `other`: what the home would be after a yes, when the message may be about something else. */
 type Added = { criteria: Criteria; areaToConfirm?: string; other?: HomeDetails; fresh?: boolean; several?: "areas" | "rents" };
-/** An upfront or monthly amount, which is not the yearly rent limit. */
-const otherPrice = (criteria: Criteria) => criteria.maxUpfrontMinorUnits || criteria.maxRentPeriod === "monthly" || criteria.unconfirmedBudgetPeriod === "monthly";
 const sameArea = (a: string | undefined, b: string | undefined) => a?.toLowerCase() === b?.toLowerCase();
 function merged(given: HomeDetails, { areaLabel, apartmentType, maxRentMinorUnits, preferences }: HomeDetails): HomeDetails {
   return { ...given, ...(areaLabel ? { areaLabel } : {}), ...(maxRentMinorUnits ? { maxRentMinorUnits } : {}), ...(preferences ? { preferences } : {}),
@@ -313,7 +311,8 @@ async function detailsAdded(db: AppDatabase, input: Intent, text: string, prompt
     if (asked && other && !(home && place) && !unsure && !areaToConfirm && !several && !(place && sameArea(place, given.areaLabel))) return { criteria: {}, areaToConfirm: area, other: merged(other, criteria) };
     // “My rent is 500k” and “Ojo 50k” may be about something else once the home has an area.
     if (unsure || (another && !home && criteria.maxRentMinorUnits)) return { criteria: {}, areaToConfirm: area, other: merged(given, { ...criteria, areaLabel: place }) };
-    return { criteria, areaToConfirm: place ? areaToConfirm : area, several, fresh: another && home };
+    // An area they already agreed to is not asked about again.
+    return { criteria, areaToConfirm: place ? sameArea(areaToConfirm, given.areaLabel) ? undefined : areaToConfirm : area, several, fresh: another && home };
   }
   if (!asked || !(detailsAnswer(text) || /\b(?:flat|studio)\b/i.test(text))) return;
   // Words about a home that are not only details: “a furnished flat in Ilorin with a balcony, 500k”.
@@ -322,11 +321,14 @@ async function detailsAdded(db: AppDatabase, input: Intent, text: string, prompt
   // “The apartment I visited in Lekki was 3m” and a friend's flat in another area may not be what the person wants.
   if (found?.remark || another || (rent && !place))
     return { criteria: {}, areaToConfirm: area, other: merged(another ? {} : given, { areaLabel: place, apartmentType: criteria.apartmentType, maxRentMinorUnits: rent ?? undefined, preferences: criteria.preferences }) };
-  const sure = found?.sure ? place : undefined, unsure = sure ? undefined : place ?? area;
-  // It would complete the home, but it says more than the details, such as a question or a friend's rent. So it is only offered.
-  const home = merged(given, { ...criteria, areaLabel: sure, maxRentMinorUnits: rent ?? undefined });
-  if (!unsure && !missingDetails(home).length && !otherPrice(criteria) && !criteria.hardRequirements) return { criteria: {}, other: home };
-  return { criteria: { ...criteria, areaLabel: sure }, areaToConfirm: unsure };
+  // It says more than the details, such as a question or a friend's rent. So when it would complete the home, that home is only offered.
+  // What Neo cannot save, such as a must-have, stays in `criteria` for its notice.
+  const { areaLabel: _area, apartmentType, maxRentMinorUnits: _rent, unresolvedBudgetMinorUnits: _unresolved, preferences, ...notice } = criteria;
+  const home = merged(given, { areaLabel: place, apartmentType, preferences, maxRentMinorUnits: rent ?? undefined });
+  if (!missingDetails(home).length) return { criteria: notice, other: home };
+  // “Is that flat expensive?” leaves an open offer as it is. “No, that is my friend’s flat” goes back to what the person gave.
+  if (other) return { criteria: {}, areaToConfirm: area, other: !/^no\b/i.test(text) ? other : missingDetails(given).length ? undefined : given };
+  return { criteria: { ...criteria, areaLabel: found?.sure ? place : undefined }, areaToConfirm: found?.sure ? undefined : place ?? area };
 }
 
 async function current(db: AppDatabase, input: Intent, target?: HomeTarget) {
@@ -935,8 +937,9 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
   }
   if (newSearch) {
     const label = criteria.areaLabel && publicHomesAreaLabel(areaNamed(criteria.areaLabel.split(/,?\s+preferably\b/i)[0].trim()).place);
-    const have = merged(given, { ...criteria, areaLabel: label, maxRentMinorUnits: otherPrice(criteria) ? undefined : criteria.maxRentMinorUnits ?? criteria.unresolvedBudgetMinorUnits ?? undefined });
-    const note = (criteria.hardRequirements ? "I can’t save must-haves on this number yet. " : "") + (otherPrice(criteria) || several === "rents" ? "I can only check one yearly rent limit. " : "")
+    const otherPrice = criteria.maxUpfrontMinorUnits || criteria.maxRentPeriod === "monthly" || criteria.unconfirmedBudgetPeriod === "monthly";
+    const have = merged(given, { ...criteria, areaLabel: label, maxRentMinorUnits: otherPrice ? undefined : criteria.maxRentMinorUnits ?? criteria.unresolvedBudgetMinorUnits ?? undefined });
+    const note = (criteria.hardRequirements ? "I can’t save must-haves on this number yet. " : "") + (otherPrice || several === "rents" ? "I can only check one yearly rent limit. " : "")
       + (several === "areas" ? "I can only check one area at a time. " : "");
     areaToConfirm = publicHomesAreaLabel(areaToConfirm);
     if (areaToConfirm || other || note || missingDetails(have).length) return askDetails(have, { area: areaToConfirm, other, note });

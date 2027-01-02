@@ -482,10 +482,32 @@ test("signed planner hints can open a review but never grant consent", async t =
     assert.match(await tell(phone, words), offered, words);
     assert.deepEqual(await searches(phone), [], words);
   }
-  // A must-have keeps its own notice.
-  const mustHave = await askedFor();
-  assert.match(await tell(mustHave, "A furnished two bedroom flat in Lekki with a balcony, 900k a year, it must have parking"), /I can’t save must-haves on this number yet/);
-  assert.deepEqual(await searches(mustHave), []);
+  // The same with a must-have, a place Neo does not know, two places, or an area agreed before. Each message, then what follows.
+  const offer = (home: string) => new RegExp("Should I look for this: " + home + "\\?$");
+  for (const messages of [
+    [["My friend pays 2m a year for a two bedroom flat in Lekki, it must have parking", /^I can’t save must-haves on this number yet\. Should I look for this: two bedroom flat, Lekki, up to ₦2,000,000 a year\?$/],
+      ["1m", offer("two bedroom flat, Lekki, up to ₦1,000,000 a year")], ["No", /^Okay|What area/]],
+    [["my friend pays 2m a year for a two bedroom flat in gbogbonla", offer("two bedroom flat, gbogbonla, up to ₦2,000,000 a year")], ["No", /What area/], ["lekki", /^So far I have: lekki\. What apartment type and yearly rent limit/i]],
+    [["My friend pays 2m a year for a two bedroom flat in Lekki or Yaba", /\?$/], ["Lekki", offer("two bedroom flat, Lekki, up to ₦2,000,000 a year")]],
+    [["3 bedroom flat in gbogbonla", /Is “gbogbonla” the area\?$/], ["Yes", /What yearly rent limit/], ["my friend pays 2m a year for a two bedroom flat in gbogbonla", offer("two bedroom flat, gbogbonla, up to ₦2,000,000 a year")],
+      ["No", /^So far I have: 3 bedroom flat, gbogbonla\. What yearly rent limit/]],
+    [["Two bedroom flat in Lekki, 2m, must have a balcony", /must-haves/], ["Change the area", offer("Two bedroom flat, Lekki, up to ₦2,000,000 a year")], ["Yaba", offer("Two bedroom flat, Yaba, up to ₦2,000,000 a year")]],
+    [["A furnished two bedroom flat in Lekki with a balcony, 100k monthly", /yearly rent/]],
+    [["A furnished two bedroom flat in Lekki with a balcony, all in 2m", /yearly rent limit/]],
+    [["Two bedroom flat in Lekki, 900k a year, must have parking", /must-haves/], ["Is that flat expensive?", offer("Two bedroom flat, Lekki, up to ₦900,000 a year")]],
+    [["3 bedroom flat in Lekki", /What yearly rent limit/], [friend, offer("two bedroom flat, Lekki, up to ₦2,000,000 a year")], ["No, that is my friend's flat", /^So far I have: 3 bedroom flat, Lekki\. What yearly rent limit/]],
+  ] as [string, RegExp][][]) {
+    const phone = await askedFor();
+    for (const [words, reply] of messages) {
+      assert.match(await tell(phone, words), reply, words);
+      assert.deepEqual(await searches(phone), [], words);
+    }
+  }
+  // An area they agreed to is not asked about again when a plain answer repeats it.
+  const agreed = await askedFor();
+  await tell(agreed, "3 bedroom flat for Zanguwa"); await tell(agreed, "Yes");
+  await tell(agreed, "Two bedroom flat for Zanguwa, 2m");
+  assert.equal((await searches(agreed)).length, 1);
   const topic = await askedFor();
   await tell(topic, friend); await tell(topic, "How do I boil rice?");
   assert.match(await tell(topic, "two bedroom flat"), /^So far I have: two bedroom flat\. What area and yearly rent limit/);
