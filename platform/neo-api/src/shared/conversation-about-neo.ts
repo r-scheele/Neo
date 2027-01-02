@@ -138,7 +138,7 @@ const ACCESS_KEY = /\b(?:(?:sk|pk|rk|tok)[_-](?:(?:live|test|proj)[_-])?[\w-]{8,
 function promptHistory({ recent, olderLeftOut }: ConversationHistory) {
   const clean = (text: string) => maskLongNumbers(redactSecrets(text)
     .replace(ACCESS_KEY, "[key]")
-    .replace(/(?:https?:\/\/|www\.)\S+|\b[\w-]+(?:\.[\w-]+)+(?::\d+)?[\/?#]\S+/giu, "[link]"));
+    .replace(/(?:https?:\/\/|www\.)\S+|\b[\w-]+(?:\.[\w-]+)+(?:(?::\d+)?[\/?#]\S+|:\d{3,5}\b)/giu, "[link]"));
   return {
     history: recent.map(({ from, text }) => ({ from, text: clean(text) })),
     ...(olderLeftOut ? { olderLeftOut } : {}),
@@ -151,7 +151,8 @@ export function redactedConversationHistory(history: ConversationHistory): Conve
   return { ...rest, recent };
 }
 
-export type ConversationalReplyWriter = (input: ConversationalReplyContext) => Promise<string>;
+/** `signal` ends the call when nobody waits for its answer any more. */
+export type ConversationalReplyWriter = (input: ConversationalReplyContext, signal?: AbortSignal) => Promise<string>;
 
 /** What a grounding check found wrong with a reply; any one of them keeps the reply from being sent. */
 export const GROUNDING_VIOLATIONS = ["neo_fact", "ability", "maker", "money", "promise", "unsafe"] as const;
@@ -161,7 +162,7 @@ export type ConversationalReplyCheck = { grounded: boolean; violations: Groundin
  * Judges a model-written reply against Neo's identity facts and live capabilities before it is sent. Word checks catch
  * the obvious cases cheaply; this catches the same claims however they are phrased.
  */
-export type ConversationalReplyChecker = (input: Omit<ConversationalReplyContext, "kind"> & { kind: ConversationalReplyContext["kind"] | "clarification"; reply: string }) => Promise<ConversationalReplyCheck>;
+export type ConversationalReplyChecker = (input: Omit<ConversationalReplyContext, "kind"> & { kind: ConversationalReplyContext["kind"] | "clarification"; reply: string }, signal?: AbortSignal) => Promise<ConversationalReplyCheck>;
 
 export type ConversationalReply = {
   body: string;
@@ -255,7 +256,7 @@ export async function composeConversationalReply(
     if (writerMs <= 0) return fallback({ failure: "provider_error" });
     let review: ReturnType<typeof reviewConversationalReply>;
     try {
-      const draft = await withinDeadline(writer(redrafted ? { ...input, redo: redraftInstruction(redrafted) } : input), writerMs);
+      const draft = await withinDeadline((signal) => writer(redrafted ? { ...input, redo: redraftInstruction(redrafted) } : input, signal), writerMs);
       if (typeof draft === "string" && claimsFollowUp(draft)) {
         return { ...fallback({ failure: "rejected_text", rejection: "ability_claim" }), body: UNSAVED_FOLLOW_UP };
       }
@@ -269,9 +270,10 @@ export async function composeConversationalReply(
     } else if (input.kind !== "closing" && !RETURNED_WISH.test(input.body) && echoesMessage(review.text, input.body)) {
       refusal = { rejection: "echo" };
     } else {
+      const draft = review.text;
       let verdict: unknown;
       try {
-        verdict = await withinDeadline(checker({ ...input, reply: review.text }), CONVERSATIONAL_REPLY_CHECK_TIMEOUT_MS);
+        verdict = await withinDeadline((signal) => checker({ ...input, reply: draft }, signal), CONVERSATIONAL_REPLY_CHECK_TIMEOUT_MS);
       } catch {
         return fallback({ failure: "check_error" });
       }
@@ -323,12 +325,14 @@ const VIOLATION_NOTE: Record<GroundingViolation, keyof typeof REDRAFT_NOTES> = {
 };
 
 /** Rejects when the work takes longer than the bound, whatever the writer or checker does with its own timers. */
-export async function withinDeadline<T>(work: Promise<T>, ms: number): Promise<T> {
+export async function withinDeadline<T>(work: (signal: AbortSignal) => Promise<T>, ms: number): Promise<T> {
+  const stop = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   try {
-    return await Promise.race([work, new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new Error("deadline")), ms); })]);
+    return await Promise.race([work(stop.signal), new Promise<never>((_resolve, reject) => { timer = setTimeout(() => reject(new Error("deadline")), ms); })]);
   } finally {
     clearTimeout(timer);
+    stop.abort();
   }
 }
 
@@ -372,7 +376,7 @@ export async function checkClarificationQuestion(
   if (timeLeftMs <= 0) return { approved: false, failure: "check_error", latencyMs: latencyMs() };
   let verdict: unknown;
   try {
-    verdict = await withinDeadline(checker({ kind: "clarification", body: input.body, reply: review.text, capabilities: input.capabilities }), Math.min(CONVERSATIONAL_REPLY_CHECK_TIMEOUT_MS, timeLeftMs));
+    verdict = await withinDeadline((signal) => checker({ kind: "clarification", body: input.body, reply: review.text, capabilities: input.capabilities }, signal), Math.min(CONVERSATIONAL_REPLY_CHECK_TIMEOUT_MS, timeLeftMs));
   } catch {
     return { approved: false, failure: "check_error", latencyMs: latencyMs() };
   }
@@ -757,9 +761,9 @@ export function fallbackConversationalReply(input: ConversationalReplyContext): 
 export function createOpenAiConversationalReplyWriter(config: OpenAiConversationPlannerConfig): ConversationalReplyWriter {
   const timeoutMs = Math.min(config.requestTimeoutMs ?? CONVERSATIONAL_REPLY_TIMEOUT_MS, CONVERSATIONAL_REPLY_TIMEOUT_MS);
   const { generate } = createOpenAiJsonPlannerTransport({ ...config, maximumAttempts: 1, requestTimeoutMs: timeoutMs });
-  return async (input) => {
+  return async (input, signal) => {
     // The transport's own timer stops at the response headers; this signal also bounds reading the body.
-    const { proposedOutput } = await generate((model) => openAiConversationalReplyPayload(model, input), AbortSignal.timeout(timeoutMs));
+    const { proposedOutput } = await generate((model) => openAiConversationalReplyPayload(model, input), AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])]));
     return String(proposedOutput.reply ?? "");
   };
 }
@@ -854,8 +858,8 @@ export function openAiConversationalReplyPayload(model: string, input: Conversat
 export function createOpenAiConversationalReplyChecker(config: OpenAiConversationPlannerConfig): ConversationalReplyChecker {
   const timeoutMs = Math.min(config.requestTimeoutMs ?? CONVERSATIONAL_REPLY_CHECK_TIMEOUT_MS, CONVERSATIONAL_REPLY_CHECK_TIMEOUT_MS);
   const { generate } = createOpenAiJsonPlannerTransport({ ...config, maximumAttempts: 1, requestTimeoutMs: timeoutMs });
-  return async (input) => {
-    const { proposedOutput } = await generate((model) => openAiConversationalReplyCheckPayload(model, input), AbortSignal.timeout(timeoutMs));
+  return async (input, signal) => {
+    const { proposedOutput } = await generate((model) => openAiConversationalReplyCheckPayload(model, input), AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(signal ? [signal] : [])]));
     return proposedOutput as ConversationalReplyCheck;
   };
 }
