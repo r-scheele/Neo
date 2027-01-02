@@ -65,6 +65,7 @@ import { HOMES_MOBILE_DEFAULT_ROUTE_ID, HOMES_MOBILE_DEFAULT_TENANT_ID } from ".
 import { homesMobileDistanceRewardHandler } from "../homes/homes-mobile-distance-reward";
 import { createHomesRewardSandboxPaymentProvider } from "../homes/homes-mover-payments";
 import { apiUrl, applicationUrl, docsUrl, effectiveLogisticsDeliveryMode, effectivePaymentDeliveryMode, EnvError, isFullyMocked, isProductionEnv, isRemoteDeployedEnv, neoParentSiteUrl, privateHomesRoute, publicSiteUrl, readEnv, stagingReminderPermission, validateEnvironmentIsolation, type RuntimeEnv } from "../shared/env";
+import { endOnFatalError } from "../shared/fatal-exit";
 import { createIdentityProviderFromEnv, type IdentityProvider } from "../shared/identity";
 import { createNinVerificationProviderFromEnv, stageMerchantNinFlowSubmission, type NinVerificationProvider } from "../shared/nin-verification";
 import { createObservability, httpTelemetryRoute, type Observability, type ProviderEventInput } from "../shared/observability";
@@ -1442,11 +1443,14 @@ function validatedWhatsAppRouteDirectory(env: RuntimeEnv): ChannelRouteDirectory
 }
 
 if (import.meta.url === `file://${process.argv[1]}`) {
+  let started = false;
+  endOnFatalError(() => started);
   const env = readEnv();
   if (env.APP_ENV === "staging") validatedWhatsAppRouteDirectory(env);
   const port = Number.parseInt(process.env.PORT ?? "3000", 10);
   const host = process.env.HOST?.trim() || "0.0.0.0";
   const db = openDatabase(env.DATABASE_URL);
+  let server: ReturnType<typeof createAppServer>;
   try {
     await runMigrations(db);
     if (isRemoteDeployedEnv(env)) {
@@ -1458,13 +1462,15 @@ if (import.meta.url === `file://${process.argv[1]}`) {
       }));
       console.log(JSON.stringify({ event: "runtime.started", ...deployment }));
     }
-  }
-  catch (error) { await db.close(); throw error; }
-  const server = createAppServer({ db, env, reminderDeliveryPermission: stagingReminderDelivery(stagingReminderPermission(env),
+    if (process.exitCode) throw new Error("The start stopped after a fatal error.");
+    server = createAppServer({ db, env, reminderDeliveryPermission: stagingReminderDelivery(stagingReminderPermission(env),
     stagingReminderBudgetPermission(env, process.env.STAGING_REMINDER_BUDGET_APPROVAL)),
     itemAlertPermission: stagingItemAlertPermission(env, process.env.STAGING_ITEM_ALERT_APPROVAL),
     propertyDeliveryQualification: stagingPropertyQualification(env) });
+  }
+  catch (error) { await db.close(); throw error; }
   server.once("close", () => { void db.close(); });
+  started = true;
 
   if (env.PROCESS_ROLE !== "web") console.log(`Neo worker lanes: ${env.WORKER_LANES ?? 1}`);
   if (env.PROCESS_ROLE === "worker") {
