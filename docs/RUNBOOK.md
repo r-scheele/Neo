@@ -565,7 +565,7 @@ WhatsApp price and a current USD quote.
 
 **Withdraw approval** on the same page records a zero limit. Afterwards unset these settings. Check with
 `node --import tsx --test test/staging-reminder-test-approval.test.ts` from `platform/neo-api`. No approval is offered
-in the last 15 minutes of a UTC day. The test passes at any hour; it skips the page's own walk-through in the last 20 minutes.
+in the last 15 minutes of a UTC day. The test passes at any hour and on any date; it skips the page's own walk-through in the last 20 minutes.
 
 ### Paid reminder spending approval (#517)
 
