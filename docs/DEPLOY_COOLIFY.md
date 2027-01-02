@@ -355,14 +355,40 @@ reply. The two product beta flags alone cannot establish public staging access.
 
 ## WhatsApp assistant: what it remembers and sees
 
-The model reads only messages since this person's account was made. A new account is stamped with the time Neo stores for its first
-message, so words kept from an erased account on the same number, such as under a legal hold, are never read, however recent. For an account made before this rule, the message it started with
-is not read either.
+The models that write and check a reply read this person's whole chat: both sides, every message in full, oldest first, for as
+long as the messages are kept. There is no cut by number of messages, age, length or wording, so a name or a size said once, in any
+words, is still there many messages later (`readConversationHistory` in `whatsapp/neo-commerce/src/conversation-history.ts`).
 
-With `ASSISTANT_TOOLS_ENABLED=true` the model reads this person's first message, the last 30 messages of the chat
-(both sides, up to 90 days old) and the last three messages in which they said what to call them ("my name is …",
-"call me …", "I am called …"). The name therefore survives a long chat. A name given any other way, such as
-"I'm Ada", is only remembered while it is within the last 30 messages.
+- **Whose chat.** Only the chat of the person being answered, only while their account is active, and only messages since that
+  account was made. A new account is stamped with the time Neo stores for its first message, so messages left from an erased account
+  on the same number, such as under a legal hold, are never read, however recent. For an account made before this rule, the message
+  that opened it and Neo's reply are not read either.
+- **Never sent.** A message withheld because it may hold a password, PIN, code or identity number, a command that saves, shows or
+  forgets a reply preference, and Neo's replies to them. Replies are matched by time, so if two messages share a millisecond the
+  replies to both are left out. These are masked: links, numbers of six or more digits (phones, accounts, and amounts unless a
+  currency sign is joined to them, as in ₦150,000), known forms of access key, UUIDs, and any unbroken run of 20 or more mixed
+  letters and digits. A bare site name such as jumia.com is kept, because that is how people say which shop they mean.
+- **The limit.** One model request carries at most 200,000 tokens, and 160,000 of them are for the chat (`HISTORY_TOKEN_CEILING`).
+  The rest is for instructions, the message and tool results. Tokens are counted with `gpt-tokenizer` and OpenAI's `o200k_base`
+  encoding (`src/shared/model-tokens.ts`); a provider with another encoding counts a little differently. An ordinary chat reaches
+  the limit at roughly 5,300 messages. Past it the newest part is sent, the model is told older messages were left out, and the log
+  says so without any message text. Every finished request is counted again before it is sent, and one over the limit is not sent
+  (`overRequestCeiling`; 10,000 tokens are kept free when there is a photo). When something is not in what the model was given, it is told to say it cannot
+  find it, never that it was not said.
+- **A slow or failed answer.** The next try gets only the latest messages, at most 30 and 10,000 tokens, so a long chat does not
+  cost the person their reply. Planning gets at most 10 seconds with its retries (`PLAN_MS`). Planning, answering, checking and that
+  second try share 26 seconds (`TURN_MODEL_MS`), because another worker may take the message after 30. Once they are used up no model
+  is asked, and a call nobody waits for any more is stopped. If nothing is ready in time, the person gets a fixed reply.
+- **Size and time.** When a model was due to get the chat, the decision record keeps `history: {messages, tokens, readMs}` in
+  `tool_results_json`: what was read from the chat, before masking, not the size of a request. `failed` means the chat could not
+  be read, or that reading took over two seconds; the turn then goes on without it. Reading never commits, so a message whose
+  database connection is lost before anything was saved is still tried again. `retry` is the size the second try got, and is there
+  only if a model was asked. The first try's time is in `assistant: {failed, latencyMs}` or `conversationalReply.firstTry`. None
+  of it holds words.
+- **Storage at the provider.** The assistant, the writer and its check all send `store: false`. What the provider keeps beyond that
+  is set by its own terms and was not checked.
+
+The planner, which decides what a message is about, does not read the chat yet.
 
 The assistant answers chat, any message the planner failed to read, and shopping requests Neo's catalogue cannot
 serve: no product named, nothing listed, or another shop (Jumia, Konga, Jiji, Temu, AliExpress, Amazon, Shein)

@@ -27,7 +27,8 @@ alone while the store contains saved preferences.
 
 The Commerce WhatsApp conversation handles these commands wherever private turns are on: locally, in tests and on
 staging. Production does not enable private turns, so nothing changes there. `whatsapp/neo-commerce/src/preference-turn.ts`
-runs the command inside the turn's transaction, after the duplicate check. No model sees the command.
+runs the command inside the turn's transaction, after the duplicate check. No model sees the command, then
+or later: it and the reply to it are left out when a model reads the chat.
 
 | Send | Result |
 | --- | --- |

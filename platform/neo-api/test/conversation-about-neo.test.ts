@@ -587,9 +587,8 @@ test("assistant capability replies cannot add promises and internet explanations
 
 test("chat prompts carry earlier messages without their links or long numbers", () => {
   const history = {
-    firstMessage: "Call me on 0803 123 4567",
     // En dashes and links without a scheme are stripped too.
-    recent: [{ from: "neo" as const, text: "Pay at https://pay.example/abc123 before 5pm" }, { from: "person" as const, text: "bit.ly/x?token=abc or 0803–765–4321" }],
+    recent: [{ from: "person" as const, text: "Call me on 0803 123 4567" }, { from: "neo" as const, text: "Pay at https://pay.example/abc123 before 5pm" }, { from: "person" as const, text: "bit.ly/x?token=abc or 0803–765–4321" }],
   };
   for (const payload of [
     openAiConversationalReplyPayload("gpt-test", { kind: "chat", body: "what did I say?", capabilities: [], history }),
@@ -936,6 +935,9 @@ test("a planner-written question is asked only when it states no fact of its own
   const approved = await checkClarificationQuestion(checker, input("What size do you wear?"));
   assert.equal(approved.approved, true);
   assert.deepEqual(asked.at(-1), { kind: "clarification", body: "I want sneakers", reply: "What size do you wear?", capabilities });
+  let lateCalls = 0;
+  const late = await checkClarificationQuestion(async () => { lateCalls += 1; return { grounded: true, violations: [] }; }, input("What size do you wear?"), -1);
+  assert.deepEqual([late.approved, late.failure, lateCalls], [false, "check_error", 0]);
   const refused = await checkClarificationQuestion(checker, input("Same as last time, still in Lagos?"));
   assert.deepEqual([refused.approved, refused.rejection, refused.violations], [false, "ungrounded", ["promise"]]);
   const down = await checkClarificationQuestion(checker, input("Is the checker down?"));
