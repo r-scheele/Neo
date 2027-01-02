@@ -948,6 +948,8 @@ for (const category of ["private_uploads", "commerce_records"] as const) {
       const phone = "+2348011100024", buyer = await createUser(db, { phoneNumber: phone, roles: ["buyer"], name: "Held Buyer" }), admin = { actorType: "admin", actorId: (await createAdmin(db, "17")).id } as const;
       const uploadStorage = memoryStorage(), file = { contentType: "image/png", fileName: "held.png", data: minimalPng() };
       const upload = await createPrivateUpload(db, uploadStorage, { ownerUserId: buyer.id, purpose: "dispute_evidence", file });
+      await db.execute(`INSERT INTO creators (id, user_id, display_name, handle, verification_status, payout_account_status, created_at, updated_at)
+        VALUES ('held-creator', $1, 'Held Name', 'held-name', 'unverified', 'missing', $2, $2)`, [buyer.id, "2026-07-28T00:00:00.000Z"]);
       await seedConversation(db, buyer.id, phone, "gone");
       await enqueueOutboxCommand(db, { provider: "mock", orderingSequence: 0, commandType: "whatsapp_send", aggregateType: "conversation", aggregateId: `commerce-primary:${phone}`,
         payload: { message: { body: "Hello", toPhoneNumber: phone } }, idempotencyKey: "hello", now: "2026-07-28T00:00:00.000Z" });
