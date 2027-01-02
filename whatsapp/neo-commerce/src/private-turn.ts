@@ -48,18 +48,22 @@ export function privateRouteAllowed(route: ChannelRoute, phone: string, staging?
 /**
  * What the verified sender has open on this number. The planner works without it, so a failed or slow read never stops a turn.
  * PostgreSQL ends a slow query itself: a turn holds one connection, so a query left running would keep the reply waiting.
+ * The read is rolled back, never committed: after a lost connection the worker retries a message only while its turn has saved nothing.
  */
 export async function openItemsFor(db: AppDatabase, event: WhatsAppInboundWebhookEvent, now: string, homesBrowseTenantId: string,
   chat: { sessionId?: string; inboundEventId?: string } = {}): Promise<OpenItem[] | undefined> {
   const route = event.channelRoute, phone = canonicalParticipantPhoneKeyOf(event.fromPhoneNumber);
   if (!route || !phone || event.messageType !== "text") return;
   try {
-    const items = await db.transaction(async tx => {
+    let items: OpenItem[] | undefined;
+    const done = new Error("Open items were read.");
+    await db.transaction(async tx => {
       await tx.execute("SET LOCAL statement_timeout = '150ms'");
       const user = await tx.queryOne<{ id: string }>("SELECT id FROM users WHERE phone_number=$1 AND identity_state='active'", [phone]);
-      return user && openHomes(tx, { tenantId: route.tenantId, routeId: route.routeId, phone, userId: user.id, homesBrowseTenantId, now,
+      items = user && await openHomes(tx, { tenantId: route.tenantId, routeId: route.routeId, phone, userId: user.id, homesBrowseTenantId, now,
         focus: chat.sessionId ? { sessionId: chat.sessionId } : undefined, inboundEventId: chat.inboundEventId });
-    }, { requireTopLevel: true });
+      throw done;
+    }, { requireTopLevel: true }).catch(error => { if (error !== done) throw error; });
     return items?.length ? redactSecretsDeep(items).map(item => ({ ...item, label: maskLongNumbers(item.label),
       ...(item.waitingFor ? { waitingFor: maskLongNumbers(item.waitingFor) } : {}) })) : undefined;
   } catch (error) {

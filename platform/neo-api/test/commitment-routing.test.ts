@@ -86,12 +86,13 @@ test("signed planner hints can open a review but never grant consent", async t =
   const parser = createOpenAiConversationPlanner({ apiKey: "test", baseUrl: "https://model.invalid", maximumAttempts: 1 });
   let calls = 0;
   let openItems: { id: string; kind: string; label: string; waitingFor?: string }[] = [];
-  let instructions = "";
+  let instructions = "", turnStatus = "", whilePlanning: (() => Promise<void>) | undefined;
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
     calls++;
     const [system, user] = JSON.parse(String(init.body)).input;
     instructions = system.content;
     openItems = JSON.parse(user.content).openItems;
+    await whilePlanning?.();
     return Response.json({ output_text: JSON.stringify({
       intent: "unknown", roleContext: "unknown", confidence: 0.9, replyMode: "text", action: "none", selectionIndex: 0,
       needsClarification: false, clarificationQuestion: "", language: "en-NG", reason: "chat",
@@ -139,6 +140,7 @@ test("signed planner hints can open a review but never grant consent", async t =
     replies.length = 0;
     if (worker) await runDurableWorkerOnce(db, { inbox: handlers.inbox, outbox: async () => {} }, { now: new Date().toISOString() });
     else await handlers.inbox(await getInboxEvent(db, receipt.event.id));
+    turnStatus = (await db.queryOne<{ status: string }>("SELECT status FROM inbox_events WHERE id=$1", [receipt.event.id]))!.status;
     // The direct inbox handler has no worker to mark this signed turn complete.
     await db.execute("UPDATE inbox_events SET status='completed', completed_at=$1 WHERE id=$2",
       [new Date().toISOString(), receipt.event.id]);
@@ -553,6 +555,17 @@ test("signed planner hints can open a review but never grant consent", async t =
   }
   assert.equal(warn.mock.calls.filter(call => call.arguments[0] === "whatsapp.open_items.unread").length, 2);
   broken = undefined;
+  // Reading the list saves nothing, so a message whose connection is lost while the planner works is tried again.
+  const other = db.openTelemetryPool!();
+  whilePlanning = async () => {
+    whilePlanning = undefined;
+    const { pid } = (await db.queryOne<{ pid: number }>("SELECT pg_backend_pid() AS pid"))!;
+    await other.query("SELECT pg_terminate_backend($1)", [pid]);
+    await new Promise(done => setTimeout(done, 100));
+  };
+  await send(left, "What would you suggest?");
+  await other.end();
+  assert.deepEqual([openItems.length, turnStatus, replies], [1, "retry", []]);
   worker = false;
   // Whatever a saved label holds is masked, and several searches are not shown as one.
   for (const [area, shown] of [["Karsana 08031234567", /Karsana \[number\]/], ["Karsana, my PIN is 4821", /REDACTED/]] as const) {
