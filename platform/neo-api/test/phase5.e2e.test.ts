@@ -50,7 +50,7 @@ test("Phase 5 operations flow verifies, reconciles, resolves disputes, and gates
       assert.equal(verificationPage.status, 200);
       assert.match(verificationBody, /Phase Five Fabrics/);
 
-      const verificationResponse = await fetch(`${baseUrl}/admin/verification`, {
+      const verificationResponse = await reviewedFetch(`${baseUrl}/admin/verification`, {
         method: "POST",
         headers: {
           "content-type": "application/x-www-form-urlencoded",
@@ -80,7 +80,7 @@ test("Phase 5 operations flow verifies, reconciles, resolves disputes, and gates
       assert.equal(reconciliationPage.status, 200);
       assert.match(await reconciliationPage.text(), new RegExp(disputedCheckout.payment.neoReference));
 
-      const reconciliationResponse = await fetch(`${baseUrl}/admin/reconciliation`, {
+      const reconciliationResponse = await reviewedFetch(`${baseUrl}/admin/reconciliation`, {
         method: "POST",
         headers: {
           "content-type": "application/x-www-form-urlencoded",
@@ -117,7 +117,7 @@ test("Phase 5 operations flow verifies, reconciles, resolves disputes, and gates
       assert.equal(disputePage.status, 200);
       assert.match(await disputePage.text(), /Evidence 1/);
 
-      const disputeDecisionResponse = await fetch(`${baseUrl}/admin/disputes`, {
+      const disputeDecisionResponse = await reviewedFetch(`${baseUrl}/admin/disputes`, {
         method: "POST",
         headers: {
           "content-type": "application/x-www-form-urlencoded",
@@ -376,4 +376,13 @@ function extractCsrfToken(html: string): string {
   const token = html.match(/name="csrfToken" value="([^"]+)"/)?.[1];
   assert.ok(token);
   return token;
+}
+
+/** Posts a consequential admin action, then confirms the review page it answers with. */
+async function reviewedFetch(url: string, init: RequestInit & { body: URLSearchParams }): Promise<Response> {
+  const first = await fetch(url, init);
+  if (first.status !== 200) return first;
+  const confirmation = /name="confirmation" value="([^"]+)"/.exec(await first.text())?.[1];
+  assert.ok(confirmation, "the action is reviewed first");
+  return await fetch(url, { ...init, body: new URLSearchParams([...init.body, ["confirmation", confirmation]]) });
 }

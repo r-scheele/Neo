@@ -237,6 +237,32 @@ A rising `attempts` means storage is refusing removal. Fix storage and leave the
 
 To switch it off, stop supplying the composition. Keep the tables, the approval check and privacy handling: removing the check would expose unapproved items.
 
+## Admin console
+
+`/admin` is one console for staff. Every page takes its layout, navigation and components from
+`platform/neo-api/src/entry/admin-shell.ts`; add a page there rather than writing another document shell.
+
+- **Navigation follows the role.** Support staff see Overview, Support and Order disputes. Operations staff
+  also see privacy, payments and payouts, shops and system pages. Super admins also see personal item
+  reviews, reviewer access (only where this server composes those pages) and the provider registry. A new
+  route needs its gate and its navigation entry to name the same roles.
+- **Consequential actions are reviewed first.** Shop, payment, receipt, dispute, privacy, payout, refund and
+  case-closing decisions show what will happen and change nothing until the review form is confirmed. The
+  confirmation is signed with `AUTH_SESSION_SECRET` for that admin session, the exact fields shown and the
+  record's state, and lasts 10 minutes. A changed, expired or already used one shows the review again.
+  Service checks still run on the confirmed request.
+- **Errors keep what was typed**, and a finished action redirects with a `done` code from a fixed list.
+- **Sign-in** returns to the page that was asked for when the WhatsApp link opens in the same browser.
+  The link itself is unchanged, because delivery accepts only the exact link it issued. **Sign out** ends the
+  session.
+- **Phone numbers are masked** in lists. Support and privacy cards can show the full number, because staff
+  need it to confirm who is asking.
+- `/admin/operations/queues` and `/admin/provider-registry` show a page to a browser and keep their JSON for
+  API clients.
+
+Check it with `node --import tsx --test test/admin-console.test.ts`; set `NEO_BROWSER_FIXTURE_EVIDENCE` to a
+directory to add the Chromium check of every page at 320 to 1920 pixels, with screenshots.
+
 ## Sandbox payment callback (local only)
 
 The sandbox provider signs callbacks with `HOMES_ACCESS_SANDBOX_SECRET` over the

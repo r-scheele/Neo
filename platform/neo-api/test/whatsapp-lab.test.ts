@@ -342,10 +342,8 @@ test("WhatsApp Lab exposes its separate, capture-only Homes route in provider he
   assert.match(designSystem.headers.get("content-type") ?? "", /text\/css/);
   assert.match(await designSystem.text(), /--neo-commerce:\s*#ef5b24/);
 
-  const geist = await fetch(`${lab.url}/assets/fonts/geist/Geist-Variable.woff2`);
-  assert.equal(geist.status, 200);
-  assert.equal(geist.headers.get("content-type"), "font/woff2");
-  assert.ok((await geist.arrayBuffer()).byteLength > 50_000);
+  assert.match(html, /--neo-font-sans: -apple-system, BlinkMacSystemFont,/);
+  assert.doesNotMatch(html, /@font-face|\/assets\/fonts\//);
 
   const media = await fetch(`${lab.url}/api/media`, {
     method: "POST",

@@ -269,3 +269,30 @@ function required(value: string | undefined, label: string): string {
 
   return trimmed;
 }
+
+export async function revokeAdminSession(db: AppDatabase, sessionId: string): Promise<void> {
+  await db.execute("UPDATE admin_sessions SET revoked_at = $1 WHERE id = $2 AND revoked_at IS NULL", [new Date().toISOString(), sessionId]);
+}
+
+export function adminSignOutCookie(options: { secure?: boolean } = {}): string {
+  return `${ADMIN_SESSION_COOKIE}=; HttpOnly; SameSite=Lax; Path=/admin; Max-Age=0${options.secure ? "; Secure" : ""}`;
+}
+
+// The sign-in link itself cannot carry a destination: delivery only accepts the exact link it was issued.
+const RETURN_COOKIE = "neo_admin_next";
+const returnPath = (value: string | null | undefined) =>
+  value && value.length <= 300 && /^\/admin(\/[A-Za-z0-9_-]+){0,3}(\?[A-Za-z0-9_=&.%+-]*)?$/.test(value) && !/^\/admin\/(claim|verify|sign-out)\b/.test(value) ? value : "/admin";
+
+/** Remembers, in the browser that asked for the link, which admin page to open after sign-in. */
+export function adminReturnCookie(path: string | null | undefined, options: { secure?: boolean } = {}): string {
+  return `${RETURN_COOKIE}=${returnPath(path)}; HttpOnly; SameSite=Lax; Path=/admin; Max-Age=900${options.secure ? "; Secure" : ""}`;
+}
+
+export function adminReturnPath(cookieHeader: string | undefined): string {
+  return returnPath(cookieHeader?.split(";").map((part) => part.trim()).find((part) => part.startsWith(`${RETURN_COOKIE}=`))?.slice(RETURN_COOKIE.length + 1));
+}
+
+/** The form token bound to one signed-in session. */
+export function sessionCsrfToken(sessionId: string, secret: string | undefined): string {
+  return `${sessionId}.${createHmac("sha256", requireSecret(secret)).update(`csrf:${sessionId}`).digest("base64url")}`;
+}

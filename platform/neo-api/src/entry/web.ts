@@ -1,3 +1,4 @@
+import { TYPOGRAPHY_CSS } from "../shared/typography";
 import { FIND_ANOTHER, findAnotherResponse } from "./find-another";
 import { publicItemResponse } from "./public-item";
 import { stagingPersonalItemsOn } from "./staging-personal-items";
@@ -54,14 +55,20 @@ import {
 } from "../commerce/admin";
 import { affiliateLinkByCode, affiliateLinkTargetByCode, attributeOrderToAffiliateLink, recordAffiliateClick } from "../commerce/affiliates";
 import {
+  adminReturnCookie,
+  adminReturnPath,
   adminSessionContext,
   adminSessionCookie,
+  adminSignOutCookie,
   adminVerifyPath,
+  revokeAdminSession,
+  sessionCsrfToken,
   ADMIN_STEP_UP_CTA,
   createAdminAuthChallenge,
   verifyAdminAuthChallenge,
   type AdminSessionContext,
 } from "../commerce/admin-auth";
+import { adminData, adminDoneMessage, adminPage, prefersHtml, adminReviewPage, maskPhone, refillForm, type AdminReview, type AdminViewer } from "./admin-shell";
 import {
   buyerOrderSessionContext,
   buyerOrderSessionCookie,
@@ -108,7 +115,7 @@ import { documentationPath, documentationResponseForPath } from "../shared/docum
 import { renderDataDeletionPage, renderPrivacyPolicyPage, renderTermsPage } from "../shared/legal-pages";
 import { isLegacyCommerceHostname, neoBrand, neoBrandForHostname, type NeoBrandHostnames } from "../shared/brand";
 import { DISPUTE_TYPES, isDisputeStatus, isDisputeType, isOrderStatus, isPaymentMethod, type DisputeStatus, type DisputeType, type OrderStatus, type PaymentMethod, type UserRole } from "../shared/domain";
-import { latestReturnCaseForOrder, openReturnCase, resolveReturnCase, type ReturnCaseRecord } from "../commerce/disputes";
+import { canTransitionReturnCaseStatus, latestReturnCaseForOrder, openReturnCase, resolveReturnCase, type ReturnCaseRecord } from "../commerce/disputes";
 import { apiUrl, applicationUrl, docsUrl, effectiveLogisticsDeliveryMode, effectivePaymentDeliveryMode, isProductionEnv, isRemoteDeployedEnv, neoCommerceSiteUrl, neoHomeHref, neoHomesSiteUrl, neoLegacyCommerceSiteUrl, neoParentSiteUrl, publicSiteUrl, type RuntimeEnv } from "../shared/env";
 import { assertStagingCommerceWrite } from "../commerce/staging-writes";
 import { assertClosedBetaPhoneAllowed } from "../shared/closed-beta";
@@ -234,6 +241,10 @@ type WebRequestContext = {
   logisticsProvider?: LogisticsProvider;
   whatsappProvider?: WhatsAppProvider;
   /** Open staging only. False when a sign-in link to this phone would be refused at send time. */
+  /** True when this server serves the personal item review pages. */
+  personalItems?: boolean;
+  /** The request's Accept header. */
+  accept?: string;
   canQueueSignInLink?: (db: AppDatabase, phoneNumber: string) => Promise<boolean>;
   sellerCatalogImportProvider?: SellerCatalogImportProvider;
   selectInsightHighlights?: import("../neo-core/programme-insights").NeoInsightSelector;
@@ -310,8 +321,12 @@ type SellerWaitlistInput = {
 const OPS_ADMIN_ROLES: UserRole[] = ["ops_admin", "super_admin"];
 const PROGRAMME_PAGE_EXPORTS: readonly NeoProgrammePageExport[] = [abujaFootballRosterExport];
 const CSRF_FIELD_NAME = "csrfToken";
-const NEO_LANDING_PAGE = readFileSync(new URL("../../../../landing/landing-parent.html", import.meta.url), "utf8");
-const NEO_NOT_FOUND_PAGE = readFileSync(new URL("../../../../landing/landing-404.html", import.meta.url), "utf8");
+/** The landing pages are plain files, so the server puts the shared type system into them. */
+function landingPage(name: string): string {
+  return readFileSync(new URL(`../../../../landing/${name}`, import.meta.url), "utf8").replace("/* __NEO_TYPOGRAPHY__ */", TYPOGRAPHY_CSS);
+}
+const NEO_LANDING_PAGE = landingPage("landing-parent.html");
+const NEO_NOT_FOUND_PAGE = landingPage("landing-404.html");
 const SEED_CATALOGUE_ASSET_ROOT = resolve(fileURLToPath(new URL("../../assets/seed/catalogue/", import.meta.url)));
 const LANDING_CITY_ROOT = resolve(fileURLToPath(new URL("../../../../landing/city/", import.meta.url)));
 const LANDING_CITY_CONTENT_TYPES: Record<string, string> = {
@@ -326,11 +341,6 @@ const LANDING_CITY_CONTENT_TYPES: Record<string, string> = {
 /** Every servable file of the Neo city landing page, read once at start-up. Sources and notes are not served. */
 const { assets: LANDING_CITY_ASSETS, version: LANDING_CITY_ASSET_VERSION } = loadLandingCityAssets();
 const PUBLIC_ASSETS = new Map<string, { body: Buffer; contentType: string }>([
-  ["/assets/fonts/geist/Geist-Variable.woff2", { body: readFileSync(new URL("../../assets/fonts/geist/Geist-Variable.woff2", import.meta.url)), contentType: "font/woff2" }],
-  ["/assets/fonts/geist/GeistMono-Variable.woff2", { body: readFileSync(new URL("../../assets/fonts/geist/GeistMono-Variable.woff2", import.meta.url)), contentType: "font/woff2" }],
-  ["/assets/fonts/ojuju/Ojuju.woff2", { body: readFileSync(new URL("../../assets/fonts/ojuju/Ojuju.woff2", import.meta.url)), contentType: "font/woff2" }],
-  ["/assets/fonts/source-sans-3/SourceSans3.woff2", { body: readFileSync(new URL("../../assets/fonts/source-sans-3/SourceSans3.woff2", import.meta.url)), contentType: "font/woff2" }],
-  ["/assets/fonts/source-sans-3/SourceSans3-Naira.woff2", { body: readFileSync(new URL("../../assets/fonts/source-sans-3/SourceSans3-Naira.woff2", import.meta.url)), contentType: "font/woff2" }],
   ["/assets/web/neo-web-system.css", { body: readFileSync(new URL("../../assets/web/neo-web-system.css", import.meta.url)), contentType: "text/css; charset=utf-8" }],
   ["/assets/web/neo-scroll-motion.js", { body: readFileSync(new URL("../../assets/web/neo-scroll-motion.js", import.meta.url)), contentType: "text/javascript; charset=utf-8" }],
   ["/assets/brand/neo/neo-logo.png", { body: readFileSync(new URL("../../assets/brand/neo/neo-logo.png", import.meta.url)), contentType: "image/png" }],
@@ -613,13 +623,20 @@ export async function webResponseForRequest(
 
 
   if (parts[0] === "admin" && parts[1] === "provider-registry") {
-    return neoProviderRegistryResponse(db, env, {
+    const registry = await neoProviderRegistryResponse(db, env, {
       method, parts: parts.slice(2), search: url.searchParams, rawBody: textBody,
       resolveCapability: request?.resolveProviderCapability,
       contentType: request?.contentType, cookie: request?.cookie,
       csrfToken: (id) => csrfTokenForSession(id, env.AUTH_SESSION_SECRET),
       validCsrf: (token, id) => validCsrfToken(token, id, env.AUTH_SESSION_SECRET),
     });
+    // A browser gets a page; API clients keep the JSON contract.
+    if (method !== "GET" || parts.length !== 2 || !prefersHtml(request?.accept)) return registry;
+    const viewer = await adminViewer(db, env, request);
+    const { csrfToken: _token, ...listed } = JSON.parse(String(registry.body)) as { csrfToken?: string };
+    return htmlResponseWithStatus(registry.status, adminPage({ title: "Provider registry", viewer, active: "providers", body: registry.status === 200
+      ? `<h1>Provider registry</h1><p class="lede">Reviewed provider settings. Changes are made through the registry API.</p><section class="seller-panel">${adminData(listed)}</section>`
+      : `<h1>You don't have access to this page</h1><p class="error" role="alert">A current super admin session is required.</p><p><a class="secondary button" href="${viewer ? "/admin" : "/admin/claim?next=/admin/provider-registry"}">${viewer ? "Back to overview" : "Sign in"}</a></p>` }));
   }
 
   if (parts[0] === "admin") {
@@ -1079,6 +1096,14 @@ async function buyerOrderWebResponse(
   }
 }
 
+async function adminViewer(db: AppDatabase, env: RuntimeEnv, request: WebRequestContext | undefined): Promise<AdminViewer | undefined> {
+  const session = await adminSessionContext(db, request?.cookie, env.AUTH_SESSION_SECRET);
+  if (!session) return undefined;
+  return { ...session, csrfToken: csrfTokenForSession(session.session.id, env.AUTH_SESSION_SECRET),
+    personalItems: request?.personalItems };
+}
+
+/** What every admin response shares: success notes, refusals inside the shell, typed input kept on errors. */
 async function adminWebResponse(
   db: AppDatabase,
   env: RuntimeEnv,
@@ -1088,26 +1113,97 @@ async function adminWebResponse(
   rawBody: string,
   request: WebRequestContext | undefined,
 ): Promise<WebResponse> {
-  const session = await adminSessionContext(db, request?.cookie, env.AUTH_SESSION_SECRET);
-  const csrfToken = session ? csrfTokenForSession(session.session.id, env.AUTH_SESSION_SECRET) : undefined;
+  const response = await adminRoute(db, env, method, parts, url, rawBody, request);
+  const headers = { "Cache-Control": "private, no-store", "X-Robots-Tag": "noindex", ...response.headers };
+  if (!response.contentType.startsWith("text/html") || typeof response.body !== "string" || response.status === 303) return { ...response, headers };
+  let body = response.body;
+  if (response.status === 403 || response.status === 404) {
+    const viewer = await adminViewer(db, env, request);
+    const message = /<p class="(?:error|empty)"[^>]*>([\s\S]*?)<\/p>/.exec(body)?.[1];
+    if (message !== undefined && !body.includes("<body class=\"neo-admin")) {
+      const heading = response.status === 404 ? "Page not found" : viewer ? "You can't do that here" : "Sign in required";
+      body = adminPage({ title: heading, viewer, body: `<h1>${heading}</h1><p class="error" role="alert">${message}</p><p><a class="secondary button" href="/admin">${viewer ? "Back to overview" : "Sign in"}</a></p>` });
+    }
+  }
+  if (method === "GET" && response.status === 200) {
+    const notice = adminDoneMessage(url.searchParams.get("done"));
+    if (notice) body = body.replace('<main id="content">', (main) => main + notice);
+  }
+  if (method === "POST" && response.status === 400) body = refillForm(body, new URLSearchParams(rawBody));
+  // A signed-out visitor returns to the page they asked for.
+  const wanted = url.pathname === "/admin/claim" ? url.searchParams.get("next") ?? "" : `${url.pathname}${url.search}`;
+  body = body.replace('<input type="hidden" name="next" value="">', () => `<input type="hidden" name="next" value="${escapeAttr(wanted)}">`);
+  return { ...response, body, headers };
+}
+
+const REVIEW_TTL_MS = 10 * 60_000;
+
+/** Signs what was reviewed: this session, these exact fields, and the record as it stood. */
+function reviewSignature(secret: string | undefined, sessionId: string, fields: URLSearchParams, state: string, expires: number): string {
+  const reviewed = [...fields].filter(([name]) => name !== CSRF_FIELD_NAME && name !== "confirmation").sort();
+  return createHmac("sha256", required(secret, "AUTH_SESSION_SECRET")).update(JSON.stringify(["admin-review", sessionId, expires, state, reviewed])).digest("base64url");
+}
+
+/**
+ * The review step: returns the confirmation page for a consequential action. The action runs only with a
+ * confirmation that still matches, so a replayed or outdated one shows the review again.
+ */
+function adminReviewStep(db: AppDatabase, env: RuntimeEnv, viewer: AdminViewer | undefined, parts: string[], rawBody: string): () => Promise<WebResponse | undefined> {
+  return async () => {
+    const fields = new URLSearchParams(rawBody);
+    const active = parts[1] ?? "";
+    if (!viewer) return undefined;
+    const spec = await adminReviewSpec(db, env, active, fields);
+    if (!spec) return undefined;
+    const { state, ...page } = spec;
+    const sign = (expires: number) => reviewSignature(env.AUTH_SESSION_SECRET, viewer.session.id, fields, state, expires);
+    const sent = fields.get("confirmation");
+    const [expiry, signature] = (sent ?? "").split(".");
+    if (signature && Number(expiry) > Date.now() && safeEqual(signature, sign(Number(expiry)))) return undefined;
+    const expires = Date.now() + REVIEW_TTL_MS;
+    return htmlResponse(adminReviewPage({ viewer, active, action: `/admin/${active}`, fields, ...page,
+      confirmation: `${expires}.${sign(expires)}`, outdated: sent !== null }));
+  };
+}
+
+async function adminRoute(
+  db: AppDatabase,
+  env: RuntimeEnv,
+  method: string,
+  parts: string[],
+  url: URL,
+  rawBody: string,
+  request: WebRequestContext | undefined,
+): Promise<WebResponse> {
+  const session = await adminViewer(db, env, request);
+  const csrfToken = session?.csrfToken;
+  const review = adminReviewStep(db, env, session, parts, rawBody);
+
+  if (parts.length === 2 && parts[1] === "sign-out" && method === "POST") {
+    if (!session) return redirectResponse("/admin");
+    const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
+    if (csrfError) return csrfError;
+    await revokeAdminSession(db, session.session.id);
+    return redirectResponse("/admin", { "Set-Cookie": adminSignOutCookie({ secure: isRemoteDeployedEnv(env) }) });
+  }
 
   if (parts.length === 3 && parts[1] === "uploads" && method === "GET") {
     if (!session) {
-      return forbiddenResponse("Step up as an admin to open proof files.");
+      return forbiddenResponse("Sign in to Neo admin to open proof files.");
     }
     return privateUploadResponse(db, requestUploadStorage(env, request), parts[2] ?? "");
   }
 
   if (parts.length === 1 && method === "GET") {
-    return session ? htmlResponse(renderAdminDashboardPage(await adminDashboardPage(db, url.searchParams.get("q") ?? ""), session)) : htmlResponse(renderAdminClaimPage());
+    return session ? htmlResponse(renderAdminDashboardPage(await adminDashboardPage(db, url.searchParams.get("q") ?? ""), session, url.searchParams.get("show") ?? "")) : htmlResponse(renderAdminClaimPage());
   }
 
   if (parts.length === 3 && parts[1] === "homes-staff") {
-    if (!session) return method === "GET" ? htmlResponse(renderAdminClaimPage()) : forbiddenResponse("Step up as an admin to approve Homes staff access.");
+    if (!session) return method === "GET" ? htmlResponse(renderAdminClaimPage()) : forbiddenResponse("Sign in to Neo admin to approve Homes staff access.");
     const handoffId = parts[2] ?? "";
-    const page = (message: string, form = false) => pageShell("Approve Homes staff access", `<main class="page-shell"><section class="checkout-panel"><h1>Approve Homes staff access</h1><p>${escapeHtml(message)}</p>${form
-      ? `<form class="checkout-form" method="post" action="/admin/homes-staff/${encodeURIComponent(handoffId)}"><input type="hidden" name="${CSRF_FIELD_NAME}" value="${escapeHtml(csrfToken ?? "")}"><button type="submit">Approve staff access for this Homes session</button></form>`
-      : ""}</section></main>`);
+    const page = (message: string, form = false) => adminPage({ title: "Approve staff sign-in", viewer: session, body: `<h1>Approve staff sign-in</h1><section class="checkout-panel"><p>${escapeHtml(message)}</p>${form
+      ? `<form class="checkout-form" method="post" action="/admin/homes-staff/${encodeURIComponent(handoffId)}"><input type="hidden" name="${CSRF_FIELD_NAME}" value="${escapeHtml(csrfToken ?? "")}"><button class="primary" type="submit">Approve staff sign-in for this Neo Homes app session</button></form>`
+      : ""}</section><p><a href="/admin">Back to overview</a></p>` });
     if (method === "GET") return htmlResponse(page("Approve only a request you just started from your own Neo Homes app. The app will then finish staff sign-in.", true));
     const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
     if (csrfError) return csrfError;
@@ -1122,7 +1218,7 @@ async function adminWebResponse(
 
   if (parts.length === 2 && parts[1] === "conversation-traces" && method === "GET") {
     if (!session) return htmlResponse(renderAdminClaimPage());
-    if (!adminHasRole(session, OPS_ADMIN_ROLES)) return forbiddenResponse("Ops admin access is required.");
+    if (!adminHasRole(session, OPS_ADMIN_ROLES)) return forbiddenResponse("This page needs operations access.");
     const chatSessionId = url.searchParams.get("sessionId")?.trim() ?? "";
     const trace = chatSessionId ? await conversationShadowTrace(db, chatSessionId) : undefined;
     return htmlResponse(renderAdminConversationTracePage({ chatSessionId, trace }, session));
@@ -1130,13 +1226,13 @@ async function adminWebResponse(
 
   if (parts.length === 2 && parts[1] === "conversation-quality" && method === "GET") {
     if (!session) return htmlResponse(renderAdminClaimPage());
-    if (!adminHasRole(session, OPS_ADMIN_ROLES)) return forbiddenResponse("Ops admin access is required.");
+    if (!adminHasRole(session, OPS_ADMIN_ROLES)) return forbiddenResponse("This page needs operations access.");
     return htmlResponse(renderAdminConversationQualityPage(await conversationQualityDashboard(db), session));
   }
 
   if (parts.length === 2 && parts[1] === "payout-verification") {
-    if (!session) return method === "GET" ? htmlResponse(renderAdminClaimPage()) : forbiddenResponse("Step up as an admin to review payout recipients.");
-    if (!adminHasRole(session, OPS_ADMIN_ROLES)) return forbiddenResponse("Ops admin access is required.");
+    if (!session) return method === "GET" ? htmlResponse(renderAdminClaimPage()) : forbiddenResponse("Sign in to Neo admin to review payout recipients.");
+    if (!adminHasRole(session, OPS_ADMIN_ROLES)) return forbiddenResponse("This page needs operations access.");
     const queuePage = async () => payoutVerificationQueue(db);
     if (method === "GET") return htmlResponse(renderAdminPayoutVerificationPage(await queuePage(), session, undefined, csrfToken));
     const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
@@ -1147,6 +1243,8 @@ async function adminWebResponse(
       const ownerId = required(form.get("ownerId") ?? undefined, "Payout owner");
       const decision = required(form.get("decision") ?? undefined, "Decision");
       const notes = required(form.get("notes") ?? undefined, "Review notes");
+      const pending = await review();
+      if (pending) return pending;
       if (decision === "release_cooling") {
         await releasePayoutRecipientCooling(db, { actor: { actorType: "admin", actorId: session.user.id }, notes, ownerId, ownerType });
       } else if (decision === "approve" || decision === "reject" || decision === "revoke") {
@@ -1154,15 +1252,15 @@ async function adminWebResponse(
       } else {
         throw new Error("Choose a supported payout verification decision.");
       }
-      return redirectResponse("/admin/payout-verification");
+      return redirectResponse("/admin/payout-verification?done=payout-account");
     } catch (error) {
       return { status: 400, contentType: "text/html; charset=utf-8", body: renderAdminPayoutVerificationPage(await queuePage(), session, error instanceof Error ? error.message : "Payout verification review failed.", csrfToken) };
     }
   }
 
   if (parts.length === 2 && parts[1] === "payout-execution") {
-    if (!session) return method === "GET" ? htmlResponse(renderAdminClaimPage()) : forbiddenResponse("Step up as an admin to reconcile payout transfers.");
-    if (!adminHasRole(session, OPS_ADMIN_ROLES)) return forbiddenResponse("Ops admin access is required.");
+    if (!session) return method === "GET" ? htmlResponse(renderAdminClaimPage()) : forbiddenResponse("Sign in to Neo admin to reconcile payout transfers.");
+    if (!adminHasRole(session, OPS_ADMIN_ROLES)) return forbiddenResponse("This page needs operations access.");
     const page = async () => payoutReconciliationOperationsPage(db);
     if (method === "GET") return htmlResponse(renderAdminPayoutExecutionPage(await page(), session, undefined, csrfToken));
     const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
@@ -1174,21 +1272,23 @@ async function adminWebResponse(
       const action = required(form.get("action") ?? undefined, "Payout operation");
       const note = form.get("note") ?? "";
       const attemptId = form.get("attemptId") ?? "";
+      const pending = await review();
+      if (pending) return pending;
       if (action === "poll") await pollPayoutTransferAttempt(db, { actor, provider, attemptId, note });
       else if (action === "reopen") await reopenPayoutTransfer(db, { actor, payoutId: form.get("payoutId") ?? "", note });
       else if (action === "resolve_paid") await resolvePayoutTransferManually(db, { actor, attemptId, outcome: "paid", note, providerReference: form.get("providerReference") ?? undefined, manualException: form.get("manualException") === "true" });
       else if (action === "resolve_failed") await resolvePayoutTransferManually(db, { actor, attemptId, outcome: "failed", note, providerReference: form.get("providerReference") ?? undefined });
       else if (action === "refresh_balance") await refreshPayoutProviderBalance(db, { actor, provider });
       else throw new Error("Choose a supported payout reconciliation action.");
-      return redirectResponse("/admin/payout-execution");
+      return redirectResponse(`/admin/payout-execution?done=${({ poll: "transfer-poll", reopen: "transfer-reopen", resolve_paid: "transfer-paid", resolve_failed: "transfer-failed", refresh_balance: "balance" } as Record<string, string>)[action]}`);
     } catch (error) {
       return { status: 400, contentType: "text/html; charset=utf-8", body: renderAdminPayoutExecutionPage(await page(), session, error instanceof Error ? error.message : "Payout reconciliation failed.", csrfToken) };
     }
   }
 
   if (parts.length === 2 && parts[1] === "financial-reconciliation") {
-    if (!session) return method === "GET" ? htmlResponse(renderAdminClaimPage()) : forbiddenResponse("Step up as an admin to manage financial reconciliation cases.");
-    if (!adminHasRole(session, OPS_ADMIN_ROLES)) return forbiddenResponse("Ops admin access is required.");
+    if (!session) return method === "GET" ? htmlResponse(renderAdminClaimPage()) : forbiddenResponse("Sign in to Neo admin to manage financial reconciliation cases.");
+    if (!adminHasRole(session, OPS_ADMIN_ROLES)) return forbiddenResponse("This page needs operations access.");
     const page = async () => await financialReconciliationOperationsPage(db);
     if (method === "GET") return htmlResponse(renderAdminFinancialReconciliationPage(await page(), session, undefined, csrfToken));
     const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
@@ -1199,6 +1299,8 @@ async function adminWebResponse(
       const action = required(form.get("action") ?? undefined, "Financial reconciliation action");
       const caseId = required(form.get("caseId") ?? undefined, "Financial reconciliation case");
       const note = required(form.get("note") ?? undefined, "Operations note");
+      const pending = await review();
+      if (pending) return pending;
       if (action === "acknowledge") {
         await acknowledgeFinancialReconciliationCase(db, { actor, caseId, note });
       } else if (action === "resolve") {
@@ -1211,15 +1313,15 @@ async function adminWebResponse(
       } else {
         throw new Error("Choose a supported financial reconciliation action.");
       }
-      return redirectResponse("/admin/financial-reconciliation");
+      return redirectResponse(`/admin/financial-reconciliation?done=case-${action}`);
     } catch (error) {
       return { status: 400, contentType: "text/html; charset=utf-8", body: renderAdminFinancialReconciliationPage(await page(), session, error instanceof Error ? error.message : "Financial reconciliation action failed.", csrfToken) };
     }
   }
 
   if (parts.length === 2 && parts[1] === "payment-adjustments") {
-    if (!session) return method === "GET" ? htmlResponse(renderAdminClaimPage()) : forbiddenResponse("Step up as an admin to manage refunds and chargebacks.");
-    if (!adminHasRole(session, OPS_ADMIN_ROLES)) return forbiddenResponse("Ops admin access is required.");
+    if (!session) return method === "GET" ? htmlResponse(renderAdminClaimPage()) : forbiddenResponse("Sign in to Neo admin to manage refunds and chargebacks.");
+    if (!adminHasRole(session, OPS_ADMIN_ROLES)) return forbiddenResponse("This page needs operations access.");
     const page = async () => await paymentAdjustmentOperationsPage(db);
     if (method === "GET") return htmlResponse(renderAdminPaymentAdjustmentsPage(await page(), session, undefined, csrfToken));
     const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
@@ -1229,8 +1331,10 @@ async function adminWebResponse(
       const provider = request?.paymentProvider ?? createPaymentProviderFromEnv(env);
       if (form.get("action") === "poll") {
         await pollPaymentAdjustmentAttempt(db, { actor: { actorType: "admin", actorId: session.user.id }, attemptId: required(form.get("attemptId") ?? undefined, "Refund attempt"), provider, note: required(form.get("note") ?? undefined, "Polling note") });
-        return redirectResponse("/admin/payment-adjustments");
+        return redirectResponse("/admin/payment-adjustments?done=refund-poll");
       }
+      const pending = await review();
+      if (pending) return pending;
       const ownerValues = ["merchant", "creator", "courier", "neo"].map((owner) => form.get(`${owner}Amount`)?.trim() ?? "");
       const owners = ownerValues.some(Boolean) ? {
         merchant: ownerValues[0] ? parseNairaInput(ownerValues[0], "Merchant reversal") : 0,
@@ -1251,7 +1355,7 @@ async function adminWebResponse(
         traceId: `admin-refund:${session.session.id}`,
         refundsEnabled: env.PAYMENT_REFUNDS_ENABLED ?? false,
       });
-      return redirectResponse("/admin/payment-adjustments");
+      return redirectResponse("/admin/payment-adjustments?done=refund-queued");
     } catch (error) {
       return { status: 400, contentType: "text/html; charset=utf-8", body: renderAdminPaymentAdjustmentsPage(await page(), session, error instanceof Error ? error.message : "Payment adjustment failed.", csrfToken) };
     }
@@ -1259,10 +1363,10 @@ async function adminWebResponse(
 
   if (parts.length === 2 && parts[1] === "verification") {
     if (!session) {
-      return method === "GET" ? htmlResponse(renderAdminClaimPage()) : forbiddenResponse("Step up as an admin to review merchants.");
+      return method === "GET" ? htmlResponse(renderAdminClaimPage()) : forbiddenResponse("Sign in to Neo admin to review merchants.");
     }
     if (!adminHasRole(session, OPS_ADMIN_ROLES)) {
-      return forbiddenResponse("Ops admin access is required.");
+      return forbiddenResponse("This page needs operations access.");
     }
 
     if (method === "GET") {
@@ -1273,8 +1377,10 @@ async function adminWebResponse(
     if (csrfError) return csrfError;
 
     try {
+      const pending = await review();
+      if (pending) return pending;
       await submitAdminVerificationDecision(db, env, session, rawBody, request?.whatsappProvider);
-      return redirectResponse("/admin/verification");
+      return redirectResponse(`/admin/verification?done=shop-${new URLSearchParams(rawBody).get("decision")}`);
     } catch (error) {
       const message = error instanceof Error ? error.message : "Merchant verification update failed.";
       return { status: 400, contentType: "text/html; charset=utf-8", body: renderAdminVerificationQueuePage(await adminVerificationQueuePage(db), session, message, csrfToken) };
@@ -1283,10 +1389,10 @@ async function adminWebResponse(
 
   if (parts.length === 2 && parts[1] === "reconciliation") {
     if (!session) {
-      return method === "GET" ? htmlResponse(renderAdminClaimPage()) : forbiddenResponse("Step up as an admin to reconcile payments.");
+      return method === "GET" ? htmlResponse(renderAdminClaimPage()) : forbiddenResponse("Sign in to Neo admin to reconcile payments.");
     }
     if (!adminHasRole(session, OPS_ADMIN_ROLES)) {
-      return forbiddenResponse("Ops admin access is required.");
+      return forbiddenResponse("This page needs operations access.");
     }
 
     if (method === "GET") {
@@ -1297,8 +1403,10 @@ async function adminWebResponse(
     if (csrfError) return csrfError;
 
     try {
+      const pending = await review();
+      if (pending) return pending;
       await submitAdminPaymentReconciliation(db, session, rawBody);
-      return redirectResponse("/admin/reconciliation");
+      return redirectResponse("/admin/reconciliation?done=payment");
     } catch (error) {
       const message = error instanceof Error ? error.message : "Payment reconciliation failed.";
       return { status: 400, contentType: "text/html; charset=utf-8", body: renderAdminPaymentReconciliationPage(await adminPaymentReconciliationPage(db), session, message, csrfToken) };
@@ -1307,7 +1415,7 @@ async function adminWebResponse(
 
   if (parts.length === 2 && parts[1] === "disputes") {
     if (!session) {
-      return method === "GET" ? htmlResponse(renderAdminClaimPage()) : forbiddenResponse("Step up as an admin to review disputes.");
+      return method === "GET" ? htmlResponse(renderAdminClaimPage()) : forbiddenResponse("Sign in to Neo admin to review disputes.");
     }
 
     if (method === "GET") {
@@ -1318,8 +1426,10 @@ async function adminWebResponse(
     if (csrfError) return csrfError;
 
     try {
+      const pending = await review();
+      if (pending) return pending;
       await submitAdminDisputeDecision(db, env, session, rawBody, request?.whatsappProvider);
-      return redirectResponse("/admin/disputes");
+      return redirectResponse("/admin/disputes?done=dispute");
     } catch (error) {
       const message = error instanceof Error ? error.message : "Dispute update failed.";
       return { status: 400, contentType: "text/html; charset=utf-8", body: renderAdminDisputeCentrePage(await adminDisputeCentrePage(db), session, message, csrfToken) };
@@ -1328,10 +1438,10 @@ async function adminWebResponse(
 
   if (parts.length === 2 && parts[1] === "privacy") {
     if (!session) {
-      return method === "GET" ? htmlResponse(renderAdminClaimPage()) : forbiddenResponse("Step up as an admin to review privacy requests.");
+      return method === "GET" ? htmlResponse(renderAdminClaimPage()) : forbiddenResponse("Sign in to Neo admin to review privacy requests.");
     }
     if (!adminHasRole(session, OPS_ADMIN_ROLES)) {
-      return forbiddenResponse("Ops admin access is required.");
+      return forbiddenResponse("This page needs operations access.");
     }
 
     if (method === "GET") {
@@ -1342,8 +1452,10 @@ async function adminWebResponse(
     if (csrfError) return csrfError;
 
     try {
+      const pending = await review();
+      if (pending) return pending;
       await submitAdminPrivacyReview(db, env, session, rawBody, request?.uploadStorage);
-      return redirectResponse("/admin/privacy");
+      return redirectResponse("/admin/privacy?done=privacy");
     } catch (error) {
       const message = error instanceof Error ? error.message : "Privacy request review failed.";
       return { status: 400, contentType: "text/html; charset=utf-8", body: renderAdminPrivacyRequestsPage(await privacyRequestsForReview(db), session, message, csrfToken) };
@@ -1352,7 +1464,7 @@ async function adminWebResponse(
 
   if (parts.length === 2 && parts[1] === "support") {
     if (!session) {
-      return method === "GET" ? htmlResponse(renderAdminClaimPage()) : forbiddenResponse("Step up as an admin to manage support cases.");
+      return method === "GET" ? htmlResponse(renderAdminClaimPage()) : forbiddenResponse("Sign in to Neo admin to manage support cases.");
     }
     if (method === "GET") {
       return htmlResponse(renderAdminSupportQueuePage(await supportQueueItems(db), session, undefined, csrfToken));
@@ -1360,8 +1472,10 @@ async function adminWebResponse(
     const csrfError = csrfFailureResponse(rawBody, session, env.AUTH_SESSION_SECRET);
     if (csrfError) return csrfError;
     try {
+      const pending = await review();
+      if (pending) return pending;
       await submitAdminSupportAction(db, session, rawBody);
-      return redirectResponse("/admin/support");
+      return redirectResponse(`/admin/support?done=support-${new URLSearchParams(rawBody).get("intent")}`);
     } catch (error) {
       const message = error instanceof Error ? error.message : "Support case update failed.";
       return { status: 400, contentType: "text/html; charset=utf-8", body: renderAdminSupportQueuePage(await supportQueueItems(db), session, message, csrfToken) };
@@ -1373,7 +1487,7 @@ async function adminWebResponse(
       return htmlResponse(renderAdminClaimPage());
     }
     if (!adminHasRole(session, OPS_ADMIN_ROLES)) {
-      return forbiddenResponse("Ops admin access is required.");
+      return forbiddenResponse("This page needs operations access.");
     }
 
     return htmlResponse(renderAdminRiskPage(await adminRiskPage(db), session));
@@ -1387,13 +1501,15 @@ async function adminWebResponse(
     try {
       const challenge = await createAdminAuthChallenge(db, parseAdminClaimForm(rawBody).phoneNumber);
       if (await signInLinkCanBeSent(db, challenge.phoneNumber, request)) await sendAdminStepUpLink(db, env, challenge.phoneNumber, adminVerifyPath(challenge), challenge.id, request?.whatsappProvider);
-      return { status: 202, contentType: "text/html; charset=utf-8", body: renderAdminStepUpSentPage(env, challenge.phoneNumber, adminVerifyPath(challenge)) };
+      return { status: 202, contentType: "text/html; charset=utf-8", body: renderAdminStepUpSentPage(env, challenge.phoneNumber, adminVerifyPath(challenge)),
+        headers: { "Set-Cookie": adminReturnCookie(new URLSearchParams(rawBody).get("next"), { secure: isRemoteDeployedEnv(env) }) } };
     } catch (error) {
       if (isUnlinkedClaimError(error)) {
-        return { status: 202, contentType: "text/html; charset=utf-8", body: renderAdminStepUpSentPage(env, "", "") };
+        return { status: 202, contentType: "text/html; charset=utf-8", body: renderAdminStepUpSentPage(env, "", ""),
+          headers: { "Set-Cookie": adminReturnCookie(new URLSearchParams(rawBody).get("next"), { secure: isRemoteDeployedEnv(env) }) } };
       }
-      const message = error instanceof Error ? error.message : "Admin step-up failed.";
-      return { status: 400, contentType: "text/html; charset=utf-8", body: renderAdminClaimPage(message) };
+      const message = error instanceof Error ? error.message : "Admin sign-in failed.";
+      return { status: 400, contentType: "text/html; charset=utf-8", body: renderAdminClaimPage(message, new URLSearchParams(rawBody).get("phoneNumber") ?? "") };
     }
   }
 
@@ -1404,7 +1520,7 @@ async function adminWebResponse(
 
     try {
       const verifiedSession = await verifyAdminAuthChallenge(db, url.searchParams.get("token") ?? "");
-      return redirectResponse("/admin", {
+      return redirectResponse(adminReturnPath(request?.cookie), {
         "Set-Cookie": adminSessionCookie(verifiedSession, env.AUTH_SESSION_SECRET, { secure: isRemoteDeployedEnv(env) }),
       });
     } catch (error) {
@@ -1416,8 +1532,8 @@ async function adminWebResponse(
   if (parts.length === 2 && parts[1] === "operating-costs") {
     const gate = costAdminGate(session?.role);
     if (gate === "claim") return htmlResponse(renderAdminClaimPage());
-    if (gate === "forbidden") return forbiddenResponse("Ops admin access is required.");
-    return await neoCostAdminResponse(db, { method, search: url.searchParams, actorUserId: session!.user.id });
+    if (gate === "forbidden") return forbiddenResponse("This page needs operations access.");
+    return await neoCostAdminResponse(db, { method, search: url.searchParams, actorUserId: session!.user.id, viewer: session! });
   }
 
   return notFoundResponse("That admin page does not exist yet.");
@@ -2729,167 +2845,113 @@ export function renderSellerMagicLinkSentPage(_env: RuntimeEnv, _phoneNumber: st
   );
 }
 
-export function renderAdminClaimPage(error?: string): string {
-  return pageShell(
-    "Neo admin access",
-    `
-      <main>
-        <section class="seller-auth">
-          <div>
-            <p class="eyebrow">Operations admin</p>
-            <h1>Step up to admin access</h1>
-            <p class="lede">Use an admin WhatsApp phone. Neo sends a short-lived step-up link before showing operational data.</p>
-          </div>
-          <form class="checkout-form" method="post" action="/admin/claim">
-            ${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ""}
-            <label>Admin WhatsApp phone <input name="phoneNumber" autocomplete="tel" inputmode="tel" required></label>
-            <button class="primary submit" type="submit">Send step-up link</button>
-          </form>
-        </section>
-      </main>
-    `,
-  );
+export function renderAdminClaimPage(error?: string, phoneNumber = ""): string {
+  return adminPage({ title: "Sign in", body: `
+    <section class="seller-auth">
+      <div>
+        <h1>Sign in to Neo admin</h1>
+        <p class="lede">Enter the WhatsApp number on your staff account. Neo sends a sign-in link that expires quickly.</p>
+      </div>
+      <form class="checkout-panel checkout-form" method="post" action="/admin/claim">
+        ${error ? `<p class="error" role="alert">${escapeHtml(error)}</p>` : ""}
+        <input type="hidden" name="next" value="">
+        <label>WhatsApp number <input name="phoneNumber" type="tel" autocomplete="tel" inputmode="tel" value="${escapeAttr(phoneNumber)}" required></label>
+        <button class="primary submit" type="submit">Send sign-in link</button>
+      </form>
+    </section>` });
 }
 
 export function renderAdminStepUpSentPage(_env: RuntimeEnv, _phoneNumber: string, _verifyPath: string): string {
-  return pageShell(
-    "Admin step-up sent",
-    `
-      <main>
-        <section class="store-head">
-          <p class="eyebrow">Check WhatsApp</p>
-          <h1>Step-up link sent</h1>
-          <p class="lede">If that phone has admin access, a short-lived operations link will arrive in WhatsApp.</p>
-          <div class="actions">
-            <a class="primary" href="/admin">Back to admin</a>
-          </div>
-        </section>
-      </main>
-    `,
-  );
+  return adminPage({ title: "Check WhatsApp", body: `
+    <h1>Check WhatsApp</h1>
+    <p class="lede">If that number belongs to a staff account, a short-lived sign-in link will arrive in WhatsApp.</p>
+    <p><a class="secondary button" href="/admin">Back to sign in</a></p>` });
 }
 
-export function renderAdminDashboardPage(page: AdminDashboardPage, session: AdminSessionContext): string {
+export function renderAdminDashboardPage(page: AdminDashboardPage, session: AdminSessionContext, show = ""): string {
   const supplyOpportunities = page.supply.sellerOpportunities.length
     ? page.supply.sellerOpportunities.map((opportunity) => `
-      <article class="seller-panel seller-order-card">
-        <div class="section-head"><div><h3>${escapeHtml(opportunity.category)}</h3><p>${opportunity.monthlyRequests} requests · ${opportunity.unfulfilled} unfulfilled · ${opportunity.externallyFulfilled} external-option signals</p></div><strong>${formatNairaSymbol(opportunity.estimatedGmv)}</strong></div>
+      <article class="seller-order-card seller-panel">
+        <div class="section-head"><div><h3>${escapeHtml(opportunity.category)}</h3><p>${opportunity.monthlyRequests} requests · ${opportunity.unfulfilled} unfulfilled · ${opportunity.externallyFulfilled} outside options shown</p></div><span>Estimated order value <strong>${formatNairaSymbol(opportunity.estimatedGmv)}</strong></span></div>
       </article>
     `).join("")
     : `<p class="empty">No supply-demand evidence in the last ${page.supply.windowDays} days.</p>`;
-  return pageShell(
-    "Neo operations admin",
-    `
-      <main class="seller-shell">
-        ${adminSidebar("overview")}
-        <section class="seller-main">
-          <div class="seller-topline">
-            <div>
-              <p class="eyebrow">Operations admin</p>
-              <h1>System search</h1>
-              <p class="lede">Inspect merchants, orders, payments, shipments, and audit history without editing live records.</p>
-            </div>
-            <div class="seller-status">
-              <span>${escapeHtml(titleCase(session.role))}</span>
-              <span>Step-up active</span>
-            </div>
-          </div>
-          <form class="seller-panel catalogue-form" method="get" action="/admin">
-            <label>Search core records <input name="q" value="${escapeAttr(page.query)}" placeholder="Order number, merchant, phone, payment reference, tracking number"></label>
-            <button class="primary" type="submit">Search</button>
-          </form>
-          <section class="seller-metrics" aria-label="Operations totals">
-            ${sellerMetric("Merchants", String(page.counts.merchants))}
-            ${sellerMetric("Orders", String(page.counts.orders))}
-            ${sellerMetric("Payments", String(page.counts.payments))}
-            ${sellerMetric("Shipments", String(page.counts.shipments))}
-            ${sellerMetric("Audit logs", String(page.counts.auditLogs))}
-          </section>
-          <section class="seller-panel">
-            <div class="section-head"><div><h2>Hybrid supply signals</h2><p>Last ${page.supply.windowDays} days. External clicks are handoffs, not completed provider orders.</p></div></div>
-            <section class="seller-metrics" aria-label="Hybrid supply totals">
-              ${sellerMetric("Searches", String(page.supply.searches))}
-              ${sellerMetric("Native matches", String(page.supply.nativeMatches))}
-              ${sellerMetric("External options", String(page.supply.externalOptions))}
-              ${sellerMetric("External click-outs", String(page.supply.externalCheckoutClicks))}
-              ${sellerMetric("Provider orders", "Not reported")}
-              ${sellerMetric("Revenue lift", "Not measured")}
-            </section>
-          </section>
-          <section class="seller-panel"><div class="section-head"><div><h2>Seller opportunities</h2><p>Demand evidence for supply expansion; it does not prove an external purchase.</p></div></div>${supplyOpportunities}</section>
-          ${adminSection("Merchants", page.merchants.map(adminMerchantCard), "No merchants match this search.")}
-          ${adminSection("Orders", page.orders.map(adminOrderCard), "No orders match this search.")}
-          ${adminSection("Payments", page.payments.map(adminPaymentCard), "No payments match this search.")}
-          ${adminSection("Shipments", page.shipments.map(adminShipmentCard), "No shipments match this search.")}
-          ${adminSection("Audit logs", page.audits.map(adminAuditCard), "No audit logs match this search.")}
-        </section>
-      </main>
-    `,
-  );
+  // Without a search, each list shows its latest few so the page stays scannable on a phone.
+  const section = (key: string, title: string, cards: string[], empty: string) => {
+    if (page.query || show === key || cards.length <= 5) return adminSection(title, cards, empty);
+    return adminSection(title, cards.slice(0, 5), empty, `<p><a href="/admin?show=${key}">Show ${cards.length} ${escapeHtml(title.toLowerCase())}</a></p>`);
+  };
+  return adminPage({ title: "Overview", viewer: session, active: "overview", body: `
+    <header class="page-head"><div><h1>Overview</h1><p class="lede">Search shop and order records and their audit history. Nothing here changes a record.</p></div></header>
+    <form class="seller-panel catalogue-form" method="get" action="/admin">
+      <label>Search shop and order records <input name="q" type="search" value="${escapeAttr(page.query)}" placeholder="Order number, shop, phone, payment or tracking reference"></label>
+      <div class="actions"><button class="primary" type="submit">Search</button>${page.query || show ? `<a class="secondary button" href="/admin">Clear</a>` : ""}</div>
+    </form>
+    <section class="seller-metrics" aria-label="All records">
+      ${sellerMetric("Shops", String(page.counts.merchants))}
+      ${sellerMetric("Orders", String(page.counts.orders))}
+      ${sellerMetric("Payments", String(page.counts.payments))}
+      ${sellerMetric("Shipments", String(page.counts.shipments))}
+      ${sellerMetric("Audit entries", String(page.counts.auditLogs))}
+    </section>
+    ${section("shops", "Shops", page.merchants.map(adminMerchantCard), "No shops match this search.")}
+    ${section("orders", "Orders", page.orders.map(adminOrderCard), "No orders match this search.")}
+    ${section("payments", "Payments", page.payments.map(adminPaymentCard), "No payments match this search.")}
+    ${section("shipments", "Shipments", page.shipments.map(adminShipmentCard), "No shipments match this search.")}
+    ${section("audit", "Audit history", page.audits.map(adminAuditCard), "No audit entries match this search.")}
+    <section class="seller-panel">
+      <div class="section-head"><div><h2>Shopping demand</h2><p>Last ${page.supply.windowDays} days. A click to an outside shop is not a completed order; outside orders and revenue lift are not measured.</p></div></div>
+      <div class="seller-metrics">
+        ${sellerMetric("Shopping searches", String(page.supply.searches))}
+        ${sellerMetric("Matches on Neo", String(page.supply.nativeMatches))}
+        ${sellerMetric("Outside options shown", String(page.supply.externalOptions))}
+        ${sellerMetric("Clicks to outside shops", String(page.supply.externalCheckoutClicks))}
+      </div>
+      <h3>Unmet shopping demand</h3>
+      ${supplyOpportunities}
+    </section>
+  ` });
 }
 
 export function renderAdminVerificationQueuePage(page: AdminVerificationQueuePage, session: AdminSessionContext, error?: string, csrfToken?: string): string {
-  return pageShell(
-    "Neo merchant verification queue",
-    `
-      <main class="seller-shell">
-        ${adminSidebar("verification")}
-        <section class="seller-main">
+  return adminPage({ title: "Shop verification", viewer: session, active: "verification", body: `
           <div class="seller-topline">
             <div>
-              <p class="eyebrow">Operations admin</p>
-              <h1>Merchant verification queue</h1>
-              <p class="lede">Review pending sellers, record the reason, and notify the merchant on WhatsApp.</p>
-            </div>
-            <div class="seller-status">
-              <span>${escapeHtml(titleCase(session.role))}</span>
-              <span>Step-up active</span>
+              <h1>Shop verification</h1>
+              <p class="lede">Existing shops that are not verified. Each decision is recorded and sent to the shop on WhatsApp.</p>
             </div>
           </div>
-          ${error ? `<p class="form-error">${escapeHtml(error)}</p>` : ""}
+          ${error ? `<p class="form-error" role="alert">${escapeHtml(error)}</p>` : ""}
           <section class="seller-metrics" aria-label="Verification totals">
-            ${sellerMetric("Needs review", String(page.counts.reviewQueue))}
-            ${sellerMetric("Pending", String(page.counts.pending))}
+            ${sellerMetric("Not verified", String(page.counts.reviewQueue))}
+            ${sellerMetric("Pending review", String(page.counts.pending))}
             ${sellerMetric("Rejected", String(page.counts.rejected))}
             ${sellerMetric("Suspended", String(page.counts.suspended))}
           </section>
           <section class="seller-panel">
             <div class="section-head">
               <div>
-                <h2>Review merchants</h2>
-                <p>${page.merchants.length} ${page.merchants.length === 1 ? "merchant" : "merchants"} in the review queue.</p>
+                <h2>Shops to review</h2>
+                <p>${page.merchants.length} ${page.merchants.length === 1 ? "shop" : "shops"} shown.</p>
               </div>
             </div>
             <div class="seller-order-list">
-              ${page.merchants.length ? page.merchants.map((item) => adminVerificationMerchantCard(item, csrfToken)).join("") : `<p class="empty">No merchants need verification review right now.</p>`}
+              ${page.merchants.length ? page.merchants.map((item) => adminVerificationMerchantCard(item, csrfToken)).join("") : `<p class="empty">No shops need verification review right now.</p>`}
             </div>
           </section>
-        </section>
-      </main>
-    `,
-  );
+  ` });
 }
 
 export function renderAdminPaymentReconciliationPage(page: AdminPaymentReconciliationPage, session: AdminSessionContext, error?: string, csrfToken?: string): string {
-  return pageShell(
-    "Neo payment reconciliation",
-    `
-      <main class="seller-shell">
-        ${adminSidebar("reconciliation")}
-        <section class="seller-main">
+  return adminPage({ title: "Payments and receipts", viewer: session, active: "reconciliation", body: `
           <div class="seller-topline">
             <div>
-              <p class="eyebrow">Operations admin</p>
-              <h1>Payment reconciliation</h1>
-              <p class="lede">Review unsettled payment states, record the reason, and safely mark payments confirmed or failed.</p>
-            </div>
-            <div class="seller-status">
-              <span>${escapeHtml(titleCase(session.role))}</span>
-              <span>Step-up active</span>
+              <h1>Payments and receipts</h1>
+              <p class="lede">Order payments that are open, failed or expired, and receipts buyers submitted. Confirm only what provider or bank records show.</p>
             </div>
           </div>
-          ${error ? `<p class="form-error">${escapeHtml(error)}</p>` : ""}
-          <section class="seller-metrics" aria-label="Payment reconciliation totals">
+          ${error ? `<p class="form-error" role="alert">${escapeHtml(error)}</p>` : ""}
+          <section class="seller-metrics" aria-label="Payment totals">
             ${sellerMetric("Needs review", String(page.counts.reviewQueue))}
             ${sellerMetric("Open", String(page.counts.open))}
             ${sellerMetric("Failed", String(page.counts.failed))}
@@ -2898,82 +2960,56 @@ export function renderAdminPaymentReconciliationPage(page: AdminPaymentReconcili
           <section class="seller-panel">
             <div class="section-head">
               <div>
-                <h2>Review payments</h2>
-                <p>${page.payments.length} ${page.payments.length === 1 ? "payment" : "payments"} need operational review.</p>
+                <h2>Payments to review</h2>
+                <p>${page.payments.length} ${page.payments.length === 1 ? "payment" : "payments"} shown.</p>
               </div>
             </div>
             <div class="seller-order-list">
-              ${page.payments.length ? page.payments.map((item) => adminPaymentReconciliationCard(item, csrfToken)).join("") : `<p class="empty">No payment mismatches need review right now.</p>`}
+              ${page.payments.length ? page.payments.map((item) => adminPaymentReconciliationCard(item, csrfToken)).join("") : `<p class="empty">No payments or receipts need review right now.</p>`}
             </div>
           </section>
-        </section>
-      </main>
-    `,
-  );
+  ` });
 }
 
 export function renderAdminDisputeCentrePage(page: AdminDisputeCentrePage, session: AdminSessionContext, error?: string, csrfToken?: string): string {
-  return pageShell(
-    "Neo dispute centre",
-    `
-      <main class="seller-shell">
-        ${adminSidebar("disputes")}
-        <section class="seller-main">
+  return adminPage({ title: "Order disputes", viewer: session, active: "disputes", body: `
           <div class="seller-topline">
             <div>
-              <p class="eyebrow">Operations admin</p>
-              <h1>Dispute centre</h1>
-              <p class="lede">Review buyer evidence, capture the merchant response, and resolve the case with an audited action.</p>
-            </div>
-            <div class="seller-status">
-              <span>${escapeHtml(titleCase(session.role))}</span>
-              <span>Step-up active</span>
+              <h1>Order disputes</h1>
+              <p class="lede">Review the buyer's evidence and the seller's response, then decide. Every decision is recorded and sent to both.</p>
             </div>
           </div>
-          ${error ? `<p class="form-error">${escapeHtml(error)}</p>` : ""}
+          ${error ? `<p class="form-error" role="alert">${escapeHtml(error)}</p>` : ""}
           <section class="seller-metrics" aria-label="Dispute totals">
             ${sellerMetric("Needs review", String(page.counts.reviewQueue))}
             ${sellerMetric("Open", String(page.counts.opened))}
-            ${sellerMetric("Waiting", String(page.counts.waiting))}
-            ${sellerMetric("Resolved", String(page.counts.resolved))}
+            ${sellerMetric("Waiting for a response", String(page.counts.waiting))}
+            ${sellerMetric("Decided or closed", String(page.counts.resolved))}
           </section>
           <section class="seller-panel">
             <div class="section-head">
               <div>
-                <h2>Review disputes</h2>
-                <p>${page.disputes.length} ${page.disputes.length === 1 ? "case" : "cases"} in the admin view.</p>
+                <h2>Cases</h2>
+                <p>${page.disputes.length} ${page.disputes.length === 1 ? "case" : "cases"} shown.</p>
               </div>
             </div>
             <div class="seller-order-list">
               ${page.disputes.length ? page.disputes.map((item) => adminDisputeCard(item, csrfToken)).join("") : `<p class="empty">No disputes need review right now.</p>`}
             </div>
           </section>
-        </section>
-      </main>
-    `,
-  );
+  ` });
 }
 
 export function renderAdminRiskPage(page: AdminRiskPage, session: AdminSessionContext): string {
-  return pageShell(
-    "Neo risk holds",
-    `
-      <main class="seller-shell">
-        ${adminSidebar("risk")}
-        <section class="seller-main">
+  return adminPage({ title: "Risk holds", viewer: session, active: "risk", body: `
           <div class="seller-topline">
             <div>
-              <p class="eyebrow">Operations admin</p>
               <h1>Risk holds</h1>
-              <p class="lede">Review suspicious merchant, order, and payment patterns before payouts are released.</p>
-            </div>
-            <div class="seller-status">
-              <span>${escapeHtml(titleCase(session.role))}</span>
-              <span>Step-up active</span>
+              <p class="lede">Shops with suspicious order or payment patterns among those checked, and whether payouts are held.</p>
             </div>
           </div>
           <section class="seller-metrics" aria-label="Risk totals">
-            ${sellerMetric("Flagged merchants", String(page.counts.flagged))}
+            ${sellerMetric("Flagged shops", String(page.counts.flagged))}
             ${sellerMetric("Payout holds", String(page.counts.payoutHolds))}
             ${sellerMetric("High risk", String(page.counts.high))}
             ${sellerMetric("Monitor", String(page.counts.monitor))}
@@ -2981,72 +3017,55 @@ export function renderAdminRiskPage(page: AdminRiskPage, session: AdminSessionCo
           <section class="seller-panel">
             <div class="section-head">
               <div>
-                <h2>Merchant risk review</h2>
-                <p>${page.merchants.length} ${page.merchants.length === 1 ? "merchant" : "merchants"} need operational attention.</p>
+                <h2>Shops to look at</h2>
+                <p>${page.merchants.length} ${page.merchants.length === 1 ? "shop" : "shops"} shown.</p>
               </div>
             </div>
             <div class="seller-order-list">
-              ${page.merchants.length ? page.merchants.map(adminRiskMerchantCard).join("") : `<p class="empty">No risk flags need review right now.</p>`}
+              ${page.merchants.length ? page.merchants.map(adminRiskMerchantCard).join("") : `<p class="empty">No risk flags among the shops checked.</p>`}
             </div>
           </section>
-        </section>
-      </main>
-    `,
-  );
+  ` });
 }
 
 export function renderAdminPrivacyRequestsPage(requests: PrivacyRequestRecord[], session: AdminSessionContext, error?: string, csrfToken?: string): string {
   const open = requests.filter((request) => request.status === "pending" || request.status === "in_review" || request.status === "fulfilment_blocked");
-  return pageShell(
-    "Neo privacy requests",
-    `<main class="seller-shell">
-      ${adminSidebar("privacy")}
-      <section class="seller-main">
+  return adminPage({ title: "Privacy requests", viewer: session, active: "privacy", body: `
         <div class="seller-topline">
-          <div><p class="eyebrow">Operations admin</p><h1>Privacy requests</h1><p class="lede">Verify the requester and evaluate every required deletion postcondition. Neo cannot mark a request complete while any category remains unproved.</p></div>
-          <div class="seller-status"><span>${escapeHtml(titleCase(session.role))}</span><span>Step-up active</span></div>
+          <div><h1>Privacy requests</h1><p class="lede">Check who is asking, then run every required deletion check. A request cannot be completed while any check is unmet.</p></div>
         </div>
-        ${error ? `<p class="form-error">${escapeHtml(error)}</p>` : ""}
+        ${error ? `<p class="form-error" role="alert">${escapeHtml(error)}</p>` : ""}
         <section class="seller-metrics" aria-label="Privacy request totals">
           ${sellerMetric("Open", String(open.length))}
           ${sellerMetric("Pending", String(requests.filter((request) => request.status === "pending").length))}
           ${sellerMetric("In review", String(requests.filter((request) => request.status === "in_review").length))}
-          ${sellerMetric("Blocked", String(requests.filter((request) => request.status === "fulfilment_blocked").length))}
+          ${sellerMetric("Deletion blocked", String(requests.filter((request) => request.status === "fulfilment_blocked").length))}
           ${sellerMetric("Closed", String(requests.length - open.length))}
         </section>
-        <section class="seller-panel"><div class="section-head"><div><h2>Deletion requests</h2><p>${requests.length} total requests.</p></div></div>
+        <section class="seller-panel"><div class="section-head"><div><h2>Deletion requests</h2><p>${requests.length} shown.</p></div></div>
           <div class="seller-order-list">${requests.length ? requests.map((request) => adminPrivacyRequestCard(request, csrfToken)).join("") : `<p class="empty">No privacy requests have been submitted.</p>`}</div>
         </section>
-      </section>
-    </main>`,
-  );
+  ` });
 }
 
 export function renderAdminSupportQueuePage(items: SupportQueueItem[], session: AdminSessionContext, error?: string, csrfToken?: string): string {
   const open = items.filter((item) => item.supportCase.status !== "closed");
   const overdue = open.filter((item) => Date.parse(item.supportCase.slaDueAt) <= Date.now());
-  return pageShell(
-    "Neo support queue",
-    `<main class="seller-shell">
-      ${adminSidebar("support")}
-      <section class="seller-main">
+  return adminPage({ title: "Support", viewer: session, active: "support", body: `
         <div class="seller-topline">
-          <div><p class="eyebrow">Human support</p><h1>Support review queue</h1><p class="lede">Review routine cases in parallel, resolve order-scoped subjects, and release mandatory conversation holds only after recording the resolution.</p></div>
-          <div class="seller-status"><span>${escapeHtml(titleCase(session.role))}</span><span>Step-up active</span></div>
+          <div><h1>Support</h1><p class="lede">People waiting for a staff member. Record what you did before closing a case or letting Neo continue.</p></div>
         </div>
-        ${error ? `<p class="form-error">${escapeHtml(error)}</p>` : ""}
+        ${error ? `<p class="form-error" role="alert">${escapeHtml(error)}</p>` : ""}
         <section class="seller-metrics" aria-label="Support case totals">
           ${sellerMetric("Open", String(open.filter((item) => item.supportCase.status === "open").length))}
           ${sellerMetric("Assigned", String(open.filter((item) => item.supportCase.status === "assigned").length))}
           ${sellerMetric("Overdue", String(overdue.length))}
           ${sellerMetric("Closed", String(items.length - open.length))}
         </section>
-        <section class="seller-panel"><div class="section-head"><div><h2>Support cases</h2><p>${items.length} total cases ordered by open state, severity, and SLA.</p></div></div>
-          <div class="seller-order-list">${items.length ? items.map((item) => adminSupportCaseCard(item, session, csrfToken)).join("") : `<p class="empty">No conversations are waiting for human support.</p>`}</div>
+        <section class="seller-panel"><div class="section-head"><div><h2>Cases</h2><p>${items.length} shown, open and most urgent first.</p></div></div>
+          <div class="seller-order-list">${items.length ? items.map((item) => adminSupportCaseCard(item, session, csrfToken)).join("") : `<p class="empty">No support cases to show.</p>`}</div>
         </section>
-      </section>
-    </main>`,
-  );
+  ` });
 }
 
 export function renderSellerDashboardPage(page: SellerDashboardPage, neoWhatsAppPhoneNumber?: string): string {
@@ -4780,43 +4799,18 @@ function customerSegmentLabel(segment: SellerCustomerSegment): string {
   return segment === "unpaid" ? "Unpaid" : segment === "repeat" ? "Repeat" : "Inactive";
 }
 
-function adminSection(title: string, cards: string[], empty: string): string {
+function adminSection(title: string, cards: string[], empty: string, more = ""): string {
   return `
     <section class="seller-panel">
       <div class="section-head">
         <div>
           <h2>${escapeHtml(title)}</h2>
-          <p>${cards.length} ${cards.length === 1 ? "result" : "results"}</p>
+          <p>${cards.length} shown</p>
         </div>
       </div>
       <div class="seller-order-list">${cards.length ? cards.join("") : `<p class="empty">${escapeHtml(empty)}</p>`}</div>
+      ${more}
     </section>
-  `;
-}
-
-type AdminSidebarSection = "overview" | "verification" | "payout-verification" | "payout-execution" | "financial-reconciliation" | "payment-adjustments" | "reconciliation" | "disputes" | "risk" | "privacy" | "support" | "conversation-quality" | "conversation-traces";
-
-function adminSidebar(active: AdminSidebarSection): string {
-  const link = (href: string, key: AdminSidebarSection, label: string) =>
-    `<a href="${href}"${active === key ? ` aria-current="page"` : ""}>${label}</a>`;
-
-  return `
-    <aside class="seller-sidebar">
-      <strong>Neo Ops</strong>
-      ${link("/admin", "overview", "Overview")}
-      ${link("/admin/verification", "verification", "Verification queue")}
-      ${link("/admin/payout-verification", "payout-verification", "Payout recipients")}
-      ${link("/admin/payout-execution", "payout-execution", "Payout execution")}
-      ${link("/admin/financial-reconciliation", "financial-reconciliation", "Financial reconciliation")}
-      ${link("/admin/payment-adjustments", "payment-adjustments", "Refunds & chargebacks")}
-      ${link("/admin/reconciliation", "reconciliation", "Reconciliation")}
-      ${link("/admin/disputes", "disputes", "Disputes")}
-      ${link("/admin/risk", "risk", "Risk holds")}
-      ${link("/admin/privacy", "privacy", "Privacy requests")}
-      ${link("/admin/support", "support", "Support queue")}
-      ${link("/admin/conversation-quality", "conversation-quality", "Conversation quality")}
-      ${link("/admin/conversation-traces", "conversation-traces", "Conversation traces")}
-    </aside>
   `;
 }
 
@@ -4828,15 +4822,10 @@ export function renderAdminConversationQualityPage(page: ConversationQualityDash
       <p>Last triggered ${escapeHtml(formatDateTime(alert.lastTriggeredAt))}${alert.resolvedAt ? ` · resolved ${escapeHtml(formatDateTime(alert.resolvedAt))}` : ""}.</p>
     </article>`).join("");
   const layerCards = page.failureLayers.map((cluster) => `
-    <article class="seller-order-card"><div class="section-head"><div><h3>${escapeHtml(titleCase(cluster.firstFailureLayer.replaceAll("_", " ")))}</h3><p>${cluster.approvedCount} approved · ${cluster.regressionIntakeCount} in regression intake</p></div><span class="order-status">${cluster.count}</span></div></article>`).join("");
-  return pageShell(
-    "Neo conversation quality",
-    `<main class="seller-shell">
-      ${adminSidebar("conversation-quality")}
-      <section class="seller-main">
+    <article class="seller-order-card"><div class="section-head"><div><h3>${escapeHtml(titleCase(cluster.firstFailureLayer.replaceAll("_", " ")))}</h3><p>${cluster.approvedCount} approved · ${cluster.regressionIntakeCount} added to regression tests</p></div><span class="order-status">${cluster.count}</span></div></article>`).join("");
+  return adminPage({ title: "Conversation quality", viewer: session, active: "conversation-quality", body: `
         <div class="seller-topline">
-          <div><p class="eyebrow">Assistant operations</p><h1>Conversation quality</h1><p class="lede">Durable ${page.windowHours}-hour signals for loops, stale constraints, failed no-result recovery, corrections, tool/provider errors, escalation eligibility, and handoff SLA.</p></div>
-          <div class="seller-status"><span>${escapeHtml(titleCase(session.role))}</span><span>Read-only dashboard</span></div>
+          <div><h1>Conversation quality</h1><p class="lede">Problems detected in the last ${page.windowHours} hours.</p></div>
         </div>
         <section class="seller-metrics" aria-label="Conversation quality signals">${signalCards}</section>
         <section class="seller-metrics" aria-label="Conversation grading totals">
@@ -4845,11 +4834,9 @@ export function renderAdminConversationQualityPage(page: ConversationQualityDash
           ${sellerMetric("Grading reviewed", String(page.grading.reviewed))}
           ${sellerMetric("Approved regressions", String(page.grading.approvedRegressionIntake))}
         </section>
-        <section class="seller-panel"><div class="section-head"><div><h2>Alerts</h2><p>Deduplicated alert state; evaluation runs through the quality operations command.</p></div></div><div class="seller-order-list">${alertCards || `<p class="empty">No conversation quality alerts have been recorded.</p>`}</div></section>
-        <section class="seller-panel"><div class="section-head"><div><h2>First-failure layers</h2><p>Clusters from the versioned reviewer rubric and human-approved regression intake.</p></div></div><div class="seller-order-list">${layerCards || `<p class="empty">No graded failures have been clustered.</p>`}</div></section>
-      </section>
-    </main>`,
-  );
+        <section class="seller-panel"><div class="section-head"><div><h2>Alerts</h2><p>One entry per alert.</p></div></div><div class="seller-order-list">${alertCards || `<p class="empty">No conversation quality alerts have been recorded.</p>`}</div></section>
+        <section class="seller-panel"><div class="section-head"><div><h2>Where problems first appeared</h2><p>From reviewed gradings.</p></div></div><div class="seller-order-list">${layerCards || `<p class="empty">No graded failures have been clustered.</p>`}</div></section>
+  ` });
 }
 
 export function renderAdminConversationTracePage(
@@ -4869,28 +4856,27 @@ export function renderAdminConversationTracePage(
   ].map(([title, value]) => `
     <section class="seller-panel">
       <div class="section-head"><div><h2>${escapeHtml(String(title))}</h2></div></div>
-      <pre>${escapeHtml(JSON.stringify(value, null, 2))}</pre>
+      ${Array.isArray(value) && !value.length ? `<p class="muted">None recorded.</p>` : `${title === "Redacted transcript" ? `<ol class="message-list">${trace.messages.map((message) => `<li><strong>${message.direction === "inbound" ? "Customer" : "Neo"}</strong><p>${escapeHtml(message.body ?? "No text")}</p></li>`).join("")}</ol>` : ""}
+      <details><summary>Record details</summary><pre>${escapeHtml(JSON.stringify(value, null, 2))}</pre></details>`}
     </section>
   `).join("") : page.chatSessionId
     ? `<p class="empty">No conversation exists for that exact session ID.</p>`
-    : `<p class="empty">Enter an exact session ID to inspect its redacted shadow trace.</p>`;
-  return pageShell(
-    "Neo conversation traces",
-    `<main class="seller-shell">
-      ${adminSidebar("conversation-traces")}
-      <section class="seller-main">
+    : `<p class="empty">Enter a conversation's exact session ID to see its redacted history.</p>`;
+  return adminPage({ title: "Conversation history", viewer: session, active: "conversation-traces", body: `
         <div class="seller-topline">
-          <div><p class="eyebrow">Operations diagnostics</p><h1>Conversation traces</h1><p class="lede">Inspect versioned goals, constraints, outcomes, and references. Message content and account identifiers are redacted.</p></div>
-          <div class="seller-status"><span>${escapeHtml(titleCase(session.role))}</span><span>Step-up active</span></div>
+          <div><h1>Conversation history</h1><p class="lede">One conversation's goals, constraints and outcomes. Phone numbers, email addresses, account numbers and codes are removed; the rest of each message is shown as written.</p></div>
         </div>
         <form class="seller-panel catalogue-form" method="get" action="/admin/conversation-traces">
           <label>Exact session ID <input name="sessionId" value="${escapeAttr(page.chatSessionId)}" autocomplete="off"></label>
-          <button class="primary" type="submit">Inspect trace</button>
+          <button class="primary" type="submit">Show history</button>
         </form>
         ${traceSections}
-      </section>
-    </main>`,
-  );
+  ` });
+}
+
+/** Settlement text is stored with minor units; staff read it as money. */
+function formatLedgerText(text: string, currency: string): string {
+  return text.replace(/\b(opening|movements|closing|provider equation(?: difference)?) (-?\d+)\b/g, (_, label: string, amount: string) => `${label} ${formatPrice(Number(amount), currency)}`);
 }
 
 function renderAdminFinancialReconciliationPage(
@@ -4912,19 +4898,21 @@ function renderAdminFinancialReconciliationPage(
     const recovery = balancedRecoveryPeriods(item);
     const action = item.status === "open"
       ? `<form class="checkout-form" method="post" action="/admin/financial-reconciliation">${csrfInput(csrfToken)}<input type="hidden" name="action" value="acknowledge"><input type="hidden" name="caseId" value="${escapeAttr(item.id)}"><label>Investigation acknowledgement <textarea name="note" rows="3" required placeholder="Evidence being reviewed, owner, and next check"></textarea></label><button class="primary" type="submit">Acknowledge and own</button></form>`
-      : item.status === "acknowledged"
+      : item.status === "acknowledged" && item.ownerAdminId !== session.user.id && session.role !== "super_admin"
+        ? `<p class="muted">Only the assigned owner or a super admin can resolve this case.</p>`
+        : item.status === "acknowledged"
         ? `<form class="checkout-form" method="post" action="/admin/financial-reconciliation">${csrfInput(csrfToken)}<input type="hidden" name="action" value="resolve"><input type="hidden" name="caseId" value="${escapeAttr(item.id)}"><label>Balanced recovery period <select name="recoveryPeriodId" required><option value="">Choose reviewed evidence</option>${recovery.map((period) => `<option value="${escapeAttr(period.id)}">${escapeHtml(period.providerReference)} · ${escapeHtml(formatDateTime(period.periodEnd))}</option>`).join("")}</select></label><label>Resolution and recovery evidence <textarea name="note" rows="3" required placeholder="Root cause, correction, balanced period, and safe re-enable decision"></textarea></label><button class="primary" type="submit">Resolve with evidence</button></form>`
         : `<p class="muted">Resolved with period ${escapeHtml(item.recoveryPeriodId ?? "not recorded")} at ${escapeHtml(formatDateTime(item.resolvedAt ?? item.updatedAt))}.</p>`;
-    return `<article class="seller-panel"><div class="section-head"><div><h2>${escapeHtml(titleCase(item.severity))} · ${escapeHtml(titleCase(item.provider))} ${escapeHtml(item.currency)}</h2><p>Case ${escapeHtml(item.id)} · ${item.occurrenceCount} ${item.occurrenceCount === 1 ? "occurrence" : "occurrences"}</p></div><span class="order-status">${escapeHtml(titleCase(item.status))}</span></div><p>${escapeHtml(item.summary)}</p><p class="muted">Owner ${escapeHtml(item.ownerAdminId)} · latest period ${escapeHtml(item.latestPeriodId)}</p>${history.length ? `<details><summary>Append-only case history</summary>${history.map((event) => `<p><strong>${escapeHtml(titleCase(event.eventType))}</strong> — ${escapeHtml(event.note)} <span class="muted">${escapeHtml(formatDateTime(event.createdAt))}</span></p>`).join("")}</details>` : ""}${action}</article>`;
+    return `<article class="seller-panel"><div class="section-head"><div><h2>${escapeHtml(titleCase(item.severity))} · ${escapeHtml(titleCase(item.provider))} ${escapeHtml(item.currency)}</h2><p>Case ${escapeHtml(item.id)} · ${item.occurrenceCount} ${item.occurrenceCount === 1 ? "occurrence" : "occurrences"}</p></div><span class="order-status">${escapeHtml(titleCase(item.status))}</span></div><p>${escapeHtml(formatLedgerText(item.summary, item.currency))}</p><p class="muted">Owner ${escapeHtml(item.ownerAdminId)} · latest period ${escapeHtml(item.latestPeriodId)}</p>${history.length ? `<details><summary>Case history</summary>${history.map((event) => `<p><strong>${escapeHtml(titleCase(event.eventType))}</strong> — ${escapeHtml(event.note)} <span class="muted">${escapeHtml(formatDateTime(event.createdAt))}</span></p>`).join("")}</details>` : ""}${action}</article>`;
   }).join("") : `<p class="empty">No financial reconciliation cases have been recorded.</p>`;
-  const periods = page.periods.length ? page.periods.map((period) => `<tr><td>${escapeHtml(titleCase(period.provider))}</td><td>${escapeHtml(period.currency)}</td><td>${escapeHtml(formatDateTime(period.periodEnd))}</td><td>${escapeHtml(titleCase(period.status))}</td><td>opening ${period.openingDifference} · movement ${period.movementDifference} · closing ${period.closingDifference}</td><td>${escapeHtml(period.providerReference)}</td></tr>`).join("") : `<tr><td colspan="6">No reconciliation periods have been recorded.</td></tr>`;
-  return pageShell("Financial reconciliation", `<main class="seller-shell">${adminSidebar("financial-reconciliation")}<section class="seller-main">
-    <div class="seller-topline"><div><p class="eyebrow">Financial safety</p><h1>Financial reconciliation</h1><p class="lede">Immutable provider-to-ledger periods, owned divergence cases, and evidence-gated recovery. An unresolved critical case blocks payout release.</p></div><span>${escapeHtml(session.user.name ?? session.user.phoneNumber)}</span></div>
+  const periods = page.periods.length ? page.periods.map((period) => `<tr><td>${escapeHtml(titleCase(period.provider))}</td><td>${escapeHtml(period.currency)}</td><td>${escapeHtml(formatDateTime(period.periodEnd))}</td><td>${escapeHtml(titleCase(period.status))}</td><td>opening ${formatPrice(period.openingDifference, period.currency)} · movement ${formatPrice(period.movementDifference, period.currency)} · closing ${formatPrice(period.closingDifference, period.currency)}</td><td>${escapeHtml(period.providerReference)}</td></tr>`).join("") : `<tr><td colspan="6">No reconciliation periods have been recorded.</td></tr>`;
+  return adminPage({ title: "Settlement checks", viewer: session, active: "financial-reconciliation", body: `
+    <div class="seller-topline"><div><h1>Settlement checks</h1><p class="lede">Payment provider records compared with Neo's ledger. An unresolved critical case blocks payouts.</p></div></div>
     ${error ? `<p class="form-error" role="alert">${escapeHtml(error)}</p>` : ""}
     <section class="seller-metrics" aria-label="Financial reconciliation totals"><article><span>Open alerts</span><strong>${page.alerts.length}</strong></article><article><span>Divergent periods</span><strong>${page.periods.filter((period) => period.status === "divergent").length}</strong></article><article><span>Unresolved cases</span><strong>${page.cases.filter((item) => item.status !== "resolved").length}</strong></article></section>
-    <section><h2>Owned operations cases</h2>${cases}</section>
-    <section class="seller-panel"><h2>Immutable settlement periods</h2><div class="table-wrap"><table><thead><tr><th>Provider</th><th>Currency</th><th>Period end</th><th>Status</th><th>Differences</th><th>Evidence</th></tr></thead><tbody>${periods}</tbody></table></div></section>
-  </section></main>`);
+    <section class="seller-order-list"><h2>Cases</h2>${cases}</section>
+    <section class="seller-panel"><h2>Settlement periods</h2><div class="table-wrap" tabindex="0" role="region" aria-label="Settlement periods"><table><thead><tr><th>Provider</th><th>Currency</th><th>Period end</th><th>Status</th><th>Differences</th><th>Evidence</th></tr></thead><tbody>${periods}</tbody></table></div></section>
+  ` });
 }
 
 function renderAdminPayoutExecutionPage(
@@ -4935,17 +4923,17 @@ function renderAdminPayoutExecutionPage(
 ): string {
   const evidenceFor = (attemptId: string) => page.evidence.filter((item) => item.attemptId === attemptId).slice(0, 8);
   // Panels fade in over a scroll distance that grows with their height, so the first rows of a long waiting list would stay faint.
-  return pageShell("Payout execution", `<main class="seller-shell">${adminSidebar("payout-execution")}<section class="seller-main">
-    <div class="seller-topline"><div><p class="eyebrow">Financial safety</p><h1>Payout execution</h1><p class="lede">Signed callbacks, provider polling, and audited resolution converge ambiguous transfers without blind retry.</p></div><span>${escapeHtml(session.user.name ?? session.user.phoneNumber)}</span></div>
+  return adminPage({ title: "Payout transfers", viewer: session, active: "payout-execution", body: `
+    <div class="seller-topline"><div><h1>Payout transfers</h1><p class="lede">Check what the provider did with each transfer and record the outcome. Nothing here sends money.</p></div></div>
     ${error ? `<p class="form-error" role="alert">${escapeHtml(error)}</p>` : ""}
-    <section class="seller-panel"><div class="section-head"><div><h2>Provider balance evidence</h2><p>Latest immutable snapshots; these do not release payouts.</p></div><form method="post" action="/admin/payout-execution">${csrfInput(csrfToken)}<input type="hidden" name="action" value="refresh_balance"><button class="secondary" type="submit">Refresh balance</button></form></div>${page.balances.length ? page.balances.map((balance) => `<p>${escapeHtml(balance.provider)} · ${formatPrice(balance.available, balance.currency)} available · ${formatPrice(balance.pending, balance.currency)} pending · observed ${escapeHtml(formatDateTime(balance.observedAt))}</p>`).join("") : `<p class="empty">No provider balance has been observed.</p>`}</section>
+    <section class="seller-panel"><div class="section-head"><div><h2>Provider balance</h2><p>Last recorded checks. They do not release payouts.</p></div><form method="post" action="/admin/payout-execution">${csrfInput(csrfToken)}<input type="hidden" name="action" value="refresh_balance"><button class="secondary" type="submit">Check balance</button></form></div>${page.balances.length ? page.balances.map((balance) => `<p>${escapeHtml(balance.provider)} · ${formatPrice(balance.available, balance.currency)} available · ${formatPrice(balance.pending, balance.currency)} pending · observed ${escapeHtml(formatDateTime(balance.observedAt))}</p>`).join("") : `<p class="empty">No provider balance has been observed.</p>`}</section>
     ${page.waiting.length ? `<section class="seller-panel" style="animation: none"><h2>Payouts still waiting to be sent</h2><p>These were queued more than 15 minutes ago and no provider call is recorded. Check that the worker is running and that no database session is holding a lock.</p>${page.waiting.map((attempt) => `<p><strong>${escapeHtml(titleCase(attempt.ownerType))} · ${formatPrice(attempt.amount, attempt.currency)}</strong> · payout ${escapeHtml(attempt.payoutId)} · queued ${escapeHtml(formatDateTime(attempt.createdAt))}</p>`).join("")}</section>` : ""}
     ${page.stopped.length ? `<section class="seller-panel"><h2>Stopped payouts</h2><p>Allowing a new attempt does not send money. The payout returns to the normal checks, and its owner must confirm it again.</p>${page.stopped.map(({ payout, canReopen }) => `<article><h3>${escapeHtml(titleCase(payout.recipientType))} · payout ${escapeHtml(payout.id)} · ${escapeHtml(titleCase(payout.status))}</h3><p>${escapeHtml(payout.reason ?? "No reason recorded.")}</p>${canReopen ? `<form class="checkout-form" method="post" action="/admin/payout-execution">${csrfInput(csrfToken)}<input type="hidden" name="payoutId" value="${escapeAttr(payout.id)}"><label>Reason for a new attempt <textarea name="note" rows="2" required></textarea></label><button class="secondary" name="action" value="reopen" type="submit">Allow a new attempt</button></form>` : `<p class="muted">The provider may have received this transfer, so it cannot be sent again. Resolve it with provider evidence below.</p>`}</article>`).join("")}</section>` : ""}
     ${page.attempts.length ? page.attempts.map((attempt) => `<article class="seller-panel"><div class="section-head"><div><h2>${escapeHtml(titleCase(attempt.ownerType))} · ${formatPrice(attempt.amount, attempt.currency)}</h2><p>Attempt ${escapeHtml(attempt.id)} · payout ${escapeHtml(attempt.payoutId)}</p></div><span class="order-status">${escapeHtml(titleCase(attempt.status))}</span></div><p class="muted">Provider ${escapeHtml(attempt.provider)} · reference ${escapeHtml(attempt.providerReference ?? "not recorded")} · notification ${escapeHtml(titleCase(attempt.notificationStatus))}</p>${attempt.failureReason ? `<p>${escapeHtml(attempt.failureReason)}</p>` : ""}
       ${evidenceFor(attempt.id).length ? `<h3>Evidence history</h3>${evidenceFor(attempt.id).map((item) => `<p><strong>${escapeHtml(titleCase(item.evidenceType))} · ${escapeHtml(titleCase(item.providerStatus))}</strong> — ${escapeHtml(item.note)} <span class="muted">${escapeHtml(formatDateTime(item.occurredAt))} · ${escapeHtml(titleCase(item.outcome))}</span></p>`).join("")}` : `<p class="muted">No reconciliation evidence recorded.</p>`}
-      ${["queued", "processing", "reconciling", "failed"].includes(attempt.status) ? `<form class="checkout-form" method="post" action="/admin/payout-execution">${csrfInput(csrfToken)}<input type="hidden" name="attemptId" value="${escapeAttr(attempt.id)}"><label>Evidence and decision notes <textarea name="note" rows="3" required placeholder="Provider status, reference, timestamps, and reason"></textarea></label><label>Provider reference <input name="providerReference" value="${escapeAttr(attempt.providerReference ?? "")}" placeholder="Required unless super-admin exception"></label><label><input type="checkbox" name="manualException" value="true"> Explicit super-admin paid exception</label><div class="actions"><button class="secondary" name="action" value="poll" type="submit">Poll provider</button><button class="primary" name="action" value="resolve_paid" type="submit">Resolve paid</button><button class="secondary" name="action" value="resolve_failed" type="submit">Resolve failed</button></div></form>` : ""}</article>`).join("") : `<p class="empty">No payout transfer attempts have been created.</p>`}
+      ${["queued", "processing", "reconciling", "failed"].includes(attempt.status) ? `<form class="checkout-form" method="post" action="/admin/payout-execution">${csrfInput(csrfToken)}<input type="hidden" name="attemptId" value="${escapeAttr(attempt.id)}"><label>Evidence and decision notes <textarea name="note" rows="3" required placeholder="Provider status, reference, timestamps, and reason"></textarea></label><label>Provider reference <input name="providerReference" value="${escapeAttr(attempt.providerReference ?? "")}" placeholder="Required unless super-admin exception"></label>${session.role === "super_admin" && attempt.status !== "queued" ? `<label class="consent"><input type="checkbox" name="manualException" value="true"> Record as paid without a provider reference (super admin, audited)</label>` : ""}<div class="actions"><button class="secondary" name="action" value="poll" type="submit">Check transfer status</button>${attempt.status === "queued" ? "" : `<button class="primary" name="action" value="resolve_paid" type="submit">Record as paid</button>`}<button class="secondary" name="action" value="resolve_failed" type="submit">Record as failed</button></div></form>` : ""}</article>`).join("") : `<p class="empty">No payout transfer attempts have been created.</p>`}
     ${page.evidence.some((item) => !item.attemptId) ? `<section class="seller-panel"><h2>Unmatched provider events</h2>${page.evidence.filter((item) => !item.attemptId).map((item) => `<p>${escapeHtml(item.provider)} · ${escapeHtml(item.providerEventId ?? "unknown event")} · ${escapeHtml(item.note)}</p>`).join("")}</section>` : ""}
-  </section></main>`);
+  ` });
 }
 
 function renderAdminPaymentAdjustmentsPage(
@@ -4954,22 +4942,22 @@ function renderAdminPaymentAdjustmentsPage(
   error?: string,
   csrfToken?: string,
 ): string {
-  return pageShell("Refunds and chargebacks", `<main class="seller-shell">${adminSidebar("payment-adjustments")}<section class="seller-main">
-    <div class="seller-topline"><div><p class="eyebrow">Financial safety</p><h1>Refunds and chargebacks</h1><p class="lede">Provider commands remain separate from buyer intake. Signed provider evidence posts the compensating ledger entry and converges payment, order, reserve, and payout state.</p></div><span>${escapeHtml(session.user.name ?? session.user.phoneNumber)}</span></div>
+  return adminPage({ title: "Refunds and chargebacks", viewer: session, active: "payment-adjustments", body: `
+    <div class="seller-topline"><div><h1>Refunds and chargebacks</h1><p class="lede">Queue approved refunds and follow refunds and chargebacks. Nothing is complete until the provider confirms it.</p></div></div>
     ${error ? `<p class="form-error" role="alert">${escapeHtml(error)}</p>` : ""}
     <section class="seller-panel"><h2>Queue an approved refund</h2><form class="checkout-form" method="post" action="/admin/payment-adjustments">${csrfInput(csrfToken)}
-      <label>Payment id <input name="paymentId" required></label><label>Refund reason <textarea name="reason" rows="3" required></textarea></label>
+      <label>Payment ID <input name="paymentId" required></label><label>Refund reason <textarea name="reason" rows="3" required></textarea></label>
       <label>Refund amount in NGN <input name="amount" inputmode="decimal" placeholder="Leave blank for all remaining value"></label>
       <details><summary>Partial-refund owner allocation</summary><p class="muted">Required only for a partial refund. The four values must add exactly to the refund amount and cannot exceed the original allocation.</p>
         <label>Merchant NGN <input name="merchantAmount" inputmode="decimal"></label><label>Creator NGN <input name="creatorAmount" inputmode="decimal"></label>
         <label>Courier NGN <input name="courierAmount" inputmode="decimal"></label><label>Neo NGN <input name="neoAmount" inputmode="decimal"></label></details>
-      <button class="primary" type="submit">Check balances and queue provider refund</button></form></section>
-    ${page.alerts.length ? `<section class="seller-panel"><h2>Open operations alerts</h2>${page.alerts.map((alert) => `<p><strong>${escapeHtml(titleCase(String(alert.severity)))} · ${escapeHtml(String(alert.alert_type))}</strong> — ${escapeHtml(String(alert.message))}</p>`).join("")}</section>` : ""}
+      <button class="primary" type="submit">Review refund</button></form></section>
+    ${page.alerts.length ? `<section class="seller-panel"><h2>Open operations alerts</h2>${page.alerts.map((alert) => `<p><strong>${escapeHtml(titleCase(String(alert.severity)))} · ${escapeHtml(String(alert.alert_type))}</strong> — ${escapeHtml(formatLedgerText(String(alert.message), /\b[A-Z]{3}\b/.exec(String(alert.message))?.[0] ?? "NGN"))}</p>`).join("")}</section>` : ""}
     ${page.negativeBalances.length ? `<section class="seller-panel"><h2>Outstanding recovery balances</h2>${page.negativeBalances.map((balance) => `<p><strong>${escapeHtml(titleCase(String(balance.owner_type)))}</strong> ${escapeHtml(String(balance.owner_id))} · ${formatPrice(Number(balance.amount), String(balance.currency))}</p>`).join("")}</section>` : ""}
-    <section class="seller-panel"><h2>Adjustment attempts</h2>${page.attempts.length ? page.attempts.map((attempt) => `<article><div class="section-head"><div><h3>${formatPrice(attempt.amount, attempt.currency)} ${escapeHtml(titleCase(attempt.adjustmentType))}</h3><p>Payment ${escapeHtml(attempt.paymentId)} · order ${escapeHtml(attempt.orderId)}</p></div><span class="order-status">${escapeHtml(titleCase(attempt.status))}</span></div><p>${escapeHtml(attempt.reason)} · provider reference ${escapeHtml(attempt.providerReference ?? "awaiting provider")}</p>${attempt.failureReason ? `<p class="form-error">${escapeHtml(attempt.failureReason)}</p>` : ""}${attempt.status === "reconciling" && attempt.providerReference ? `<form class="checkout-form" method="post" action="/admin/payment-adjustments">${csrfInput(csrfToken)}<input type="hidden" name="action" value="poll"><input type="hidden" name="attemptId" value="${escapeAttr(attempt.id)}"><label>Provider polling note <textarea name="note" rows="2" required></textarea></label><button class="secondary" type="submit">Poll provider without replay</button></form>` : ""}</article>`).join("") : `<p class="empty">No refund commands have been queued.</p>`}</section>
-    <section class="seller-panel"><h2>Immutable provider evidence</h2>${page.evidence.length ? page.evidence.map((evidence) => `<p><strong>${escapeHtml(titleCase(String(evidence.adjustment_type)))} · ${escapeHtml(titleCase(String(evidence.provider_status)))}</strong> — ${escapeHtml(String(evidence.note))} <span class="muted">${escapeHtml(titleCase(String(evidence.outcome)))} · ${escapeHtml(String(evidence.provider_case_reference ?? "no case reference"))}</span></p>`).join("") : `<p class="empty">No signed adjustment evidence has been processed.</p>`}</section>
-    <section class="seller-panel"><h2>Reserve lots</h2>${page.reserves.length ? page.reserves.map((reserve) => `<p>${escapeHtml(String(reserve.provider_case_reference))} · ${escapeHtml(titleCase(String(reserve.owner_type)))} · ${formatPrice(Number(reserve.amount), String(reserve.currency))} · ${escapeHtml(titleCase(String(reserve.status)))}</p>`).join("") : `<p class="empty">No provider dispute or refund reserves are open.</p>`}</section>
-  </section></main>`);
+    <section class="seller-panel"><h2>Adjustment attempts</h2>${page.attempts.length ? page.attempts.map((attempt) => `<article><div class="section-head"><div><h3>${formatPrice(attempt.amount, attempt.currency)} ${escapeHtml(titleCase(attempt.adjustmentType))}</h3><p>Payment ${escapeHtml(attempt.paymentId)} · order ${escapeHtml(attempt.orderId)}</p></div><span class="order-status">${escapeHtml(titleCase(attempt.status))}</span></div><p>${escapeHtml(attempt.reason)} · provider reference ${escapeHtml(attempt.providerReference ?? "awaiting provider")}</p>${attempt.failureReason ? `<p class="form-error">${escapeHtml(attempt.failureReason)}</p>` : ""}${attempt.status === "reconciling" && attempt.providerReference ? `<form class="checkout-form" method="post" action="/admin/payment-adjustments">${csrfInput(csrfToken)}<input type="hidden" name="action" value="poll"><input type="hidden" name="attemptId" value="${escapeAttr(attempt.id)}"><label>Provider polling note <textarea name="note" rows="2" required></textarea></label><p class="muted">Only checks the status; nothing is sent again.</p><button class="secondary" type="submit">Check refund status</button></form>` : ""}</article>`).join("") : `<p class="empty">No refund commands have been queued.</p>`}</section>
+    <section class="seller-panel"><h2>Provider evidence</h2>${page.evidence.length ? page.evidence.map((evidence) => `<p><strong>${escapeHtml(titleCase(String(evidence.adjustment_type)))} · ${escapeHtml(titleCase(String(evidence.provider_status)))}</strong> — ${escapeHtml(String(evidence.note))} <span class="muted">${escapeHtml(titleCase(String(evidence.outcome)))} · ${escapeHtml(String(evidence.provider_case_reference ?? "no case reference"))}</span></p>`).join("") : `<p class="empty">No signed adjustment evidence has been processed.</p>`}</section>
+    <section class="seller-panel"><h2>Funds set aside</h2>${page.reserves.length ? page.reserves.map((reserve) => `<p>${escapeHtml(String(reserve.provider_case_reference))} · ${escapeHtml(titleCase(String(reserve.owner_type)))} · ${formatPrice(Number(reserve.amount), String(reserve.currency))} · ${escapeHtml(titleCase(String(reserve.status)))}</p>`).join("") : `<p class="empty">No provider dispute or refund reserves are open.</p>`}</section>
+  ` });
 }
 
 function renderAdminPayoutVerificationPage(
@@ -4978,14 +4966,11 @@ function renderAdminPayoutVerificationPage(
   error?: string,
   csrfToken?: string,
 ): string {
-  return pageShell(
-    "Payout recipient review",
-    `<main class="seller-shell">${adminSidebar("payout-verification")}<section class="seller-main">
-      <div class="seller-topline"><div><p class="eyebrow">Financial safety</p><h1>Payout recipient review</h1><p class="lede">Review provider-confirmed, masked recipient details. Approval still does not execute a transfer.</p></div><span>${escapeHtml(session.user.name ?? session.user.phoneNumber)}</span></div>
+  return adminPage({ title: "Payout accounts", viewer: session, active: "payout-verification", body: `
+      <div class="seller-topline"><div><h1>Payout accounts</h1><p class="lede">Bank accounts waiting for review or being monitored. Approval does not send money.</p></div></div>
       ${error ? `<p class="form-error" role="alert">${escapeHtml(error)}</p>` : ""}
-      ${items.length ? items.map((item) => `<article class="seller-panel seller-order-card"><div class="section-head"><div><h2>${escapeHtml(titleCase(item.attempt.ownerType))} recipient</h2><p>${escapeHtml(item.recipient.accountName)} · ${escapeHtml(item.recipient.bankName)} · ending ${escapeHtml(item.recipient.accountNumberLast4)}</p></div><span class="order-status">${escapeHtml(titleCase(item.eligibility.status))}</span></div><p class="muted">Provider ${escapeHtml(item.attempt.provider)} · reference ending ${escapeHtml(item.recipient.providerReferenceLast4)}</p>${item.eligibility.coolingUntil ? `<p>Cooling until ${escapeHtml(formatDateTime(item.eligibility.coolingUntil))}.</p>` : ""}<form class="checkout-form" method="post" action="/admin/payout-verification">${csrfInput(csrfToken)}<input type="hidden" name="attemptId" value="${escapeAttr(item.attempt.id)}"><input type="hidden" name="ownerType" value="${escapeAttr(item.attempt.ownerType)}"><input type="hidden" name="ownerId" value="${escapeAttr(item.attempt.ownerId)}"><label>Review notes <textarea name="notes" rows="3" required placeholder="Provider result, ownership, risk checks, and remediation"></textarea></label><div class="actions">${item.eligibility.status === "pending_review" ? `<button class="primary" type="submit" name="decision" value="approve">Approve</button><button class="secondary" type="submit" name="decision" value="reject">Reject</button>` : item.eligibility.status === "cooling" ? `<button class="primary" type="submit" name="decision" value="release_cooling">Release after cooling</button><button class="secondary" type="submit" name="decision" value="revoke">Revoke</button>` : `<button class="secondary" type="submit" name="decision" value="revoke">Revoke eligibility</button>`}</div></form></article>`).join("") : `<p class="empty">No payout recipients need review or monitoring.</p>`}
-    </section></main>`,
-  );
+      ${items.length ? items.map((item) => `<article class="seller-panel seller-order-card"><div class="section-head"><div><h2>${escapeHtml(titleCase(item.attempt.ownerType))} account</h2><p>${escapeHtml(item.recipient.accountName)} · ${escapeHtml(item.recipient.bankName)} · ending ${escapeHtml(item.recipient.accountNumberLast4)}</p></div><span class="order-status">${escapeHtml(titleCase(item.eligibility.status))}</span></div><p class="muted">Provider ${escapeHtml(item.attempt.provider)} · reference ending ${escapeHtml(item.recipient.providerReferenceLast4)}</p>${item.eligibility.coolingUntil ? `<p>Waiting until ${escapeHtml(formatDateTime(item.eligibility.coolingUntil))}.</p>` : ""}<form class="checkout-form" method="post" action="/admin/payout-verification">${csrfInput(csrfToken)}<input type="hidden" name="attemptId" value="${escapeAttr(item.attempt.id)}"><input type="hidden" name="ownerType" value="${escapeAttr(item.attempt.ownerType)}"><input type="hidden" name="ownerId" value="${escapeAttr(item.attempt.ownerId)}"><label>Review notes <textarea name="notes" rows="3" required placeholder="Provider result, ownership, risk checks, and remediation"></textarea></label><div class="actions">${item.eligibility.status === "pending_review" ? `<button class="primary" type="submit" name="decision" value="approve">Approve</button><button class="secondary" type="submit" name="decision" value="reject">Reject</button>` : item.eligibility.status === "cooling" ? `${!item.eligibility.coolingUntil || Date.parse(item.eligibility.coolingUntil) <= Date.now() ? `<button class="primary" type="submit" name="decision" value="release_cooling">End waiting period</button>` : ""}<button class="secondary" type="submit" name="decision" value="revoke">Revoke</button>` : `<button class="secondary" type="submit" name="decision" value="revoke">Revoke eligibility</button>`}</div></form></article>`).join("") : `<p class="empty">No payout accounts need review or monitoring.</p>`}
+  ` });
 }
 
 function adminSupportCaseCard(item: SupportQueueItem, session: AdminSessionContext, csrfToken?: string): string {
@@ -4999,14 +4984,15 @@ function adminSupportCaseCard(item: SupportQueueItem, session: AdminSessionConte
     : supportCase.status === "assigned" && ownedByCurrentAdmin
       ? `<form class="checkout-form" method="post" action="/admin/support">${csrfInput(csrfToken)}<input type="hidden" name="supportCaseId" value="${escapeAttr(supportCase.id)}"><label>Resolution note <textarea name="notes" rows="3" required placeholder="What was reviewed, what was resolved, and what the customer can do now"></textarea></label><button class="primary" type="submit" name="intent" value="resume">${supportCase.automationScope === "conversation" ? "Close case and resume automation" : supportCase.automationScope === "subject" ? "Resolve subject and close case" : "Close case"}</button></form>`
       : supportCase.status === "assigned"
-        ? `<p class="muted">Owned by another support admin.</p>`
+        ? `<p class="muted">Assigned to another staff member.</p>`
         : `<p class="muted">${escapeHtml(supportCase.resolutionNotes ?? "Closed after human review.")}</p>`;
   return `<article class="seller-panel seller-order-card">
-    <div class="section-head"><div><h2>${escapeHtml(supportCase.reference)}</h2><p>${escapeHtml(item.requesterPhone)} · ${escapeHtml(titleCase(supportCase.severity))} severity · SLA ${escapeHtml(formatDateTime(supportCase.slaDueAt))}</p></div><span class="order-status">${escapeHtml(titleCase(supportCase.status))}</span></div>
+    <div class="section-head"><div><h2>${escapeHtml(supportCase.reference)}</h2><p>${escapeHtml(maskPhone(item.requesterPhone))} · ${escapeHtml(titleCase(supportCase.severity))} severity · response due ${escapeHtml(formatDateTime(supportCase.slaDueAt))}</p></div>${supportCase.status !== "closed" && Date.parse(supportCase.slaDueAt) <= Date.now() ? `<span class="order-status">Overdue</span>` : ""}<span class="order-status">${escapeHtml(titleCase(supportCase.status))}</span></div>
+    <details><summary>Show full number</summary><p>${escapeHtml(item.requesterPhone)}</p></details>
     <p>${escapeHtml(supportCase.reason)}</p>
-    <p class="muted">Automation scope: ${supportCase.automationScope === "none" ? "No automation hold; support reviews in parallel" : supportCase.automationScope === "subject" ? "Affected subject only; unrelated Neo activity stays available" : "Whole conversation; assigned support must release the hold"}</p>
-    <p class="muted">Resume point: ${escapeHtml(titleCase(supportCase.resumeState.currentIntent ?? "unknown"))} · ${escapeHtml(titleCase(supportCase.resumeState.state))} · state version ${supportCase.resumeState.stateVersion}</p>
-    <details><summary>Transcript checkpoint (${supportCase.transcriptCheckpoint.messageCount} messages)</summary>${transcript}</details>
+    ${supportCase.status === "closed" ? "" : `<p class="muted">${supportCase.automationScope === "none" ? "Neo keeps replying while you review." : supportCase.automationScope === "subject" ? "Neo is paused on the affected request only." : "Neo is paused for this whole conversation until you release it."}</p>`}
+    <p class="muted">Where Neo paused: ${escapeHtml(titleCase(supportCase.resumeState.currentIntent ?? "unknown"))} · ${escapeHtml(titleCase(supportCase.resumeState.state))}</p>
+    <details><summary>Messages when the case opened (${supportCase.transcriptCheckpoint.messageCount})</summary>${transcript}</details>
     ${action}
   </article>`;
 }
@@ -5014,16 +5000,17 @@ function adminSupportCaseCard(item: SupportQueueItem, session: AdminSessionConte
 function adminPrivacyRequestCard(request: PrivacyRequestRecord, csrfToken?: string): string {
   const closed = request.status === "completed" || request.status === "rejected";
   const assessment = request.fulfilmentAssessment
-    ? `<div class="muted"><strong>Latest fulfilment assessment:</strong> ${escapeHtml(titleCase(request.fulfilmentAssessment.outcome))} · ${escapeHtml(request.fulfilmentAssessment.planVersion)}<ul>${request.fulfilmentAssessment.categoryResults.map((result) => `<li>${escapeHtml(titleCase(result.category))}: ${escapeHtml(titleCase(result.outcome))} (${escapeHtml(titleCase(result.reasonCode))})</li>`).join("")}</ul></div>`
-    : `<p class="muted">No fulfilment assessment has been recorded yet.</p>`;
+    ? `<div class="muted"><strong>Latest deletion check results:</strong> ${escapeHtml(titleCase(request.fulfilmentAssessment.outcome))} · ${escapeHtml(request.fulfilmentAssessment.planVersion)}<ul>${request.fulfilmentAssessment.categoryResults.map((result) => `<li>${escapeHtml(titleCase(result.category))}: ${escapeHtml(titleCase(result.outcome))} (${escapeHtml(titleCase(result.reasonCode))})</li>`).join("")}</ul></div>`
+    : `<p class="muted">No deletion checks have been run yet.</p>`;
   return `<article class="seller-panel seller-order-card">
-    <div class="section-head"><div><h2>${escapeHtml(request.confirmationCode)}</h2><p>${escapeHtml(request.phoneNumber)} · ${escapeHtml(formatDateTime(request.requestedAt))}</p></div><span class="order-status">${escapeHtml(titleCase(request.status))}</span></div>
+    <div class="section-head"><div><h2>${escapeHtml(request.confirmationCode)}</h2><p>${escapeHtml(maskPhone(request.phoneNumber))} · ${escapeHtml(formatDateTime(request.requestedAt))}</p></div><span class="order-status">${escapeHtml(titleCase(request.status))}</span></div>
+    <details><summary>Show full number</summary><p>${escapeHtml(request.phoneNumber)}</p></details>
     ${request.resolutionNotes ? `<p class="muted">${escapeHtml(request.resolutionNotes)}</p>` : ""}
     ${assessment}
     ${closed ? "" : `<form class="checkout-form" method="post" action="/admin/privacy">
       ${csrfInput(csrfToken)}<input type="hidden" name="requestId" value="${escapeAttr(request.id)}">
       <label>Review notes <textarea name="notes" rows="3" placeholder="Identity checks, systems reviewed, data deleted, and records retained with legal reason" required></textarea></label>
-      <div class="actions"><button class="secondary" type="submit" name="status" value="in_review">Start review</button><button class="primary" type="submit" name="status" value="completed">Evaluate completion</button><button class="secondary" type="submit" name="status" value="rejected">Reject</button></div>
+      <div class="actions"><button class="secondary" type="submit" name="status" value="in_review">Start review</button><button class="primary" type="submit" name="status" value="completed">Check and complete deletion</button><button class="secondary" type="submit" name="status" value="rejected">Reject request</button></div>
     </form>`}
   </article>`;
 }
@@ -5034,13 +5021,13 @@ function adminMerchantCard(item: AdminMerchantRow): string {
       <div class="section-head">
         <div>
           <h2>${escapeHtml(item.businessName)}</h2>
-          <p>${escapeHtml(item.category)} · ${escapeHtml(item.whatsappNumber)} · ${item.orderCount} ${item.orderCount === 1 ? "order" : "orders"}</p>
+          <p>${escapeHtml(item.category)} · ${escapeHtml(maskPhone(item.whatsappNumber))} · ${item.orderCount} ${item.orderCount === 1 ? "order" : "orders"}</p>
         </div>
         <span class="order-status">${escapeHtml(titleCase(item.verificationStatus))}</span>
       </div>
       <div class="order-status-strip">
         <span>Status: ${escapeHtml(titleCase(item.status))}</span>
-        <span>Owner: ${escapeHtml(item.ownerPhone)}</span>
+        <span>Owner: ${escapeHtml(maskPhone(item.ownerPhone))}</span>
         <span>Store: ${escapeHtml(item.storeSlug ?? "No store")}</span>
       </div>
     </article>
@@ -5053,24 +5040,24 @@ function adminVerificationMerchantCard(item: AdminVerificationMerchantRow, csrfT
       <div class="section-head">
         <div>
           <h2>${escapeHtml(item.businessName)}</h2>
-          <p>${escapeHtml(item.category)} · ${escapeHtml(item.whatsappNumber)} · ${item.orderCount} ${item.orderCount === 1 ? "order" : "orders"}</p>
+          <p>${escapeHtml(item.category)} · ${escapeHtml(maskPhone(item.whatsappNumber))} · ${item.orderCount} ${item.orderCount === 1 ? "order" : "orders"}</p>
         </div>
         <span class="order-status">${escapeHtml(titleCase(item.verificationStatus))}</span>
       </div>
       <div class="order-status-strip">
-        <span>KYC: ${escapeHtml(titleCase(item.kycLevel))}</span>
+        <span>Identity check level: ${escapeHtml(titleCase(item.kycLevel))}</span>
         <span>Status: ${escapeHtml(titleCase(item.status))}</span>
-        <span>Owner: ${escapeHtml(item.ownerPhone)}</span>
+        <span>Owner: ${escapeHtml(maskPhone(item.ownerPhone))}</span>
         <span>Store: ${escapeHtml(item.storeSlug ?? "No store")}</span>
       </div>
       <form class="checkout-form" method="post" action="/admin/verification">
         ${csrfInput(csrfToken)}
         <input type="hidden" name="merchantId" value="${escapeAttr(item.id)}">
-        <label>Decision note <textarea name="note" rows="2" placeholder="Why this decision is safe or what the seller must fix"></textarea></label>
+        <label>Note to the shop (optional) <textarea name="note" rows="2" placeholder="Why this decision is safe or what the seller must fix"></textarea></label>
         <div class="actions">
           <button class="primary" type="submit" name="decision" value="approve">Approve</button>
-          <button class="secondary" type="submit" name="decision" value="reject">Reject</button>
-          <button class="secondary" type="submit" name="decision" value="suspend">Suspend</button>
+          ${item.verificationStatus === "rejected" ? "" : `<button class="secondary" type="submit" name="decision" value="reject">Reject</button>`}
+          ${item.verificationStatus === "suspended" ? "" : `<button class="secondary" type="submit" name="decision" value="suspend">Suspend shop</button>`}
         </div>
       </form>
     </article>
@@ -5089,7 +5076,7 @@ function adminPaymentReconciliationCard(item: AdminPaymentReconciliationRow, csr
       </div>
       <div class="order-status-strip">
         <span>Order: ${escapeHtml(titleCase(item.orderStatus))}</span>
-        <span>Buyer: ${escapeHtml(item.buyerPhone)}</span>
+        <span>Buyer: ${escapeHtml(maskPhone(item.buyerPhone))}</span>
         <span>Provider: ${escapeHtml(titleCase(item.provider))}</span>
         <span>Provider ref: ${escapeHtml(item.providerReference)}</span>
         ${item.receipt ? `<span>Receipt: ${escapeHtml(titleCase(item.receipt.status))}</span>` : ""}
@@ -5140,7 +5127,7 @@ function adminPaymentReceiptBlock(item: AdminPaymentReconciliationRow, csrfToken
     <form class="checkout-form" method="post" action="/admin/reconciliation">
       ${csrfInput(csrfToken)}
       <input type="hidden" name="receiptId" value="${escapeAttr(receipt.id)}">
-      <label>Receipt review reason <textarea name="reason" rows="2" placeholder="Reference the bank statement, PSP dashboard, or support ticket" required></textarea></label>
+      <label>Receipt review reason <textarea name="reason" rows="2" placeholder="Reference the bank statement, payment provider dashboard, or support ticket" required></textarea></label>
       <div class="actions">
         <button class="primary" type="submit" name="decision" value="confirm_receipt">Confirm receipt</button>
         <button class="secondary" type="submit" name="decision" value="reject_receipt">Reject receipt</button>
@@ -5154,16 +5141,20 @@ function adminManualPaymentForm(item: AdminPaymentReconciliationRow, csrfToken?:
     <form class="checkout-form" method="post" action="/admin/reconciliation">
       ${csrfInput(csrfToken)}
       <input type="hidden" name="paymentId" value="${escapeAttr(item.id)}">
-      <label>Reconciliation reason <textarea name="reason" rows="2" placeholder="Reference the PSP dashboard, bank statement, or support ticket" required></textarea></label>
+      <label>Reconciliation reason <textarea name="reason" rows="2" placeholder="Reference the payment provider dashboard, bank statement, or support ticket" required></textarea></label>
       <div class="actions">
         <button class="primary" type="submit" name="decision" value="confirm">Mark confirmed</button>
-        <button class="secondary" type="submit" name="decision" value="fail">Mark failed</button>
+        ${item.status === "failed" ? "" : `<button class="secondary" type="submit" name="decision" value="fail">Mark failed</button>`}
       </div>
     </form>
   `;
 }
 
 function adminDisputeCard(item: AdminDisputeRow, csrfToken?: string): string {
+  const decisions = ([
+    ["merchant_response_requested", "Ask seller", "secondary"], ["approved", "Approve", "primary"],
+    ["rejected", "Reject", "secondary"], ["escalated", "Escalate", "secondary"],
+  ] as const).filter(([status]) => canTransitionReturnCaseStatus(item.status, status));
   return `
     <article class="seller-panel seller-order-card">
       <div class="section-head">
@@ -5175,27 +5166,22 @@ function adminDisputeCard(item: AdminDisputeRow, csrfToken?: string): string {
       </div>
       <div class="order-status-strip">
         <span>Issue: ${escapeHtml(disputeTypeLabel(item.type))}</span>
-        <span>Buyer: ${escapeHtml(item.buyerPhone)}</span>
-        <span>Seller: ${escapeHtml(item.whatsappNumber)}</span>
+        <span>Buyer: ${escapeHtml(maskPhone(item.buyerPhone))}</span>
+        <span>Seller: ${escapeHtml(maskPhone(item.whatsappNumber))}</span>
       </div>
       <div class="seller-order-list">
         <p><strong>Buyer claim:</strong> ${escapeHtml(item.buyerClaim)}</p>
         <p><strong>Evidence:</strong> ${item.evidenceUrls.map((url, index) => `<a href="${escapeAttr(adminUploadHref(url))}">Evidence ${index + 1}</a>`).join(" · ")}</p>
-        ${item.merchantResponse ? `<p><strong>Merchant response:</strong> ${escapeHtml(item.merchantResponse)}</p>` : ""}
+        ${item.merchantResponse ? `<p><strong>Seller response:</strong> ${escapeHtml(item.merchantResponse)}</p>` : ""}
         ${item.resolution ? `<p><strong>Resolution:</strong> ${escapeHtml(item.resolution)}</p>` : ""}
       </div>
-      <form class="checkout-form" method="post" action="/admin/disputes">
+      ${decisions.length ? `<form class="checkout-form" method="post" action="/admin/disputes">
         ${csrfInput(csrfToken)}
         <input type="hidden" name="returnCaseId" value="${escapeAttr(item.id)}">
-        <label>Merchant response <textarea name="merchantResponse" rows="2" placeholder="Summarise the seller's response or what is still missing">${escapeHtml(item.merchantResponse ?? "")}</textarea></label>
+        <label>Seller response (optional) <textarea name="merchantResponse" rows="2" placeholder="Summarise the seller's response or what is still missing">${escapeHtml(item.merchantResponse ?? "")}</textarea></label>
         <label>Resolution note <textarea name="resolution" rows="2" placeholder="Explain the next action for the buyer and seller" required></textarea></label>
-        <div class="actions">
-          <button class="secondary" type="submit" name="status" value="merchant_response_requested">Ask seller</button>
-          <button class="primary" type="submit" name="status" value="approved">Approve</button>
-          <button class="secondary" type="submit" name="status" value="rejected">Reject</button>
-          <button class="secondary" type="submit" name="status" value="escalated">Escalate</button>
-        </div>
-      </form>
+        <div class="actions">${decisions.map(([status, label, style]) => `<button class="${style}" type="submit" name="status" value="${status}">${label}</button>`).join("")}</div>
+      </form>` : `<p class="muted">This case has no further decision to record.</p>`}
     </article>
   `;
 }
@@ -5210,14 +5196,14 @@ function adminRiskMerchantCard(item: AdminRiskMerchantRow): string {
       <div class="section-head">
         <div>
           <h2>${escapeHtml(item.businessName)}</h2>
-          <p>${escapeHtml(item.category)} · ${escapeHtml(item.whatsappNumber)} · ${item.orderCount} ${item.orderCount === 1 ? "order" : "orders"}</p>
+          <p>${escapeHtml(item.category)} · ${escapeHtml(maskPhone(item.whatsappNumber))} · ${item.orderCount} ${item.orderCount === 1 ? "order" : "orders"}</p>
         </div>
         <span class="order-status">${item.holdPayouts ? "Payouts held" : "Monitor"}</span>
       </div>
       <div class="order-status-strip">
         <span>Verification: ${escapeHtml(titleCase(item.verificationStatus))}</span>
         <span>Status: ${escapeHtml(titleCase(item.status))}</span>
-        <span>Owner: ${escapeHtml(item.ownerPhone)}</span>
+        <span>Owner: ${escapeHtml(maskPhone(item.ownerPhone))}</span>
       </div>
       ${riskFlagList(item.flags)}
     </article>
@@ -5247,7 +5233,7 @@ function adminOrderCard(item: AdminOrderRow): string {
       <div class="section-head">
         <div>
           <h2>${escapeHtml(item.orderNumber)}</h2>
-          <p>${escapeHtml(item.businessName)} · ${escapeHtml(item.buyerPhone)} · ${formatPrice(item.total, item.currency)}</p>
+          <p>${escapeHtml(item.businessName)} · ${escapeHtml(maskPhone(item.buyerPhone))} · ${formatPrice(item.total, item.currency)}</p>
         </div>
         <span class="order-status">${escapeHtml(titleCase(item.status))}</span>
       </div>
@@ -6102,40 +6088,43 @@ function pageShell(title: string, body: string, brandId: "commerce" | "neo" = "c
   <title>${escapeHtml(`${brand.name} | ${title}`)}</title>
   <meta name="theme-color" content="${brand.themeColor}">
   <link rel="icon" type="image/png" href="/assets/brand/neo/neo-mark.png">
-  <link rel="stylesheet" href="/assets/web/neo-web-system.css?v=20260810-5">
+  <link rel="stylesheet" href="/assets/web/neo-web-system.css?v=20270101-1">
   <style>
+    ${TYPOGRAPHY_CSS}
     :root { color-scheme: light; --ink: #17211c; --muted: #5d665f; --line: #dfe5dd; --paper: #fbfcf8; --panel: #ffffff; --trust: #176b45; --sun: #b86b10; --soft: #eef4ef; }
     * { box-sizing: border-box; }
-    body { margin: 0; font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: var(--ink); background: var(--paper); }
+    body { margin: 0; font: var(--neo-weight-regular) var(--neo-text-body)/var(--neo-leading-body) var(--neo-font-sans); color: var(--ink); background: var(--paper); }
     .site-brand { width: min(1120px, 100%); margin: 0 auto; padding: 14px 16px 0; }
     .site-brand a { display: inline-flex; align-items: center; color: var(--ink); text-decoration: none; }
     .neo-mark { width: 42px; height: 42px; overflow: hidden; border-radius: 8px; background: transparent; }
     .neo-mark img { width: 100%; height: 100%; object-fit: contain; }
     main { width: min(1120px, 100%); margin: 0 auto; padding: 16px; }
     h1, h2, p { margin: 0; }
-    h1 { font-size: 2.3rem; line-height: 1; max-width: 880px; overflow-wrap: anywhere; }
-    h2 { font-size: 1rem; }
+    h1 { font-size: var(--neo-text-title); font-weight: var(--neo-weight-strong); line-height: var(--neo-leading-display); letter-spacing: var(--neo-tracking-display); max-width: 880px; overflow-wrap: anywhere; }
+    h2 { font-size: var(--neo-text-subhead); font-weight: var(--neo-weight-strong); line-height: var(--neo-leading-heading); letter-spacing: var(--neo-tracking-heading); }
+    h3 { font-size: var(--neo-text-body); line-height: var(--neo-leading-heading); }
+    h3, strong, b, th { font-weight: var(--neo-weight-strong); }
     a { color: inherit; }
     .store-head { padding: 24px 0 20px; border-bottom: 1px solid var(--line); }
-    .eyebrow { color: var(--sun); font-weight: 700; text-transform: uppercase; font-size: .78rem; }
-    .lede { margin-top: 14px; color: var(--muted); max-width: 700px; font-size: 1.05rem; line-height: 1.6; }
+    .eyebrow { color: var(--sun); font-weight: 600; text-transform: uppercase; font-size: var(--neo-text-caption); letter-spacing: .06em; }
+    .lede { margin-top: 14px; color: var(--muted); max-width: 700px; font-size: var(--neo-text-lead); line-height: 1.45; }
     .badges { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
     .badges span { border: 1px solid var(--line); background: var(--soft); border-radius: 999px; padding: 7px 10px; font-size: .86rem; color: #26362d; }
     .actions, .card-actions { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 18px; }
-    .primary, .secondary, .card-actions a { border-radius: 8px; padding: 12px 14px; text-decoration: none; font-weight: 750; }
+    .primary, .secondary, .card-actions a { border-radius: 8px; padding: 12px 14px; text-decoration: none; font-weight: 600; }
     .primary { background: var(--trust); color: white; }
     .secondary, .card-actions a { border: 1px solid var(--line); background: white; }
     .section-head { display: grid; align-items: end; gap: 8px; margin: 24px 0 12px; }
     .section-head p, .stock, .product-card p, .crumb { color: var(--muted); }
     .product-grid { display: grid; gap: 12px; grid-template-columns: repeat(auto-fit, minmax(210px, 1fr)); }
     .product-card { border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 10px; }
-    .product-link { display: grid; gap: 10px; text-decoration: none; font-weight: 800; }
+    .product-link { display: grid; gap: 10px; text-decoration: none; font-weight: 600; }
     .product-card img, .hero-image, .image-fallback { width: 100%; aspect-ratio: 4 / 3; border-radius: 6px; object-fit: cover; background: #e9eee6; }
-    .image-fallback { display: grid; place-items: center; color: var(--muted); text-transform: uppercase; font-weight: 800; }
-    .price { margin-top: 10px; color: var(--trust); font-weight: 900; font-size: 1.2rem; }
+    .image-fallback { display: grid; place-items: center; color: var(--muted); text-transform: uppercase; font-weight: 600; }
+    .price { margin-top: 10px; color: var(--trust); font-weight: 600; font-size: 1.2rem; }
     .price-row { display: flex; flex-wrap: wrap; gap: 14px; margin-top: 16px; align-items: end; }
     .price-row span, .price-row strong { display: grid; gap: 4px; }
-    .price-row small { color: var(--muted); font-size: .72rem; text-transform: uppercase; font-weight: 800; }
+    .price-row small { color: var(--muted); font-size: .72rem; text-transform: uppercase; font-weight: 600; }
     .price-row strong { color: var(--trust); font-size: 1.4rem; }
     .product-detail { display: grid; gap: 18px; padding-top: 12px; }
     .detail-copy { align-self: center; }
@@ -6147,10 +6136,10 @@ function pageShell(title: string, body: string, brandId: "commerce" | "neo" = "c
     .checkout-layout { display: grid; gap: 16px; }
     .checkout-form, .summary { border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 16px; }
     fieldset { border: 0; padding: 0; margin: 18px 0 0; display: grid; gap: 12px; }
-    legend { font-weight: 850; margin-bottom: 4px; }
-    label { display: grid; gap: 6px; color: var(--muted); font-weight: 700; }
-    input, select { width: 100%; border: 1px solid var(--line); border-radius: 8px; padding: 12px; font: inherit; color: var(--ink); background: white; }
-    textarea { width: 100%; min-height: 120px; border: 1px solid var(--line); border-radius: 8px; padding: 12px; font: inherit; color: var(--ink); background: white; resize: vertical; }
+    legend { font-weight: 600; margin-bottom: 4px; }
+    label { display: grid; gap: 6px; color: var(--muted); font-weight: 600; }
+    input, select { width: 100%; border: 1px solid var(--line); border-radius: 8px; padding: 12px; font: inherit; font-weight: var(--neo-weight-regular); color: var(--ink); background: white; }
+    textarea { width: 100%; min-height: 120px; border: 1px solid var(--line); border-radius: 8px; padding: 12px; font: inherit; font-weight: var(--neo-weight-regular); color: var(--ink); background: white; resize: vertical; }
     .field-row { display: grid; gap: 12px; grid-template-columns: 1fr; }
     .submit { border: 0; margin-top: 18px; cursor: pointer; width: 100%; }
     .summary h2 { margin-bottom: 10px; }
@@ -6180,7 +6169,7 @@ function pageShell(title: string, body: string, brandId: "commerce" | "neo" = "c
     .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0, 0, 0, 0); white-space: nowrap; border: 0; }
     .consent { grid-template-columns: auto 1fr; align-items: start; border-radius: 8px; line-height: 1.4; }
     .consent input { margin-top: 3px; }
-    .order-mini { border: 1px solid var(--line); background: var(--soft); border-radius: 8px; padding: 12px; color: var(--ink); font-weight: 800; }
+    .order-mini { border: 1px solid var(--line); background: var(--soft); border-radius: 8px; padding: 12px; color: var(--ink); font-weight: 600; }
     .seller-auth { display: grid; gap: 18px; padding: 24px 0; }
     .seller-shell { display: grid; gap: 16px; }
     .seller-sidebar { display: flex; gap: 8px; overflow-x: auto; border-bottom: 1px solid var(--line); padding-bottom: 12px; }
@@ -6190,7 +6179,7 @@ function pageShell(title: string, body: string, brandId: "commerce" | "neo" = "c
     .seller-main { min-width: 0; }
     .seller-topline { display: grid; gap: 12px; padding: 8px 0 18px; border-bottom: 1px solid var(--line); }
     .seller-status { display: flex; flex-wrap: wrap; gap: 8px; align-content: start; }
-    .seller-status span { border: 1px solid var(--line); background: var(--soft); border-radius: 999px; padding: 8px 10px; font-weight: 800; }
+    .seller-status span { border: 1px solid var(--line); background: var(--soft); border-radius: 999px; padding: 8px 10px; font-weight: 600; }
     .seller-metrics, .seller-next-grid { display: grid; gap: 12px; margin-top: 16px; }
     .seller-metrics article, .seller-next-grid article, .seller-panel { border: 1px solid var(--line); background: var(--panel); border-radius: 8px; padding: 14px; }
     .seller-metrics span { color: var(--muted); font-size: .86rem; }
@@ -6209,11 +6198,11 @@ function pageShell(title: string, body: string, brandId: "commerce" | "neo" = "c
     .seller-ai-panel ul { margin: 14px 0 0; padding-left: 18px; color: var(--muted); line-height: 1.55; }
     .inline-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 0; }
     .seller-filter-row, .order-action-bar { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 16px; }
-    .seller-filter { border: 1px solid var(--line); border-radius: 999px; background: white; padding: 8px 10px; text-decoration: none; color: var(--muted); font-weight: 800; font-size: .9rem; }
+    .seller-filter { border: 1px solid var(--line); border-radius: 999px; background: white; padding: 8px 10px; text-decoration: none; color: var(--muted); font-weight: 600; font-size: .9rem; }
     .seller-filter.active { border-color: var(--trust); background: var(--trust); color: white; }
     .seller-order-list, .seller-order-detail, .seller-payout-list { display: grid; gap: 12px; margin-top: 16px; }
     .seller-order-card .section-head, .seller-payout-card .section-head { margin: 0; align-items: start; }
-    .order-status { border: 1px solid var(--line); border-radius: 999px; background: var(--soft); padding: 8px 10px; color: var(--trust); font-size: .86rem; font-weight: 850; white-space: nowrap; }
+    .order-status { border: 1px solid var(--line); border-radius: 999px; background: var(--soft); padding: 8px 10px; color: var(--trust); font-size: .86rem; font-weight: 600; white-space: nowrap; }
     .seller-order-items { display: grid; gap: 8px; margin-top: 12px; }
     .seller-order-items p, .order-status-strip { border-top: 1px solid var(--line); padding-top: 8px; }
     .seller-order-items p { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 8px; color: var(--muted); }
@@ -6225,7 +6214,6 @@ function pageShell(title: string, body: string, brandId: "commerce" | "neo" = "c
     .site-footer { width: min(1120px, 100%); margin: 36px auto 0; padding: 20px 16px 28px; border-top: 1px solid var(--line); display: flex; flex-wrap: wrap; gap: 16px; color: var(--muted); font-size: .9rem; }
     @media (min-width: 760px) {
       main { padding: 28px; }
-      h1 { font-size: 4rem; }
       .section-head { display: flex; gap: 16px; }
       .product-detail { grid-template-columns: minmax(300px, 520px) 1fr; }
       .info-grid { grid-template-columns: repeat(3, 1fr); }
@@ -6266,6 +6254,10 @@ function xmlResponse(body: string): WebResponse {
   return { status: 200, contentType: "application/xml; charset=utf-8", body };
 }
 
+function htmlResponseWithStatus(status: number, body: string): WebResponse {
+  return { status, contentType: "text/html; charset=utf-8", headers: { "Cache-Control": "private, no-store" }, body };
+}
+
 function redirectResponse(location: string, headers: Record<string, string> = {}, status = 303): WebResponse {
   return {
     status,
@@ -6287,6 +6279,96 @@ function forbiddenResponse(message: string): WebResponse {
   return { status: 403, contentType: "text/html; charset=utf-8", body: pageShell("Sign in required", `<main><p class="error" role="alert">${escapeHtml(message)}</p></main>`) };
 }
 
+/** The stored rows a review is about, read by id, so any change to them outdates its confirmation. */
+async function reviewedRows(db: AppDatabase, id: string, ...queries: string[]): Promise<string> {
+  const rows: unknown[] = [];
+  for (const query of queries) rows.push(await db.query(query, [id]));
+  return JSON.stringify(rows);
+}
+
+async function adminReviewSpec(db: AppDatabase, env: RuntimeEnv, page: string, fields: URLSearchParams): Promise<(Pick<AdminReview, "heading" | "effect" | "confirm" | "danger"> & { state: string }) | undefined> {
+  const value = (name: string) => fields.get(name) ?? "";
+  if (page === "verification") {
+    const row = (await adminVerificationQueuePage(db)).merchants.find((item) => item.id === value("merchantId"));
+    const shop = row?.businessName ?? (await db.queryOne<{ business_name: string }>("SELECT business_name FROM merchants WHERE id = $1", [value("merchantId")]))?.business_name ?? "this shop";
+    const verb = { approve: "Approve", reject: "Reject", suspend: "Suspend" }[value("decision")];
+    return verb ? { state: await reviewedRows(db, value("merchantId"), "SELECT * FROM merchants WHERE id = $1"), heading: `${verb} ${shop}?`, confirm: `${verb} shop`, danger: verb !== "Approve",
+      effect: `${verb === "Suspend" ? "Its verification is marked suspended" : verb === "Reject" ? "Its verification is rejected" : "The shop becomes verified"}, and a WhatsApp update is sent to it${value("note").trim() ? ", including your note" : ". You have not written a note, so it will get no explanation"}.` } : undefined;
+  }
+  if (page === "reconciliation") {
+    const rows = (await adminPaymentReconciliationPage(db)).payments;
+    const row = rows.find((item) => item.id === value("paymentId") || item.receipt?.id === value("receiptId"));
+    const subject = row ? `${formatPrice(row.amount, row.currency)} for order ${row.orderNumber} (${row.neoReference})` : "this payment";
+    const decision = value("decision");
+    const confirms = decision === "confirm" || decision === "confirm_receipt";
+    const paymentId = value("paymentId") || (await db.queryOne<{ payment_id: string }>("SELECT payment_id FROM payment_receipts WHERE id = $1", [value("receiptId")]))?.payment_id || "";
+    return { state: await reviewedRows(db, paymentId, "SELECT * FROM payments WHERE id = $1", "SELECT * FROM payment_receipts WHERE payment_id = $1 ORDER BY id"), heading: confirms ? "Confirm this payment?" : decision === "reject_receipt" ? "Reject this receipt?" : "Mark this payment failed?",
+      confirm: confirms ? "Confirm payment" : decision === "reject_receipt" ? "Reject receipt" : "Mark failed", danger: !confirms,
+      effect: confirms ? `${subject} is recorded as paid and the order moves to Paid.` : decision === "reject_receipt" ? `The receipt for ${subject} is rejected.` : `${subject} is recorded as failed.` };
+  }
+  if (page === "disputes") {
+    const item = (await adminDisputeCentrePage(db)).disputes.find((row) => row.id === value("returnCaseId"));
+    const label = { merchant_response_requested: "Ask seller", approved: "Approve", rejected: "Reject", escalated: "Escalate" }[value("status")];
+    return label ? { state: await reviewedRows(db, value("returnCaseId"), "SELECT * FROM return_cases WHERE id = $1"), heading: `${label}: ${item ? `${returnCaseReference(item)} on order ${item.orderNumber}` : "this case"}?`, confirm: label, danger: label === "Reject",
+      effect: "The case changes and the resolution note is sent to both the buyer and the shop on WhatsApp." } : undefined;
+  }
+  if (page === "privacy") {
+    const request = (await privacyRequestsForReview(db)).find((item) => item.id === value("requestId"));
+    const code = request?.confirmationCode ?? "this request";
+    const state = await reviewedRows(db, value("requestId"), "SELECT * FROM privacy_requests WHERE id = $1",
+      "SELECT * FROM privacy_fulfilment_assessments WHERE privacy_request_id = $1 ORDER BY id");
+    if (value("status") === "rejected") return { state, heading: `Reject deletion request ${code}?`, confirm: "Reject request", danger: true, effect: "The request is closed without deleting anything." };
+    if (value("status") !== "completed") return undefined;
+    return env.PRIVACY_FULFILMENT_EXECUTION_ENABLED === true
+      ? { state, heading: `Delete data for ${code}?`, confirm: "Delete and complete", danger: true, effect: "Data is deleted or anonymised now. This cannot be undone. The request completes only if every check passes." }
+      : { state, heading: `Run deletion checks for ${code}?`, confirm: "Run checks", effect: "The checks run and their results are recorded. Deletion is switched off here, so no data is removed." };
+  }
+  if (page === "support") {
+    if (value("intent") !== "resume") return undefined;
+    const item = (await supportQueueItems(db)).find((row) => row.supportCase.id === value("supportCaseId"));
+    return { state: await reviewedRows(db, value("supportCaseId"), "SELECT * FROM support_cases WHERE id = $1"), heading: `Close ${item?.supportCase.reference ?? "this case"}?`, confirm: "Close case",
+      effect: "Your resolution note is recorded. If Neo was paused for this case and no other open case holds the conversation, it can reply again." };
+  }
+  if (page === "payout-verification") {
+    const label = { approve: "Approve this payout account", reject: "Reject this payout account", revoke: "Revoke payout eligibility", release_cooling: "End the waiting period" }[value("decision")];
+    return label ? { state: await reviewedRows(db, value("ownerId"), "SELECT * FROM payout_eligibilities WHERE owner_id = $1 ORDER BY id",
+      "SELECT * FROM payout_verification_reviews WHERE owner_id = $1 ORDER BY id"), heading: `${label}?`, confirm: label, danger: value("decision") === "reject" || value("decision") === "revoke",
+      effect: "This changes whether the owner can receive payouts. No money is sent." } : undefined;
+  }
+  if (page === "payout-execution") {
+    const action = value("action");
+    if (action === "reopen") {
+      const stopped = (await payoutReconciliationOperationsPage(db)).stopped.find((row) => row.payout.id === value("payoutId"));
+      return { state: await reviewedRows(db, value("payoutId"), "SELECT * FROM payouts WHERE id = $1", "SELECT * FROM payout_transfer_attempts WHERE payout_id = $1 ORDER BY id") + stopped?.canReopen, heading: "Allow a new payout attempt?", confirm: "Allow a new attempt", effect: "The payout returns to the normal checks and its owner must confirm it again. No money is sent now." };
+    }
+    if (action !== "resolve_paid" && action !== "resolve_failed") return undefined;
+    const attempt = (await payoutReconciliationOperationsPage(db)).attempts.find((item) => item.id === value("attemptId"));
+    const subject = attempt ? `${formatPrice(attempt.amount, attempt.currency)} to a ${attempt.ownerType}` : "this transfer";
+    const paid = action === "resolve_paid";
+    return { state: await reviewedRows(db, value("attemptId"), "SELECT * FROM payout_transfer_attempts WHERE id = $1",
+      "SELECT id FROM payout_reconciliation_evidence WHERE payout_transfer_attempt_id = $1 ORDER BY id"), heading: paid ? "Record this transfer as paid?" : "Record this transfer as failed?", confirm: paid ? "Record as paid" : "Record as failed", danger: !paid,
+      effect: `${subject} is recorded as ${paid ? "paid" : "failed"} in the ledger${value("manualException") === "true" && !value("providerReference").trim() ? " without a provider reference, as an audited exception" : ""}. Check the provider's records first.` };
+  }
+  if (page === "financial-reconciliation" && value("action") === "resolve") {
+    const item = (await financialReconciliationOperationsPage(db)).cases.find((row) => row.id === value("caseId"));
+    return { state: await reviewedRows(db, value("caseId"), "SELECT * FROM financial_reconciliation_cases WHERE id = $1"), heading: "Resolve this settlement case?", confirm: "Resolve case",
+      effect: `The case closes with the chosen balanced period as evidence.${item?.severity === "critical" ? " The payout block from this case is lifted." : ""}` };
+  }
+  if (page === "payment-adjustments") {
+    // An unknown payment goes straight to the service, which says so; there is nothing to review.
+    const payment = await db.queryOne<{ amount: number; currency: string }>("SELECT amount, currency FROM payments WHERE id = $1", [value("paymentId").trim()]);
+    if (!payment) return undefined;
+    const amount = value("amount").trim();
+    if (amount) {
+      try { parseNairaInput(amount, "Refund amount"); } catch { return undefined; }
+    }
+    return { state: await reviewedRows(db, value("paymentId").trim(), "SELECT * FROM payments WHERE id = $1",
+      "SELECT * FROM payment_adjustment_attempts WHERE payment_id = $1 ORDER BY id", "SELECT id FROM payment_adjustment_evidence WHERE payment_id = $1 ORDER BY id"), heading: "Queue this refund?", confirm: "Queue refund", danger: true,
+      effect: `${value("amount").trim() ? `A refund of NGN ${value("amount").trim()}` : "A refund of the whole remaining value"} is queued for the payment provider on a payment of ${formatPrice(payment.amount, payment.currency)}.` };
+  }
+  return undefined;
+}
+
 function adminHasRole(session: AdminSessionContext, roles: readonly UserRole[]): boolean {
   return roles.includes(session.role);
 }
@@ -6301,7 +6383,7 @@ function csrfFailureResponse(rawBody: WebRequestBody, session: { session: { id: 
 }
 
 function csrfTokenForSession(sessionId: string, secret: string | undefined): string {
-  return `${sessionId}.${csrfSignature(sessionId, secret)}`;
+  return sessionCsrfToken(sessionId, secret);
 }
 
 function validCsrfToken(token: string | null, sessionId: string, secret: string | undefined): boolean {
