@@ -61,6 +61,15 @@ test("replay keeps phone-like digits only in structured privacy references", () 
   });
 });
 
+test("replay keeps phone-like digits only in the exact product codes Neo makes", () => {
+  const sku = "WA-E0989815267C2E7A";
+  const other = ["08012345678", "WA-08012345678", "wa-e0989815267c2e7a", `${sku}0`, `${sku} 08012345678`, "SHOP-08012345678"];
+  assert.deepEqual(redactConversationReplayEvidence({ sku, variants: [{ sku }], message: sku, title: sku }), {
+    sku, variants: [{ sku }], message: "WA-E[redacted-phone]C2E7A", title: "WA-E[redacted-phone]C2E7A",
+  });
+  for (const value of other) assert.match((redactConversationReplayEvidence({ sku: value }) as { sku: string }).sku, /\[redacted-phone\]/, value);
+});
+
 test("replay redaction preserves opaque action and order keys that resemble phone numbers", () => {
   const actionKey = "seller-follow-up:12345678-1234-1234-1234-080123456789:buyer-id:payment_reminder";
   const orderNumber = "NEO-20260718-08012345";
@@ -887,8 +896,8 @@ test("candidate runtime replays confirmed seller product publication without cat
       intents: [{ type: "seller_action", confidence: 0.99 }], extractedEntities: {}, proposedStateChanges: [], requiredTools: [], missingInformation: [],
       requiresConfirmation: false, confirmationProvided: false, responsePlan: "Use the exact product draft.",
     };
-    const ingest = async (eventId: string, body: string) => {
-      const rawBody = JSON.stringify({ eventId, providerMessageId: eventId, fromPhoneNumber: owner.phoneNumber, messageType: "text", body });
+    const ingest = async (eventId: string, body: string, messageType = "text") => {
+      const rawBody = JSON.stringify({ eventId, providerMessageId: eventId, fromPhoneNumber: owner.phoneNumber, messageType, body });
       return await ingestWhatsAppWebhook(db, { rawBody, signature: createMockWhatsAppSignature(rawBody), conversationPlanner: { name: "seller-product-replay", plan: () => structuredClone(plan) }, applicationRelease: "seller-product-production-v1", assistantGroundedResponseEnabled: true, assistantDialoguePolicyEnabled: true, automatedCommerceWritesEnabled: false });
     };
     await ingest("seller-product-replay-draft", "Add product: Indigo linen shirt, ₦24,000, 3 pieces");
@@ -896,7 +905,7 @@ test("candidate runtime replays confirmed seller product publication without cat
     const confirmation = ((publicationReview.outboundMessage?.rawPayload as { interactive?: { buttons?: Array<{ id: string; title: string }> } } | undefined)?.interactive?.buttons ?? [])
       .find((button) => button.title === "Confirm publish");
     assert.ok(confirmation);
-    const published = await ingest("seller-product-replay-confirm", confirmation.id);
+    const published = await ingest("seller-product-replay-confirm", confirmation.id, "interactive");
     const loaded = await loadConversationReplayTrace(db, published.session.id);
     const publishTurn = loaded.turns.find((turn) => (turn.response.composition as { purpose?: string } | undefined)?.purpose === "seller_product_published");
     assert.ok(publishTurn);
