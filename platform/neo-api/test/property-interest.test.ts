@@ -841,7 +841,10 @@ test("an unfinished home search takes edits in ordinary words and is dropped on 
   assert.match(await send(phone, "a flat with a balcony in Ilorin"), /^So far I have: two bedroom flat, Ilorin\. What yearly rent/);
   assert.match(await send(phone, "my budget is 400k to 500k"), /^So far I have: two bedroom flat, Ilorin\. I can only check one yearly rent limit\. What yearly rent/);
   assert.match(await send(phone, "50k monthly"), /only check yearly rent.*two bedroom flat, Ilorin/i);
-  assert.match(await send(phone, "Change my apartment budget to ₦600k"), /two bedroom flat in Ilorin, up to ₦600,000/);
+  // “A flat with a balcony in Ilorin” could have been about any flat, so the whole home is shown before it is saved.
+  assert.match(await send(phone, "Change my apartment budget to ₦600k"), /^So far I have: two bedroom flat, Ilorin, up to ₦600,000 a year\. Should I search for this\?$/);
+  assert.equal(await state(phone), undefined);
+  assert.match(await send(phone, "yes"), /two bedroom flat in Ilorin, up to ₦600,000/);
   await send(dropped, "I need a two bedroom flat in Jos");
   assert.match(await send(dropped, "don't save this"), /nothing was saved/i);
   assert.doesNotMatch(await send(dropped, "two bedroom flat, 500k"), /Jos/);

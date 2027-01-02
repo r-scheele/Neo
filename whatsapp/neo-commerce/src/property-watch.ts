@@ -303,7 +303,7 @@ async function justAsked(db: AppDatabase, input: Pick<Intent, "focus" | "inbound
 /** The open question whether to stop looking, when this message answers it, and the answer. A typed answer counts only right after the question. */
 async function stopAnswered(db: AppDatabase, input: Intent | Turn, userId: string) {
   // “Yes, stop looking please” is the answer “Stop looking”.
-  const text = input.text?.trim().toLowerCase().replace(/[.!]+$/, "").replace(/,? (?:please|pls|abeg)$/, "").replace(/^(?:yes|yeah|yep),? (?=stop\b)/, "") ?? "";
+  const text = input.text?.trim().toLowerCase().replace(/[.!]+$/, "").replace(/,? (?:please|pls|abeg)$/, "").replace(/^(?:yes|yeah|yep),? (?=stop\b|both$)/, "") ?? "";
   const agreed = text === "stop" && !/^stop\b/i.test(input.text!.trim());
   if (input.choiceId ? !input.choiceId.startsWith("pw:stop:") : !agreed && !yes.test(text) && !no.test(text) && !/^(?:both$|(?:stop|only|pause|keep) )/.test(text)) return;
   const question = await findOpenDomainConfirmation(db, stopHome, stopScope(input, userId));
@@ -717,7 +717,7 @@ export async function homeWords(db: AppDatabase, input: Intent): Promise<"loose"
   const text = input.text?.trim() ?? "", now = input.now ?? new Date().toISOString();
   if (!input.userId || input.choiceId || changesSaved(text, now) || [updates, catalogue, stopLooking, declineReplacement, refusesSave].some(r => r.test(text)) || newRentalIntent(text)) return;
   const prompt = unsupportedRent(text) ? undefined : await openPrompt(db, input, input.userId);
-  if (prompt?.confirmation.payload.version === 1 && (await detailsAdded(db, input, text, prompt))?.loose) return "loose";
+  if (prompt?.confirmation.payload.version === 1 && (await detailsAdded(db, input, rentalText(text), prompt))?.loose) return "loose";
   if (!(isHousing(text) || /\b(?:flat|studio)\b/i.test(text)) || interestIntent(text) || readHomesDetails(text, now)) return;
   const { criteria } = extractHomesFollowUpDemandCriteria(text, now);
   if (criteria.maxRentMinorUnits || criteria.unresolvedBudgetMinorUnits) return;
@@ -956,7 +956,8 @@ async function changeHome(db: AppDatabase, input: Turn & { phone: string }, chos
   const starts = input.homeChange?.starts, aboutSaved = !starts && savedItems.includes(item), aboutOther = starts || otherItems.includes(item);
 
   const { wanted: saidNow, note } = checkedChange(input.homeChange ?? {});
-  const { about, ...waits } = which && (answer || await justAsked(db, input, questionMark(which.confirmation.id))) ? which.confirmation.payload : {};
+  // A change that waited for “Which home do you mean?” is not for a home they start now.
+  const { about, ...waits } = which && !starts && (answer || await justAsked(db, input, questionMark(which.confirmation.id))) ? which.confirmation.payload : {};
   const wanted = merged(waits, saidNow);
   if (search && other && !aboutSaved && !aboutOther && !(prompt && await justAsked(db, input, questionMark(prompt.confirmation.id)))) {
     const { given, other: offered } = other.confirmation.payload, place = offered?.areaLabel ?? given?.areaLabel;
@@ -971,10 +972,13 @@ async function changeHome(db: AppDatabase, input: Turn & { phone: string }, chos
   if (other && !(search && aboutSaved)) {
     const { given: before = {}, area, other: offered } = other.confirmation.payload, question = other.confirmation;
     // A complete home is only offered, so a correction changes the offer and a no keeps the details given before.
-    const offering = offered ?? (missingDetails(before).length ? undefined : before), said = newDetails(offering ?? before, wanted), home = merged(offering ?? before, said);
+    const offering = offered ?? (missingDetails(before).length ? undefined : before), known = (offering ?? before).areaLabel ?? area;
+    // A home in another area is another home: it takes nothing from this one, and is only offered.
+    const second = starts && !!wanted.areaLabel && !!known && !sameArea(wanted.areaLabel, known), from = second ? {} : offering ?? before;
+    const said = newDetails(from, wanted), home = merged(from, said);
     // From here this home has one question, like any other home that is not saved.
     if (replaces) await dropOther();
-    if (Object.keys(said).length) return offering || !missingDetails(home).length ? askHome(db, input, row, before, { area, other: home, note })
+    if (Object.keys(said).length) return second || offering || !missingDetails(home).length ? askHome(db, input, row, before, { area, other: home, note })
       : askHome(db, input, row, { ...home, unconfirmed: true }, { area: said.areaLabel ? undefined : area, note });
     if (replaces) return askHome(db, input, row, before, { note });
     const again = askAgain();
@@ -1192,7 +1196,8 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
       if (change) {
         newSearch = true;
         ({ criteria, areaToConfirm, other, several } = change);
-        if (!change.fresh) given = before;
+        // Loose words may not be what the person wants, so a home with a detail from them is shown before it is saved.
+        given = { ...(change.fresh ? {} : before), ...(change.loose && !other ? { unconfirmed: true as const } : {}) };
       }
     } else if (asked) {
       // “I need a duplex” right after the question adds to the same home. A request for another area is another home.

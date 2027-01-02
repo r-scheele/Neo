@@ -58,7 +58,7 @@ export async function openItemsFor(db: AppDatabase, event: WhatsAppInboundWebhoo
     let items: OpenItem[] | undefined;
     const done = new Error("Open items were read.");
     await db.transaction(async tx => {
-      await tx.execute("SET LOCAL statement_timeout = '150ms'");
+      await tx.execute("SET LOCAL statement_timeout = '1s'");
       const user = await tx.queryOne<{ id: string }>("SELECT id FROM users WHERE phone_number=$1 AND identity_state='active'", [phone]);
       items = user && await openHomes(tx, { tenantId: route.tenantId, routeId: route.routeId, phone, userId: user.id, homesBrowseTenantId, now,
         focus: chat.sessionId ? { sessionId: chat.sessionId } : undefined, inboundEventId: chat.inboundEventId });

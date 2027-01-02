@@ -875,8 +875,10 @@ export async function ingestWhatsAppWebhook(
         if (turn.body === event.body) turnPlan = reading;
         const plan = withinCapabilities(await reading, offered), purpose = plan.purpose;
         if (!purpose) return;
-        return (purpose === "start_home" || purpose === "change_home" || purpose === "leave_home" || purpose === "stop_home") && choosesOnlyPurpose(plan)
-          ? { purpose, home: homeWanted(plan) } : {};
+        const only = choosesOnlyPurpose(plan), home = homeWanted(plan);
+        // Words about the home they want stay that, also when the plan asks for more. Neo shows the home and says that it left the rest out.
+        if (purpose === "start_home" || purpose === "change_home") return { purpose, home: only ? home : { ...home, others: "more" } };
+        return (purpose === "leave_home" || purpose === "stop_home") && only ? { purpose, home } : {};
       } catch { return; }
     },
   });
@@ -10007,12 +10009,12 @@ function buyerReturnLaterRecapMessage(session: ChatSessionRecord, metadata: Chat
 }
 
 /** What the plan says about a home: which open one it means, and what they want. */
-function homeWanted({ openItem: item, extractedEntities: { location: area, size: kind, maximumPriceNaira, otherWishes: others } = {} }: ConversationPlan) {
-  return { item, area, kind, others, rent: maximumPriceNaira && maximumPriceNaira * 100 };
+function homeWanted({ openItem: item, extractedEntities: { location: area, size: kind, maximumPriceNaira, otherWishes, deliveryTiming, productQuery } = {} }: ConversationPlan) {
+  return { item, area, kind, others: otherWishes?.trim() || deliveryTiming?.trim() || productQuery, rent: maximumPriceNaira && maximumPriceNaira * 100 };
 }
 
 /** The planner may also note a home's details as buyer details. Neo shows the home and asks, and the rest of the plan is dropped. */
-const HOME_DETAIL_PATHS = new Set<ConversationStatePath>(["buyer.location", "buyer.size", "buyer.minimumPriceNaira", "buyer.maximumPriceNaira", "unresolvedQuestions"]);
+const HOME_DETAIL_PATHS = new Set<ConversationStatePath>(["buyer.location", "buyer.size", "buyer.deliveryTiming", "buyer.minimumPriceNaira", "buyer.maximumPriceNaira", "unresolvedQuestions"]);
 
 /** The plan names a purpose and asks for nothing else: no task, tool, change, choice or question. */
 function choosesOnlyPurpose(plan: ConversationPlan): boolean {
