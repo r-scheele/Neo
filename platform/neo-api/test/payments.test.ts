@@ -1,3 +1,4 @@
+import "./support/block-network";
 import { createHmac } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -106,8 +107,8 @@ test("Paystack provider initializes hosted checkout payments", async () => {
     try {
       globalThis.fetch = (async (url, init) => {
         assert.equal(url, "https://paystack.test/transaction/initialize");
-        assert.equal((init?.headers as Record<string, string>).authorization, "Bearer sk_test_paystack");
-        requestBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        assert.equal((Object.fromEntries(new Headers(init?.headers)) as Record<string, string>).authorization, "Bearer sk_test_paystack");
+        requestBody = JSON.parse(await new Response(init?.body).text()) as Record<string, unknown>;
         return new Response(
           JSON.stringify({
             status: true,
@@ -150,7 +151,7 @@ test("Paystack provider creates a temporary transfer account without a hosted ch
     try {
       globalThis.fetch = (async (url, init) => {
         assert.equal(url, "https://paystack.test/charge");
-        requestBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        requestBody = JSON.parse(await new Response(init?.body).text()) as Record<string, unknown>;
         return new Response(
           JSON.stringify({
             status: true,
@@ -343,8 +344,8 @@ test("Flutterwave provider initializes hosted checkout with integrity fields", a
     try {
       globalThis.fetch = (async (url, init) => {
         assert.equal(url, "https://flutterwave.test/v3/payments");
-        assert.equal((init?.headers as Record<string, string>).authorization, "Bearer FLWSECK_TEST-neo");
-        requestBody = JSON.parse(String(init?.body)) as Record<string, unknown>;
+        assert.equal((Object.fromEntries(new Headers(init?.headers)) as Record<string, string>).authorization, "Bearer FLWSECK_TEST-neo");
+        requestBody = JSON.parse(await new Response(init?.body).text()) as Record<string, unknown>;
         return new Response(JSON.stringify({ status: "success", data: { link: "https://checkout.flutterwave.test/neo" } }), { status: 200, headers: { "content-type": "application/json" } });
       }) as typeof fetch;
 

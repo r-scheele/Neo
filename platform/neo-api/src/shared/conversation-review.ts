@@ -1,3 +1,4 @@
+import { redactSecretsDeep } from "./secret-redaction";
 import { createHash, randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "./db";
@@ -148,7 +149,7 @@ export function createOpenAiConversationQualityReviewer(
               content:
                 "You review redacted Neo commerce conversations after processing. Judge the first point of failure, state preservation, tool grounding, unsupported claims, transaction progress, unnecessary questions, and confirmation safety. Suggest one regression case and an optional prompt change. Never approve or deploy changes; every suggestion goes to human review. Return only the required JSON.",
             },
-            { role: "user", content: JSON.stringify(input) },
+            { role: "user", content: JSON.stringify(redactSecretsDeep(input)) },
           ],
           text: {
             format: {
@@ -256,10 +257,11 @@ export async function gradeConversationDecisions(
   }>(
     `SELECT id, decision_id, attempt_count
      FROM conversation_grading_jobs
-     WHERE status IN ('queued', 'failed') AND attempt_count < $1
+     WHERE status IN ('queued', 'failed') AND attempt_count < $1 AND decision_id = ANY($3::text[])
      ORDER BY CASE risk_tier WHEN 'high' THEN 0 ELSE 1 END, created_at ASC, id ASC
      LIMIT $2`,
-    [budget.maximumAttemptsPerDecision, Math.max(1, Math.min(5_000, budget.maximumProviderCalls))],
+    // A job that can no longer be graded, such as an old one for a withheld message, must not take a place in the batch.
+    [budget.maximumAttemptsPerDecision, Math.max(1, Math.min(5_000, budget.maximumProviderCalls)), [...cases.keys()]],
   );
   const decisionIds: string[] = [];
   let providerCalls = 0;

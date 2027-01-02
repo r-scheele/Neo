@@ -254,14 +254,13 @@ export async function applicationHarness(browser: (runId: string) => Promise<Bro
       outbox: () => { throw new Error("Unexpected fixture outbox"); },
       browserStep: runtime.browserStep,
     }, { now: now().toISOString() });
-    const packet = (name = "Synthetic Applicant"): ConfirmedApplicationPacket => {
+    const packet = (name = "Synthetic Applicant", opportunityId = opportunities[used++]): ConfirmedApplicationPacket => {
       const values = {
         name, email: "candidate@example.invalid", phone: "+2348010052900", region: "south", availability: "later", updates: false,
         cv: { name: "synthetic.pdf", mimeType: "application/pdf", bytes: Buffer.from("%PDF-1.4 synthetic fixture") },
         "employment.0.company": "Example Studio", "employment.1.company": "Example Workshop",
         "education.0.school": "Example College", "education.1.school": "Example Academy",
       };
-      const opportunityId = opportunities[used++];
       assert.ok(opportunityId, "The synthetic catalogue has no opening left.");
       return { scope: { ...actor, taskId: randomUUID(), revision: 1, opportunityId }, expiresAt: now().getTime() + 120_000,
         facts: Object.fromEntries(Object.entries(values).map(([key, value]) => [key, {

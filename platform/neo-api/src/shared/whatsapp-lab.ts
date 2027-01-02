@@ -1,3 +1,4 @@
+import { TYPOGRAPHY_CSS } from "./typography";
 import { constants, createCipheriv, createDecipheriv, createHash, createHmac, createPrivateKey, createPublicKey, generateKeyPairSync, publicEncrypt, randomBytes, randomUUID } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import { closeSync, existsSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
@@ -9,6 +10,9 @@ import { createProduct, createProductVariant } from "../commerce/catalog";
 import { neoBrand } from "./brand";
 import { createAddress, createMerchant, createStore, createUser } from "../commerce/commerce";
 import { openDatabase, runMigrations, type AppDatabase } from "./db";
+import { whatsappRouteDirectoryFromEnv } from "./whatsapp-routing";
+import type { OwnerSessionComposition } from "../entry/owner-publication";
+import { parseNigerianPriceConstraint } from "../commerce/commerce-language";
 import { createAppServer } from "../entry/dev-server";
 import type { RuntimeEnv } from "./env";
 import { mockPaymentProvider, type PaymentProvider } from "./payments";
@@ -92,8 +96,6 @@ const LAB_PRODUCT_IMAGE = readFileSync(new URL("../../assets/seed/catalogue/cate
 const LAB_ROOM_IMAGE = readFileSync(new URL("../../assets/lab/sample-room.jpg", import.meta.url));
 const LAB_MP4 = readFileSync(new URL("../../assets/lab/video-codec-fixture.mp4", import.meta.url));
 const LAB_BRAND_ASSETS = new Map<string, { body: Buffer; contentType: string }>([
-  ["/assets/fonts/geist/Geist-Variable.woff2", { body: readFileSync(new URL("../../assets/fonts/geist/Geist-Variable.woff2", import.meta.url)), contentType: "font/woff2" }],
-  ["/assets/fonts/geist/GeistMono-Variable.woff2", { body: readFileSync(new URL("../../assets/fonts/geist/GeistMono-Variable.woff2", import.meta.url)), contentType: "font/woff2" }],
   ["/assets/web/neo-web-system.css", { body: readFileSync(new URL("../../assets/web/neo-web-system.css", import.meta.url)), contentType: "text/css; charset=utf-8" }],
   ["/assets/brand/neo/neo-mark.png", { body: readFileSync(new URL("../../assets/brand/neo/neo-mark.png", import.meta.url)), contentType: "image/png" }],
   ["/assets/brand/commerce/neo-commerce-mark.png", { body: readFileSync(new URL("../../assets/brand/commerce/neo-commerce-mark.png", import.meta.url)), contentType: "image/png" }],
@@ -161,6 +163,7 @@ export async function startWhatsAppLab(options: {
   appPort?: number;
   port?: number;
   reset?: boolean;
+  ownerSession?: Omit<OwnerSessionComposition, "routes">;
 } = {}): Promise<WhatsAppLab> {
   const databaseUrl = options.databaseUrl ?? process.env.NEO_LAB_DATABASE_URL ?? DEFAULT_LAB_DATABASE_URL;
   const appPort = options.appPort ?? Number(process.env.NEO_LAB_APP_PORT ?? DEFAULT_LAB_APP_PORT);
@@ -201,6 +204,10 @@ export async function startWhatsAppLab(options: {
       paymentProvider: capture.paymentProvider,
       logisticsProvider: capture.logisticsProvider,
       conversationPlanner: labConversationPlanner,
+      savedRequestsEnabled: true,
+      ownerSession: options.ownerSession && {
+        ...options.ownerSession, routes: [...whatsappRouteDirectoryFromEnv(env)!.values()],
+      },
       workerEnabled: () => !resetting,
       onWorkerStateChange: (running) => { runtimeWorkerRunning = running; },
     });
@@ -560,7 +567,11 @@ const labConversationPlanner: ConversationPlanner = {
       || sellerProduct
       || input.session?.roleContext === "seller"
     );
-    const buyerDiscovery = /\b(need|want|find|show|black|loafers|shoe|fashion|buy)\b/.test(body)
+    const price = parseNigerianPriceConstraint(body);
+    const pricedProduct = price && price.start > 0 && price.end === body.length
+      && /[a-z]/.test(body.slice(0, price.start))
+      && !/\b(?:pay|paid|payment|transfer|sent|receipt|rent|apartment|flat|house|bedroom|bed|order)\b/.test(body);
+    const buyerDiscovery = pricedProduct || /\b(need|want|find|show|black|loafers|shoe|fashion|buy)\b/.test(body)
       || input.session?.currentIntent === "buyer_discovery";
     const productQuery = buyerDiscovery ? labBuyerProductQuery(input.body) : undefined;
     return {
@@ -621,7 +632,7 @@ class LabController {
       return;
     }
     if (request.method === "GET" && url.pathname === "/") {
-      sendHtml(response, 200, renderLabPage());
+      sendHtml(response, 200, renderLabPage(this.input.appUrl));
       return;
     }
     if (request.method === "GET" && url.pathname === "/api/snapshot") {
@@ -1113,7 +1124,7 @@ async function waitForCapturedOutbound(
   throw new Error("Lab provider delivery did not complete within 5 seconds.");
 }
 
-function renderLabPage(): string {
+function renderLabPage(appUrl: string): string {
   const baseBrand = neoBrand("neo");
   const labBrands = {
     commerce: { name: "Neo Commerce Lab", mark: baseBrand.markPath, color: neoBrand("commerce").themeColor, contrast: "#21130e" },
@@ -1128,6 +1139,7 @@ function renderLabPage(): string {
   <link rel="icon" type="image/png" href="${baseBrand.markPath}">
   <title>Neo Commerce Lab</title>
   <style>
+    ${TYPOGRAPHY_CSS}
     :root {
       color-scheme: light;
       --canvas: #c9c9c4;
@@ -1142,7 +1154,7 @@ function renderLabPage(): string {
       --commerce: #ef5b24;
       --homes: #10a99a;
       --success: #327b43;
-      font-family: Inter, ui-sans-serif, system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      font-family: var(--neo-font-sans);
       background: var(--canvas);
       color: var(--ink);
     }
@@ -1159,20 +1171,20 @@ function renderLabPage(): string {
     .topbar { display: flex; min-height: 86px; align-items: center; justify-content: space-between; gap: 24px; border-bottom: 1px solid var(--line); padding: 16px clamp(20px, 3vw, 42px); background: rgba(255,253,248,.78); }
     .lab-brand { display: flex; align-items: center; gap: 14px; min-width: 0; }
     .lab-brand img { width: 46px; height: 46px; flex: 0 0 auto; object-fit: contain; filter: drop-shadow(0 1px 1px rgba(27,27,25,.2)); }
-    .brand-kicker, .eyebrow, .panel-label, .card-kicker { margin: 0; color: var(--muted); font-size: .68rem; font-weight: 900; letter-spacing: .12em; text-transform: uppercase; }
-    .lab-brand h1 { margin: 3px 0 0; font-size: clamp(1.35rem, 2vw, 1.8rem); letter-spacing: -.035em; line-height: 1; }
+    .brand-kicker, .eyebrow, .panel-label, .card-kicker { margin: 0; color: var(--muted); font-size: .68rem; font-weight: 600; letter-spacing: .12em; text-transform: uppercase; }
+    .lab-brand h1 { margin: 3px 0 0; font-size: clamp(1.35rem, 2vw, 1.8rem); letter-spacing: var(--neo-tracking-display); line-height: 1; }
     .top-actions { display: flex; align-items: center; gap: 12px; }
-    .environment-pill { display: inline-flex; align-items: center; gap: 8px; border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; background: var(--paper-light); color: var(--muted); font-size: .77rem; font-weight: 800; }
+    .environment-pill { display: inline-flex; align-items: center; gap: 8px; border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; background: var(--paper-light); color: var(--muted); font-size: .77rem; font-weight: 600; }
     .environment-pill::before { width: 8px; height: 8px; border-radius: 50%; background: var(--success); content: ""; }
 
     .lab-layout { display: grid; grid-template-columns: minmax(220px, 260px) minmax(480px, 1fr) minmax(320px, 390px); min-height: calc(100vh - 128px); }
     .control-panel { position: sticky; top: 0; align-self: start; min-height: calc(100vh - 128px); border-right: 1px solid var(--line); padding: 28px 24px; background: rgba(255,253,248,.55); }
     .control-group { display: grid; gap: 10px; padding: 0 0 24px; }
     .control-group + .control-group { border-top: 1px solid var(--line); padding-top: 24px; }
-    .control-panel label, .debug label, .lab-location label, .lab-media label, .lab-product label, .flow label { display: grid; gap: 7px; color: var(--muted); font-size: .78rem; font-weight: 800; }
+    .control-panel label, .debug label, .lab-location label, .lab-media label, .lab-product label, .flow label { display: grid; gap: 7px; color: var(--muted); font-size: .78rem; font-weight: 600; }
     input, select, textarea { width: 100%; min-width: 0; border: 1px solid var(--line); border-radius: 10px; padding: 11px 12px; background: var(--paper-light); color: var(--ink); }
     input::placeholder, textarea::placeholder { color: #8b8981; }
-    .button, button { min-height: 42px; border: 1px solid transparent; border-radius: 10px; padding: 10px 13px; background: var(--accent); color: var(--accent-contrast); font-weight: 830; transition: transform .18s ease, filter .18s ease; }
+    .button, button { min-height: 42px; border: 1px solid transparent; border-radius: 10px; padding: 10px 13px; background: var(--accent); color: var(--accent-contrast); font-weight: 600; transition: transform .18s ease, filter .18s ease; }
     button:hover { filter: brightness(.96); transform: translateY(-1px); }
     button.secondary { border-color: var(--line); background: var(--paper-light); color: var(--ink); }
     .control-panel button { width: 100%; }
@@ -1188,7 +1200,7 @@ function renderLabPage(): string {
     .workspace { min-width: 0; padding: clamp(26px, 3vw, 46px); }
     .intro { display: grid; grid-template-columns: minmax(0, 1fr) minmax(230px, .55fr); gap: 32px; align-items: end; padding-bottom: 30px; }
     .eyebrow { color: var(--accent); }
-    .intro h2 { max-width: 720px; margin: 12px 0 0; font-size: clamp(2.9rem, 4.6vw, 5.2rem); font-weight: 830; letter-spacing: -.071em; line-height: .89; }
+    .intro h2 { max-width: 720px; margin: 12px 0 0; font-size: var(--neo-text-section); font-weight: 600; letter-spacing: var(--neo-tracking-display); line-height: var(--neo-leading-display); }
     .intro p:last-child { max-width: 420px; margin: 0; color: var(--muted); font-size: .92rem; line-height: 1.6; }
     .grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 16px; }
     .grid[data-view="single"] { grid-template-columns: minmax(0, 1fr); }
@@ -1196,23 +1208,23 @@ function renderLabPage(): string {
     .conversation-card { --context: var(--commerce); display: flex; min-height: 360px; flex-direction: column; overflow: hidden; border-top: 4px solid var(--context); }
     .conversation-card[data-domain="homes"] { --context: var(--homes); }
     .card-head { display: flex; align-items: center; justify-content: space-between; gap: 14px; padding: 17px 18px 14px; }
-    .card-head h3 { margin: 4px 0 0; font-size: 1.18rem; letter-spacing: -.025em; }
+    .card-head h3 { margin: 4px 0 0; font-size: 1.18rem; letter-spacing: var(--neo-tracking-heading); }
     .card-kicker { color: var(--context); }
-    .presence { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: .72rem; font-weight: 750; }
+    .presence { display: inline-flex; align-items: center; gap: 7px; color: var(--muted); font-size: .72rem; font-weight: 600; }
     .presence::before { width: 7px; height: 7px; border-radius: 50%; background: var(--success); content: ""; }
     .messages { display: flex; min-height: 210px; max-height: 430px; flex: 1 1 auto; flex-direction: column; gap: 10px; overflow: auto; border-block: 1px solid var(--line); padding: 16px; background: rgba(232,225,211,.34); scrollbar-color: var(--line) transparent; }
     .grid[data-view="single"] .messages { min-height: 420px; max-height: 58vh; }
     .message { width: fit-content; max-width: 88%; align-self: flex-end; border: 1px solid #cadce5; border-radius: 14px 14px 4px 14px; padding: 11px 12px; background: #eaf3f7; line-height: 1.4; }
     .message.outbound { align-self: flex-start; border-color: #ded8cd; border-radius: 14px 14px 14px 4px; background: var(--paper-light); }
-    .message small { display: block; margin-bottom: 5px; color: var(--muted); font-size: .68rem; font-weight: 750; }
+    .message small { display: block; margin-bottom: 5px; color: var(--muted); font-size: .68rem; font-weight: 600; }
     .message button, .flow button { min-height: 35px; margin: 9px 6px 0 0; border-color: color-mix(in srgb, var(--context) 70%, black); background: var(--context); color: #171712; font-size: .78rem; }
     .message.media-replies button { display: block; width: 100%; margin: 0; min-height: 44px; border: 0; border-top: 1px solid var(--line); border-radius: 0; background: transparent; color: #087ea4; font-size: .9rem; }
     .message.media-replies button:first-of-type { margin-top: 10px; }
-    .message a { display: inline-flex; margin-top: 8px; color: var(--context); font-weight: 850; }
+    .message a { display: inline-flex; margin-top: 8px; color: var(--context); font-weight: 600; }
     .composer { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 8px; padding: 14px 16px 16px; }
     .composer button { background: var(--context); color: #171712; }
     .utility-panel { display: grid; gap: 12px; border-top: 1px solid var(--line); padding: 14px 16px 16px; background: #faf7f0; }
-    .utility-title { margin: 0; color: var(--homes); font-size: .68rem; font-weight: 900; letter-spacing: .1em; text-transform: uppercase; }
+    .utility-title { margin: 0; color: var(--homes); font-size: .68rem; font-weight: 600; letter-spacing: .1em; text-transform: uppercase; }
     .utility-grid { display: grid; grid-template-columns: 1.25fr .75fr; gap: 12px; }
     .lab-location, .lab-media, .lab-product { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 8px; align-items: end; }
     .lab-location label:last-of-type, .lab-location button, .lab-media button, .lab-product label, .lab-product button { grid-column: 1 / -1; }
@@ -1222,16 +1234,16 @@ function renderLabPage(): string {
 
     .debug { position: sticky; top: 0; align-self: start; min-width: 0; min-height: calc(100vh - 128px); border: 0; border-left: 1px solid #32322e; border-radius: 0; padding: 28px 24px; background: #1b1b19; color: #fffdf8; box-shadow: none; }
     .debug-head { display: flex; align-items: end; justify-content: space-between; gap: 14px; }
-    .debug h2 { margin: 5px 0 0; font-size: 1.55rem; letter-spacing: -.04em; }
+    .debug h2 { margin: 5px 0 0; font-size: 1.55rem; letter-spacing: var(--neo-tracking-display); }
     .debug .panel-label { color: #a8a69e; }
     .debug label { color: #d5d2c9; }
     .debug select { border-color: #4b4a45; background: #292925; color: #fffdf8; }
     .debug .status { color: #aaa89f; }
-    .debug pre { max-height: calc(100vh - 310px); margin: 20px 0 0; overflow: auto; border-top: 1px solid #3c3c38; padding: 20px 0 40px; color: #d8f0c5; font: 11px/1.55 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; white-space: pre-wrap; overflow-wrap: anywhere; scrollbar-color: #55554e transparent; }
+    .debug pre { max-height: calc(100vh - 310px); margin: 20px 0 0; overflow: auto; border-top: 1px solid #3c3c38; padding: 20px 0 40px; color: #d8f0c5; font: 11px/1.55 var(--neo-font-mono); white-space: pre-wrap; overflow-wrap: anywhere; scrollbar-color: #55554e transparent; }
 
     .modal { position: fixed; z-index: 20; inset: 0; display: flex; align-items: center; justify-content: center; padding: 18px; background: rgba(27,27,25,.72); }
     .flow { width: min(600px, 100%); max-height: 90vh; overflow: auto; border: 1px solid var(--line); border-radius: 26px; padding: 22px; background: var(--paper); box-shadow: 0 28px 80px rgba(0,0,0,.28); }
-    .flow h2 { margin: 18px 0; font-size: 2rem; letter-spacing: -.045em; }
+    .flow h2 { margin: 18px 0; font-size: 2rem; letter-spacing: var(--neo-tracking-display); }
     .flow h3 { margin: 18px 0 0; }
     .flow label { margin-top: 12px; }
     .option { display: flex !important; grid-template-columns: auto 1fr; align-items: center; gap: 8px; margin: 8px 0; }
@@ -1278,7 +1290,7 @@ function renderLabPage(): string {
     .neo-lab .choice-list button { width: 100%; border: 0; border-bottom: 1px solid var(--line); border-radius: 0; background: white; color: #111b21; padding: 14px; text-align: left; }
     .neo-lab .choice-list small { display: block; margin-top: 4px; color: #667781; }
   </style>
-  <link rel="stylesheet" href="/assets/web/neo-web-system.css?v=20260810-5">
+  <link rel="stylesheet" href="/assets/web/neo-web-system.css?v=20270101-1">
 </head>
 <body class="neo-web neo-lab">
   <div class="site-frame">
@@ -1370,7 +1382,18 @@ function renderLabPage(): string {
   function appendMessageMedia(card,src,kind,alt){if(!src)return;if(kind!=='video'){appendMessageImage(card,src,alt);return}const video=document.createElement('video');video.className='message-video';video.src=src;video.controls=true;video.playsInline=true;video.preload='metadata';video.setAttribute('aria-label',alt);card.prepend(video)}
   function openChoices(message){const list=$('#list-content');list.replaceChildren();$('#list-title').textContent=message.interactive.buttonText;message.interactive.sections.forEach(section=>{appendText(list,'h3',section.title);section.rows.forEach(row=>{const button=document.createElement('button');appendText(button,'strong',row.title);appendText(button,'small',row.description);button.onclick=async()=>{await action(message.id,row.id);$('#list-modal').classList.add('hidden')};list.append(button)})});$('#list-modal').classList.remove('hidden')}
   function catalogueProduct(retailerId){return (state.snapshot?.catalogueProducts||[]).find(product=>product.retailerId===retailerId)}
-  function renderMessage(message,target){const card=document.createElement('div');card.className='message outbound'+((message.messageType==='image'||message.messageType==='video')&&message.interactive?.type==='button'?' media-replies':'');appendText(card,'div',message.body);if(message.mediaPreviewUrl||message.mediaUrl)appendMessageMedia(card,message.mediaPreviewUrl||message.mediaUrl,message.messageType,message.messageType==='video'?'Video sent by Neo':'Image sent by Neo');const i=message.interactive;if(i?.type==='flow'){const b=document.createElement('button');b.textContent=i.buttonText||'Open Flow';b.onclick=()=>openFlow(message.id);card.append(b)}else if(i?.type==='list'){const b=document.createElement('button');b.textContent=i.buttonText;b.onclick=()=>openChoices(message);card.append(b)}else if(i?.type==='cta_url'){const a=document.createElement('a');a.href=i.url;a.textContent=i.buttonText;a.target='_blank';card.append(a)}else if(i?.type==='product'||i?.type==='product_list'){const entries=i.type==='product'?[i.productRetailerId]:i.sections.flatMap(s=>s.productRetailerIds);const products=entries.map(catalogueProduct);const firstProduct=products.find(Boolean);appendMessageImage(card,products.find(product=>product?.imageUrl)?.imageUrl||'/assets/lab/sample-product.webp',firstProduct?.title||'Product preview');entries.forEach((id,index)=>{const productEntry=products[index];const b=document.createElement('button');b.textContent=productEntry?.title||'View product';b.onclick=()=>product(message.id,i.catalogId,id);card.append(b)})}else controlsFor(message).forEach(control=>{const b=document.createElement('button');b.textContent=control.title;b.onclick=()=>action(message.id,control.id);card.append(b)});appendBubbleMeta(card,message.sentAt,'out');target.append(card)}
+  function appendMessageBody(card,body){
+    const entry=${JSON.stringify(appUrl + "/sell")};
+    const lines=body?.split('\\n');
+    if(!lines?.includes(entry)) return appendText(card,'div',body);
+    for(const line of lines){
+      if(line!==entry){appendText(card,'div',line);continue}
+      const link=document.createElement('a');
+      link.href=entry;link.textContent='Open the selling form';link.target='_blank';link.rel='noopener noreferrer';
+      card.append(link);
+    }
+  }
+  function renderMessage(message,target){const card=document.createElement('div');card.className='message outbound'+((message.messageType==='image'||message.messageType==='video')&&message.interactive?.type==='button'?' media-replies':'');appendMessageBody(card,message.body);if(message.mediaPreviewUrl||message.mediaUrl)appendMessageMedia(card,message.mediaPreviewUrl||message.mediaUrl,message.messageType,message.messageType==='video'?'Video sent by Neo':'Image sent by Neo');const i=message.interactive;if(i?.type==='flow'){const b=document.createElement('button');b.textContent=i.buttonText||'Open Flow';b.onclick=()=>openFlow(message.id);card.append(b)}else if(i?.type==='list'){const b=document.createElement('button');b.textContent=i.buttonText;b.onclick=()=>openChoices(message);card.append(b)}else if(i?.type==='cta_url'){const a=document.createElement('a');a.href=i.url;a.textContent=i.buttonText;a.target='_blank';card.append(a)}else if(i?.type==='product'||i?.type==='product_list'){const entries=i.type==='product'?[i.productRetailerId]:i.sections.flatMap(s=>s.productRetailerIds);const products=entries.map(catalogueProduct);const firstProduct=products.find(Boolean);appendMessageImage(card,products.find(product=>product?.imageUrl)?.imageUrl||'/assets/lab/sample-product.webp',firstProduct?.title||'Product preview');entries.forEach((id,index)=>{const productEntry=products[index];const b=document.createElement('button');b.textContent=productEntry?.title||'View product';b.onclick=()=>product(message.id,i.catalogId,id);card.append(b)})}else controlsFor(message).forEach(control=>{const b=document.createElement('button');b.textContent=control.title;b.onclick=()=>action(message.id,control.id);card.append(b)});appendBubbleMeta(card,message.sentAt,'out');target.append(card)}
   const homesPeople=[{id:'homes-mover',phone:'+2348090000111',title:'Homes mover',placeholder:'Try: I’m moving out'},{id:'homes-seeker',phone:'+2348090000112',title:'Homes seeker',placeholder:'Try: i need a place'},{id:'homes-seeker-b',phone:'+2348090000113',title:'Homes seeker B',placeholder:'Try: looking for a two-bedroom flat'}];
   function ensureLabParticipants(){[['+2348090000102',$('#buyer-messages')],['+2348090000101',$('#seller-messages')]].forEach(([phone,target])=>target.dataset.messagesFor=phone);const grid=$('.grid');homesPeople.forEach(person=>{if($('#'+person.id+'-messages'))return;const card=document.createElement('article');card.className='card conversation-card';card.dataset.conversation=person.id;card.dataset.domain='homes';card.innerHTML='<header class="card-head"><img class="chat-avatar" src="/assets/brand/neo/neo-mark.png" alt=""><div class="chat-title"><h3>Neo</h3><p>Homes · '+person.title+'</p></div><span class="presence">online</span></header><div id="'+person.id+'-messages" class="messages" data-testid="lab-'+person.id+'-messages" data-messages-for="'+person.phone+'"></div><form class="composer" data-phone="'+person.phone+'"><input aria-label="'+person.title+' message" data-testid="lab-'+person.id+'-input" placeholder="'+person.placeholder+'" required><button data-testid="lab-send-'+person.id+'">Send</button></form><section class="utility-panel"><p class="utility-title">Homes location & media</p><div class="utility-grid"><form class="lab-location" data-phone="'+person.phone+'"><label>Latitude<input name="latitude" type="number" step="0.000001" value="9.076500" required></label><label>Longitude<input name="longitude" type="number" step="0.000001" value="7.398600" required></label><label>Safe label<input name="name" value="Gwarinpa, Abuja"></label><button type="submit" data-testid="lab-share-location-'+person.id+'">Share location</button></form><form class="lab-media" data-phone="'+person.phone+'"><label>Attachment<select name="mediaType"><option value="image">Photo</option><option value="video">Walkthrough video</option></select></label><label>Caption<input name="caption" value="interior"></label><button type="submit" data-testid="lab-attach-media-'+person.id+'">Attach media</button></form></div></section>';grid.append(card)});}
   function renderMessages(phone,target){const inbound=(state.conversation||[]).filter(m=>m.fromPhoneNumber===phone);const outbound=(state.snapshot.outbound||[]).filter(m=>m.toPhoneNumber===phone);const messages=[...inbound.map(m=>({...m,direction:'in'})),...outbound.map(m=>({...m,direction:'out'}))].sort((a,b)=>a.sentAt.localeCompare(b.sentAt));const follow=target.scrollHeight-target.scrollTop-target.clientHeight<32;const existing=new Map(Array.from(target.children).map(card=>[card.dataset.messageKey,card]));const keys=new Set(messages.map(m=>m.direction+':'+m.id));for(const [key,card]of existing)if(!keys.has(key))card.remove();let previous=null,added=false;for(const m of messages){const key=m.direction+':'+m.id;let card=existing.get(key);if(!card){if(m.direction==='out'){renderMessage(m,target);card=target.lastElementChild}else{card=document.createElement('div');card.className='message';appendText(card,'div',m.displayBody);appendMessageMedia(card,m.mediaPreviewUrl,m.kind,m.kind==='video'?'Video sent in WhatsApp':'Image sent in WhatsApp');appendBubbleMeta(card,m.sentAt,'in');target.append(card)}card.dataset.messageKey=key;added=true}const next=previous?previous.nextSibling:target.firstChild;if(next!==card)target.insertBefore(card,next);previous=card}if(follow&&added)target.scrollTop=target.scrollHeight}

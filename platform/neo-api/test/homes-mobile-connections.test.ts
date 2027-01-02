@@ -1,3 +1,4 @@
+import "./support/block-network";
 import { confirmFixtureRentalCosts } from "./homes-rental-cost-fixture";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";

@@ -3,7 +3,7 @@ import { createHash, timingSafeEqual } from "node:crypto";
 import { insertAuditLogAsync } from "./audit";
 import type { AppDatabase } from "./db";
 import { createSortableId } from "./domain";
-import { isRemoteDeployedEnv, type RuntimeEnv } from "./env";
+import { applicationUrl, isRemoteDeployedEnv, type RuntimeEnv } from "./env";
 import { normalizeNigerianWhatsAppPhone } from "./phone";
 
 export type ClosedBetaPolicy = {
@@ -15,6 +15,7 @@ export type ClosedBetaPolicy = {
   sandboxPayoutsEnabled: boolean;
   allowDurableEnrollments?: boolean;
   allowAnyPhone?: boolean;
+  openStaging?: { signIn?: { origin: string; phoneNumberId: string } };
 };
 
 export type ClosedBetaInbound = {
@@ -38,19 +39,24 @@ export function closedBetaPolicy(env: RuntimeEnv): ClosedBetaPolicy {
 
 export function commerceWhatsAppAccessPolicy(env: RuntimeEnv): ClosedBetaPolicy {
   const providerBeta = closedBetaPolicy(env);
-  const openBeta = Boolean(env.COMMERCE_OPEN_BETA_ENABLED);
+  const openBeta = Boolean(env.COMMERCE_OPEN_BETA_ENABLED) || providerBeta.allowAnyPhone === true;
   return {
     ...providerBeta,
     enabled: providerBeta.enabled || openBeta,
     inviteToken: openBeta ? undefined : providerBeta.inviteToken,
-    allowAnyPhone: openBeta || providerBeta.allowAnyPhone,
+    allowAnyPhone: openBeta,
+    openStaging: providerBeta.allowAnyPhone ? {
+      signIn: env.META_WHATSAPP_PHONE_NUMBER_ID
+        ? { origin: new URL(applicationUrl(env)).origin, phoneNumberId: env.META_WHATSAPP_PHONE_NUMBER_ID } : undefined,
+    } : undefined,
     allowDurableEnrollments: openBeta ? false : providerBeta.allowDurableEnrollments,
   };
 }
 
 export function homesClosedBetaPolicy(env: RuntimeEnv): ClosedBetaPolicy {
   return {
-    enabled: Boolean(env.HOMES_CLOSED_BETA_ENABLED),
+    enabled: Boolean(env.HOMES_CLOSED_BETA_ENABLED) || (env.APP_ENV === "staging" && env.STAGING_OPEN_ACCESS_ENABLED === true),
+    openStaging: env.APP_ENV === "staging" && env.STAGING_OPEN_ACCESS_ENABLED ? {} : undefined,
     phoneNumbers: new Set(env.HOMES_CLOSED_BETA_PHONE_NUMBERS ?? []),
     sandboxLogisticsEnabled: false,
     sandboxPayoutsEnabled: false,

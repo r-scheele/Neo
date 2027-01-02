@@ -71,6 +71,24 @@ test("advisory holders can query and transact with a saturated pool, preserving 
   } finally { release?.(); await db.close(); await observer.close(); }
 });
 
+test("the next caller never gets a connection that PostgreSQL ended", { timeout: 60_000 }, async () => {
+  const db = openTestDatabase();
+  const observer = openDatabase(testPostgresDatabaseUrl());
+  const endConnection = async () => {
+    const { pid } = (await db.queryOne<{ pid: number }>("SELECT pg_backend_pid() AS pid"))!;
+    assert.equal((await observer.queryOne<{ ended: boolean }>("SELECT pg_terminate_backend($1) AS ended", [pid]))?.ended, true);
+  };
+  try {
+    // The error can arrive before the connection closes. That is a matter of timing, so each case runs many times.
+    for (let round = 0; round < 60; round++) {
+      await assert.rejects(db.transaction(endConnection));
+      assert.equal((await db.queryOne<{ one: number }>("SELECT 1 AS one"))?.one, 1, `after a failed commit, round ${round}`);
+      await assert.rejects(db.withAdvisoryLock("ended-connection", endConnection));
+      assert.equal((await db.queryOne<{ one: number }>("SELECT 1 AS one"))?.one, 1, `after a failed unlock, round ${round}`);
+    }
+  } finally { await db.close(); await observer.close(); }
+});
+
 const answers = async (work: Promise<unknown>) => {
   let timer!: ReturnType<typeof setTimeout>;
   const late = new Promise<string>((resolve) => { timer = setTimeout(() => resolve("does not answer"), 3_000); });

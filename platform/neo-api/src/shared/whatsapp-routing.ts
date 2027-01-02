@@ -1,6 +1,7 @@
 import { NEO_REGISTRATION_DOMAIN, NEO_REGISTRATION_EVENTS, NEO_REGISTRATION_TURN } from "../../../../whatsapp/neo-registration/src/registration";
 import { createHash } from "node:crypto";
 
+import { COMMERCE_DEFAULT_ROUTE_ID, COMMERCE_DEFAULT_TENANT_ID, COMMERCE_WHATSAPP_CONTRACT } from "./first-party-routes";
 import { neoBrandForDomain, type NeoBrandId } from "./brand";
 import type { AppEnv, RuntimeEnv } from "./env";
 import type { ProviderCertificationTarget } from "./provider-certification";
@@ -71,10 +72,7 @@ const SUPPORTED_WHATSAPP_VERTICAL_CONTRACTS: Readonly<Record<string, {
   eventContractVersion: VersionedContractId;
   turnContractVersion: VersionedContractId;
 }>> = Object.freeze({
-  commerce: {
-    eventContractVersion: "neo-commerce-provider-events-v1",
-    turnContractVersion: "neo-commerce-whatsapp-turn-v1",
-  },
+  commerce: COMMERCE_WHATSAPP_CONTRACT,
   [NEO_REGISTRATION_DOMAIN]: { eventContractVersion: NEO_REGISTRATION_EVENTS, turnContractVersion: NEO_REGISTRATION_TURN },
   homes: {
     eventContractVersion: "neo-homes-provider-events-v1",
@@ -256,14 +254,13 @@ export function whatsappNumberRouteReleaseTarget(
 function defaultCommerceRoute(env: Pick<RuntimeEnv, "APP_ENV" | "META_WHATSAPP_BUSINESS_ACCOUNT_ID" | "META_WHATSAPP_PHONE_NUMBER_ID" | "META_WHATSAPP_DISPLAY_PHONE_NUMBER" | "META_CREDENTIAL_VERSION">): WhatsAppNumberRouteConfig[] {
   if (!env.META_WHATSAPP_BUSINESS_ACCOUNT_ID || !env.META_WHATSAPP_PHONE_NUMBER_ID) return [];
   return [{
-    routeId: "commerce-primary",
+    routeId: COMMERCE_DEFAULT_ROUTE_ID,
     businessAccountId: env.META_WHATSAPP_BUSINESS_ACCOUNT_ID,
     phoneNumberId: env.META_WHATSAPP_PHONE_NUMBER_ID,
-    tenantId: "neo",
+    tenantId: COMMERCE_DEFAULT_TENANT_ID,
     domain: "commerce",
     environment: env.APP_ENV,
-    eventContractVersion: "neo-commerce-provider-events-v1",
-    turnContractVersion: "neo-commerce-whatsapp-turn-v1",
+    ...COMMERCE_WHATSAPP_CONTRACT,
     displayPhoneNumber: env.META_WHATSAPP_DISPLAY_PHONE_NUMBER ?? "unconfigured",
     credentialProfileId: "commerce-meta-primary",
     credentialVersion: (env.APP_ENV === "staging" ? env.META_CREDENTIAL_VERSION : undefined) ?? "commerce-meta-unversioned",

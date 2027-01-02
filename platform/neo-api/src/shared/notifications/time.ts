@@ -63,3 +63,11 @@ export function nextMonday(now: string, timezone: string) {
   const days = (8 - new Date(day).getUTCDay()) % 7 || 7;
   return localNotificationInstant(day + days * DAY, 0, timezone);
 }
+
+/** Saturday and Sunday in Nigeria. On any other day, the instant Saturday begins there. */
+export function weekendHold(now: string): string | undefined {
+  const { day } = localNotificationTime(now, "Africa/Lagos");
+  const weekday = new Date(day).getUTCDay();
+  if (weekday === 0 || weekday === 6) return;
+  return localNotificationInstant(day + (6 - weekday) * DAY, 0, "Africa/Lagos");
+}

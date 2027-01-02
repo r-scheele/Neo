@@ -17,12 +17,13 @@ These documents define what a person should experience:
 - [User journeys](NEO_USER_JOURNEY.md): buyer, seller, creator, and operations interaction contracts.
 - [Product specification](NEO_SPEC.md): personas, product boundaries, and business rules.
 - [Neo Homes product strategy](NEO_HOMES_PRODUCT_STRATEGY.md): the four-job Homes MVP, WhatsApp/location/media rules, urgency-based monetisation, metrics, and explicit non-goals.
+- [What Neo can do on one turn](turn-capabilities.md): how capabilities are offered, who may use them, and how a message becomes a reply.
 - [Outcome messaging](NEO_OUTCOME_MESSAGING.md): what Neo may claim publicly.
 - [Retention contract](NEO_RETENTION_PLAN.md): guarded post-purchase, reorder, saved-intent, and personalisation rules.
 - [Hybrid supply routing](NEO_HYBRID_SUPPLY_ROUTING.md): native-first discovery, the explicitly limited external-provider handoff, demand evidence, and provider-approval boundary.
 - [Brand system](NEO_BRAND_SYSTEM.md): parent/product identity map, approved assets, Meta account boundary, and review checklist.
 - [Parent landing page](NEO_LANDING_CITY.md): the one-number page, the rule that it names only confirmed features, its design rules and the parked sample chats.
-- [Merchant-system connectors](MERCHANT_SYSTEM_CONNECTORS.md): authority, projection, synchronization, action-safety, and Fisco API-gap contracts.
+- [Merchant-system connectors](MERCHANT_SYSTEM_CONNECTORS.md): authority, projection, synchronization, and action-safety contracts.
 
 When source and a product contract disagree, do not quietly choose one. Verify the intended behavior, fix the mismatch, and update the contract in the same change.
 

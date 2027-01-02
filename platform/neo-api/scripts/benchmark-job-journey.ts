@@ -247,8 +247,7 @@ export async function runJobJourney(scale: Scale) {
 
     /** One attempt through the service and worker. The packet names the matched opening; the task is its own. */
     const attempt = async (job: Job, clock: number, failure?: Failure, lostReply = false) => {
-      const draft = owner.packet();
-      draft.scope.opportunityId = job.id;
+      const draft = owner.packet(undefined, job.id);
       const { id } = await owner.start(draft);
       runs.push(id);
       if (failure === "uncertain" || failure === "rejected" || failure === "captcha" || failure === "otp" || failure === "wrong_receipt") fixture.mode(id, failure);

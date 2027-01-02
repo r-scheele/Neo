@@ -58,6 +58,12 @@ matches and enqueue notifications through the existing authorised path. Both fin
 seeker and lister consent lock and verify the current listing disclosure. Old reviews
 remain unchanged. Retries cannot confirm twice; an expired review needs a fresh receipt.
 
+## Rental cost notices
+
+A published change queues one WhatsApp notice for each person who expressed interest. Like every Homes notice it is
+sent at most once, see [Homes notices are sent at most once](RUNBOOK.md#homes-notices-are-sent-at-most-once).
+An unknown one does not hold back later notices for the same home.
+
 ## Search and thank-you integration
 
 The existing `homes.search.set_budget`, `unresolvedBudgetMinorUnits`, rent fields and
