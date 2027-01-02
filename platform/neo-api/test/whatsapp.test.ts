@@ -30,7 +30,7 @@ import { initiatePayment, mockPaymentProvider, paymentForOrder, type PaymentProv
 import { privacyDeletionRequestForPhone } from "../src/shared/privacy";
 import { reviewForOrder } from "../src/commerce/reviews";
 import { latestPendingShipmentQuote, mockLogisticsProvider, shipmentForOrder, type LogisticsProvider } from "../src/shared/shipments";
-import type { UploadStorage } from "../src/shared/uploads";
+import { UploadStorageTimeoutError, type UploadStorage } from "../src/shared/uploads";
 import { assignSupportCase, isHumanSupportRequest, openSupportCase, openSupportCaseForSession, resumeSupportCase, supportCaseEvents } from "../src/shared/support";
 import { conversationFailureClusters, pendingConversationReviewCases } from "../src/shared/conversation-state";
 import { SEMANTIC_TURN_DELTA_VERSION, type SemanticTurnDelta } from "../src/shared/conversation-policy";
@@ -3494,6 +3494,10 @@ test("seller product photos are privately stored, explicitly chosen, removable, 
     const chosen = await ingestMockWhatsApp(db, "wa-event-product-private-photo-6", "Use this photo", "+2348011111111", { messageType: "interactive", provider, uploadStorage });
     assert.equal(chosen.session.state, "product_creation_confirm");
     assert.match(chosen.outboundMessage?.body ?? "", /Primary photo: Added/);
+    // Storage that does not answer is not a missing photo: the message fails and the queue tries it again.
+    const silent: UploadStorage = { ...uploadStorage, async get() { throw new UploadStorageTimeoutError(); } };
+    await assert.rejects(confirmDraftPublication(db, "wa-event-product-private-photo-silent", "+2348011111111", { provider, uploadStorage: silent }), UploadStorageTimeoutError);
+    assert.equal(await productCount(db), 0);
     const published = await confirmDraftPublication(db, "wa-event-product-private-photo-7", "+2348011111111", { provider, uploadStorage });
     const product = await getProduct(db, published.product?.id ?? "");
     assert.equal(product.status, "published");
@@ -4361,6 +4365,32 @@ test("buyer refund confirmation holds the order without changing payment or call
       disputes: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM return_cases"))?.count,
       reviews: (await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM reviews"))?.count,
     }, beforeCandidate);
+  });
+});
+
+test("a buyer asks for the rest of an order after a chargeback was lost for a part", async () => {
+  await withWhatsAppDb(async (db) => {
+    const fixture = await stageNativeCheckout(db, { assistantGroundedResponseEnabled: true });
+    const created = await fixture.ingest({ eventId: "rest-create", providerMessageId: "rest-create", fromPhoneNumber: fixture.buyerPhone, messageType: "interactive", body: fixture.confirmationId });
+    assert.ok(created.order && created.payment);
+    const now = new Date().toISOString();
+    await db.execute("UPDATE payments SET status = 'partially_refunded', confirmed_at = $1, updated_at = $1 WHERE id = $2", [now, created.payment.id]);
+    await db.execute("UPDATE orders SET status = 'paid', updated_at = $1 WHERE id = $2", [now, created.order.id]);
+    const stage = async (eventId: string) => await fixture.ingest({ eventId, providerMessageId: eventId, fromPhoneNumber: fixture.buyerPhone, messageType: "text", body: `Refund order ${created.order!.orderNumber}` });
+    assert.match((await stage("rest-without-loss")).outboundMessage?.body ?? "", /captured payment is required/);
+    await db.execute(
+      `INSERT INTO payment_adjustment_evidence (id, payment_id, provider, provider_event_id, provider_case_reference, adjustment_type, provider_status, amount, currency, owner_allocation_json, outcome, note, actor_type, actor_id, occurred_at, created_at)
+       VALUES ('rest-loss', $1, 'mock', 'rest-loss', 'rest-loss', 'chargeback', 'lost', 100, 'NGN', '{"merchant":100,"creator":0,"courier":0,"neo":0}', 'applied', 'Lost.', 'provider', 'mock', $2, $2)`, [created.payment.id, now]);
+
+    const staged = await stage("rest-stage");
+    assert.equal(staged.session.state, "order_remedy_confirmation_pending");
+    assert.match(staged.outboundMessage?.body ?? "", /Request refund review for \S+ \(what is left of /);
+    const action = await db.queryOne<{ id: string; payload_digest: string }>("SELECT id, payload_digest FROM pending_actions WHERE action_type = 'request_refund'");
+    const confirmed = await fixture.ingest({ eventId: "rest-confirm", providerMessageId: "rest-confirm", fromPhoneNumber: fixture.buyerPhone, messageType: "interactive", body: `confirm_refund_request:${action!.id}:${action!.payload_digest}` });
+    assert.equal(confirmed.session.state, "buyer_refund_requested");
+    assert.equal(confirmed.order?.status, "refund_requested");
+    assert.match(confirmed.outboundMessage?.body ?? "", /Amount: what is left of /);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM outbox_commands WHERE command_type LIKE '%refund%'"))?.count, 0);
   });
 });
 
@@ -7335,6 +7365,12 @@ test("seller can check payout ledger through WhatsApp", async () => {
     assert.match(payoutRecap.outboundMessage?.body ?? "", /https:\/\/app\.example\.test\/seller\/payouts/);
     assert.match(JSON.stringify(payoutRecap.outboundMessage?.rawPayload), /Continue/);
     assert.match(JSON.stringify(payoutRecap.outboundMessage?.rawPayload), /Close this task/);
+    await db.execute("INSERT INTO financial_operations_alerts (id, alert_type, entity_type, entity_id, severity, message, details_json, status, created_at) VALUES ('payout-question', 'payment_adjustment_held', 'payment', $1, 'critical', 'A question.', '{}', 'open', $2)", [`${confirmed.payment.id}:event`, new Date().toISOString()]);
+    const waiting = await ingestMockWhatsApp(db, "wa-event-seller-payout-waiting", "Hello", "+2348011111111", { appUrl: "https://app.example.test" });
+    assert.match(waiting.outboundMessage?.body ?? "", /on hold\. Neo is checking a refund or chargeback on one of your payments\. That payout can be sent after that\./);
+    const asked = await ingestMockWhatsApp(db, "wa-event-seller-payout-2", "Abeg how much una dey owe me for today?", "+2348011111111", { conversationPlanner: naturalPlanner, appUrl: "https://app.example.test", assistantDialoguePolicyEnabled: true, assistantGroundedResponseEnabled: true });
+    assert.match(asked.outboundMessage?.body ?? "", /on hold\. Neo is checking a refund or chargeback on one of your payments\. That payout can be sent after that\. Payout verification/);
+    await db.execute("DELETE FROM financial_operations_alerts WHERE id = 'payout-question'");
     const closedPayoutTask = await ingestMockWhatsApp(db, "wa-event-seller-payout-close", "Close this task", "+2348011111111", { intent: "unknown", roleContext: "unknown" });
     assert.equal(closedPayoutTask.session.state, "seller_payouts_abandoned");
     assert.match(closedPayoutTask.outboundMessage?.body ?? "", /Closed only this seller payouts/);

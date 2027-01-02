@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { openTestDatabase, runMigrations } from "../src/shared/db";
-import type { UploadStorage } from "../src/shared/uploads";
+import { UploadStorageTimeoutError, type UploadStorage } from "../src/shared/uploads";
+import { drainHomesMediaCleanup } from "../src/homes/homes-media-variants";
 import {
   addHomesListingMedia,
   cancelHomesListingPublication,
@@ -298,6 +299,28 @@ test("Homes accepts a 20 MB walkthrough while keeping photos at 5 MB", async () 
       providerMediaId: "media-too-large-photo", providerMessageId: "wamid.too-large-photo", sourceEventId: "wamid.too-large-photo",
       traceId: "inbox:too-large-photo", file: { contentType: "image/jpeg", fileName: "large.jpg", data: oversizedPhoto },
     }), /photo must be between 1 byte and 5 MB/);
+
+    // An upload that times out may still arrive. Its record lets the cleanup remove the file, but not at once.
+    let state: "times out" | "cannot remove" = "times out";
+    const files = new Set<string>();
+    const failing: UploadStorage = {
+      async get() { return Buffer.alloc(0); },
+      async put(key) { files.add(key); if (state === "times out") throw new UploadStorageTimeoutError(); },
+      async remove(key) { if (state === "cannot remove") throw new UploadStorageTimeoutError(); files.delete(key); },
+    };
+    const photo = Buffer.alloc(100); photo.set([0xff, 0xd8, 0xff]);
+    const send = (sourceEventId: string, expectedVersion: number) => addHomesListingMedia(db, failing, {
+      ...scope, expectedVersion, classification: "interior", provider: "meta", providerMediaId: sourceEventId,
+      providerMessageId: sourceEventId, sourceEventId, traceId: sourceEventId, file: { contentType: "image/jpeg", fileName: "a.jpg", data: photo },
+    });
+    await assert.rejects(() => send("wamid.late-photo", added.listing.version), UploadStorageTimeoutError);
+    state = "cannot remove";
+    await assert.rejects(() => send("wamid.old-version", added.listing.version - 1));
+    assert.equal(files.size, 2);
+    const kept = await db.query<{ storage_key: string }>("SELECT storage_key FROM homes_media_cleanup");
+    assert.deepEqual(kept.map(row => row.storage_key).sort(), [...files].sort());
+    await drainHomesMediaCleanup(db, storage, 20, 0);
+    assert.equal((await db.query("SELECT storage_key FROM homes_media_cleanup")).length, 2, "no cleanup before the file can have arrived");
   } finally {
     await db.close();
   }

@@ -727,6 +727,219 @@ tables it reads first, because 172's expression indexes have no statistics until
 backfill would otherwise plan as nested loops. Migrations are forward-only: do not roll back to a
 release older than 172 once 173 has linked participants.
 
+## Release and rollback of the chargeback holds (#906)
+
+The release before #906 cannot process a first chargeback on an order that the seller prepares or
+the courier has. The message ends in `dead_letter`, nothing is held, nobody is told, and the
+provider's redelivery counts as a duplicate. That release also does not know the holds, and it does
+not store that it asked the courier. So old and new processes must not run at the same time, also
+not for a short while. A rolling deployment does that when the platform starts the new container
+before it stops the old one. The controls are the ones of #866 in `DEPLOY_COOLIFY.md`. When both go
+out together, one pause is enough.
+
+Three rules protect the money and the couriers, also when a step below is forgotten:
+
+- While a refund or chargeback message about a payment is not processed, also one in `dead_letter`,
+  Neo does not send its payout or refund, books no courier for its order, and the seller cannot go
+  on with the order, on the web or in WhatsApp.
+- A booking that was taken before and is not finished is asked again only when Neo stored that it
+  did not ask. An unfinished booking of the older release ends in `reconciling` and waits for staff.
+- A booking that the older release ended stays in `dead_letter`. When the courier may have it, no
+  other booking of its order goes out, also not for a new price, until staff end it.
+
+The queries are in `platform/neo-api/scripts` and only read. Each line ends with the next step:
+`chargeback-messages.sql`, `courier-bookings.sql`, `direct-bookings.sql` and, for a rollback,
+`rollback-check.sql`.
+
+**Before the pause, while Neo still runs**
+
+1. Run `chargeback-messages.sql`, `courier-bookings.sql` and, with #866, its record check. Keep the
+   output as the list of known rows. Look up each case at the provider and each unclear booking at
+   the courier now, so that the pause is short.
+2. List everything that writes to this database: every web and worker application, scheduled task
+   and script. Keep Coolify's raw push auto-deploy disabled throughout and afterwards. Have the
+   release owner record the previous value of `PRODUCTION_AUTOMATIC_DEPLOY_ENABLED` in GitHub's
+   `production-promotion` environment and set it to `false`. Freeze other deployments. Wait for all
+   queued and running production workflows and Coolify deployments to finish before stopping writers.
+   If you cannot confirm this, postpone the release.
+   Look at `LOGISTICS_DELIVERY_MODE` of each application too, now and in the past, but do not change it
+   yet. With `direct`, read "Direct bookings" below before you go on.
+
+**The pause**
+
+3. Press **Stop** on every application in that list, and stop the scripts. Do not press Deploy, Start
+   or Restart yet. While all are off, webhooks are not stored, and whether they come again depends
+   on the provider. If the web runs apart from the worker, stop the worker first and the web last.
+4. Run this from your own database client until it returns no rows. A process that was stopped by
+   force can leave a session behind that still waits for a lock, holds one, or writes. If a row does
+   not go away, stay offline and ask the person who runs the database. Behind a connection pooler,
+   look at the sessions in the pooler too.
+
+   ```sql
+   -- session check
+   SELECT pid, usename, application_name, client_addr, backend_start, state, wait_event_type, left(query, 80) AS query
+   FROM pg_stat_activity
+   WHERE datname = current_database() AND backend_type = 'client backend' AND pid <> pg_backend_pid()
+   ORDER BY backend_start;
+   ```
+
+5. Run the queries of step 1 again and compare them with the known rows. A new or changed row in the
+   record check: do not start either version, and follow "When a row appears" of #866. A new line in
+   the other two is the fault that #906 repairs: look it up as in step 1.
+   Then do the direct check, unless you can show that no application ever ran with `direct`.
+6. For each line of `chargeback-messages.sql` whose next step says so, run
+   `npm run queue:ops -- replay-inbox <inbox_event_id> --actor=<ops-admin-id>`. An opening comes before
+   the result of the same case. This only puts the message back in the queue; nothing processes it
+   during the pause. The applications are off, so start a one-off container of the image that is on
+   the server, with the environment of the application and this command. The command also applies the
+   migrations of its own image, so take the old image. It ends by itself. Then repeat step 4.
+   `courier-bookings.sql` needs no command during the pause: the old image cannot end a booking that
+   is in `dead_letter`.
+
+**Open again**
+
+7. Only when each line of the direct check is closed: deploy the exact authorized release, one
+   application at a time. Never run both versions. The first container starts on the queued work within a
+   second, before anyone can check. At least one application must have `PROCESS_ROLE=all` or `worker`:
+   `web` alone never runs the queue, and bookings, refunds and messages would wait.
+8. When `/ready` answers, wait one minute: a message or a booking that an old worker had in its hands
+   comes after its lease of 30 seconds. Then run the queries of step 1 again and compare them with
+   the known rows. Only these changes are right:
+   - `chargeback-messages.sql`: the lines that you replayed are gone.
+   - `courier-bookings.sql`: a line with `may have it` that was `pending`, `retry` or `processing` is
+     now `reconciling`, or gone because its shipment was saved. A line with `not asked` is gone, waits,
+     or ended in `dead_letter` because its order lost its money. A booking that a seller made after the
+     start is normal work.
+
+   If a query fails, or any other row is new or changed, also a replayed message that failed again:
+   stop all writers immediately, keep automatic deployments disabled, repeat step 4 and find out why
+   before anything starts again. Do not edit records to make a row go away.
+   Then run this. `/ready` answers without a worker too, so it does not prove one. `workers` must be the
+   number of containers with `all` or `worker`, at least 1, and `overdue_bookings` must be 0. If not,
+   Neo is not open yet: repair the worker, and do not go on with step 9.
+
+   ```sql
+   -- worker check
+   SELECT (SELECT COUNT(*) FROM neo_worker_checkpoints
+           WHERE stopped_at IS NULL AND checked_at > now() - INTERVAL '30 seconds') AS workers,
+          (SELECT COUNT(*) FROM outbox_commands WHERE command_type = 'logistics_book' AND status IN ('pending', 'retry')
+             AND next_attempt_at::timestamptz < now() - INTERVAL '1 minute') AS overdue_bookings;
+   ```
+
+9. Compare the provider's refunds and chargebacks of the pause with Neo.
+10. Only after all applications pass their release checks, the comparison is clean and no other
+    deployment is pending may the release owner restore the previous GitHub setting and lift the
+    freeze. Keep Coolify's raw push auto-deploy disabled.
+
+**Direct bookings.** An older release accepts `LOGISTICS_DELIVERY_MODE=direct` in production while
+automated writes are off. It then asks the courier and stores nothing until the answer is there. If the
+answer was lost, Neo does not know that booking. When the seller confirmed again and that went into the
+queue, also for a new price, `courier-bookings.sql` calls it `not asked`, and the first worker of
+either release books a second courier. This release itself always uses the queue.
+
+- **Do not change the setting while Neo runs.** The restart can cut off a booking, and the seller's
+  repeat then goes into the queue, where a worker sends it within a second. In step 5, while everything is
+  off, set it to `outbox` on every application, also on the rollback target.
+- **The direct check** is `direct-bookings.sql`. Run it once before the pause to see how much there is to
+  look up. A line with `DANGER` cannot wait: a worker can send it at any time, so begin the pause. Only
+  the run in step 5 counts, after all sessions are gone.
+- **A WhatsApp confirmation can be tried again without the seller.** When a stop or a lost answer cut it
+  off, its message can still be in the inbox, and a worker of either release may book with it while its
+  price is valid. The line then starts with `DANGER`, also when `queued_bookings` is empty. Do everything
+  else that the line says too. A line without this warning may have reached the courier too: a message
+  whose price is over or whose attempts ran out books nothing by itself, but may have asked before. An older
+  release with `direct` that still runs can ask again after a time-out, so look at the courier for two
+  bookings of one `order_number`.
+- Look for each line at the courier by its `order_number`, the reference of a direct booking. A booking
+  under one of the `queued_references` belongs to the table below. Neo cannot know which orders were
+  asked, so lines that nobody booked are in the list too. Write down the result, and close each line:
+
+| What the courier says about `order_number` | What to do while everything is off |
+| --- | --- |
+| It is not there | The line is closed. A queued booking may go out. |
+| It is there, and can be cancelled | Cancel it there and wait until the courier confirms that. Then the line is closed. |
+| It is there, and must stay | Stay offline. A developer must save it as the shipment of this order. Then the line is gone, and a queued booking ends with that shipment and asks nobody. |
+| No clear answer | Stay offline. The line is open. |
+
+- **While a line is open, start neither release**, also not to give up the release and go back, and no
+  worker "for a moment". No command stops a booking that waits: `reconcile-failed` and `replay-outbox`
+  refuse it. Do not edit the record. A line of an order that is over does not block the start.
+- Compare the courier's own list for the time with `direct` with the saved shipments too. A booking under an
+  `order_number` whose tracking number is not the one of the saved shipment is a duplicate that already
+  happened, and Neo does not show it. Cancel it at the courier.
+
+**Bookings that the courier may have.** This can be done after the release. Look at the courier for the
+`idempotency_key` of each line with `may have it`, and then use `npm run queue:ops --` with one of these
+and `--actor=<ops-admin-id>`:
+
+| What the courier says | `reconciling` | `dead_letter` |
+| --- | --- | --- |
+| It is there, and the line names the answer | `reconcile-succeeded <id> --note=<reason>` | Does not happen |
+| It is there, and Neo has no answer | Leave it. A developer must help. | Leave it. A developer must help. |
+| It is not there, and should go out | `replay-outbox <id>` | `replay-outbox <id>` |
+| It is not there, and should not go out | `reconcile-failed <id> --note=<reason>` | `reconcile-failed <id> --note=<reason>` |
+
+- `reconcile-failed` sends nothing. A new price of the same order that waited for it goes out at its
+  next look, within 10 minutes. With `replay-outbox` the old one goes out, and the new one ends
+  with the same shipment. A replay after a wrong look books a second courier.
+- No command can enter a tracking number that Neo did not store. Until a developer helps, Neo books
+  no courier for this order.
+- A `dead_letter` line with `not asked` blocks nothing. The seller's pages offer no new price once one
+  is confirmed, so that booking goes out only after `replay-outbox`.
+
+What a replay of a message does, and what it cannot do:
+
+| The case now | A replay |
+| --- | --- |
+| Open, payout not sent | Cancels a queued payout, puts the money on hold and tells operations. A win releases it, a loss takes its part. |
+| Open, payout sent | Opens the case and tells operations. The money is gone; a loss becomes a debt of the seller. |
+| Won or lost since, or on hold already | Holds nothing more and changes no amount. The payment is no longer blocked by this message. |
+
+- A replay never sends, returns or collects money. A courier that was booked meanwhile stays booked.
+- Neo knows only what the provider sent. If a result was lost as well, the case looks open here, and
+  the money stays on hold until the provider sends the result again.
+- Nobody is told when a message ends in `dead_letter`. Run the first query again after some days.
+- No command drops a message without processing it.
+
+**The price of a booking that waited.** A price of the courier is valid for 15 minutes, and only the
+seller's confirmation checks that. A booking that waited goes out for the price that the seller
+confirmed, however old it is. `price_valid_until` in the second query shows it. When the courier then
+asks another price, Sendbox bookings end in `reconciling` and need staff. No command cancels a
+booking that waits.
+
+**Rollback**
+
+The older release does not know a hold on an order that goes on. Its seller pages and WhatsApp let the
+seller prepare the order, complete it, and send a courier, while the chargeback is open. It also asks
+the courier again for a booking that is not clear, or for a new price beside it. No setting
+prevents that, so `rollback-check.sql` decides:
+
+- **No line:** the older release may start, if the direct check is closed too. This query does not know
+  direct bookings, and it leaves out a queued booking that no worker had yet.
+- **Any line:** it may not. Do the next step of each line with this release, and check again. An open
+  chargeback can take weeks, and nothing ends it but its result. Until then a rollback is not
+  possible: repair the fault with a new release.
+
+1. Run it before the pause. A line of work in progress goes away by itself. With any other line, do not
+   begin.
+2. Do steps 1 to 4 above. The rollback target is then the exact authorized release. While everything is
+   off, set its `LOGISTICS_DELIVERY_MODE` to `outbox`. With `direct` it asks without a record again.
+3. Run it again, the record check of #866, and the direct check. With a line of `rollback-check.sql`
+   now, start this release again, not the older one. With a new or changed row in the record check, or an
+   open line in the direct check, start neither. A line that you closed before stays closed, and an order
+   whose `first_price_at` is after the start of this release has no direct booking.
+4. Do steps 7 to 10 above with the rollback target, also the worker check. A target from before
+   `neo_worker_checkpoints` writes no heartbeat, so `workers` stays 0. Then look at `PROCESS_ROLE` in the
+   running container instead, and `overdue_bookings` must still be 0. In step 8,
+   `rollback-check.sql` must have no line whose `created_at` is before the start. If it has one: stop all
+   writers immediately, keep automatic deployments disabled, repeat step 4 of the release and start this
+   release again.
+5. From then on the older release loses new first chargebacks again. Run `chargeback-messages.sql` every
+   day, and have a person look at the order and the payout of each line. The next release needs all
+   steps of this section again.
+
+There is no migration to undo.
+
 ## Neo Core model budgets
 
 Set `NEO_MODEL_BUDGET` to a JSON object to enable model calls for workspace

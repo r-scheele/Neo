@@ -14,7 +14,7 @@ import { resolveHomesMobileSession } from "../src/homes/homes-mobile-auth";
 import { saveProfilePhoto } from "../src/homes/homes-profile-photo";
 import { deleteHomesParticipantData } from "../src/homes/homes-privacy";
 import { drainHomesMediaCleanup } from "../src/homes/homes-media-variants";
-import type { UploadStorage } from "../src/shared/uploads";
+import { UploadStorageTimeoutError, type UploadStorage } from "../src/shared/uploads";
 
 const env = { APP_ENV: "test", APP_URL: "http://localhost", PROCESS_ROLE: "web", MOCK_WHATSAPP_PROVIDER: true, MOCK_AI_PROVIDER: true, MOCK_PAYMENT_PROVIDER: true, MOCK_LOGISTICS_PROVIDER: true, MOCK_IDENTITY_PROVIDER: true, MOCK_UPLOAD_PROVIDER: true, AUTH_SESSION_SECRET: "photo-test-only-secret" } as RuntimeEnv;
 
@@ -24,7 +24,8 @@ test("canonical profile photo validates bytes, strips metadata, isolates owners 
   await runMigrations(db);
   const objects = new Map<string, Buffer>();
   let fail = false;
-  const storage: UploadStorage = { async get(key) { const data = objects.get(key); if (!data) throw new Error("missing object"); return data; }, async put(key, file) { if (fail) throw new Error("injected storage failure"); objects.set(key, file.data); }, async remove(key) { objects.delete(key); } };
+  let late = false;
+  const storage: UploadStorage = { async get(key) { const data = objects.get(key); if (!data) throw new Error("missing object"); return data; }, async put(key, file) { if (fail) throw new Error("injected storage failure"); objects.set(key, file.data); if (late) throw new UploadStorageTimeoutError(); }, async remove(key) { objects.delete(key); } };
   const server = createAppServer({ db, env, uploadStorage: storage });
   await new Promise<void>(resolve => server.listen(0, "127.0.0.1", resolve));
   const base = `http://127.0.0.1:${(server.address() as AddressInfo).port}`;
@@ -82,6 +83,19 @@ test("canonical profile photo validates bytes, strips metadata, isolates owners 
     assert.equal((await (await get("/api/homes/auth/session", a.token)).json() as any).user.imageUrl, current);
     assert.equal((await get(current, a.token)).status, 200);
     fail = false;
+    // The store times out and the file arrives anyway: a clear answer, the old photo stays, and the cleanup finds the file.
+    late = true;
+    const unanswered = await send("/api/homes/me/profile/photo", upload, a.token);
+    late = false;
+    assert.equal(unanswered.status, 503);
+    assert.equal((await unanswered.json() as any).error, "upload_storage_timeout");
+    assert.equal((await get(current, a.token)).status, 200);
+    assert.equal(objects.size, 2);
+    await drainHomesMediaCleanup(db, storage, 20, 0);
+    assert.equal(objects.size, 2, "no cleanup before the file can have arrived");
+    await db.execute("UPDATE homes_media_cleanup SET created_at=$1", ["2020-01-01T00:00:00Z"]);
+    await drainHomesMediaCleanup(db, storage, 20, 0);
+    assert.equal(objects.size, 1);
     const authenticatedBeforeUpload = await resolveHomesMobileSession(db, { token: a.token });
     assert.ok(authenticatedBeforeUpload);
     assert.equal((await send("/api/homes/auth/sign-out", {}, a.token)).status, 200);

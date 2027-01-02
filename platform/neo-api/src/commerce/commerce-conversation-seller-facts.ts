@@ -142,6 +142,7 @@ export type SellerPayoutSummaryToolFact = {
   totals: Partial<Record<"pending" | "eligible" | "held" | "processing" | "paid" | "failed", number>>;
   heldBalance: number;
   availableBalance: number;
+  waitingReason?: string;
   eligibilityStatus: "not_started" | "ineligible" | "pending_review" | "cooling" | "eligible" | "rejected" | "revoked";
   eligibilityReason: string;
   coolingUntil?: string;

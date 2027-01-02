@@ -10,7 +10,8 @@ import assert from "node:assert/strict";
 import test from "node:test";
 
 import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl } from "../src/shared/db";
-import type { UploadStorage } from "../src/shared/uploads";
+import { drainHomesMediaCleanup } from "../src/homes/homes-media-variants";
+import { UploadStorageTimeoutError, type UploadStorage } from "../src/shared/uploads";
 import { createOrResumeHomesListingDraft, findOpenHomesListing } from "../src/homes/homes-listings";
 import {
   addHomesMobileListingMedia,
@@ -472,6 +473,19 @@ test("MV-L6 keeping the listing private, removing private media and withdrawing 
 
     draft = await removeHomesMobileListingMedia(db, storage, session, { listingId: draft.id, mediaId: added.media.id });
     assert.equal(draft.media[0]?.status, "removed");
+    assert.equal(stored.size, 0);
+    assert.equal((await db.query("SELECT storage_key FROM homes_media_cleanup")).length, 0);
+
+    // Storage that does not answer keeps no photo in the listing, and the file is removed later.
+    const late = await addHomesMobileListingMedia(db, storage, session, {
+      listingId: draft.id, expectedVersion: draft.version, classification: "surroundings", clientMediaId: "around-2",
+      file: { contentType: "image/jpeg", data: jpegBytes, fileName: "around.jpg" },
+    });
+    const silent: UploadStorage = { ...storage, async remove() { throw new UploadStorageTimeoutError(); } };
+    draft = await removeHomesMobileListingMedia(db, silent, session, { listingId: draft.id, mediaId: late.media.id });
+    assert.ok(draft.media.every(media => media.status === "removed"));
+    assert.equal(stored.size, 1);
+    assert.equal(await drainHomesMediaCleanup(db, storage, 20, 0), 1);
     assert.equal(stored.size, 0);
 
     // A staged review can be cancelled back to a private draft.
