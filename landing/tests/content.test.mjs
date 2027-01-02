@@ -103,9 +103,6 @@ test("every landing asset the page references exists", () => {
   const paths = new Set([...html.matchAll(/\/assets\/landing\/city\/([\w./-]+)/g)].map((match) => match[1]));
   assert.ok(paths.has("og-neo-city.jpg"));
   for (const path of paths) assert.ok(existsSync(new URL(`../city/${path}`, import.meta.url)), `${path} is referenced but missing`);
-  const fonts = new Set([html, notFound].flatMap((page) => [...page.matchAll(/\/assets\/fonts\/([\w./-]+\.woff2)/g)].map((match) => match[1])));
-  assert.equal(fonts.size, 2);
-  for (const font of fonts) assert.ok(existsSync(new URL(`../../platform/neo-api/assets/fonts/${font}`, import.meta.url)), `font ${font} missing`);
 });
 
 test("the pages keep to the house rules that can be read from the source", () => {
@@ -115,24 +112,20 @@ test("the pages keep to the house rules that can be read from the source", () =>
   const [parentCss, notFoundCss] = [html, notFound].map((page) => page.match(/<style>([\s\S]*?)<\/style>/)[1]);
   for (const css of [parentCss, notFoundCss]) {
     assert.doesNotMatch(css, /gradient|text-transform|border-(?:left|right|inline)|border-width|inset -?[3-6]px|infinite|transition: all/);
-    assert.equal(css.match(/font-display: swap/g).length, css.match(/url\("\/assets\/fonts/g).length);
-    for (const [, value] of css.matchAll(/font: ([^;]+);/g)) assert.match(value, /inherit$|var\(--(?:display|body)\)$/);
-    assert.deepEqual(new Set([...css.matchAll(/font-family: ([^;]+);/g)].map((match) => match[1])), new Set(["Ojuju", '"Source Sans 3"', '"Neo fallback"', ...(css === parentCss ? ["var(--display)"] : [])]));
-    assert.match(css, /--display: Ojuju, "Neo fallback",/);
-    assert.match(css, /--body: "Source Sans 3", "Neo fallback",/);
+    // One type system: the server replaces this line with shared/typography.ts. Pages add no face of their own.
+    assert.equal(css.match(/\/\* __NEO_TYPOGRAPHY__ \*\//g).length, 1);
+    assert.doesNotMatch(css, /@font-face|font-family:|\/assets\/fonts/);
+    for (const [, value] of css.matchAll(/font: ([^;]+);/g)) assert.match(value, /inherit$|var\(--neo-font-sans\)$/);
     assert.match(css, css === parentCss ? /a:active, summary:active \{ opacity/ : /a:active \{ opacity/, "every control answers a press");
     assert.match(css, /prefers-reduced-motion: reduce/);
     const rules = css.slice(css.indexOf("}", css.indexOf(":root")));
     assert.doesNotMatch(rules, /#[0-9a-f]{3,8}\b|rgb|hsl/i, "colours come from the named tokens");
-    assert.deepEqual([...rules.matchAll(/font(?:-weight)?: (\d+)/g)].map((match) => match[1]).filter((weight) => !["400", "700"].includes(weight)), []);
+    assert.deepEqual([...rules.matchAll(/font(?:-weight)?: (\d+)/g)].map((match) => match[1]), [], "weights come from the named tokens");
   }
-  for (const page of [html, notFound]) assert.match(page, /<link rel="preload" href="\/assets\/fonts\/ojuju\/Ojuju\.woff2"/);
-  const fallback = /@font-face \{ font-family: "Neo fallback";[^}]+\}/;
-  assert.equal(notFoundCss.match(fallback)[0], parentCss.match(fallback)[0]);
   // The 404 page repeats a few tokens because it loads nothing else.
-  const tokens = (css) => new Map([...css.matchAll(/(--[a-z-]+): (#[0-9a-f]{6}|[^;{}]*sans-serif);/g)].map((match) => [match[1], match[2]]));
+  const tokens = (css) => new Map([...css.matchAll(/(--[a-z-]+): (#[0-9a-f]{6});/g)].map((match) => [match[1], match[2]]));
   const shared = tokens(notFoundCss);
-  assert.equal(shared.size, 7);
+  assert.equal(shared.size, 5);
   shared.delete("--action-hover"); // only the 404 page has an ink button
   for (const [name, value] of shared) assert.equal(value, tokens(parentCss).get(name), `${name} differs on the 404 page`);
 });

@@ -2,17 +2,16 @@ import { PUBLIC_PAGE_HEAD, PUBLIC_PAGE_STYLES } from "./public-page";
 
 const LEGAL_PAGE_STYLES = `
     .legal { padding-block: var(--s7) var(--s8); }
-    .legal h1 { font-size: clamp(2.5rem, 1.9rem + 2.6vw, 4rem); line-height: 1.08; }
-    .legal .lede { max-width: 48ch; margin-top: var(--s5); font-size: 1.25rem; line-height: 1.45; }
+        .legal .lede { max-width: 48ch; margin-top: var(--s5); font-size: var(--neo-text-lead); line-height: 1.4; }
     .legal .effective { margin-top: var(--s3); color: var(--text-muted); }
     .legal section { margin-top: var(--s7); }
-    .legal h2 { font-size: 1.375rem; }
+    .legal h2 { font-size: var(--neo-text-subhead); }
     .legal section > :not(h2) { max-width: var(--measure); margin: var(--s3) 0 0; }
     .legal section > p + p { margin-top: var(--s4); }
     .legal ul, .legal ol { padding-left: 1.4em; }
     .legal li + li { margin-top: var(--s3); }
     .legal li::marker { color: var(--text-muted); }
-    .said { display: inline-block; margin-block: 0.15em; padding: 0.12em 0.6em 0.18em; border-radius: 0.7em 0.7em 0.15em 0.7em; background: var(--bubble); font-weight: 600; }
+    .said { display: inline-block; margin-block: 0.15em; padding: 0.12em 0.6em 0.18em; border-radius: 0.7em 0.7em 0.15em 0.7em; background: var(--bubble); font-weight: var(--neo-weight-strong); }
     @media (min-width: 60em) {
       .legal { padding-block: var(--s8) var(--s9); }
       .legal section { display: grid; grid-template-columns: minmax(0, 20rem) minmax(0, 1fr); column-gap: var(--s8); margin-top: var(--s8); }
