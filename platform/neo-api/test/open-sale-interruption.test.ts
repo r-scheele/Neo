@@ -108,7 +108,10 @@ for (const between of [...TALK, "Remind me in 2 hours to call Mum"]) test(`a pri
   await send(phone, between, label(between));
   await send(phone, revised.id("Save private draft"), { tap: true });
   await send(phone, between, label(between));
-  assert.match((await send(phone, "Actually make it ₦320k.")).text, /320,000/);
+  const asked = await send(phone, "Actually make it ₦320k.");
+  assert.match(asked.text, /₦330,000\.00 to ₦320,000\.00\nNothing has changed yet/);
+  assert.deepEqual(await drafts(phone), [{ price: 33000000, state: "draft" }], "a saved price changes only on confirmation");
+  await send(phone, asked.id("Make this change"), { tap: true });
   assert.deepEqual(await drafts(phone), [{ price: 32000000, state: "draft" }]);
 });
 
@@ -128,7 +131,7 @@ test("a price said during a search is not taken as the sale's price", async () =
   await send(phone, preview.id("Save private draft"), { tap: true });
   assert.deepEqual(await drafts(phone), [{ price: 35000000, state: "draft" }]);
   // Using the sale again makes it the subject again.
-  assert.match((await send(phone, "Actually make it ₦330k.")).text, /iPhone 13 .*330,000/);
+  assert.match((await send(phone, "Actually make it ₦330k.")).text, /iPhone 13 .*\nPrice: ₦350,000\.00 to ₦330,000\.00/);
 });
 
 for (const between of ["Hello", "I no want again", "My listings", "Remind me in 2 hours to call Mum", "Show my reminders",

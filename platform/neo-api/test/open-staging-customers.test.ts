@@ -771,8 +771,11 @@ test("signed private sale previews, saves with consent, edits and confirms disca
   assert.match((await send("Actually make it ₦330k.")).text, /330,000/);
   assert.match((await send("It’s 256GB.")).text, /256GB/);
   assert.match((await send("The battery health is 89%.")).text, /89%/);
-  const edited = await send("There’s a small crack at the back.");
-  assert.match(edited.text, /small crack at the back/);
+  const asked = await send("There’s a small crack at the back.");
+  assert.match(asked.text, /Price: ₦350,000\.00 to ₦330,000\.00\nStorage: 128GB to 256GB\nBattery: not set to 89%\nFaults: not set to a small crack at the back\nNothing has changed yet/);
+  assert.equal((await drafts())[0].facts.priceKobo, 35000000, "nothing is saved before the person agrees");
+  const edited = await send(button(asked, "Make this change"));
+  assert.match(edited.text, /256GB · used · ₦330,000\.00 .*small crack at the back/);
   await send(old);
   const review = await send(button(edited, "Review listing"));
   assert.ok(review.text.includes(source.APP_URL + "/sell/items/"));
