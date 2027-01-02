@@ -47,6 +47,7 @@ test("shop work is offered only to someone who owns a shop, and commerce does no
     assert.doesNotMatch(text, /planner for buying and selling/);
   }
   const text = plannerInstructions(shopper);
+    assert.match(text, /place to stay or live in is not a product/, "said even where Homes is not offered");
   for (const intent of SHOP_INTENTS) assert.doesNotMatch(text, new RegExp(intent));
   assert.match(plannerInstructions(owner), /they are also an ordinary customer/);
 });

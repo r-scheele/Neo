@@ -322,6 +322,10 @@ search with web links and the person sends only “watch the price for me” (or
   saves only after **Confirm**. No price is filled in. A saved request is not price monitoring: nothing checks that page.
 - Match alerts stay a separate choice with its own consent, shown only where alerts are open.
 
+The planner is also told that a place to stay or live in is not a product, and that a short let, hotel or hostel is
+answered as a question, so such a search offers no item. Things for such a place, such as hotel bedsheets, are products. This is an instruction to the model: how often the live model follows
+it is not measured, and the Native route does not read it.
+
 Only an answer that was sent counts: one still queued, failed or replaced offers nothing. Home searches are not offered as
 items. A message the planner did not understand, a forwarded one, or any later reply
 from Neo leaves nothing to offer. The product comes from the planner reading already made for the search, so there is no
