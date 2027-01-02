@@ -95,7 +95,7 @@ async function workspace(phoneNumber: string) {
   return { workspaceId: ws.id, actorUserId: user.id, environment: "test" as const };
 }
 
-test("concurrent WhatsApp workspaces share allowance without retrying a counted receipt", async () => {
+test("concurrent WhatsApp workspaces count shared volume and price billed messages in full", async () => {
   const [a, b] = [await workspace("+2348030517002"), await workspace("+2348030517003")];
   await addRate("whatsapp-utility", { provider: "meta", product: "whatsapp", model: "", operation: "send",
     market: "ZZ", category: "utility", unit: "message" }, date,
@@ -106,10 +106,12 @@ test("concurrent WhatsApp workspaces share allowance without retrying a counted 
     recordWhatsAppCost(db, { ...input, ...a, receiptRef: "notification-a" }),
     recordWhatsAppCost(peer, { ...input, ...b, receiptRef: "notification-b" }),
   ]);
-  assert.deepEqual([first.amount_minor, second.amount_minor].sort(), ["0.000000000000000000", "25.000000000000000000"]);
+  assert.deepEqual([first.amount_minor, second.amount_minor], ["25.000000000000000000", "25.000000000000000000"]);
+  assert.equal(Number((await db.queryOne<{ quantity: string }>(
+    "SELECT quantity FROM neo_cost_volumes WHERE bucket_key LIKE '%meta-fixture%'"))!.quantity), 2);
   await assert.rejects(recordWhatsAppCost(db, { ...input, ...a, attemptId: "different", receiptRef: "notification-b" }), { code: "23505" });
   assert.equal((await recordWhatsAppCost(db, { ...input, ...a, receiptRef: "notification-a" })).id, first.id);
-  assert.equal((await recordWhatsAppCost(db, { ...input, ...a, occurredAt: next, attemptId: "next-month" })).amount_minor, "0.000000000000000000");
+  assert.equal((await recordWhatsAppCost(db, { ...input, ...a, occurredAt: next, attemptId: "next-month" })).amount_minor, "25.000000000000000000");
 });
 
 test("metered model settlements price cached input independently and leave unknown outcomes pending", async () => {
@@ -307,7 +309,7 @@ test("M2 WhatsApp can reconcile a pending attempt with the same receipt", async 
   await recordWhatsAppCost(db, { ...input, billing: "unknown", outcome: "unknown" });
   const actual = await recordWhatsAppCost(db, { ...input, billing: "billable", outcome: "success" });
   assert.equal(actual.state, "actual");
-  assert.equal(actual.amount_minor, "0.000000000000000000");
+  assert.equal(actual.amount_minor, "25.000000000000000000");
   assert.equal((await recordWhatsAppCost(db, { ...input, billing: "billable", outcome: "success" })).id, actual.id);
 });
 

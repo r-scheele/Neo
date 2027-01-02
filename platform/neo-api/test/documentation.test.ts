@@ -54,8 +54,8 @@ test("documentation renders home, every deep page, and a branded 404", () => {
 
   const runtime = documentationResponseForPath(env, "/docs/runtime-topology", { localPrefix: true });
   assert.match(runtime.body, /cdn\.jsdelivr\.net\/npm\/mermaid/);
-  // The digit in the name needs quotes, or the browser drops the font and cuts the diagram labels off.
-  assert.match(runtime.body, /fontFamily:"'Source Sans 3'/);
+  // Diagram labels are measured with the same face the page uses, or the browser cuts them off.
+  assert.match(runtime.body, /fontFamily:"-apple-system, BlinkMacSystemFont,/);
   // Shrinking a wide diagram to fit makes its text unreadable, so wide ones scroll in their frame instead.
   for (const kind of ["flowchart", "sequence", "state"]) assert.ok(runtime.body.includes(`${kind}:{useMaxWidth:false}`));
   assert.match(runtime.body, /<div class="table-scroll" tabindex="0"[^>]*><table>/);

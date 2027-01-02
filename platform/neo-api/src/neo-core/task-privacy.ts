@@ -25,6 +25,7 @@ async function erasureRoots(db: AppDatabase, participantId: string, homesOrigin?
 }
 
 async function stopRoots(db: AppDatabase, roots: readonly string[], requestId: string, now: string) {
+  if (!roots.length) return;
   await db.execute(
     `UPDATE neo_tasks SET state = 'cancelled', state_version = state_version + 1, operation = 'erase',
        actor_kind = 'system', actor_id = NULL, reason_code = 'erasure', event_key = $2, request_fingerprint = NULL,
@@ -33,6 +34,7 @@ async function stopRoots(db: AppDatabase, roots: readonly string[], requestId: s
      WHERE id = ANY($1::text[]) AND NOT neo_task_terminal(state)`,
     [roots, `erasure:${requestId}`, now],
   );
+  await db.queryOne("SELECT neo_task_wake_erase_subtrees($1::text[])", [roots]);
 }
 
 export async function hasTaskErasureStarted(db: AppDatabase, participantId: string, requestId: string): Promise<boolean> {

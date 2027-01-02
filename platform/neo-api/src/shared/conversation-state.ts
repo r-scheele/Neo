@@ -5,7 +5,9 @@ import {
   COMMERCE_CONVERSATION_DOMAIN_ADAPTER_VERSION,
   COMMERCE_CONVERSATION_TOOL_REGISTRATION,
 } from "../commerce/commerce-conversation-tools";
+import { validFocus, type ConversationFocus } from "./conversation-focus";
 import type { AppDatabase } from "./db";
+import { WITHHELD_IDENTITY_MESSAGE, WITHHELD_MESSAGE } from "./secret-redaction";
 import type { GroundedBuyerDiscoveryResponse } from "./conversation-response";
 import {
   applyDomainPlannerDecision,
@@ -137,6 +139,8 @@ export type ConversationEntities = {
   minimumPriceNaira?: number;
   maximumPriceNaira?: number;
   orderReference?: string;
+  /** What else someone wants in a home, apart from its area, size and rent. */
+  otherWishes?: string;
   requestedVariants?: Array<{
     size?: string;
     colour?: string;
@@ -158,6 +162,7 @@ export type ConversationCartItem = {
 };
 
 export type CommerceSessionState = {
+  focus?: ConversationFocus;
   buyer: {
     productQuery?: string;
     colour?: string;
@@ -282,6 +287,8 @@ export type ConversationReviewCase = {
   createdAt: string;
 };
 
+export const COMMERCE_PLANNER_SCHEMA_VERSION = "neo-whatsapp-conversation-plan-v6" as const;
+
 export const COMMERCE_CONVERSATION_STATE_CONTRACT = defineDomainConversationContract<
   "commerce",
   CommerceSessionState,
@@ -291,7 +298,7 @@ export const COMMERCE_CONVERSATION_STATE_CONTRACT = defineDomainConversationCont
   schemaVersion: "neo-domain-conversation-contract-v1",
   domain: "commerce",
   adapterVersion: COMMERCE_CONVERSATION_DOMAIN_ADAPTER_VERSION,
-  plannerContractVersion: "neo-whatsapp-conversation-plan-v4",
+  plannerContractVersion: COMMERCE_PLANNER_SCHEMA_VERSION,
   stateSchemaVersion: COMMERCE_SESSION_STATE_SCHEMA_VERSION,
   createState: createCommerceSessionState,
   reduceDecision: reduceCommerceConversationDecision,
@@ -325,6 +332,7 @@ function reduceCommerceConversationDecision(
   now: string,
 ): CommerceSessionState {
   const next = structuredClone(current ?? createCommerceSessionState(now));
+  if (!validFocus(next.focus, now)) delete next.focus;
   next.buyer.activeProductIds ??= [];
   next.buyer.cart ??= [];
   next.buyer.requestedVariants ??= [];
@@ -388,6 +396,7 @@ function synchronizeCommerceState(
   input: CommerceSessionStateUpdate,
 ): CommerceSessionState {
   const next = structuredClone(state);
+  if (!validFocus(next.focus, input.now)) delete next.focus;
   if (input.recommendations) next.buyer.activeProductIds = unique(input.recommendations.map((item) => item.productId));
   if (input.selected) next.buyer.selectedVariantId = input.selected.variantId;
   if (input.cartItems) {
@@ -420,7 +429,8 @@ export function buyerSearchQuery(body: string | undefined, state: CommerceSessio
     state.buyer.size ? `size ${state.buyer.size}` : undefined,
     priceConstraint,
     state.buyer.location ? `in ${state.buyer.location}` : undefined,
-    state.buyer.deliveryTiming,
+    // Every search word must match a product. These two only rank results, so "yesterday" or "by Friday" stays out.
+    state.buyer.deliveryTiming?.match(/\b(?:today|tomorrow)\b/i)?.[0],
   ].filter((value): value is string => Boolean(value?.trim()));
 
   if (parts.length > 0) return unique(parts.map((part) => part.trim())).join(" ");
@@ -629,10 +639,12 @@ async function conversationReviewCases(db: AppDatabase, limit: number, failuresO
      JOIN message_events AS messages ON messages.id = decisions.message_event_id
      LEFT JOIN conversation_quality_reviews AS reviews ON reviews.decision_id = decisions.id
      WHERE reviews.id IS NULL
+       AND COALESCE(messages.body, '') NOT IN ($2, $3)
        ${failuresOnly ? "AND decisions.failure_flags_json <> '[]'" : ""}
      ORDER BY decisions.created_at ASC
      LIMIT $1`,
-    [Math.max(1, Math.min(500, Math.trunc(limit)))],
+    // These cases are graded by a model, so a withheld message is never one of them.
+    [Math.max(1, Math.min(500, Math.trunc(limit))), WITHHELD_MESSAGE, WITHHELD_IDENTITY_MESSAGE],
   );
 
   return rows.map((row) => ({

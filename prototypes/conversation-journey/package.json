@@ -1,0 +1,12 @@
+{
+  "name": "neo-conversation-journey-prototype",
+  "private": true,
+  "type": "module",
+  "description": "Isolated benchmark. Not a workspace and not part of any Neo runtime.",
+  "dependencies": {
+    "@langchain/core": "1.5.7",
+    "@langchain/langgraph": "1.8.2",
+    "@langchain/langgraph-checkpoint-postgres": "1.3.0",
+    "zod": "4.4.3"
+  }
+}

@@ -24,6 +24,24 @@ export interface AppDatabase {
   close(): Promise<void>;
 }
 
+const reservedConnection = new AsyncLocalStorage<number>();
+
+/**
+ * Binds work that must commit while its caller still holds a connection. It runs outside the caller's
+ * transaction, on the one connection kept for this, so it never waits for the shared pool. After `limitMs`
+ * the caller gets a lock timeout (55P03), whatever the work is waiting for, and its connection is closed.
+ */
+export function bindReservedConnection<T>(action: () => Promise<T>, limitMs = 10_000): () => Promise<T> {
+  return AsyncLocalStorage.bind(async () => {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const expired = new Promise<never>((_resolve, reject) => {
+      timer = setTimeout(() => reject(Object.assign(new Error("Reserved database work exceeded its deadline."), { code: "55P03" })), limitMs);
+    });
+    try { return await Promise.race([reservedConnection.run(performance.now() + limitMs, action), expired]); }
+    finally { clearTimeout(timer); }
+  });
+}
+
 const MIGRATIONS_DIR = resolve(process.cwd(), "db/migrations");
 
 export type OpenDatabaseOptions = {
@@ -149,6 +167,7 @@ class PostgresDatabase implements AppDatabase {
   readonly #advisory = new AsyncLocalStorage<{ lockId: string; operations: Promise<void> }>();
   readonly #pending = new Map<string, { resolve(value: WorkerResponse): void; reject(error: Error): void }>();
   readonly #ready: Promise<WorkerResponse>;
+  #exited = false;
   #physicalUrl: string;
 
   constructor(databaseUrl: string, private readonly schema?: string, dropSchemaOnClose = Boolean(schema)) {
@@ -161,9 +180,11 @@ class PostgresDatabase implements AppDatabase {
       this.#pending.delete(response.requestId);
       response.ok ? pending.resolve(response) : pending.reject(workerError(response));
     });
-    this.#worker.on("error", (error) => {
-      for (const pending of this.#pending.values()) pending.reject(error instanceof Error ? error : new Error(String(error)));
-      this.#pending.clear();
+    this.#worker.on("error", (error) => this.#rejectPending(error instanceof Error ? error : new Error(String(error))));
+    // Closing ends the worker. A request it has not answered by then never will be, so it must not be left waiting.
+    this.#worker.on("exit", () => {
+      this.#exited = true;
+      this.#rejectPending(closedError());
     });
     this.#ready = this.#async({ operation: "init", databaseUrl, schema, dropSchemaOnClose }).then((response) => {
       this.#physicalUrl = response.database ?? databaseUrl;
@@ -247,8 +268,14 @@ class PostgresDatabase implements AppDatabase {
   }
 
   async close(): Promise<void> {
+    if (this.#exited) return;
     try { await this.#ready; await this.#async({ operation: "close" }); }
     finally { await this.#worker.terminate(); }
+  }
+
+  #rejectPending(error: Error): void {
+    for (const pending of this.#pending.values()) pending.reject(error);
+    this.#pending.clear();
   }
 
   async #withConnectionOperation<T>(action: () => Promise<T>): Promise<T> {
@@ -265,8 +292,10 @@ class PostgresDatabase implements AppDatabase {
   #async(request: WorkerRequest): Promise<WorkerResponse> {
     const requestId = crypto.randomUUID();
     return new Promise((resolveRequest, rejectRequest) => {
+      if (this.#exited) return rejectRequest(closedError());
       this.#pending.set(requestId, { resolve: resolveRequest, reject: rejectRequest });
-      this.#worker.postMessage({ ...request, requestId });
+      const deadline = reservedConnection.getStore();
+      this.#worker.postMessage({ ...request, reservedMs: deadline && Math.max(1, deadline - performance.now()), requestId });
     });
   }
 
@@ -283,9 +312,10 @@ type WorkerRequest = {
 };
 type WorkerResponse = {
   ok: boolean; database?: string; adopted?: boolean; rows?: Record<string, unknown>[]; rowCount?: number; transactionId?: string; lockId?: string;
-  error?: { name: string; message: string; code?: string };
+  error?: { name: string; message: string; code?: string; nothingSaved?: boolean };
 };
 
+function closedError(): Error { return new Error("Postgres database is closed."); }
 function sqliteSql(sql: string): string { return sql.replace(/\$(\d+)/g, "?"); }
 function sqliteParams(sql: string, params: unknown[]): unknown[] {
   const indexes = [...sql.matchAll(/\$(\d+)/g)].map((match) => Number(match[1]) - 1);
@@ -306,9 +336,10 @@ function workerExecArgv(args: string[]): string[] {
   }
   return allowed;
 }
-function workerError(response: WorkerResponse): Error & { code?: string } {
-  const error = new Error(response.error?.message ?? "Postgres worker failed.") as Error & { code?: string };
+function workerError(response: WorkerResponse): Error & { code?: string; nothingSaved?: boolean } {
+  const error = new Error(response.error?.message ?? "Postgres worker failed.") as Error & { code?: string; nothingSaved?: boolean };
   error.name = response.error?.name ?? "PostgresError";
   error.code = response.error?.code;
+  if (response.error?.nothingSaved) error.nothingSaved = true;
   return error;
 }

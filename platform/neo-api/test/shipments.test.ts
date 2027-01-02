@@ -1,3 +1,4 @@
+import "./support/block-network";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -61,7 +62,7 @@ test("Kwik provider normalizes quote, booking, signed webhook, and status", asyn
     { status: 200, data: { job_id: "job-1", unique_order_id: "NEO-20260704-ABC123", tracking_url: "https://kwik.example/track/job-1" } },
   ];
   globalThis.fetch = (async (url, init) => {
-    calls.push({ url: String(url), body: typeof init?.body === "string" ? init.body : undefined });
+    calls.push({ url: String(url), body: init?.body ? await new Response(init.body).text() : undefined });
     return new Response(JSON.stringify(responses.shift()), { status: 200, headers: { "content-type": "application/json" } });
   }) as typeof fetch;
 
@@ -102,7 +103,7 @@ test("Sendbox provider quotes, books, authenticates callbacks, and normalizes tr
     calls.push({
       url: String(url),
       authorization: new Headers(init?.headers).get("authorization") ?? undefined,
-      body: typeof init?.body === "string" ? JSON.parse(init.body) as Record<string, unknown> : undefined,
+      body: init?.body ? JSON.parse(await new Response(init.body).text()) as Record<string, unknown> : undefined,
     });
     return new Response(JSON.stringify(responses.shift()), { status: 200, headers: { "content-type": "application/json" } });
   }) as typeof fetch;

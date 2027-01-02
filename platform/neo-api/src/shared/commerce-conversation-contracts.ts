@@ -1,3 +1,4 @@
+import type { TurnCapabilityId } from "./turn-capabilities";
 import type { AssistantTurnRunner } from "./assistant-turn";
 import { type DisputeType } from "./domain";
 import { type CatalogueSearchResult } from "../commerce/catalog";
@@ -7,7 +8,7 @@ import { type ConversationReadPlanResult } from "./conversation-plan";
 import { type SemanticTurnDelta } from "./conversation-policy";
 import { type SellerOrderActionIntent } from "../commerce/seller-orders";
 import { type CommerceSessionState, type ConversationEntities, type ConversationIntentDecision, type ConversationStateChange, type ConversationToolName } from "./conversation-state";
-import type { MessageType, WhatsAppOutboundMessagePayload, MaybePromise } from "./whatsapp-contracts";
+import type { MessageType, WhatsAppOutboundMessage, WhatsAppOutboundMessagePayload, MaybePromise } from "./whatsapp-contracts";
 import type { PresentationOffer } from "./presentation";
 import type { GreetingWriter } from "./conversation-greeting";
 import type { ConversationalAct, ConversationalReplyChecker, ConversationalReplyWriter } from "./conversation-about-neo";
@@ -98,6 +99,8 @@ export type ProductCreationMetadata = {
 export type BuyerDiscoveryMetadata = {
   step: "results" | "selected" | "address" | "payment" | "confirm" | "ordered" | "paid";
   query?: string;
+  /** The "Save request" button shown with a search that found nothing, the search and what the buyer typed (#976). */
+  saveOffer?: { id: string; query: string; words?: string };
   recommendations?: BuyerRecommendation[];
   externalRecommendations?: ExternalBuyerRecommendation[];
   supplyDemandLedgerId?: string;
@@ -213,6 +216,8 @@ type ConversationPresentationMetadata = {
     orderId?: string;
     orderCard?: string;
   };
+  /** The last publication card that was confirmed, so a later tap on it reports the product instead of running. */
+  lastPublication?: { confirmation: string; productId: string; variantId: string; messageIds: string[] };
 };
 
 /**
@@ -221,11 +226,24 @@ type ConversationPresentationMetadata = {
  */
 export function withoutBoundChoiceState<T extends ChatMetadata | undefined>(metadata: T): T {
   if (!metadata?.presentation) return metadata;
-  const { choiceOffer, choiceMessageId, choiceFromGreeting, heldChoiceOffer, lastChoiceTap, ...presentation } = metadata.presentation;
+  const { choiceOffer, choiceMessageId, choiceFromGreeting, heldChoiceOffer, lastChoiceTap, lastPublication, ...presentation } = metadata.presentation;
   return { ...metadata, presentation };
 }
 
 export type ChatMetadata = {
+  personalSalePrompt?: "intent" | "private";
+  saleCancel?: {
+    id: string; expiresAt: number;
+    /** Something else was started since, so a loose “make it 330k” may not be about this sale. Its buttons still work. */
+    paused?: boolean;
+    draft?: {
+      userId: string; tenantId: string; routeId: string; sources: string[]; actions: string[];
+      reference?: string; version?: number; addingPhoto: boolean;
+    };
+  };
+  pendingItemPhoto?: { mediaId: string; userId: string; tenantId: string; routeId: string; expiresAt: number };
+  /** The next typed message may add details to a saved request under review. */
+  savedRequestPrompt?: string;
   sellerRegistration?: SellerRegistrationMetadata;
   productCreation?: ProductCreationMetadata;
   sellerOrders?: SellerOrdersMetadata;
@@ -314,13 +332,20 @@ export type MessageEventRecord = {
   createdAt: string;
 };
 
-export type WhatsAppOutboundMessageContent = string | WhatsAppOutboundMessagePayload;
+export type WhatsAppOutboundMessageContent = string | (WhatsAppOutboundMessagePayload & Pick<WhatsAppOutboundMessage, "alongsideEventId">);
 
 export type ConversationReplyMode = "text" | "button" | "list" | "cta_url";
 
 export type ConversationAction = "none" | "payment_mark_paid" | "share_group_deal";
 
+export const TURN_PURPOSES = ["answer", "resume_home", "leave_home", "change_home", "request_home_alert", "request_reminder", "unclear_action", "unproven_payment"] as const;
+
 export type ConversationPlan = {
+  purpose?: typeof TURN_PURPOSES[number];
+  /** The `OpenItem.id` the message is about. A hint like the rest of the plan: an id that is not open counts as none. */
+  openItem?: string;
+  /** Set locally when the unknown-intent rule alone supplied the question. */
+  defaultedClarification?: true;
   intent: ChatIntent;
   roleContext: ChatRoleContext;
   confidence: number;
@@ -353,6 +378,15 @@ export type ConversationPlan = {
   };
 };
 
+/** Something this person has open with Neo, read from their own records for the planner. `id` is a local name, never a database id. */
+export type OpenItem = {
+  id: string;
+  kind: "home_search" | "reminder_review" | "item_for_sale" | "saved_request";
+  label: string;
+  /** What Neo asked or needs next. */
+  waitingFor?: string;
+};
+
 export type ConversationPlannerInput = {
   body?: string;
   messageType: MessageType;
@@ -362,6 +396,10 @@ export type ConversationPlannerInput = {
   capabilities?: readonly string[];
   /** False when Commerce is disabled on the WhatsApp front door. Defaults to true. */
   commerceEnabled?: boolean;
+  /** The capabilities this person may use on this turn, decided from records and switches. Left out, no shop is assumed. */
+  offered?: readonly TurnCapabilityId[];
+  /** Redacted, and sent to the planner only: it is left out of the record kept for replay. */
+  openItems?: readonly OpenItem[];
 };
 
 export type ConversationPlannerCapture = {

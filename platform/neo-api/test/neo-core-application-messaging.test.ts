@@ -1,3 +1,4 @@
+import "./support/block-network";
 import { readWorkspaceOperationTrace } from "../src/neo-core/operation-telemetry";
 import { createNeoWorkspaceBilling } from "../src/neo-core/workspace-billing";
 import { confirmTestBillingChange } from "./helpers/neo-billing";

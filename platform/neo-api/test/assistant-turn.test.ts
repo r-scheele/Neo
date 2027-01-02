@@ -1,3 +1,4 @@
+import "./support/block-network";
 import assert from "node:assert/strict";
 import test from "node:test";
 
@@ -84,6 +85,17 @@ test("bare links, long numbers and secrets in history never pass", async () => {
   });
   const content = String(seen[0]!.input[0]!.content);
   assert.doesNotMatch(content, /Palm Close|0123456789|secret/);
+});
+
+test("the assistant sees the budget somebody stated earlier, as last corrected", async () => {
+  const seen: Body[] = [];
+  const turn = await createOpenAiAssistant({ apiKey: "test", model: "gpt-test", baseUrl: "https://model.test/v1", fetch: model([[say("Your current phone budget is ₦250,000.")]], seen) })({
+    message: "What is my current budget?", tools: tools([]), now: "2027-01-01T22:43:00.000Z",
+    history: { recent: [{ from: "person", text: "My budget for a phone is ₦150,000." }, { from: "person", text: "Actually, increase it to ₦250,000. My number is 08031234567" }] },
+  });
+  const content = String(seen[0]!.input[0]!.content);
+  assert.match(content, /₦150,000.*increase it to ₦250,000\. My number is \[number\]/);
+  assert.equal(turn?.reply, "Your current phone budget is ₦250,000.");
 });
 
 test("order numbers are ordinary text in a reply, and an order reply is withheld from a turn that can search", async () => {

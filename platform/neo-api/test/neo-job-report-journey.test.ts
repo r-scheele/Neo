@@ -14,6 +14,7 @@ import { proposeNotificationTemplate, saveNotificationTemplateSnapshot } from ".
 import type { UploadStorage } from "../src/shared/uploads";
 import { fixtureApplications, fixtureJobResults, usualDay } from "../scripts/fixtures/job-results-fixture";
 import { journeyRoute, openJobReportHarness, type JobReportHarness } from "../scripts/support/job-report-harness";
+import "./support/block-network";
 
 const asked = "2026-12-20T17:00:00.000Z";
 const sixPm = "2026-12-22T17:00:00.000Z";

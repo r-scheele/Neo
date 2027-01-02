@@ -167,12 +167,14 @@ export async function eraseParticipantProfileMemory(db: AppDatabase, userId: str
     await lockProfileParticipant(tx, userId);
     await tx.execute("DELETE FROM neo_profile_memory WHERE participant_id = $1", [userId]);
     await tx.execute("DELETE FROM neo_profile_memory_events WHERE participant_id = $1", [userId]);
+    await tx.execute("DELETE FROM neo_assistant_preferences WHERE participant_id = $1", [userId]);
   });
 }
 
 export async function hasParticipantProfileMemory(db: AppDatabase, userId: string) {
   return Boolean(await db.queryOne(`SELECT 1 WHERE EXISTS (SELECT 1 FROM neo_profile_memory WHERE participant_id = $1)
-    OR EXISTS (SELECT 1 FROM neo_profile_memory_events WHERE participant_id = $1)`, [userId]));
+    OR EXISTS (SELECT 1 FROM neo_profile_memory_events WHERE participant_id = $1)
+    OR EXISTS (SELECT 1 FROM neo_assistant_preferences WHERE participant_id = $1)`, [userId]));
 }
 
 export async function purgeExpiredProfileMemory(db: AppDatabase, now = new Date()) {
@@ -187,4 +189,10 @@ export async function purgeExpiredProfileMemory(db: AppDatabase, now = new Date(
     SELECT sequence FROM neo_profile_memory_events WHERE expires_at <= $1
     ORDER BY expires_at LIMIT 100 FOR UPDATE SKIP LOCKED
   ) DELETE FROM neo_profile_memory_events USING expired WHERE neo_profile_memory_events.sequence = expired.sequence`, [at]);
+  await db.execute(`WITH expired AS (
+    SELECT tenant_id, participant_id, purpose, kind FROM neo_assistant_preferences WHERE expires_at <= $1
+    ORDER BY expires_at LIMIT 100 FOR UPDATE SKIP LOCKED
+  ) DELETE FROM neo_assistant_preferences USING expired
+  WHERE (neo_assistant_preferences.tenant_id, neo_assistant_preferences.participant_id, neo_assistant_preferences.purpose, neo_assistant_preferences.kind)
+    = (expired.tenant_id, expired.participant_id, expired.purpose, expired.kind)`, [at]);
 }

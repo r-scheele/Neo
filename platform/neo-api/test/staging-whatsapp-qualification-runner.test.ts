@@ -1,3 +1,4 @@
+import "./support/block-network";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
@@ -141,7 +142,7 @@ test("the manual qualification runner signs one queued Meta reply after the depl
             return Response.json({ data: [{ asset_type: "FLOW_JSON", download_url: `${baseUrl}/flow-fixture.json` }] });
           case "/v25.0/20002/messages": {
             assert.equal(init?.method, "POST");
-            const message = JSON.parse(String(init?.body));
+            const message = JSON.parse(await new Response(init?.body).text());
             assert.equal(message.to, tester.slice(1));
             sent += 1;
             return Response.json({ messages: [{ id: "wamid.staging-fixture" }] });
