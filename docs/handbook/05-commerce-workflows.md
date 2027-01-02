@@ -418,13 +418,18 @@ kept, and then the size list for footwear. Nothing is added to a cart.
 A new search, another item or a new photo retires the earlier item and size choices and follow-ups. A button ID counts
 only when tapped, never when typed. A photo sent before a search counts for it only if the search points at it.
 
-`shopping-photo-reference.ts` holds the rule for when a typed request such as “shoes like this on Jumia” points at the
-person's own recent photo (same person, business and number, not expired or forwarded). The whole message has to be one short request to shop for what is shown, such as
-“shoes like this on Jumia”, “how much is this” or “find similar ones”. A refusal, a link, another named thing or a second
-sentence gets no photo. The router calls it, only while private turns are
-on, for a typed
-request that goes to the assistant, and sends the photo with that request. Neo keeps the photo only across turns that
-use it, or that the cart reply answers for a search that itself points at the photo. A cart or price request
+A typed shopping request can be about the person's own recent photo: same person, business and number, not expired, and not a
+forwarded message. The planner decides that from the meaning, in any wording: “can you find similar black sneakers?”, then “any
+cheaper ones?”. It also judges when the photo is not wanted, such as “leave my picture out of it”, a sale or a question about a link. No word
+list overrules it, so a misread refusal can send that person's own photo to the assistant's model provider again. That can happen on
+every misread message until 30 minutes after the photo was sent. Neo itself stores no new copy. What the provider keeps was not checked.
+The planner isn't told about a photo when code already knows the message can't use it: a greeting, a help request, a step waiting for an
+answer, a support case, a deletion status check, a refund or order question, a job search or a request to contact the seller. Short requests such as “shoes like this on Jumia”, “how much is this” or “find similar ones”
+count even when the planner misses them. `shopping-photo-reference.ts` holds that fallback, where the whole message has to be one such
+request. An unrelated message in between ends the photo. This works only while private turns are on, for a
+request that goes to the assistant, which gets the photo with it. If the photo can't be downloaded, the words are answered alone
+and the photo can be tried again until it expires. Neo keeps the photo only across turns that
+use it or try to, or that the cart reply answers for a search that itself points at the photo. A cart or price request
 about another item forgets it. A photo button, a sale, “my listings”, a cancel or any other message forgets it.
 To check this, run `test/shopping-photo-reference.test.ts` and `test/shopping-photo-route.test.ts`.
 

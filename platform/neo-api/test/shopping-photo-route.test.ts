@@ -15,22 +15,24 @@ const channelRoute = { tenantId: "neo", routeId: "commerce-primary", domain: "co
 const seen: { body: string; image: boolean }[] = [];
 let pagesReply = false;
 let privateTurnsEnabled = true;
+let aboutPhoto = false;
+const offered: boolean[] = [];
 const downloads: string[] = [];
 const planner: ConversationPlanner = {
   ...mockConversationPlanner,
-  plan: async (input: Parameters<ConversationPlanner["plan"]>[0]) => ({ ...await mockConversationPlanner.plan(input), intent: "buyer_discovery" as const, roleContext: "buyer" as const, conversationalAct: "task" as const, confidence: 0.9, extractedEntities: {} }) as unknown as ConversationPlan,
+  plan: async (input: Parameters<ConversationPlanner["plan"]>[0]) => (offered.push(Boolean(input.offered?.includes("shown_photo"))), { ...await mockConversationPlanner.plan(input), ...(aboutPhoto ? { aboutPhoto } : {}), intent: "buyer_discovery" as const, roleContext: "buyer" as const, conversationalAct: "task" as const, confidence: 0.9, extractedEntities: {} }) as unknown as ConversationPlan,
   checkReply: async () => ({ verdict: "approve" }) as never,
   converse: async () => "Here is a chat answer.",
   assist: async (input: any) => { seen.push({ body: input.message, image: Boolean(input.image) }); if (pagesReply) return { reply: "Two: https://www.jumia.com.ng/shoe-111.html and https://www.jumia.com.ng/shoe-222.html", toolsUsed: ["web_search" as const], sourceUrls: [], latencyMs: 1 }; return { reply: "I found black sneakers: https://www.jumia.com.ng/black-sneakers-111.html", toolsUsed: ["web_search" as const], sourceUrls: [], latencyMs: 1 }; },
 };
 const provider = Object.assign({}, mockWhatsAppProvider, { downloadMedia: async (media: { id: string }) => { downloads.push(media.id); return { contentType: "image/jpeg", data: Buffer.from("x") }; } });
 
-async function send(body: string | undefined, phone: string, messageType: "text" | "image" | "interactive" = "text") {
+async function send(body: string | undefined, phone: string, messageType: "text" | "image" | "interactive" = "text", change: Partial<Parameters<typeof ingestWhatsAppWebhook>[1]> = {}) {
   const eventId = randomUUID();
   return (await ingestWhatsAppWebhook(db, {
     verifiedEvent: { eventId, providerMessageId: eventId, fromPhoneNumber: phone, channelRoute, body, messageType, rawPayload: {},
       ...(messageType === "image" ? { media: { id: "media-1", kind: "image" as const } } : {}) },
-    provider, conversationPlanner: planner, privateTurnsEnabled, commerceEnabled: true, assistantToolsEnabled: true, savedRequestsEnabled: true,
+    provider, conversationPlanner: planner, privateTurnsEnabled, commerceEnabled: true, assistantToolsEnabled: true, savedRequestsEnabled: true, ...change,
   })).outboundMessage;
 }
 
@@ -160,4 +162,52 @@ test("cart follow-ups about the photo search keep the photo", async () => {
   await send("Find similar ones on Jumia", phone);
   assert.deepEqual(downloads.slice(reads), ["media-1", "media-1", "media-1"]);
   assert.equal(seen.at(-1)?.image, true);
+});
+
+test("similar and cheaper follow-ups look at the photo again for as long as the planner says they are about it", async (t) => {
+  t.after(() => { aboutPhoto = false; });
+  const phone = "+2348022299990";
+  const asked = async (body: string, about: boolean) => { aboutPhoto = about; const from = seen.length; await send(body, phone); return seen.slice(from).map((call) => call.image); };
+  await send("Hi Neo", phone);
+  await send(undefined, phone, "image");
+  assert.deepEqual(await asked("Can you find similar black sneakers?", true), [true]);
+  assert.equal(offered.at(-1), true);
+  assert.deepEqual(await asked("Can you find cheaper ones?", true), [true]);
+  assert.deepEqual(await asked("do they have it in red", true), [true]);
+  // Another item ends it, and a later claim cannot bring the photo back.
+  assert.deepEqual(await asked("find black bags on Jumia", false), [false]);
+  assert.deepEqual(await asked("any cheaper ones on Jumia", true), [false]);
+  assert.equal(offered.at(-1), false);
+  // Someone else never gets it.
+  aboutPhoto = true;
+  const from = seen.length;
+  await send("Can you find cheaper ones on Jumia?", "+2348022299991");
+  assert.deepEqual(seen.slice(from).map((call) => call.image), [false]);
+});
+
+test("the photo is offered only when the turn could look at it, and a failed download answers the words alone", async (t) => {
+  t.after(() => { aboutPhoto = false; });
+  let number = 70;
+  const after = async (change: Parameters<typeof send>[3], body = "Can you find cheaper ones on Jumia?") => {
+    const phone = `+23480222999${number++}`;
+    await send("Hi Neo", phone);
+    await send(undefined, phone, "image");
+    aboutPhoto = true;
+    const from = seen.length, plans = offered.length;
+    await send(body, phone, "text", change);
+    aboutPhoto = false;
+    assert.equal(offered.length, plans + 1, "the planner was asked");
+    return { offered: offered.at(-1), images: seen.slice(from).map((call) => call.image) };
+  };
+  assert.deepEqual(await after({}), { offered: true, images: [true] });
+  assert.deepEqual(await after({ provider: { ...provider, downloadMedia: undefined } }), { offered: false, images: [false] });
+  assert.deepEqual(await after({ conversationPlanner: { ...planner, assist: undefined } }), { offered: false, images: [] });
+  assert.equal((await after({ assistantToolsEnabled: false })).offered, false);
+  assert.equal((await after({ lateEvent: true })).offered, false);
+  assert.deepEqual(await after({}, "What do you offer?"), { offered: false, images: [] });
+  assert.deepEqual(await after({}, "Can you search the internet?"), { offered: false, images: [] });
+  // Code answers these whatever the planner says.
+  for (const body of ["Check my deletion status", "I want a refund for these", "Where is my parcel?", "Order NEO-20261230-ABCDE", "5 stars for NEO-20261230-ABCDE",
+    "Find me a job in Ilorin", "Contact the seller about these"]) assert.deepEqual(await after({}, body), { offered: false, images: [] }, body);
+  assert.deepEqual(await after({ provider: { ...provider, downloadMedia: async () => { throw new Error("gone"); } } }), { offered: true, images: [false] });
 });

@@ -75,7 +75,7 @@ import { listingIntent as ownListingIntent, listingView } from "./listing-view";
 import { privateSale, saleAction, saleFollowUp, saleFields, saleDescription, type SalePhoto } from "./private-sale";
 import { reminderReviewCancel } from "./task-conversation";
 import { presentPrivateReply } from "./private-presentation";
-import { referencedPhoto } from "./shopping-photo-reference";
+import { asksAboutPhoto, recentPhoto } from "./shopping-photo-reference";
 import { expired as expiredPrivateReply, openItemsFor, preparePrivateTurn, privateRouteAllowed, verifiedPrivateHomesRoute, type PrivateTurnOptions } from "./private-turn";
 import { preparePreferenceTurn, replyPreferencesFor } from "./preference-turn";
 import { activityIntent, activityView } from "./activity-turn";
@@ -89,7 +89,7 @@ import { bindChoices, choiceSubjectVersion, isBoundControlId, resolveBoundChoice
 import { AsyncLocalStorage } from "node:async_hooks";
 
 const CONVERSATION_HISTORY_MAX_AGE_MS = 90 * 86_400_000;
-export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v18" as const;
+export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v22" as const;
 
 const SHOP_PRODUCTS_CHOICE: FeatureChoice = { feature: "shopping", id: "Shop products", title: "Shop products" };
 
@@ -770,6 +770,23 @@ export async function ingestWhatsAppWebhook(
     ? verifiedPrivateHomesRoute(input.privateHomesRoute, channel)?.homesTenantId : input.homesBrowseTenantId);
   if (privateTenant) chatCapabilities.unshift({ id: "reminders", summary: "Save, change or cancel reminders. WhatsApp delivery is not guaranteed." });
   if (homesHere) chatCapabilities.unshift({ id: "apartment_search", summary: "Search for apartments by area and budget" });
+  // What is known before planning about whether the assistant may answer this turn. The plan can still give it to someone else.
+  const assistantMayAnswer = Boolean(input.assistantToolsEnabled && conversationPlanner.assist) && event.messageType === "text" && !event.forwarded && !input.lateEvent
+    && (!existingUserIdentity || existingUserIdentity.identity_state === "active") && !conversationSupportHold && !hasSensitiveIdentityEvent(event)
+    && !pureGreetingRequested && !isGeneralHelpRequest(event.body) && !asksAboutWebAccess(event.body ?? "")
+    && (!commerceEnabled || (leavesWorkflowsAlone(existingSession, event.body, now) && !(existingSession && (buyerPendingConversationAction(event.body ?? "", existingSession)
+      || awaitsTypedStepAnswer(existingSession, activeConversationMetadata(readChatMetadata(existingSession), existingSession.lastMessageAt, now), now)))));
+  const privacyDeletionStatusRequested = isPrivacyDeletionStatusRequest(event.body, existingSession?.state);
+  const requestedOrderRemedy = commerceEnabled ? buyerOrderRemedyRequest(event.body) : undefined;
+  const trackedReviewOrder = commerceEnabled && existingSession && ratingFromReview(event.body)
+    ? orderNumberFromTrackingRequest(event.body) ?? readChatMetadata(existingSession).orderTracking?.orderNumber
+    : undefined;
+  const asksForSeller = /^(?:(?:please|can you|could you|abeg|help me) )*(?:contact|message|ask|call) (?:the |this |that )?(?:seller|vendor)\b/i.test(event.body?.trim().replace(/\s+/g, " ") ?? "");
+  // Code answers these whatever the plan says, so the planner isn't told about a photo it could not use.
+  const answeredWithoutPhoto = privacyDeletionStatusRequested || Boolean(requestedOrderRemedy || trackedReviewOrder || orderNumberFromTrackingRequest(event.body))
+    || (buyerItemTrackingRequested && isPlainOrderTrackingRead(event.body)) || Boolean(jobRequest(event.body ?? "")) || asksForSeller;
+  const ownPhoto = assistantMayAnswer && !answeredWithoutPhoto && privateEnabled && channel && sender && existingSession?.userId === sender.id && provider.downloadMedia
+    ? recentPhoto(readChatMetadata(existingSession).pendingItemPhoto, { userId: sender.id, tenantId: channel.tenantId, routeId: channel.routeId }, now) : undefined;
   const offered = capabilitiesForTurn({
     commerceEnabled, ownsShop,
     isCreator: Boolean(sender && await creatorForUser(db, sender.id)),
@@ -780,6 +797,7 @@ export async function ingestWhatsAppWebhook(
     savedItems: Boolean(input.retentionSavedIntentsEnabled),
     shopAttention: Boolean(input.retentionSellerAttentionEnabled),
     paymentPending: existingSession?.state === "buyer_order_payment_pending",
+    shownPhoto: Boolean(ownPhoto),
   });
   // A shop command typed or tapped by name needs no model. The handler checks ownership and refuses everyone else.
   const shopCommand = commerceEnabled && !event.forwarded && (event.messageType === "text" || event.messageType === "interactive")
@@ -1016,8 +1034,6 @@ export async function ingestWhatsAppWebhook(
   const pendingOrderRemedyConfirmation = commerceEnabled ? parsePendingOrderRemedyConfirmation(event.body) : undefined;
   const pendingPrivacyDeletionConfirmation = parsePendingPrivacyDeletionConfirmation(event.body);
   const pendingPrivacyDeletionCancellation = parsePendingPrivacyDeletionCancellation(event.body);
-  const privacyDeletionStatusRequested = isPrivacyDeletionStatusRequest(event.body, existingSession?.state);
-  const requestedOrderRemedy = commerceEnabled ? buyerOrderRemedyRequest(event.body) : undefined;
   const nativePaymentReceipt = commerceEnabled && existingSession?.state === "buyer_order_payment_pending" && Boolean(event.media) && (event.messageType === "image" || event.messageType === "document");
   const nativeCheckoutLocation = commerceEnabled && existingSession?.state === "buyer_order_address_pending" && event.messageType === "location" && Boolean(event.location);
   const activeBuyerReturn = commerceEnabled && existingSession
@@ -1029,9 +1045,6 @@ export async function ingestWhatsAppWebhook(
       && event.media
       && (event.messageType === "image" || event.messageType === "document"),
   );
-  const trackedReviewOrder = commerceEnabled && existingSession && ratingFromReview(event.body)
-    ? orderNumberFromTrackingRequest(event.body) ?? readChatMetadata(existingSession).orderTracking?.orderNumber
-    : undefined;
   let plan = !commerceEnabled
     ? planned
     : nativePaymentReceipt || nativeCheckoutLocation
@@ -1115,8 +1128,7 @@ export async function ingestWhatsAppWebhook(
   const jobTurn = openTurn && !event.forwarded && event.channelRoute?.domain === "commerce"
     && jobRequest(event.body ?? "");
   // The buyer may append any question or description after naming the seller.
-  const sellerContact = openTurn && !event.forwarded
-    && /^(?:(?:please|can you|could you|abeg|help me) )*(?:contact|message|ask|call) (?:the |this |that )?(?:seller|vendor)\b/i.test(event.body?.trim().replace(/\s+/g, " ") ?? "");
+  const sellerContact = openTurn && !event.forwarded && asksForSeller;
   // Only an unclaimed text turn can use this hint. Never pass a predicted action to a writer.
   // With no home open there is none to change, so a plan that says so gets an ordinary answer.
   const purpose = TURN_PURPOSES.find(value => value === plan.purpose && (value !== "change_home" || plannerInput.openItems?.length));
@@ -1177,15 +1189,10 @@ export async function ingestWhatsAppWebhook(
   // A withheld message is answered with a fixed notice and nothing else: Neo never acts on altered text.
   const withheld = event.body === WITHHELD_MESSAGE;
   const directReply = withheld || Boolean(navigation || itemSearch) || jobTurn || sellerContact || unprovenPayment || savedRequestOwned || Boolean(privateReply);
-  // “Shoes like this on Jumia” means the photo this person sent on this number a little earlier.
-  const shownPhoto = privateEnabled && existingSession?.userId && existingSession.userId === existingUserIdentity?.id && channel
-    ? referencedPhoto(event, readChatMetadata(existingSession).pendingItemPhoto,
-      { userId: existingSession.userId, tenantId: channel.tenantId, routeId: channel.routeId }, now)
-    : undefined;
-  const assistantTurn = !directReply && input.assistantToolsEnabled && conversationPlanner.assist && openTurn && !event.forwarded
-    && (!existingUserIdentity || existingUserIdentity.identity_state === "active")
-    && plan.action === "none" && plan.selectionIndex === 0 && !asksAboutWebAccess(event.body ?? "")
-    && (!commerceEnabled || leavesWorkflowsAlone(existingSession, event.body, now))
+  // “Shoes like this on Jumia”, or “any cheaper ones?” after it, means the photo this person sent on this number a little earlier.
+  const shownPhoto = ownPhoto && asksAboutPhoto(event, plan.intent === "buyer_discovery" && plan.aboutPhoto) ? ownPhoto : undefined;
+  const assistantTurn = !directReply && openTurn && assistantMayAnswer && conversationPlanner.assist
+    && plan.action === "none" && plan.selectionIndex === 0
     && (Boolean(plannerRecovery)
       || (plan.intent === "unknown" && plan.conversationalAct === "chat")
       || (commerceEnabled && plan.intent === "buyer_discovery" && !plan.catalogueOverview
@@ -11638,6 +11645,7 @@ export function normalizeConversationPlan(value: Record<string, unknown>): Conve
     semanticDelta,
     ...(purpose ? { purpose } : {}),
     ...(stringValue(value.openItem)?.trim() ? { openItem: stringValue(value.openItem)!.trim() } : {}),
+    ...(value.aboutPhoto === true ? { aboutPhoto: true } : {}),
     conversationalAct,
     catalogueOverview: overviewRequested,
   };
@@ -12863,6 +12871,7 @@ function isUnsafePaymentMutationRequest(body: string): boolean {
 
 function openAiConversationPlannerPayload(model: string, input: ConversationPlannerInput): Record<string, unknown> {
   const vocabulary = offeredVocabulary(plannerCapabilities(input));
+  const photoShown = plannerCapabilities(input).includes("shown_photo");
   return {
     model,
     input: conversationPlannerMessages(input),
@@ -12952,6 +12961,7 @@ function openAiConversationPlannerPayload(model: string, input: ConversationPlan
             responsePlan: { type: "string" },
             purpose: { type: "string", enum: vocabulary.purposes },
             openItem: { type: "string" },
+            ...(photoShown ? { aboutPhoto: { type: "boolean" } } : {}),
             conversationalAct: { type: "string", enum: CONVERSATIONAL_ACTS },
             catalogueOverview: { type: "boolean" },
             semanticDelta: {
@@ -13003,7 +13013,7 @@ function openAiConversationPlannerPayload(model: string, input: ConversationPlan
             "needsClarification", "clarificationQuestion", "language", "reason", "intents",
             "extractedEntities", "proposedStateChanges", "requiredTools", "missingInformation",
             "requiresConfirmation", "confirmationProvided", "responsePlan", "semanticDelta", "conversationalAct", "purpose", "openItem",
-            "catalogueOverview",
+            "catalogueOverview", ...(photoShown ? ["aboutPhoto"] : []),
           ],
         },
       },
