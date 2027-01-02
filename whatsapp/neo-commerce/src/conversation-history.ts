@@ -1,6 +1,7 @@
 import { splitPreferenceRequest } from "../../../platform/neo-api/src/neo-core/assistant-preferences";
 import type { ConversationHistory } from "../../../platform/neo-api/src/shared/conversation-about-neo";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
+import { withinDeadline } from "../../../platform/neo-api/src/shared/deadline";
 import { modelTokens } from "../../../platform/neo-api/src/shared/model-tokens";
 import { isWithheldMessage } from "../../../platform/neo-api/src/shared/secret-redaction";
 
@@ -24,6 +25,18 @@ export const latestHistory = (history: ConversationHistory): ConversationHistory
   while (from > 0 && history.recent.length - from < RETRY_MESSAGES && (tokens += messageTokens(history.recent[from - 1]!.text)) <= RETRY_TOKENS) from -= 1;
   return from ? { recent: history.recent.slice(from), olderLeftOut: true } : undefined;
 };
+
+/**
+ * Plans with the whole chat, in `limitMs` at most. When that fails, or has not answered after `slowMs`, the latest messages are tried
+ * beside it and the first answer is used. Whatever is still running is then stopped. A chat short enough to be sent whole gets one try.
+ */
+export async function withShorterTry<T>(history: ConversationHistory | undefined, attempt: (history: ConversationHistory | undefined, signal: AbortSignal) => Promise<T>, limitMs: number, slowMs = limitMs / 2): Promise<T> {
+  return withinDeadline((signal) => {
+    const shorter = history && latestHistory(history);
+    const whole = attempt(history, signal);
+    return shorter ? withinDeadline(() => whole, slowMs).catch(() => Promise.any([whole, attempt(shorter, signal)])) : whole;
+  }, limitMs);
+}
 
 /**
  * Everything said in this person's chat since their account was made, oldest first. Only the newest part is read when the chat is

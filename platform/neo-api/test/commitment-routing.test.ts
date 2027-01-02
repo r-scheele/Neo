@@ -58,7 +58,7 @@ test("one planner call supplies a bounded hint and old plans still work", async 
     return Response.json({ output_text: JSON.stringify({ ...plan, purpose: "request_home_alert" }) });
   });
   const planner = createOpenAiConversationPlanner({ apiKey: "test", baseUrl: "https://model.invalid", maximumAttempts: 1 });
-  assert.equal(planner.promptVersion, "neo-whatsapp-planner-prompt-v17");
+  assert.equal(planner.promptVersion, "neo-whatsapp-planner-prompt-v19");
   assert.equal(planner.schemaVersion, "neo-whatsapp-conversation-plan-v5");
   assert.equal((await planner.plan({ messageType: "text", body: "Keep me posted", offered: capabilitiesForTurn({ commerceEnabled: true, privateTurns: true, homes: true }) })).purpose, "request_home_alert");
   assert.equal(calls, 1);
@@ -86,12 +86,13 @@ test("signed planner hints can open a review but never grant consent", async t =
   const parser = createOpenAiConversationPlanner({ apiKey: "test", baseUrl: "https://model.invalid", maximumAttempts: 1 });
   let calls = 0;
   let openItems: { id: string; kind: string; label: string; waitingFor?: string }[] = [];
+  let heard: { from: string; text: string }[] | undefined;
   let instructions = "", turnStatus = "", whilePlanning: (() => Promise<void>) | undefined;
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
     calls++;
     const [system, user] = JSON.parse(String(init.body)).input;
     instructions = system.content;
-    openItems = JSON.parse(user.content).openItems;
+    ({ openItems, history: heard } = JSON.parse(user.content));
     await whilePlanning?.();
     return Response.json({ output_text: JSON.stringify({
       intent: "unknown", roleContext: "unknown", confidence: 0.9, replyMode: "text", action: "none", selectionIndex: 0,
@@ -505,7 +506,8 @@ test("signed planner hints can open a review but never grant consent", async t =
   await tell(left, "Edit search");
   openItems = [];
   await tell(left, later, "leave_home");
-  // The call that asks whether they are leaving the search reads the same list.
+  // The call that asks whether they are leaving the search reads the same list and the same chat.
+  assert.deepEqual(heard!.filter(({ from }) => from === "person").map(({ text }) => text), [question, "Edit search"]);
   assert.deepEqual(openItems, [{ kind: "home_search", ...home("off", details) }]);
   assert.deepEqual(await opened(left), [home("off")]);
   await tell(left, lugbe);

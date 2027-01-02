@@ -63,7 +63,8 @@ import { COMMERCE_PLANNER_SCHEMA_VERSION, CONVERSATION_INTENT_TYPES, CONVERSATIO
 import type { ChatIntent, ChatRoleContext, ConversationReplyMode, ConversationAction, ConversationPlanner, ConversationPlannerInput, ConversationPlan, OpenAiConversationPlannerConfig, CatalogueAiProvider, ChatSessionRecord, MessageEventRecord, BuyerRecommendation, WebhookEventRow, BuyerReturnMetadata, ExternalBuyerRecommendation, BuyerDiscoveryMetadata, ChatMetadata, SellerRegistrationMetadata, ProductCreationMetadata, SellerOrdersMetadata, SellerCustomersMetadata, WhatsAppOutboundMessageContent, ChatSessionRow, MessageEventRow, ConversationToolExecutionSnapshot, CatalogueDraft } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
 import { optional, required, DEFAULT_OPENAI_API_BASE_URL, DEFAULT_OPENAI_CONVERSATION_MODEL, createOpenAiConversationPlannerProvider, mockWhatsAppProvider, verifyAndParseWhatsAppWebhook, redactSensitiveIdentityEvent, isSensitiveIdentityMessage, shortText, assertMessageType, requireMessageContent, outboundMessageBody, isSensitiveStructuredKey, stringValue, numberValue, arrayValue, recordValue, positiveInteger } from "../../../platform/neo-api/src/shared/whatsapp-provider";
 import { composeGreetingReply, createOpenAiGreetingWriter, fallbackGreeting, GREETING_REQUEST_TIMEOUT_MS, normalizeGreetingText, type GreetingReply } from "../../../platform/neo-api/src/shared/conversation-greeting";
-import { claimsFollowUp, UNSAVED_FOLLOW_UP, unprovenPaymentReply, asksAboutWebAccess, CONVERSATIONAL_ACTS, CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, CONVERSATIONAL_REPLY_PROMPT_VERSION, composeConversationalReply, CONVERSATIONAL_REPLY_MIN_MS, withinDeadline, createOpenAiConversationalReplyChecker, createOpenAiConversationalReplyWriter, fallbackConversationalReply, type ConversationalAct, type ConversationalReply, type ConversationalReplyContext, type ConversationHistory, type NeoCapability, checkClarificationQuestion, type ClarificationQuestionCheck } from "../../../platform/neo-api/src/shared/conversation-about-neo";
+import { claimsFollowUp, PLANNER_HISTORY_INSTRUCTION, promptHistory, UNSAVED_FOLLOW_UP, unprovenPaymentReply, asksAboutWebAccess, CONVERSATIONAL_ACTS, CONVERSATIONAL_REPLY_CHECK_PROMPT_VERSION, CONVERSATIONAL_REPLY_PROMPT_VERSION, composeConversationalReply, CONVERSATIONAL_REPLY_MIN_MS, createOpenAiConversationalReplyChecker, createOpenAiConversationalReplyWriter, fallbackConversationalReply, type ConversationalAct, type ConversationalReply, type ConversationalReplyContext, type ConversationHistory, type NeoCapability, checkClarificationQuestion, type ClarificationQuestionCheck } from "../../../platform/neo-api/src/shared/conversation-about-neo";
+import { withinDeadline } from "../../../platform/neo-api/src/shared/deadline";
 import { composeWebLookupReply, detectWebLookupRequest, formatWebLookupUnavailableReply, type WebLookupProvider, type WebLookupReplyResult } from "../../../platform/neo-api/src/shared/conversation-web-lookup";
 import { commerceChatCapabilities } from "./commerce-capabilities";
 import { capabilitiesForTurn, offeredVocabulary, plannerInstructions, withinCapabilities } from "../../../platform/neo-api/src/shared/turn-capabilities";
@@ -74,7 +75,7 @@ import { isWatchRequest, outsideShopIntent, outsideShopTurn } from "./outside-sh
 import { listingIntent as ownListingIntent, listingView } from "./listing-view";
 import { privateSale, saleAction, saleFollowUp, saleFields, saleDescription, type SalePhoto } from "./private-sale";
 import { reminderReviewCancel } from "./task-conversation";
-import { historySize, latestHistory, readConversationHistory } from "./conversation-history";
+import { historySize, latestHistory, readConversationHistory, withShorterTry } from "./conversation-history";
 import { presentPrivateReply } from "./private-presentation";
 import { referencedPhoto } from "./shopping-photo-reference";
 import { expired as expiredPrivateReply, openItemsFor, preparePrivateTurn, privateRouteAllowed, verifiedPrivateHomesRoute, type PrivateTurnOptions } from "./private-turn";
@@ -89,7 +90,7 @@ import { applyNotificationCommand, hasAppliedNotificationStop, notificationComma
 import { bindChoices, choiceSubjectVersion, isBoundControlId, resolveBoundChoice, tappedLabel, TAP_ONLY_REPLY } from "./commerce-bound-choices";
 import { AsyncLocalStorage } from "node:async_hooks";
 
-export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v17" as const;
+export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v19" as const;
 
 const SHOP_PRODUCTS_CHOICE: FeatureChoice = { feature: "shopping", id: "Shop products", title: "Shop products" };
 
@@ -804,13 +805,28 @@ export async function ingestWhatsAppWebhook(
   const readOpenItems = async () => {
     if (privateEnabled && homesHere) plannerInput.openItems = await (openItems ??= openItemsFor(db, event, now, homesHere, { sessionId: existingSession?.id, inboundEventId: input.inboxEvent?.id }));
   };
+  // Read once, and only on a turn in which a model gets the chat.
+  let chatHistory: Promise<ConversationHistory | undefined> | undefined;
+  let historyTrace: (ReturnType<typeof historySize> & { readMs: number; failed?: true; shorterPlan?: true; retry?: ReturnType<typeof historySize> }) | undefined;
+  const history = () => chatHistory ??= (async () => {
+    const startedAt = performance.now();
+    if (!existingSession) return undefined;
+    let failed = false;
+    const read = await readConversationHistory(db, existingSession.id, event.fromPhoneNumber).catch(() => { failed = true; return undefined; });
+    historyTrace = { ...historySize(read), readMs: Math.round(performance.now() - startedAt), ...(failed ? { failed: true } : {}) };
+    return read;
+  })();
   // Every plan for one message shares one allowance, so asking twice adds no time.
   let planEndsAt: number | undefined;
-  const planWithin = async (asked: ConversationPlannerInput) => {
+  /** The chat stays out of plannerInput, which is stored for replay: it must not be copied into every record about it. */
+  const planWith = async (asked: ConversationPlannerInput, given: ConversationHistory | undefined) => {
     planEndsAt ??= performance.now() + Math.min(PLAN_MS, timeLeftMs());
     const planMs = planEndsAt - performance.now();
     if (planMs <= 0) throw new Error("No time left to plan.");
-    return withinDeadline(async (signal) => conversationPlanner.plan(asked, signal), planMs);
+    return withShorterTry(given, async (chat, signal) => {
+      if (historyTrace && chat !== given) historyTrace.shorterPlan = true;
+      return { proposed: await conversationPlanner.plan(chat ? { ...asked, history: chat } : asked, signal), chat };
+    }, planMs);
   };
   const activityTurn = personalRoute && (input.savedRequestsEnabled || privateEnabled) && activityIntent(event, privateEnabled);
   const sale = canNavigate && existingSession
@@ -863,7 +879,7 @@ export async function ingestWhatsAppWebhook(
       if (conversationSupportHold || lexicalSupportRequested || input.lateEvent || event.forwarded || hasSensitiveIdentityEvent(event)) return false;
       try {
         await readOpenItems();
-        const plan = withinCapabilities(await planWithin({ ...plannerInput, body: turn.body }), offered);
+        const plan = withinCapabilities((await planWith({ ...plannerInput, body: turn.body }, await history())).proposed, offered);
         return plan.purpose === "leave_home" && choosesOnlyPurpose(plan);
       } catch { return false; }
     },
@@ -955,17 +971,6 @@ export async function ingestWhatsAppWebhook(
   if (saleDraftOpen && privateReply?.prompt === "private" && !startSale) privateReply = undefined;
   const draftEntry = channel && (startSale || followSale || (cancelSale && currentSale?.draft && privateEnabled))
     ? await input.ownerEntry?.(channel) : undefined;
-  // Read once, and only on a turn in which a model gets the chat.
-  let chatHistory: Promise<ConversationHistory | undefined> | undefined;
-  let historyTrace: (ReturnType<typeof historySize> & { readMs: number; failed?: true; retry?: ReturnType<typeof historySize> }) | undefined;
-  const history = () => chatHistory ??= (async () => {
-    const startedAt = performance.now();
-    if (!existingSession) return undefined;
-    let failed = false;
-    const read = await readConversationHistory(db, existingSession.id, event.fromPhoneNumber).catch(() => { failed = true; return undefined; });
-    historyTrace = { ...historySize(read), readMs: Math.round(performance.now() - startedAt), ...(failed ? { failed: true } : {}) };
-    return read;
-  })();
   let assistantAskedAt: number | undefined;
   const assistantHistory = () => { assistantAskedAt = performance.now(); return history(); };
   if (photoChoice === "Find similar" || photoChoice === "Identify item") {
@@ -981,7 +986,10 @@ export async function ingestWhatsAppWebhook(
     privateReply = { body: answer?.reply ?? "I can’t read that photo now. Send it again with your question." };
   }
   let plannerRecovery: { planner: string } | undefined;
+  let staffRequestUnread = false;
   let planned: ConversationPlan;
+  /** The chat the plan was made with, so a question it asks is checked against the same words. */
+  let plannerChat: ConversationHistory | undefined;
   let proposedIntent: ChatIntent | undefined;
   const plannerStartedAt = performance.now();
   if (lexicalSupportRequested || explicitSupportInteraction || (conversationSupportHold && !pureGreetingRequested)) {
@@ -1008,7 +1016,16 @@ export async function ingestWhatsAppWebhook(
   } else {
     try {
       await readOpenItems();
-      const proposed = await planWithin(plannerInput);
+      const wholeChat = await history();
+      let plan = await planWith(plannerInput, wholeChat);
+      // A staff case opens without another question, so the message has to ask for it by itself and not only an older or quoted one.
+      if (plan.chat && plan.proposed.requiredTools?.includes("request_human_support")) {
+        staffRequestUnread = true;
+        plan = await planWith(plannerInput, undefined);
+        staffRequestUnread = false;
+      }
+      const { proposed } = plan;
+      plannerChat = plan.chat;
       proposedIntent = proposed.intent;
       // Owning a shop is not asking about it. A shop read the planner did not spell out is ordinary conversation too.
       const within = withinCapabilities(proposed, offered);
@@ -1029,6 +1046,8 @@ export async function ingestWhatsAppWebhook(
     } catch (error) {
       plannerRecovery = { planner: conversationPlanner.name };
       planned = plannerFailureRecoveryPlan(planningSession);
+      // The person may have asked for someone. An ordinary answer here could sound as if that was done.
+      if (staffRequestUnread && !existingSupportCase) privateReply = { body: STAFF_REQUEST_UNREAD };
     }
   }
   const plannerLatencyMs = elapsedMilliseconds(plannerStartedAt);
@@ -1357,7 +1376,7 @@ export async function ingestWhatsAppWebhook(
     // A web lookup answer or the shopping-is-off reply replaces the question, so there is nothing to check.
     && !preparedWebLookupReply
     && (commerceEnabled || !isCommerceDisabledRequest({ body: event.body, routeIntent: route.intent, hasCommercePayload: Boolean(parsedEvent.flowResponse || event.catalogOrder || event.referredProduct) }))
-    ? { question: plannedClarificationQuestion, ...await checkClarificationQuestion(conversationPlanner.checkReply, { body: event.body ?? "", question: plannedClarificationQuestion, capabilities: chatCapabilities, seller: SELLER_INTENTS.has(plan.intent) }, timeLeftMs()) }
+    ? { question: plannedClarificationQuestion, ...await checkClarificationQuestion(conversationPlanner.checkReply, { body: event.body ?? "", history: plannerChat, question: plannedClarificationQuestion, capabilities: chatCapabilities, seller: SELLER_INTENTS.has(plan.intent) }, timeLeftMs()) }
     : undefined;
 
   const turnChoices: TurnChoices = { eventId: event.eventId, sends: 0, messageIds: [] };
@@ -9857,6 +9876,8 @@ function leavesWorkflowsAlone(session: ChatSessionRecord | undefined, body: stri
 
 /** How long models may take over one message. Another worker may pick the message up after 30 seconds, so this leaves four to save and send. */
 const TURN_MODEL_MS = 26_000;
+/** What it offers to send opens a case without a plan, so asking again does not depend on the planner. */
+const STAFF_REQUEST_UNREAD = "I couldn’t finish reading that message, so I have not asked anyone to help you. If you want someone from the Neo team, send “talk to someone”. If you wanted something else, please send your message again.";
 /** Planning, with its retries. A plan that takes longer counts as failed, and the assistant answers from the message itself. */
 const PLAN_MS = 10_000;
 /** Kept back from the assistant for the short reply that follows when it fails. */
@@ -12859,6 +12880,7 @@ function openAiConversationPlannerPayload(model: string, input: ConversationPlan
   const vocabulary = offeredVocabulary(plannerCapabilities(input));
   return {
     model,
+    store: false,
     input: conversationPlannerMessages(input),
     text: {
       format: {
@@ -13005,10 +13027,12 @@ function openAiConversationPlannerPayload(model: string, input: ConversationPlan
 
 function conversationPlannerMessages(input: ConversationPlannerInput): Array<{ role: "system" | "user"; content: string }> {
   return [
-    { role: "system", content: plannerInstructions(plannerCapabilities(input)) },
+    { role: "system", content: plannerInstructions(plannerCapabilities(input)) + (input.history ? PLANNER_HISTORY_INSTRUCTION : "") },
     {
       role: "user",
       content: JSON.stringify({
+        // First, so a provider can reuse the part that did not change since the last message.
+        ...(input.history ? promptHistory(input.history) : {}),
         message: input.body ?? "",
         messageType: input.messageType,
         mediaUrl: input.mediaUrl,
