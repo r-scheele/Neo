@@ -89,7 +89,7 @@ import { itemDeliveryIntent, itemDeliveryTurn } from "./item-delivery-turn";
 import { itemInterestIntent, itemInterestReply, type InterestDestination } from "./item-interest-turn";
 import { publicHousingSearch } from "../../../platform/neo-api/src/homes/public-housing-search";
 import { browsePersonalItem } from "../../../platform/neo-api/src/commerce/item-matching";
-import { buyerWant, handleSavedRequestTurn, priceTrackOffer, savedRequestIntent, savedRequestProduct } from "./saved-requests";
+import { asksToWatchPrice, buyerWant, handleSavedRequestTurn, namedProduct, priceTrackOffer, savedRequestIntent, savedRequestProduct } from "./saved-requests";
 import { applyNotificationCommand, hasAppliedNotificationStop, notificationCommandReply, parseNotificationCommand } from "../../../platform/neo-api/src/shared/notifications/preferences";
 import { bindChoices, choiceSubjectVersion, isBoundControlId, resolveBoundChoice, tappedLabel, TAP_ONLY_REPLY } from "./commerce-bound-choices";
 import { AsyncLocalStorage } from "node:async_hooks";
@@ -923,9 +923,21 @@ export async function ingestWhatsAppWebhook(
   const savedRequestsOpen = Boolean(input.savedRequestsEnabled) && commerceEnabled && !input.lateEvent && !conversationSupportHold
     && !lexicalSupportRequested && !explicitSupportInteraction && !notificationControl && !hasSensitiveIdentityEvent(event)
     && (!existingUserIdentity || existingUserIdentity.identity_state === "active");
-  const priceSearch = canStartPrivateTurn && !privateTurn && !unreadHomeMessage && savedRequestsOpen && !savedRequestPrompt
+  const offeredSearch = canStartPrivateTurn && !privateTurn && !unreadHomeMessage && savedRequestsOpen && !savedRequestPrompt
     && event.messageType === "text" && isWatchRequest(event.body ?? "") && existingSession && routeConversationIdentity
     ? await previousPriceSearch(db, existingSession, event, now) : undefined;
+  const linked = !offeredSearch && canStartPrivateTurn && !privateTurn && !unreadHomeMessage && savedRequestsOpen && !savedRequestPrompt
+    && event.messageType === "text" && !event.forwarded && asksToWatchPrice(event.body) && existingSession
+    ? await linkedSearch(db, existingSession, event, now) : undefined;
+  const priceSearch: { id: string; query: string; words?: string; item?: boolean } | undefined = offeredSearch
+    ?? (linked?.product ? { id: randomUUID(), query: linked.product, item: true } : undefined);
+  // A shopping search with no product on record: ask rather than guess which one.
+  if (linked && !linked.product) {
+    privateTurn = async () => presentPrivateReply("shopping", {
+      body: "I can’t watch the price on that page or send a price alert. Which item should I save a request for? It covers Neo "
+        + "listings only. Send it like this: Save request: iPhone 13, 128GB, used, Tanke only, under ₦370,000",
+    });
+  }
   let shopKeepsPhoto = false;
   if (!priceSearch && canStartPrivateTurn && !privateTurn && !unreadHomeMessage && existingSession?.userId && !savedRequestPrompt && outsideShopIntent(event)
       && leavesWorkflowsAlone(existingSession, undefined, now)
@@ -1309,6 +1321,8 @@ export async function ingestWhatsAppWebhook(
       });
     }
   }
+  // What the planner read this message as, before a looked-up answer stops it changing anything.
+  const readAs = plan;
   if (preparedWebLookupReply) {
     plan = { ...plan, intent: "unknown", requiredTools: [], proposedStateChanges: [], semanticDelta: undefined };
     decisionTrace = createConversationDecisionTrace(plan, event.body, decisionTrace.id);
@@ -2500,14 +2514,16 @@ export async function ingestWhatsAppWebhook(
       currentIntent = "buyer_discovery";
       roleContext = "buyer";
       state = "buyer_saved_request";
-      nextMetadata = metadata;
+      // The button below the reply saves the product named here, so the chat has to remember it.
+      nextMetadata = priceSearch?.item
+        ? { ...metadata, buyerDiscovery: { step: "results", query: priceSearch.query, saveOffer: priceSearch } } : metadata;
       commerceState = previousCommerceState;
       const saved = (await handleSavedRequestTurn(transaction, {
         ...savedRequestTurn, participantId: user.id, previousBody: priceSearch ? previousInboundBody : undefined,
-        offer: metadata.buyerDiscovery?.recommendations?.length ? undefined : metadata.buyerDiscovery?.saveOffer, tenantId: event.channelRoute?.tenantId ?? "neo",
+        offer: priceSearch?.item ? priceSearch : metadata.buyerDiscovery?.recommendations?.length ? undefined : metadata.buyerDiscovery?.saveOffer, tenantId: event.channelRoute?.tenantId ?? "neo",
         routeBinding: routeConversationIdentity ?? session.id, inboundEventId: event.eventId,
       }))!;
-      if (saved.prompt) nextMetadata = { ...metadata, savedRequestPrompt: saved.prompt };
+      if (saved.prompt) nextMetadata = { ...nextMetadata, savedRequestPrompt: saved.prompt };
       const combined = listing && `${listing}\n\n${saved.replyText}`;
       outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider,
         savedRequestMessage(combined && combined.length <= 1024 ? { ...saved, replyText: combined } : saved), now);
@@ -2869,6 +2885,14 @@ export async function ingestWhatsAppWebhook(
       commerceState = previousCommerceState;
       outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, textInputPrompt(preparedWebLookupReply.body), now);
       webLookupReplySent = true;
+      // A shopping search answered with links: keep the planner's product, or that it named none, for a later
+      // “watch the price”. Home searches are kept by Homes.
+      if (preparedWebLookupReply.sourceUrls.length && readAs.intent === "buyer_discovery" && !event.forwarded && !homesSearch) {
+        const product = namedProduct(readAs.extractedEntities?.productQuery) ?? "";
+        if (!product || !isHousingSearch(`${product} to rent`)) await transaction.execute(
+          "UPDATE message_events SET parsed_intent = concat_ws(' ', parsed_intent, $2::text) WHERE id = $1",
+          [outboundMessage.id, SEARCHED + encodeURIComponent(product)]);
+      }
     } else if (isGeneralHelp && conversationalReply) {
       nextMetadata = resetEphemeralConversationMetadata(metadata);
       currentIntent = "unknown";
@@ -9821,6 +9845,25 @@ async function previousPriceSearch(db: AppDatabase, session: ChatSessionRecord, 
         interactive: { buttons: [{ id: button.controlId }] },
       } })]);
   return priceTrackOffer(event.body, offer, previous?.body) ? offer : undefined;
+}
+
+const SEARCHED = "searched:";
+
+/**
+ * The shopping search an active chat's latest reply answered with links. `product` is what the planner named for that
+ * search, and is absent when it named none. Anything Neo has said since replaces it.
+ */
+async function linkedSearch(db: AppDatabase, session: ChatSessionRecord, event: WhatsAppInboundWebhookEvent, now: string) {
+  if (!session.userId || session.phoneNumber !== event.fromPhoneNumber || session.automationStatus === "paused"
+      || isInactiveConversation(session.lastMessageAt, now)) return;
+  const last = await db.queryOne<{ parsed_intent: string | null }>(
+    `SELECT m.parsed_intent FROM message_events m
+     JOIN users u ON u.id = $2 AND u.phone_number = $3 AND u.identity_state = 'active'
+     WHERE m.chat_session_id = $1 AND m.direction = 'outbound' AND m.created_at >= $4 AND m.created_at >= u.created_at
+     ORDER BY m.created_at DESC, m.id DESC LIMIT 1`,
+    [session.id, session.userId, event.fromPhoneNumber, new Date(Date.parse(now) - ACTIVE_CONVERSATION_TTL_MS).toISOString()]);
+  const mark = last?.parsed_intent?.split(" ").find((value) => value.startsWith(SEARCHED));
+  return mark === undefined ? undefined : { product: decodeURIComponent(mark.slice(SEARCHED.length)) || undefined };
 }
 
 async function latestInboundMessageBody(db: AppDatabase, chatSessionId: string): Promise<string | undefined> {

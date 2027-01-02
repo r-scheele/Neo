@@ -80,6 +80,8 @@ alerts** after reading what will be sent. No running server offers them yet, so 
 “Track the price” straight after a search with a naira limit offers to save that request; nothing watches one item’s
 price. Where alerts are open, they include a matching Neo listing whose price comes down into the budget. See
 [price follow-ups](../neo-core/PRIVATE-DEMAND-REQUESTS.md#track-the-price-after-a-search-961-686).
+After a shopping search answered with web links, the bare ask offers to save that product, or asks which item; see
+[watching after a web search](../neo-core/PRIVATE-DEMAND-REQUESTS.md#watch-the-price-after-a-web-search-686).
 STOP silences every request, and consenting again restores none.
 For older saved search alerts the final send claim is the cutoff: a STOP saved after it cannot recall that one
 attempt, but nothing is sent again, and an unknown result is settled only by WhatsApp's signed delivery receipt, and otherwise stays unknown.
@@ -402,6 +404,8 @@ are answered. A request naming another item, order tracking and stopping Neo's o
 
 The same request straight after a search on Neo that named no shop is answered too: a search is not price-watched, so
 nothing is tracked and no alert will be sent. Price-drop alerts for items saved on Neo are unchanged.
+The exception is a search answered with web links, which offers a
+[saved request](../neo-core/PRIVATE-DEMAND-REQUESTS.md#watch-the-price-after-a-web-search-686) for Neo listings instead.
 Searches that start with “I need” or “show me” count too. Delivery, shipping and payment prices are not treated as
 item price watches.
 
