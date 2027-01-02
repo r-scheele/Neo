@@ -9713,8 +9713,8 @@ test("with assistant tools on, a name survives a long chat and a photo reaches t
     for (const [index, body] of ["call me tomorrow", "can the rider call me when he arrives", "call me back"].entries()) await send(30 + index, body);
     await send(20, "What is my name?");
     const asked = turns.at(-1)!.history!;
-    assert.equal(asked.recent.some((entry) => entry.text === "My name is Ada"), false);
-    assert.deepEqual(asked.aboutThemselves, ["My name is Ada"]);
+    assert.deepEqual(asked.recent.slice(0, 1), [{ from: "person", text: "Hello there friend" }]);
+    assert.ok(asked.recent.some((entry) => entry.text === "My name is Ada"));
 
     const photo = await send(21, "What is this?", { messageType: "image", media: { id: "photo-1", kind: "image", mimeType: "image/jpeg" } });
     assert.equal(photo.outboundMessage?.body, "Seen.");
@@ -10468,7 +10468,6 @@ test("small talk receives this person's earlier messages, and nobody else's", as
     await send("wa-history-2", "Do you remember my name?", "+2348011111121");
 
     assert.equal(seen[1]?.history, undefined);
-    assert.equal(seen[2]?.history?.firstMessage, "My name is Ada");
     assert.deepEqual(seen[2]?.history?.recent, [
       { from: "person", text: "My name is Ada" },
       { from: "neo", text: "Nice to hear from you." },
@@ -10486,13 +10485,13 @@ test("small talk receives this person's earlier messages, and nobody else's", as
     assert.equal(seen[3]?.history, undefined);
     await send("wa-history-4", "Tell me my name", "+2348011111121");
     assert.doesNotMatch(JSON.stringify(seen[4]), /Ada|remember/);
-    assert.equal(seen[4]?.history?.firstMessage, "Hello again, who am I?");
+    assert.equal(seen[4]?.history?.recent[0]?.text, "Hello again, who am I?");
 
-    // An old account's messages still expire after 90 days.
+    // What someone said stays known for as long as the message is kept.
     await db.execute("UPDATE users SET created_at = '2020-01-01T00:00:00.000Z' WHERE phone_number = $1", ["+2348011111122"]);
     await db.execute("UPDATE message_events SET created_at = '2020-01-02T00:00:00.000Z' WHERE body = $1", ["My name is Bola"]);
     await send("wa-history-old", "Anything new?", "+2348011111122");
-    assert.doesNotMatch(JSON.stringify(seen[5]?.history), /Bola/);
+    assert.match(JSON.stringify(seen[5]?.history), /My name is Bola/);
   });
 });
 

@@ -117,7 +117,7 @@ test("a photo goes to the model with the caption, and the stated name with the h
   const seen: Body[] = [];
   await createOpenAiAssistant({ apiKey: "test", model: "gpt-test", baseUrl: "https://model.test/v1", fetch: model([[say("A blue bag.")]], seen) })({
     message: "", image: { contentType: "image/png", data: Buffer.from("png") }, tools: [], now: "2026-12-28T08:00:00.000Z",
-    history: { aboutThemselves: ["My name is Ada"], recent: [] },
+    history: { recent: [{ from: "person", text: "My name is Ada" }] },
   });
   const [text, image] = seen[0]!.input[0]!.content as Array<{ type: string; text?: string; image_url?: string }>;
   assert.match(text!.text!, /My name is Ada/);
