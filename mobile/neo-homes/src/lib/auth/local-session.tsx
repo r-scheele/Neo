@@ -5,6 +5,7 @@ import { Platform } from "react-native";
 import { apiJson, restoreNativeToken, storeNativeToken } from "@/lib/local-api";
 import type { ProfilePhoto } from "@/lib/profile-photo";
 import type { LocalUser } from "@/lib/auth/user";
+import { dropBrowse } from "@/lib/homes/last-browse";
 import type { HomesAuthChallenge, HomesMobileSession, HomesParticipantOverview, HomesSessionResponse } from "@/lib/homes/types";
 
 type AuthContextValue = {
@@ -52,6 +53,7 @@ export function LocalAuthProvider({ children }: { children: ReactNode }) {
     const next = payload.user ?? null;
     if (account.current?.id !== next?.id || account.current?.tenantId !== next?.tenantId) {
       generation.current += 1;
+      dropBrowse();
       account.current = next ? { id: next.id, tenantId: next.tenantId } : null;
     }
     setUser(current => {

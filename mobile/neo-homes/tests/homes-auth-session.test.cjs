@@ -11,6 +11,8 @@ function providerHarness() {
   const deferred = new Map();
   const responses = new Map();
   const tokens = [];
+  const kept = {};
+  vm.runInNewContext(ts.transpileModule(fs.readFileSync('src/lib/homes/last-browse.ts', 'utf8'), { compilerOptions: { module: ts.ModuleKind.CommonJS } }).outputText, { exports: kept, Date });
   const react = {
     createContext: () => ({ Provider: 'provider' }),
     useState(initial) { const index = cursor++; if (!(index in slots)) slots[index] = initial; return [slots[index], value => { slots[index] = typeof value === 'function' ? value(slots[index]) : value; }]; },
@@ -37,11 +39,12 @@ function providerHarness() {
     if (name === 'react/jsx-runtime') return { jsx: (type, props) => { if (type === 'provider') auth = props.value; return null; } };
     if (name === 'react-native') return { Platform: { OS: 'ios' } };
     if (name === '@/lib/local-api') return api;
+    if (name === '@/lib/homes/last-browse') return kept;
     throw new Error('Unexpected import ' + name);
   };
   vm.runInNewContext(compiled, { require: requireMock, exports });
   function render() { cursor = 0; exports.LocalAuthProvider({ children: null }); return auth; }
-  return { render, deferred, responses, tokens };
+  return { render, deferred, responses, tokens, kept };
 }
 
 const originalUser = { id: 'same-account', tenantId: 'homes', firstName: 'Old', lastName: 'Name', fullName: 'Old Name', location: 'Wuse', hasImage: true, imageUrl: '/api/homes/me/profile/photo?version=old' };
@@ -176,6 +179,16 @@ for (const path of ['/api/homes/me/profile', '/api/homes/me/profile/photo', '/ap
     assert.equal(current.overview?.displayName ?? null, next?.fullName ?? null);
   });
 }
+
+for (const transition of ['signed out', 'expired', 'account', 'tenant', 'same account']) test('the kept Search list after: ' + transition, async () => {
+  const h = await signedInHarness();
+  h.kept.keepBrowse({ account: 'homes:same-account', data: { listings: [] }, at: Date.now() });
+  const next = transition === 'expired' ? null : { ...originalUser, ...(transition === 'account' ? { id: 'other-account' } : transition === 'tenant' ? { tenantId: 'other-tenant' } : { firstName: 'New' }) };
+  h.responses.set('/api/homes/auth/session', payload(next));
+  if (transition === 'signed out') await h.render().signOut();
+  else await h.render().refreshSession();
+  assert.equal(!!h.kept.lastBrowse(), transition === 'same account');
+});
 
 function proxyHarness() {
   let fetchCalls = 0;
