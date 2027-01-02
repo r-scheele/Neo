@@ -811,7 +811,7 @@ test("WhatsApp Lab offers to keep a search that found nothing, and saves only on
   await tap(await last(), "Save request");
   const review = await last();
   assert.match(review.body ?? "", /not saved yet:\niPhone 13, 128GB, below ₦370,000\n/);
-  assert.match(review.body ?? "", /Still needed: condition.*area/);
+  assert.match(review.body ?? "", /Still needed: condition.*ask for the rest next/);
   assert.match(review.body ?? "", /You wrote “around Tanke”/);
   assert.ok(!choices(review).some((item) => item.title === "Confirm"));
   const rows = async () => await lab.db.query<{ state: string; requirements: Record<string, unknown> }>("SELECT state, requirements FROM neo_demand_requests");

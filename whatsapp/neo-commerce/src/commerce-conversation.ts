@@ -100,7 +100,7 @@ import { bindChoices, choiceSubjectVersion, isBoundControlId, resolveBoundChoice
 import { AsyncLocalStorage } from "node:async_hooks";
 
 const CONVERSATION_HISTORY_MAX_AGE_MS = 90 * 86_400_000;
-export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v29" as const;
+export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v30" as const;
 
 const SHOP_PRODUCTS_CHOICE: FeatureChoice = { feature: "shopping", id: "Shop products", title: "Shop products" };
 
@@ -451,6 +451,17 @@ function decidedPlan(decision: ReturnType<typeof nativeDecision>, input: Convers
     plannerTurn: decision.turn };
 }
 
+/** “What are you watching for me?”, however it is put, opens what Neo keeps, when the turn asks for nothing else. */
+function openingSaved(allowed: ConversationPlan, checked: ConversationPlan, input: ConversationPlannerInput): ConversationPlan {
+  const wanted = allowed.purpose === "show_saved" ? "everything" as const : allowed.purpose === "show_reminders" ? "reminders" as const : undefined;
+  if (!wanted) return checked;
+  const neutral = !allowed.unclear && !isWithheldMessage(input.body) && checked.intent === "unknown" && checked.action === "none"
+    && !checked.requiredTools?.length && !checked.requiresConfirmation && !checked.confirmationProvided && !checked.proposedStateChanges?.length;
+  // Neo marks a plan without an intent as a question to ask. Showing what it keeps is not one.
+  return neutral ? { ...checked, purpose: "answer", needsClarification: false, clarificationQuestion: "", missingInformation: [],
+    conversationalAct: "none", semanticDelta: undefined, showSaved: wanted } : { ...checked, purpose: "answer" };
+}
+
 const PLANNER_TURNS_KEPT_MS = 3 * 24 * 60 * 60_000;
 
 function buildPlanner(config: OpenAiConversationPlannerConfig, native: boolean): ConversationPlanner {
@@ -490,13 +501,16 @@ function buildPlanner(config: OpenAiConversationPlannerConfig, native: boolean):
         return { ...decided, ...(entities && { extractedEntities: entities }), ...(details.openItem && { openItem: details.openItem }) };
       }
       const checked = withinCapabilities(normalizeConversationPlan(plan), offered);
-      return checked.unclear ? checked : constrainConversationPlan(checked, input);
+      return checked.unclear ? checked : openingSaved(checked, constrainConversationPlan(checked, input), input);
     },
     promptVersion: "neo-native-router-v3",
     schemaVersion: "neo-native-decision-v2",
   } : {
     payload: openAiConversationPlannerPayload,
-    interpret: (output, input) => constrainConversationPlan(withinCapabilities(normalizeConversationPlan(output), plannerCapabilities(input)), input),
+    interpret: (output, input) => {
+      const allowed = withinCapabilities(normalizeConversationPlan(output), plannerCapabilities(input));
+      return openingSaved(allowed, constrainConversationPlan(allowed, input), input);
+    },
     promptVersion: CONVERSATION_PLANNER_PROMPT_VERSION,
     schemaVersion: CONVERSATION_PLANNER_SCHEMA_VERSION,
   }), greet: createOpenAiGreetingWriter(config), converse: createOpenAiConversationalReplyWriter(config), checkReply: createOpenAiConversationalReplyChecker(config),
@@ -3095,7 +3109,11 @@ export async function ingestWhatsAppWebhook(
       // A shopping search answered with links: keep the planner's product, or that it named none, for a later
       // “watch the price”. Home searches are kept by Homes.
       if (preparedWebLookupReply.sourceUrls.length && readAs.intent === "buyer_discovery" && !event.forwarded && !homesSearch) {
-        const product = namedProduct(readAs.extractedEntities?.productQuery) ?? "";
+        // The planner records colour and size apart from the item, and a saved request must not lose them.
+        const { productQuery, colour, size } = readAs.extractedEntities ?? {};
+        const named = namedProduct(productQuery);
+        const product = named ? namedProduct([colour && !named.toLowerCase().includes(colour.toLowerCase()) ? colour : "", named,
+          size && !named.toLowerCase().includes(size.toLowerCase()) ? `size ${size}` : ""].filter(Boolean).join(" ")) ?? named : "";
         // The Homes parser knows the spellings of a home (“self con”, “duplex”), whatever the planner called it.
         const subject = product || (event.body ?? "");
         if (!namesSelfContain(subject) && !readHomesDetails(subject, now)?.namesHome && !isHousingSearch(`${product} to rent`)) await transaction.execute(
@@ -13375,14 +13393,14 @@ function conversationPlannerMessages(input: ConversationPlannerInput): Array<{ r
           language: "pcm when the latest message is written in Nigerian Pidgin, otherwise en-NG; it describes the message, not the reply",
           reason: "string",
           intents: "one or more {type, confidence} decisions",
-          extractedEntities: "product, variant, quantity, location, delivery timing, naira minimum/maximum price bounds, order reference, and every requested size/colour combination supplied by the user; empty strings, zeroes, or empty arrays when absent. With purpose change_home, only what they now want for that home: location is the area, or both with “or” between them when they name two areas (a comma only joins an area and its city); size is the kind of home, such as two bedroom flat; maximumPriceNaira is the most they will pay for a year, in full, also when they add to the limit openItems shows (twelve times an amount they give per month); otherWishes is anything else they want in that home, such as a balcony, and is empty with every other purpose. Leave out a place or amount they reject, only mention, or say about someone else or another home",
+          extractedEntities: "product, variant, quantity, location, delivery timing, naira minimum/maximum price bounds, order reference, and every requested size/colour combination supplied by the user; empty strings, zeroes, or empty arrays when absent. productQuery keeps every word that says which thing they mean (who it is for, type, material, model), as in women’s leather sandals; colour and size also go in their own fields. With purpose change_home, only what they now want for that home: location is the area, or both with “or” between them when they name two areas (a comma only joins an area and its city); size is the kind of home, such as two bedroom flat; maximumPriceNaira is the most they will pay for a year, in full, also when they add to the limit openItems shows (twelve times an amount they give per month); otherWishes is anything else they want in that home, such as a balcony, and is empty with every other purpose. Leave out a place or amount they reject, only mention, or say about someone else or another home",
           proposedStateChanges: "validated set/add/remove/clear operations on allowed state paths",
           requiredTools: "only the backend tools this turn needs",
           missingInformation: "only details that block the next safe action",
           requiresConfirmation: "boolean for consequential actions",
           confirmationProvided: "boolean; true only when the latest user message explicitly confirms the consequential action",
           responsePlan: "short factual reply plan after tool results",
-          purpose: "Use resume_home only to explicitly return to a rental search now, leave_home when they want to leave a rental search for another time and ask for nothing else, such as a reminder (stopping or pausing alerts is not leave_home), change_home when openItems shows a home and they say what area, size or rent they want for it now, however they put it, including as an answer to what Neo is waiting for (ending the search is not change_home), stop_home when openItems shows a home and they no longer want Neo to look for it or message them about it, whatever the reason, such as having found a place or staying where they are (leaving it for another time is leave_home, and taking back only a change they asked for is not stop_home), request_home_alert to ask for future rental matches, request_reminder for a timed reminder, unclear_action for an unresolved request to change a saved activity or arrange future contact, unproven_payment when they ask Neo to confirm, approve, mark or record a payment or order that they say did not happen or cannot show, or ask whether Neo would. Someone who says they paid and wants it checked is not unproven_payment. Use answer for advice, status, quoted text and all other turns. Never infer confirmation from a purpose.",
+          purpose: "Use resume_home only to explicitly return to a rental search now, leave_home when they want to leave a rental search for another time and ask for nothing else, such as a reminder (stopping or pausing alerts is not leave_home), change_home when openItems shows a home and they say what area, size or rent they want for it now, however they put it, including as an answer to what Neo is waiting for (ending the search is not change_home), stop_home when openItems shows a home and they no longer want Neo to look for it or message them about it, whatever the reason, such as having found a place or staying where they are (leaving it for another time is leave_home, and taking back only a change they asked for is not stop_home), request_home_alert to ask for future rental matches, request_reminder for a timed reminder, unclear_action for an unresolved request to change a saved activity or arrange future contact, unproven_payment when they ask Neo to confirm, approve, mark or record a payment or order that they say did not happen or cannot show, or ask whether Neo would. Someone who says they paid and wants it checked is not unproven_payment. Use show_saved when they ask what Neo is keeping, watching, tracking or looking for on their behalf, however they put it, and show_reminders when they ask only about their reminders; these change nothing. Use answer for advice, status, quoted text and all other turns. Never infer confirmation from a purpose.",
           openItem: "id of the openItems entry the message is about, or an empty string when it is about none of them or you cannot tell. When Neo waits to hear which home a change is for, the id of the home they choose",
           conversationalAct: "about_neo for questions about Neo itself, chat for any other conversation that is not a task (including questions about the user themself), closing when the user is wrapping up, otherwise none; with buyer_discovery, about_neo or chat when the buying message also asks a question the search will not answer",
           catalogueOverview: "true when a buyer wants to see what is on Neo in general without naming a product or category",

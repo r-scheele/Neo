@@ -113,7 +113,7 @@ export const TURN_CAPABILITIES: Record<TurnCapabilityId, Capability> = {
     available: (context) => Boolean(context.privateTurns),
     permission: "The verified sender, for their own activities.", confirmation: "Each change is confirmed by the activity it belongs to.",
     returns: "The activities that exist, or one short question when two fit.", recovery: "Say nothing changed.", cost: noCost, controls: "Lists.",
-    intents: ["unknown"],
+    intents: ["unknown"], purposes: ["show_saved", "show_reminders"],
     guidance: "A short follow-up such as asking for an update, to check again, or about that one refers to what was last discussed in the session. When the session does not show what it refers to, use intent unknown; never guess a shop, customer or order task from it. ",
   },
   shopping: {

@@ -54,14 +54,30 @@ test("one planner call supplies a bounded hint and old plans still work", async 
     calls++;
     const schema = JSON.parse(String(init.body)).text.format.schema;
     assert.ok(["purpose", "openItem"].every(field => schema.required.includes(field)));
-    assert.deepEqual(schema.properties.purpose.enum, ["answer", "unclear_action", "unproven_payment", "resume_home", "leave_home", "change_home", "stop_home", "request_home_alert", "request_reminder"]);
+    assert.deepEqual(schema.properties.purpose.enum, ["answer", "unclear_action", "unproven_payment", "resume_home", "leave_home", "change_home", "stop_home", "request_home_alert", "request_reminder", "show_saved", "show_reminders"]);
     return Response.json({ output_text: JSON.stringify({ ...plan, purpose: "request_home_alert" }) });
   });
   const planner = createOpenAiConversationPlanner({ apiKey: "test", baseUrl: "https://model.invalid", maximumAttempts: 1 });
-  assert.equal(planner.promptVersion, "neo-whatsapp-planner-prompt-v29");
+  assert.equal(planner.promptVersion, "neo-whatsapp-planner-prompt-v30");
   assert.equal(planner.schemaVersion, "neo-whatsapp-conversation-plan-v7");
   assert.equal((await planner.plan({ messageType: "text", body: "Keep me posted", offered: capabilitiesForTurn({ commerceEnabled: true, privateTurns: true, homes: true }) })).purpose, "request_home_alert");
   assert.equal(calls, 1);
+});
+
+test("asking what Neo keeps opens the overview, however it is put", async t => {
+  const answer = { intent: "unknown", roleContext: "unknown", replyMode: "text", action: "none", understood: true, needsClarification: true, confidence: 0.4 };
+  let purpose = "show_saved";
+  t.mock.method(globalThis, "fetch", async () => Response.json({ output_text: JSON.stringify({ ...answer, purpose }) }));
+  const planner = createOpenAiConversationPlanner({ apiKey: "test", baseUrl: "https://model.invalid", maximumAttempts: 1 });
+  const ask = (privateTurns: boolean) => planner.plan({ messageType: "text", body: "So what are the things we’re watching now?",
+    offered: capabilitiesForTurn({ commerceEnabled: true, privateTurns, homes: true }) });
+  const plan = await ask(true);
+  assert.equal(plan.showSaved, "everything");
+  assert.equal(plan.needsClarification, false);
+  purpose = "show_reminders";
+  assert.equal((await ask(true)).showSaved, "reminders");
+  // Where Neo keeps nothing for a person, the purpose is not offered and cannot be used.
+  assert.equal((await ask(false)).showSaved, undefined);
 });
 
 test("signed planner hints can open a review but never grant consent", async t => {

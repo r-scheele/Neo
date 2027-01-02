@@ -71,7 +71,7 @@ test("a want is shown back, saved only on confirmation and listed without any al
 test("missing details are asked for, never assumed", async () => {
   const owner = await person();
   const first = await send(owner, { body: "Save request: PlayStation 5" });
-  assert.match(first!.replyText, /Still needed: condition.*area.*price/s);
+  assert.match(first!.replyText, /Still needed: condition.*ask for the rest next/s);
   assert.deepEqual(first!.controls.map((item) => item.title), ["Discard"]);
   const full = await send(owner, { body: "any condition; anywhere; no limit", prompt: first!.prompt });
   assert.match(full!.replyText, /PlayStation 5, any condition, anywhere, no price limit/);
@@ -358,7 +358,7 @@ test("“track the price” offers a private request, writes nothing until asked
   const draft = await db.transaction(tx => handleSavedRequestTurn(tx, { participantId: owner, tenantId: "neo", routeBinding: "route-a",
     inboundEventId: randomUUID(), now: NOW, controlId: shown!.controls[0]!.id, offer }));
   assert.match(draft!.replyText, /not saved yet/);
-  assert.match(draft!.replyText, /Still needed: condition.*area/);
+  assert.match(draft!.replyText, /Still needed: condition.*ask for the rest next/);
   assert.equal((await listDemandRequests(db, owner, NOW))[0]!.state, "draft");
   const ready = await send(owner, { body: "used, Tanke only", prompt: draft!.prompt });
   await press(owner, ready, "Confirm");

@@ -228,6 +228,9 @@ or before it, this section comes first.
 This means text that earlier stayed away from the AI provider, such as a correction to a sale or a reminder request, is now
 sent to it. Passwords, PINs and identity numbers are still withheld. The privacy page must say this before production.
 
+Both planners can ask for the overview of what Neo keeps. The standard planner uses the purposes `show_saved` and
+`show_reminders`, offered only with private activities; they change nothing. Price watches are not in the overview yet.
+
 Word rules still choose between steps once a message has been read; removing them is the next work.
 
 ## Check it
