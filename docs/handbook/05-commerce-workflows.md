@@ -692,7 +692,9 @@ Sensitive media is never echoed into chat. The database stores protected metadat
 
 ## Human support
 
-`src/support.ts` owns support cases, events, assignment, SLA metadata, transcript checkpoint, and resume state.
+`platform/neo-api/src/shared/support.ts` owns support cases, events, assignment, SLA metadata, transcript checkpoint, and resume state.
+
+The staff queue loads requester phones and transcripts together for up to 100 cases, including closed cases. Each case shows the last 20 messages at or before its own checkpoint, oldest first. Two cases from the same chat can show different messages.
 
 When a case opens:
 

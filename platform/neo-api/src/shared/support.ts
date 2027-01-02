@@ -389,23 +389,35 @@ export async function supportCasesForQueue(db: AppDatabase): Promise<SupportCase
 }
 
 export async function supportQueueItems(db: AppDatabase): Promise<SupportQueueItem[]> {
-  const items: SupportQueueItem[] = [];
-  for (const supportCase of await supportCasesForQueue(db)) {
-    const requester = await db.queryOne<{ phone_number: string }>("SELECT phone_number FROM users WHERE id = $1", [supportCase.requesterUserId]);
-    if (!requester) throw new Error(`Support requester not found: ${supportCase.requesterUserId}`);
-    const rows = await db.query<{ id: string; direction: "inbound" | "outbound"; body: string | null; created_at: string }>(
-      `SELECT id, direction, body, created_at FROM message_events
-       WHERE chat_session_id = $1 AND created_at <= $2
-       ORDER BY created_at DESC, id DESC LIMIT 20`,
-      [supportCase.chatSessionId, supportCase.transcriptCheckpoint.capturedAt],
-    );
-    items.push({
+  const cases = await supportCasesForQueue(db);
+  if (!cases.length) return [];
+
+  const rows = await db.query<{
+    phone_number: string | null;
+    messages: { id: string; direction: "inbound" | "outbound"; body: string | null; created_at: string }[] | null;
+  }>(
+    `SELECT u.phone_number, (
+       SELECT json_agg(m ORDER BY m.created_at, m.id)
+       FROM (
+         SELECT id, direction, body, created_at FROM message_events
+         WHERE chat_session_id = q.session_id AND created_at <= q.captured_at
+         ORDER BY created_at DESC, id DESC LIMIT 20
+       ) m
+     ) AS messages
+     FROM unnest($1::text[], $2::text[], $3::text[]) WITH ORDINALITY AS q(requester_id, session_id, captured_at, position)
+     LEFT JOIN users u ON u.id = q.requester_id
+     ORDER BY q.position`,
+    [cases.map((c) => c.requesterUserId), cases.map((c) => c.chatSessionId), cases.map((c) => c.transcriptCheckpoint.capturedAt)],
+  );
+  return cases.map((supportCase, index) => {
+    const row = rows[index];
+    if (!row || row.phone_number === null) throw new Error(`Support requester not found: ${supportCase.requesterUserId}`);
+    return {
       supportCase,
-      requesterPhone: requester.phone_number,
-      messages: rows.reverse().map((row) => ({ id: row.id, direction: row.direction, body: row.body ?? undefined, createdAt: row.created_at })),
-    });
-  }
-  return items;
+      requesterPhone: row.phone_number,
+      messages: (row.messages ?? []).map((m) => ({ id: m.id, direction: m.direction, body: m.body ?? undefined, createdAt: m.created_at })),
+    };
+  });
 }
 
 export async function getSupportCase(db: AppDatabase, id: string): Promise<SupportCaseRecord> {
