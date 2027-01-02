@@ -13,7 +13,7 @@ import { canonicalEntryFromVerifiedRoute, withCanonicalParticipantLock } from ".
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 import { confirmationWebHandoffStore } from "../src/shared/platform/web-handoff-store";
 import { issueScopedWebHandoff } from "../src/shared/presentation/web-handoff";
-import { enqueueOutboxCommand, receiveInboxEvent } from "../src/shared/durable-queue";
+import { claimNextOutboxCommand, enqueueOutboxCommand, receiveInboxEvent, replayOutboxCommand } from "../src/shared/durable-queue";
 import { evaluateOutcomeReleaseThresholds, loadOutcomeFunnelReport } from "../src/shared/outcome-funnels";
 import {
   applyPrivacyLegalHold,
@@ -773,13 +773,17 @@ for (const [ended, second, reused] of [["released", false, true], ["expired", fa
       const admin = { actorType: "admin", actorId: (await createAdmin(db, "11")).id } as const;
       await seedConversation(db, buyer.id, phone, "kept");
       const message = (from: string, text: string, now: string) => receiveInboxEvent(db, { provider: "meta", eventType: "whatsapp_message", providerEventId: text, conversationKey: `commerce-primary:${from}`, payload: { from, text }, now });
-      const queue = (to: string, body: string, now: string) => enqueueOutboxCommand(db, { provider: "meta", orderingSequence: 1, commandType: "whatsapp.send_message", aggregateType: "conversation", aggregateId: `commerce-primary:${to}`,
+      const queue = (to: string, body: string, now: string) => enqueueOutboxCommand(db, { provider: "meta", orderingSequence: 1, commandType: "whatsapp_send", aggregateType: "conversation", aggregateId: `commerce-primary:${to}`,
         payload: { message: { body, toPhoneNumber: to } }, idempotencyKey: body, now });
       const before = "2026-07-28T00:00:00.000Z";
       await message(phone, "old own", before); await message(friend, `old mention ${phone}`, before); await queue(phone, "old reply", before); await queue(friend, `old answer ${phone}`, before);
+      // One that waits for another try, and one that failed.
+      const failed = (await queue(phone, "old failed", before)).command.id;
+      await db.execute("UPDATE outbox_commands SET status = 'dead_letter' WHERE id = $1", [failed]);
+      await db.execute("UPDATE outbox_commands SET status = 'retry' WHERE id = $1", [(await queue(phone, "old retry", before)).command.id]);
       const stored = async () => (await db.query<{ text: string }>(`SELECT substring(payload_json from '"text":"([a-z ]+)') AS text FROM inbox_events WHERE payload_json <> '{}'
-        UNION ALL SELECT substring(canonical_payload_json from '"body":"([a-z ]+)') FROM outbox_commands WHERE command_type = 'whatsapp.send_message' AND canonical_payload_json ~ '"body":"(old|new) ' ORDER BY 1`)).map(row => row.text.trim());
-      const old = ["old answer", "old mention", "old own", "old reply"], fresh = reused ? ["new mention", "new own", "new reply"] : [];
+        UNION ALL SELECT substring(canonical_payload_json from '"body":"([a-z ]+)') FROM outbox_commands WHERE command_type = 'whatsapp_send' AND canonical_payload_json ~ '"body":"(old|new) ' ORDER BY 1`)).map(row => row.text.trim());
+      const old = ["old answer", "old failed", "old mention", "old own", "old reply", "old retry"], fresh = reused ? ["new mention", "new own", "new reply"] : [];
       const ask = async () => (await createPrivacyDeletionRequest(db, { userId: buyer.id, phoneNumber: phone })).request.id;
       const review = async (requestId: string, now: string) => (await reviewPrivacyRequest(db, { actor: admin, requestId, status: "completed", notes: "Finish the deletion.", executionEnabled: true, uploadStorage: memoryStorage(), now })).status;
       const hold = (requestId: string, category: "conversation_records" | "identity_profile", scopeReference: string) => applyPrivacyLegalHold(db, { actor: admin, requestId, category, legalBasis: "court_order", scopeReference, notes: "Keep it.",
@@ -804,12 +808,21 @@ for (const [ended, second, reused] of [["released", false, true], ["expired", fa
       const chats = async () => (await db.query<{ id: string; messages: number }>(`SELECT s.id, COUNT(m.id)::int AS messages FROM chat_sessions s LEFT JOIN message_events m ON m.chat_session_id = s.id GROUP BY s.id`))
         .map(chat => chat.id === "privacy-session-kept" ? `kept ${chat.messages}` : "new").sort();
       assert.deepEqual(await chats(), ["kept 1", ...(reused ? ["new"] : [])]);
+      // The kept reply is not sent any more: the number may belong to someone else. The answer to the friend and the reply to the next owner are.
+      const sent: string[] = [];
+      for (let next; (next = await claimNextOutboxCommand(db, "worker", { now: "2026-07-28T04:00:00.000Z" }));) sent.push((next.payload as { message: { body: string } }).message.body);
+      await assert.rejects(replayOutboxCommand(db, failed, admin), /^Error: Only dead-letter/);
+      assert.deepEqual(sent.filter(body => /^(?:old|new) /.test(body)).sort(), [`old answer ${phone}`, ...(reused ? ["new reply"] : [])].sort());
 
       await release(...holds);
       assert.equal(await review(one, "2026-07-30T01:00:00.000Z"), "completed");
       // The second request still has its own hold. A hold counts only for its own request today (issue #1124).
       assert.deepEqual([await stored(), await chats(), await numbers()], [fresh, reused ? ["new"] : [], two ? 1 : 0]);
       if (two) {
+        // Only one request of a person can be open, so the other one is finished first.
+        await db.execute("UPDATE privacy_requests SET status = 'fulfilment_blocked' WHERE id = $1", [one]);
+        await assert.rejects(release(...other), /^Error: This person has another open privacy request/);
+        await db.execute("UPDATE privacy_requests SET status = 'completed' WHERE id = $1", [one]);
         await release(...other);
         assert.equal(await review(two, "2026-07-30T02:00:00.000Z"), "completed");
         assert.deepEqual([await stored(), await numbers()], [fresh, 0]);
@@ -845,6 +858,32 @@ test("a message that came while the deletion waited for the person's lock is the
     await releasePrivacyLegalHold(db, { actor: admin, holdId: hold.id, notes: "Ended." });
     assert.deepEqual([await review(), await messages()], ["completed", 1]);
     assert.ok(await db.queryOne("SELECT 1 FROM inbox_events WHERE position('the next owner' in payload_json) > 0"));
+  });
+});
+
+test("a hold released while the deletion is working opens the request again, and the next run deletes what was kept", async () => {
+  await withPrivacyDb(async (db) => {
+    const phone = "+2348011100019", buyer = await createUser(db, { phoneNumber: phone, roles: ["buyer"], name: "Released Early" }), admin = { actorType: "admin", actorId: (await createAdmin(db, "14")).id } as const;
+    await seedConversation(db, buyer.id, phone, "released");
+    const storage = memoryStorage();
+    await createPrivateUpload(db, storage, { ownerUserId: buyer.id, purpose: "dispute_evidence", file: { contentType: "image/png", fileName: "held.png", data: minimalPng() } });
+    const { request } = await createPrivacyDeletionRequest(db, { userId: buyer.id, phoneNumber: phone });
+    const hold = await applyPrivacyLegalHold(db, { actor: admin, requestId: request.id, category: "conversation_records", legalBasis: "court_order", scopeReference: `user:${buyer.id}`, notes: "Keep it." });
+    let reached = () => {}, goOn = () => {};
+    const working = new Promise<void>(resolve => { reached = resolve; }), gate = new Promise<void>(resolve => { goOn = resolve; });
+    const review = async () => (await reviewPrivacyRequest(db, { actor: admin, requestId: request.id, status: "completed", notes: "Finish the deletion.", executionEnabled: true,
+      uploadStorage: { ...storage, async remove(key) { reached(); await gate; await storage.remove(key); } } })).status;
+    const kept = async () => Number((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM chat_sessions"))!.count);
+    const run = review();
+    await working;
+    // The chat was kept by now. The release either waits for the run or is done before it.
+    const released = releasePrivacyLegalHold(db, { actor: admin, holdId: hold.id, notes: "Ended." });
+    await Promise.race([released, new Promise(resolve => setTimeout(resolve, 500))]);
+    goOn();
+    assert.equal(await run, "completed");
+    await released;
+    assert.equal(await kept(), 1);
+    assert.deepEqual([await review(), await kept()], ["completed", 0]);
   });
 });
 
