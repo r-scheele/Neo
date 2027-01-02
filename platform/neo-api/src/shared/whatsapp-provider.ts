@@ -326,7 +326,9 @@ export function createOpenAiJsonPlannerTransport(config: OpenAiConversationPlann
       if (response.ok) {
         let proposedOutput: Record<string, unknown>;
         try {
-          proposedOutput = parseJsonObject(openAiOutputText(payload), "OpenAI conversation planner output");
+          const call = openAiToolCall(payload);
+          proposedOutput = call ? { ...parseJsonObject(call.arguments, "OpenAI conversation planner tool call"), tool: call.name }
+            : parseJsonObject(openAiOutputText(payload), "OpenAI conversation planner output");
         } catch (error) {
           throw new OpenAiJsonPlannerError("invalid_output", (error as Error).message);
         }
@@ -338,7 +340,7 @@ export function createOpenAiJsonPlannerTransport(config: OpenAiConversationPlann
       if (attempt < maximumAttempts - 1 && isRetryableOpenAiResponse(response.status, payload)) {
         const delay = openAiRetryDelayMs(response, payload, attempt);
         if (performance.now() + delay < endsBy) {
-          await waitFor(delay);
+          await waitFor(delay, signal);
           attemptLimitMs = Math.min(requestTimeoutMs, endsBy - performance.now()); // The wait can end late.
           if (attemptLimitMs > 0) continue;
         }
@@ -349,11 +351,21 @@ export function createOpenAiJsonPlannerTransport(config: OpenAiConversationPlann
     throw new Error("OpenAI conversation planner exhausted its retry policy.");
   };
 
-  return { model, maximumAttempts, generate };
+  return { model, maximumAttempts, generate, limitMs: requestTimeoutMs * PLANNER_TOTAL_LIMIT_FACTOR };
 }
 
-export function createOpenAiConversationPlannerProvider(config: OpenAiConversationPlannerConfig, bindings: { payload: (model: string, input: ConversationPlannerInput) => unknown; interpret: (output: Record<string, unknown>, input: ConversationPlannerInput) => ConversationPlan; promptVersion: string; schemaVersion: string }): ConversationPlanner {
-  const { model, maximumAttempts, generate } = createOpenAiJsonPlannerTransport(config);
+/** A small first request that either settles the plan or narrows what the second one is asked for. */
+export type PlannerFirstStep = {
+  /** Undefined when this turn goes straight to the full request. */
+  payload: (model: string, input: ConversationPlannerInput) => unknown | undefined;
+  next: (output: Record<string, unknown>, input: ConversationPlannerInput) =>
+    { plan: ConversationPlan } | { input: ConversationPlannerInput };
+  /** The plan that stands when the second request fails. */
+  fallback?: (input: ConversationPlannerInput) => ConversationPlan | undefined;
+};
+
+export function createOpenAiConversationPlannerProvider(config: OpenAiConversationPlannerConfig, bindings: { first?: PlannerFirstStep; payload: (model: string, input: ConversationPlannerInput) => unknown; interpret: (output: Record<string, unknown>, input: ConversationPlannerInput) => ConversationPlan; promptVersion: string; schemaVersion: string }): ConversationPlanner {
+  const { model, maximumAttempts, generate, limitMs } = createOpenAiJsonPlannerTransport(config);
   const capturePlan = async (input: ConversationPlannerInput): Promise<ConversationPlannerCapture> => {
     // Replay capture comes straight here with the stored body, so the webhook's own guard does not cover it.
     if (isWithheldMessage(input.body)) {
@@ -361,20 +373,40 @@ export function createOpenAiConversationPlannerProvider(config: OpenAiConversati
         needsClarification: false, clarificationQuestion: "", language: "en-NG", reason: "The message was withheld before planning" };
       return { proposedOutput, effectiveOutput: bindings.interpret(proposedOutput, input) };
     }
-    const { proposedOutput, providerResponseId, providerUsage } = await generate((model) => bindings.payload(model, input));
-    return {
-      proposedOutput,
-      effectiveOutput: { ...bindings.interpret(proposedOutput, input), providerResponseId, providerUsage },
-      providerResponseId,
-      providerUsage,
-    };
+    const first = bindings.first;
+    const skips = !first || first.payload(model, input) === undefined;
+    const startedAt = performance.now();
+    const opening = skips ? undefined : await generate((model) => first.payload(model, input));
+    const step = opening && first!.next(opening.proposedOutput, input);
+    if (step && "plan" in step) {
+      return { proposedOutput: opening.proposedOutput, providerResponseId: opening.providerResponseId, providerUsage: opening.providerUsage,
+        effectiveOutput: { ...step.plan, providerResponseId: opening.providerResponseId, providerUsage: opening.providerUsage } };
+    }
+    const asked = step ? step.input : input;
+    try {
+      // Both requests share one request's time limit, so a turn cannot outlast the claim on its message.
+      const signal = opening && AbortSignal.timeout(Math.max(1, Math.round(limitMs - (performance.now() - startedAt))));
+      const { proposedOutput, providerResponseId, providerUsage: answered } = await generate((model) => bindings.payload(model, asked), signal);
+      const providerUsage = opening ? addedUsage(opening.providerUsage, answered) : answered;
+      return {
+        proposedOutput,
+        effectiveOutput: { ...bindings.interpret(proposedOutput, asked), providerResponseId, providerUsage },
+        providerResponseId,
+        providerUsage,
+      };
+    } catch (error) {
+      const kept = opening && first!.fallback?.(asked);
+      if (!kept) throw error;
+      return { proposedOutput: opening.proposedOutput, providerResponseId: opening.providerResponseId, providerUsage: opening.providerUsage,
+        effectiveOutput: { ...kept, providerResponseId: opening.providerResponseId, providerUsage: opening.providerUsage } };
+    }
   };
   return {
     name: "openai",
     model,
     promptVersion: bindings.promptVersion,
     schemaVersion: bindings.schemaVersion,
-    providerRequestsPerPlan: maximumAttempts,
+    providerRequestsPerPlan: maximumAttempts * (bindings.first ? 2 : 1),
     capturePlan,
     async plan(input) {
       return (await capturePlan(input)).effectiveOutput;
@@ -551,6 +583,23 @@ function openAiOutputText(payload: unknown): string {
   }
 
   throw new Error("OpenAI conversation planner response did not include output text.");
+}
+
+function addedUsage(first: ConversationPlan["providerUsage"], second: ConversationPlan["providerUsage"]): ConversationPlan["providerUsage"] {
+  if (!first || !second) return second ?? first;
+  const add = (a?: number, b?: number) => a === undefined && b === undefined ? undefined : (a ?? 0) + (b ?? 0);
+  return { inputTokens: add(first.inputTokens, second.inputTokens), cachedInputTokens: add(first.cachedInputTokens, second.cachedInputTokens),
+    outputTokens: add(first.outputTokens, second.outputTokens), totalTokens: add(first.totalTokens, second.totalTokens) };
+}
+
+function openAiToolCall(payload: unknown): { name: string; arguments: string } | undefined {
+  const output = recordValue(payload)?.output;
+  for (const item of Array.isArray(output) ? output : []) {
+    const call = recordValue(item);
+    if (call?.type === "function_call" && typeof call.name === "string" && typeof call.arguments === "string") {
+      return { name: call.name, arguments: call.arguments };
+    }
+  }
 }
 
 function openAiPlannerUsage(payload: unknown): ConversationPlan["providerUsage"] {
@@ -1299,8 +1348,13 @@ function openAiRetryDelayMs(response: Response, payload: unknown, attempt: numbe
   return Math.min(10_000, 500 * (2 ** attempt));
 }
 
-function waitFor(milliseconds: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, Math.max(0, milliseconds)));
+/** Ends early when the caller's time is up; the next attempt then fails at once. */
+function waitFor(milliseconds: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) return Promise.resolve();
+  return new Promise((resolve) => {
+    const timer = setTimeout(resolve, Math.max(0, milliseconds));
+    signal?.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+  });
 }
 
 async function readPayload(response: Response): Promise<{ response: Response; payload: unknown }> {

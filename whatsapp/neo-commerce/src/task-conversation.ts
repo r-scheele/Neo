@@ -13,7 +13,9 @@ import { createReminder, listReminders, rescheduleReminder, cancelReminder, paus
 import { reminderRequest, localDay, type Timing } from "./reminder-request";
 
 type Turn = { tenantId: string; routeId: string; userId: string; now: string; text?: string; choiceId?: string };
-type Input = Turn & { context: CanonicalParticipantContext; eventId: string; timezone?: string; deliveryAvailableAt?: (dueAt: string) => Promise<boolean> };
+type Input = Turn & { context: CanonicalParticipantContext; eventId: string;
+  /** Show this reminder's own card, whatever the words were. */
+  openReminderId?: string; timezone?: string; deliveryAvailableAt?: (dueAt: string) => Promise<boolean> };
 type Reply = { outcome?: "completed" | "cancelled" | "expired"; body: string; choices?: { id: string; title: string; description?: string }[] };
 type Target = { reminderId: string; expectedVersion: number };
 type Action = "save" | "change" | "discard" | "select" | "cancel" | "pause" | "resume" | "done" | "snooze" | "next";
@@ -46,6 +48,16 @@ async function current(db: AppDatabase, t: Turn) {
   if (open && open.confirmation.expiresAt > t.now && verifyDomainConfirmationDigests(open.confirmation)) return open;
 }
 const reviewChoiceId = (id: string, index: number) => "rt:" + id + ":" + index;
+
+export const REMINDER_WAITING = "You still have a reminder that isn’t saved yet. Finish or cancel it first. Nothing was changed.";
+
+/** A new card replaces an unsaved reminder, so a model's choice must not open one over it. */
+export async function reminderWaiting(db: AppDatabase, actor: Turn): Promise<boolean> {
+  const draft = (await current(db, actor))?.confirmation.payload;
+  // A list has a page and a saved reminder’s card has a target; what is left with a way to discard it is a new one.
+  return !!draft && (draft.options.some(option => option.title === "Confirm reminder")
+    || (!draft.target && draft.page === undefined && draft.options.some(option => option.action === "discard")));
+}
 
 /** A delayed rejection must never offer typed actions from a different review or task version. */
 export async function reminderFallbackText(db: AppDatabase, tenantId: string, routeId: string | undefined,
@@ -110,7 +122,7 @@ const targetOf = (r: Reminder) => ({ reminderId: r.id, expectedVersion: r.versio
 const unsafe = /\b(?:otp|password|passcode|pin|cvv|secret key)\b|(?:\d[ -]?){13,19}/i;
 
 export async function taskConversation(db: AppDatabase, input: Input): Promise<Reply | undefined> {
-  if (!await taskConversationIntent(db, input)) return;
+  if (!input.openReminderId && !await taskConversationIntent(db, input)) return;
   const { context, routeId, tenantId, now, userId, eventId, choiceId } = input;
   if (context?.claim?.kind !== "verified_entry" || context.domain !== "commerce" || context.tenantId !== tenantId ||
       context.routeId !== routeId || (await resolveCanonicalParticipant(db, context))?.userId !== userId) return stale;
@@ -160,6 +172,18 @@ export async function taskConversation(db: AppDatabase, input: Input): Promise<R
     const options: Option[] = rows.map((r, i) => ({ title: "Reminder " + (i + 1), description: r.text.slice(0, 60), action: "select", target: targetOf(r) }));
     if (all.length > page * 9 + rows.length) options.push({ title: "More reminders", action: "next" });
     return show(notice + "Your reminders\n" + rows.map((r,i) => (i+1) + ". " + describe({ ...r, text: r.text.slice(0, 46) }, now, zone).slice(0, 98)).join("\n") + "\nChoose a reminder or type Reminder 1.", { zone, options, page, activeOnly });
+  }
+  const card = (r: Reminder) => show(describe(r, now, zone), { zone, target: targetOf(r), options: [
+    { title: "Done", action: "done" },
+    ...(r.state === "paused" ? [] : [{ title: "Snooze 15 mins", action: "snooze" as const }]),
+    { title: "Reschedule", action: "change" },
+    r.state === "paused" ? { title: "Resume reminder", action: "resume" } : { title: "Pause reminder", action: "pause" },
+    { title: "Cancel reminder", action: "cancel" },
+  ] });
+  if (input.openReminderId) {
+    const r = (await listReminders(db, actor)).find(x => x.id === input.openReminderId);
+    if (!r) return movedOn;
+    return r.state === "done" || r.state === "cancelled" ? { body: describe(r, now, zone) } : await card(r);
   }
   await db.execute("SAVEPOINT reminder_turn");
   try {
@@ -224,13 +248,7 @@ export async function taskConversation(db: AppDatabase, input: Input): Promise<R
     if (action === "next") return await list((d?.page ?? 0) + 1, d?.activeOnly);
     if (action === "select" && r) {
       if (r.state === "done" || r.state === "cancelled") return { body: describe(r, now, zone) };
-      return await show(describe(r, now, zone), { zone, target, options: [
-        { title: "Done", action: "done" },
-        ...(r.state === "paused" ? [] : [{ title: "Snooze 15 mins", action: "snooze" as const }]),
-        { title: "Reschedule", action: "change" },
-        r.state === "paused" ? { title: "Resume reminder", action: "resume" } : { title: "Pause reminder", action: "pause" },
-        { title: "Cancel reminder", action: "cancel" },
-      ] });
+      return await card(r);
     }
     if (action === "change") return await review({ zone: r?.zone ?? d?.zone ?? zone, target, text: r?.text ?? d?.text, date: r && (due || !d?.when) ? repeatDate(r) : d?.date });
     if (action === "discard" && s === "forget this" && !choiceId) {
