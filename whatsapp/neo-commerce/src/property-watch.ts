@@ -292,10 +292,8 @@ function merged(given: HomeDetails, { areaLabel, apartmentType, maxRentMinorUnit
 function wantedNow({ area, kind, rent }: HomeChange, known: HomeDetails, text: string, now: string): { said: HomeDetails; note: string } {
   const said: HomeDetails = {}, notes: string[] = [];
   if (/\s(?:or|and)\s|[/&;]/i.test(area ?? "")) notes.push("I can only check one area at a time. ");
-  else {
-    const place = (area?.length ?? 0) <= 60 ? publicHomesAreaLabel(area?.trim()) : undefined;
-    if (place && !sameArea(place, known.areaLabel)) said.areaLabel = place;
-  }
+  else if (isExactAddress(area)) notes.push(noExactAddress);
+  else if (area && area.length <= 60 && !sameArea(area, known.areaLabel)) said.areaLabel = publicHomesAreaLabel(area);
   const home = homeKind(kind), apartmentType = home && changedHomeType(known.apartmentType, home);
   if (apartmentType && !sameArea(apartmentType, known.apartmentType)) said.apartmentType = apartmentType;
   if (rent && rent !== known.maxRentMinorUnits) said.maxRentMinorUnits = rent;

@@ -371,6 +371,8 @@ Send it also while Neo is asking for home details, after “Edit search” and a
 
 With a saved search, say what you want instead in your own words: “Lekki is too far from my office, try Yaba” or “I think 900k is too small, let's do 1.2 million”.
 Neo shows the changed search with **Confirm change** and **Keep old search**, and changes nothing before you choose. “And three bedrooms please” then adds to that change. “Yaba or Surulere will do” gets “I can only check one area at a time”.
+Do it also while Neo offers **Replace search** and **Keep search**. Say which home you mean: “the new one can go up to 2.5m” or “for the saved one, three bedrooms”. If Neo cannot tell, it asks “Which home do you mean”.
+The AI model works these values out from your words. Check them in the review before you confirm, and report a wrong one with the message you sent.
 
 Give the details of a home in any order and over several messages: “I need an apartment”, **Rent**, “Apartment for Ilorin, two bedroom, 500k per annum”.
 Neo asks only for what is missing, for example “So far I have: two bedroom flat, Abuja. What yearly rent limit should I check?”.
