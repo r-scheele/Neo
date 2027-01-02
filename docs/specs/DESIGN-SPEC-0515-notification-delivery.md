@@ -64,6 +64,10 @@ requests. The maximum verification age defaults to 24 hours and can be set with
   and job updates. Replies name what was turned off. HELP and ordinary inbound leave consent
   unchanged. Only an explicit new marketing grant from the customer clears a provider marketing
   opt-out recorded here. Meta may still refuse the message.
+- A whole-message "start notifications", "start alerts", "turn on notifications", "subscribe" or
+  "opt in" lifts a global STOP, but only if it is dated after that STOP. It restores no purpose grant,
+  so nothing is sent until the customer chooses updates again. STOP also withdraws legacy retention
+  alert consent. A bare "start" does not count. It leaves a provider marketing opt-out in place.
   Full Meta envelope batching and native button normalisation require the optional #624 parser.
   The settings command service returns reply text for presentation, including quiet-hours conflicts.
 - Content is checked twice by the outbound disclosure guard: typed values before the outbox command
@@ -71,6 +75,23 @@ requests. The maximum verification age defaults to 24 hours and can be set with
   fixed notification copy and typed values pass. Anything else is unclassified and blocked.
 - The existing outbox takes a fenced claim. A committed attempt marker records the offer and
   nullable estimated cost before the adapter sends. No database lock is held across transport.
+- **The last check before a send.** After the marker is saved, the adapter's `ready()` runs the send
+  guard, including its certification reads. Any price or approval check follows. Then one statement
+  looks for a waiting or applied STOP, withdrawn consent, a marketing opt-out, a pause, a cancelled or
+  expired task, and a notice that was withdrawn. The lease, expiry and service window are compared with the clock after it.
+  No database read, network call or timer follows before `send()` starts the provider call; only local
+  steps do, such as the staging recipient check and preparing the body. If something changed, nothing is
+  sent, the unused marker and any hold are released, and the notice is decided again.
+  This covers every notice sent by `dispatchNotification`: reminders, task updates, summaries, item
+  alerts and property alerts.
+  A STOP saved before that statement runs prevents the send. One saved after it is too late, even in the
+  moment before the HTTP call opens: that message is not recalled, and the STOP applies to the next one.
+  If `ready()` fails, nothing was sent. A refusal holds the notice as `send_refused`. A dropped or busy
+  database puts it back as `check_unavailable`. Both release the hold.
+  Whether the notice was seen, was replaced by a newer one, or lost its workspace access or entitlement
+  is decided when the attempt is prepared and is not read again here. A new adapter must
+  do its slow work in `ready()`, never in `send()`.
+  `test/neo-notification-stop-before-send.test.ts` runs the whole path with only the HTTP call replaced.
   Explicit retryable rejection and transient database errors before the send use backoff. Possible acceptance
   or a lost claim after the marker enters reconciliation with `provider_outcome_unknown`. A worker
   that knows it never started transport can retire its own unused reservation. `queue:ops inspect`
@@ -83,8 +104,59 @@ requests. The maximum verification age defaults to 24 hours and can be set with
   `provider_rejected`, `provider_delivery_failed` and `dispatch_error`.
 - Participant activity, counts, offers and seen acknowledgements use the server-resolved
   participant ID. Canonical privacy erasure deletes notification data and scrubs its outbox
-  commands. The attempt record is the source for estimates. The optional outcome callback
-  includes the attempt ID for idempotent cost accounting.
+  commands. The attempt record is the source for estimates. Cost lines are written by the
+  dispatcher and receipt handler as described below. The optional outcome callback is for other
+  integrations.
+
+## Cost accounting
+
+`shared/notifications/cost.ts` keeps one #517 cost line for each attempted send, keyed by delivery
+and attempt. A retry after an explicit rejection is a second line marked `retry`. A reservation that
+never reached the transport has no line.
+
+| Attempt state | Line |
+| --- | --- |
+| `accepted`, `unknown` | Pending. No amount. |
+| `delivered`, `read`, Meta says charged | One message priced from the versioned rate record, past any free allowance. No rate leaves it `missing`. |
+| `delivered`, `read`, Meta says free | Not charged: zero. |
+| `delivered`, `read`, nothing stated, template | Priced as charged. |
+| `delivered`, `read`, nothing stated, service | Pending. No amount, and any budget held for the send stays held. |
+| `delivered`, `read`, pricing unclear | Pending, budget held. |
+| `rejected`, `failed` | Not charged: zero, outcome `failure`. |
+
+Free-form messages use the `service` category. Templates use `utility` or
+`marketing` from the purpose. The market is `NG` for `+234` recipients and `unknown` otherwise.
+Delivery does not say whether Meta charged a service message: the monthly allowance is shared with
+ordinary replies, which Neo does not count here. Neo reads Meta's `pricing` from the evidence stored for
+the same registered number, matched by the SHA-256 of the message reference. `regular` is charged and the
+`free_*` types are free; without a type, `billable` decides. The charge is unclear when receipts disagree,
+a type is unknown, or a charged category differs from the line's, whose rate would then be wrong. A later
+receipt settles a line that is still pending. A settled line is not changed by later pricing; correct it
+with `adjustCost`. In particular a template is priced on delivery if Meta has stated nothing yet. A line first recorded with an
+unknown outcome takes the receipt's outcome when it is priced; until then it still reads unknown. While a line
+stays unpriced it counts as unknown spend, so a hard limit on the same owner pauses further priced work.
+`releaseOperatingReservation` closes it, but no command or screen calls it yet.
+A charged service message also needs `NEO_WHATSAPP_ACCOUNT_TIMEZONE`, which places it in the Meta
+billing month. Service volume is counted per business phone number. Template volume tiers are counted per WhatsApp business account, which is
+narrower than Meta's portfolio-level count when a portfolio has several accounts.
+
+Lines carry the participant, the task or else the intent workspace, the `notifications` capability
+and the correlation ID. They carry no phone number or message text. Notification tasks are personal,
+so a task notification is attributed to the participant and task even if the intent names a
+workspace. Participant erasure removes the lines.
+
+A failed cost write is rolled back to a savepoint, so it cannot fail, retry or repeat the send. With
+a workspace it leaves a `notification_send` metering gap, cleared by the next successful write.
+Without one, the gap table cannot hold it, so the audit log records `notification.cost_unrecorded`.
+A delivery report after a failure report is marked the same way for invoice reconciliation.
+
+When a publisher gives no estimate and the currency is NGN, the estimate is the current rate
+record's upper bound rounded up to whole kobo. With no usable rate or FX it stays unknown.
+Publisher estimates are unchanged.
+
+Not covered: free entry point windows (receipts do not identify them here, so such a delivery is
+priced as charged), receipts that never arrive (the line stays pending), and attempts made before
+this change.
 
 `NEO_NOTIFICATION_DISPATCH_ENABLED` defaults off. The server enables the loop only for the
 local/test mock provider. Production qualification, customer-facing history and reply rendering,
@@ -95,3 +167,5 @@ the job-report journey, and migration of existing retention alerts are separate 
 Add the intent, consent, window, template and history storage. Connect signed inbound and the
 fenced outbox. Verify policy boundaries, concurrent sweeps, recovery and isolation on PostgreSQL
 with a fake clock and adapters.
+
+Quick-reply taps on these notifications (#624) are answered by `platform/neo-api/src/shared/notifications/taps.ts`; a tap never approves a consequential action.

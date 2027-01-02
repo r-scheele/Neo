@@ -36,7 +36,7 @@ test("buyer can complete checkout and the seller can accept the paid order", asy
   await page.getByTestId("lab-payment-confirm").click();
   const seller = page.getByTestId("lab-seller-messages");
   await expect(seller).toContainText(/payment confirmed|prepare the order/i);
-  await page.getByTestId("lab-seller-input").fill("What orders do I have today?");
+  await page.getByTestId("lab-seller-input").fill("View orders");
   await page.getByTestId("lab-send-seller").click();
   await seller.getByRole("button", { name: "Choose order" }).last().click();
   await page.getByRole("dialog", { name: "WhatsApp choices" }).getByRole("button", { name: /^1\. Black Leather Loafers/ }).click();
@@ -315,8 +315,8 @@ test("Homes reviews costs through the app API, publishes through chat, and requi
   await expect(seeker.getByRole("button", { name: "I'm interested", exact: true })).toHaveCount(0);
   await seeker.getByRole("button", { name: "Enable match alerts", exact: true }).click();
   await expect(seeker).toContainText(/Confirm this action/i, { timeout: 8_000 });
-  await expect(seeker.getByRole("button", { name: "Confirm" })).toBeVisible();
-  await seeker.getByRole("button", { name: "Confirm" }).click();
+  await expect(seeker.getByRole("button", { name: "Activate search", exact: true })).toBeVisible();
+  await seeker.getByRole("button", { name: "Activate search", exact: true }).click();
   await expect(seeker).toContainText(/One apartment matches your search/i, { timeout: 8_000 });
 
   await seeker.getByRole("button", { name: "I'm interested" }).click();

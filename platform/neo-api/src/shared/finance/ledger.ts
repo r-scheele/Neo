@@ -58,6 +58,8 @@ export type FinancialJournalTransaction = {
   entries: FinancialJournalEntry[];
 };
 
+type PaymentRecipient = { paymentId: string; recipientType: PayoutRecipientType; recipientId: string; currency: Currency };
+
 export type RecipientSettlementBalance = {
   held: number;
   available: number;
@@ -472,6 +474,44 @@ export async function settlementNegativeBalance(
   return { ...input, amount: row?.amount ?? 0 };
 }
 
+/**
+ * What an owner owes: the stored debt or the ledger's, whichever is more, plus what sales are short. An earlier version can leave
+ * the stored debt too low until the next payout view, so it alone must not decide whether money may be sent.
+ */
+export async function amountOwedByOwner(
+  db: AppDatabase,
+  input: { ownerType: PayoutRecipientType; ownerId: string; currency: Currency },
+): Promise<number> {
+  const row = await db.queryOne<{ owed: number }>(
+    `SELECT (GREATEST(COALESCE(SUM(sale.debt), 0), COALESCE((SELECT amount FROM settlement_negative_balances WHERE owner_type = $1 AND owner_id = $2 AND currency = $3), 0))
+             + COALESCE(SUM(GREATEST(-sale.payable, 0)), 0))::bigint AS owed
+     FROM (
+       SELECT SUM(CASE WHEN e.direction = 'debit' THEN e.amount ELSE -e.amount END) FILTER (WHERE a.account_code = $4) AS debt,
+              SUM(CASE WHEN e.direction = 'credit' THEN e.amount ELSE -e.amount END) FILTER (WHERE a.account_code <> $4) AS payable
+       FROM financial_accounts a
+       INNER JOIN financial_journal_entries e ON e.account_id = a.id
+       INNER JOIN financial_journal_transactions t ON t.id = e.journal_transaction_id
+       WHERE a.owner_type = $1 AND a.owner_id = $2 AND a.currency = $3 AND a.account_code IN ($4, $5, $6)
+       GROUP BY t.source_type, t.source_id
+     ) sale`,
+    [input.ownerType, input.ownerId, input.currency, `${input.ownerType}_recovery_receivable`, `${input.ownerType}_payable_held`, `${input.ownerType}_payable_available`],
+  );
+  return row!.owed;
+}
+
+/**
+ * Locks the owner's debt row until the transaction ends. Every version changes this row when it saves a debt. So a debt is either
+ * saved already, and the next statement sees it, or it waits. The row is added if needed, because a missing row cannot be locked.
+ */
+export async function lockOwnerDebt(transaction: AppDatabase, input: { ownerType: PayoutRecipientType; ownerId: string; currency: Currency }): Promise<void> {
+  await transaction.execute(
+    `INSERT INTO settlement_negative_balances (owner_type, owner_id, currency, amount, created_at, updated_at)
+     VALUES ($1, $2, $3, 0, $4, $4)
+     ON CONFLICT (owner_type, owner_id, currency) DO UPDATE SET amount = settlement_negative_balances.amount`,
+    [input.ownerType, input.ownerId, input.currency, new Date().toISOString()],
+  );
+}
+
 export async function platformClearingBalance(db: AppDatabase, currency: Currency): Promise<number> {
   const row = await db.queryOne<{ balance: number }>(
     `SELECT COALESCE(SUM(CASE WHEN e.direction = 'debit' THEN e.amount ELSE -e.amount END), 0) AS balance
@@ -506,7 +546,7 @@ async function activeReserveLots(db: AppDatabase, paymentId: string, providerCas
 
 async function postReserveRelease(db: AppDatabase, lot: ReserveLot, unused: number, occurredAt: string): Promise<void> {
   // Reserved money can repay a debt of its owner or cover a loss in another case meanwhile, so only what is still held goes back.
-  const { held } = await recipientSettlementBalance(db, { paymentId: lot.payment_id, recipientType: lot.owner_type, recipientId: lot.owner_id, currency: lot.currency });
+  const { held } = await correctedSettlementBalance(db, { paymentId: lot.payment_id, recipientType: lot.owner_type, recipientId: lot.owner_id, currency: lot.currency });
   const amount = Math.min(unused, held);
   await postJournalTransaction(db, {
     transactionType: "settlement_reserve_release",
@@ -523,6 +563,220 @@ async function postReserveRelease(db: AppDatabase, lot: ReserveLot, unused: numb
       entry(recipientAccount(lot.owner_type, lot.owner_id, "available", lot.currency), "credit", amount, "Restore eligible settlement after case resolution."),
     ],
   });
+}
+
+/** Whether the entries `ensurePaymentSettlement` posts for this state are already there. */
+export async function isSettlementPosted(db: AppDatabase, paymentId: string, releaseState: SettlementReleaseState): Promise<boolean> {
+  const keys = [`payment:${paymentId}:capture-allocation`, `payment:${paymentId}:payable-release`];
+  const row = await db.queryOne<{ captured: boolean; released: boolean }>(
+    `SELECT EXISTS (SELECT 1 FROM financial_journal_transactions WHERE idempotency_key = $1) AS captured,
+            EXISTS (SELECT 1 FROM financial_journal_transactions WHERE idempotency_key = $2) AS released`,
+    keys,
+  );
+  return row!.captured && (row!.released || releaseState !== "releasable");
+}
+
+/** The debts one payment has repaid, for both of its owners. */
+export async function debtsRepaidByPayment(db: AppDatabase, paymentId: string): Promise<Array<{ recipientType: PayoutRecipientType; recipientId: string; amount: number }>> {
+  const rows = await db.query<{ owner_type: PayoutRecipientType; owner_id: string; amount: number }>(
+    "SELECT owner_type, owner_id, amount FROM settlement_recovery_allocations WHERE recovery_payment_id = $1 ORDER BY owner_type DESC",
+    [paymentId],
+  );
+  return rows.map((row) => ({ recipientType: row.owner_type, recipientId: row.owner_id, amount: row.amount }));
+}
+
+/**
+ * A release moves a payment's full net amount. When part of the held money had already repaid a debt or gone back in a refund,
+ * held ends below zero and available is too high by the same amount. This moves that amount back. Any other negative balance is
+ * left alone, so the balance checks still refuse it. The caller holds a transaction.
+ */
+export async function correctOverRelease(db: AppDatabase, input: PaymentRecipient): Promise<void> {
+  const { recipientType, recipientId, currency } = input;
+  if (!await findOverRelease(db, input)) return;
+  // Every change to a payment's ledger locks the payment row first, so two of them cannot deadlock.
+  await db.queryOne("SELECT id FROM payments WHERE id = $1 FOR SHARE", [input.paymentId]);
+  // Read again: the balances can change while this waits for the lock.
+  const found = await findOverRelease(db, input);
+  if (!found) return;
+  if (found.shortage > 0) await returnRepayment(db, input, found.shortage, found.isSent);
+  const excess = found.excess - found.shortage;
+  if (excess === 0) return;
+  // An earlier version can take more from held after a correction, so a payment can need another one.
+  const key = `payment:${input.paymentId}:${recipientType}:release-correction:${found.corrections + 1}`;
+  await postJournalTransaction(db, {
+    transactionType: "payable_release_correction",
+    sourceType: "payment",
+    sourceId: input.paymentId,
+    sourceEventId: key,
+    idempotencyKey: key,
+    policyVersion: ACTIVE_SETTLEMENT_POLICY_VERSION,
+    currency,
+    description: `Corrected a ${recipientType} release for money already recovered or refunded.`,
+    occurredAt: new Date().toISOString(),
+    entries: [
+      entry(recipientAccount(recipientType, recipientId, "available", currency), "debit", excess, "Take back released money that was already used."),
+      entry(recipientAccount(recipientType, recipientId, "held", currency), "credit", excess, "Clear the overdrawn held balance."),
+    ],
+  });
+}
+
+/**
+ * An earlier version could send or give back money while a page view repaid a debt with it. The payment is then short by up to
+ * that repayment, and the debt looks repaid. This records the missing part as debt again.
+ */
+async function returnRepayment(db: AppDatabase, input: PaymentRecipient, amount: number, isSent: boolean): Promise<void> {
+  const { recipientType, recipientId, currency } = input;
+  await postJournalTransaction(db, {
+    // Part of the transfer when money was sent, so the balance before payouts stays right.
+    transactionType: isSent ? "payout_transfer" : "payable_shortage_correction",
+    sourceType: "payment",
+    sourceId: input.paymentId,
+    sourceEventId: returnedRepaymentKey(input),
+    idempotencyKey: returnedRepaymentKey(input),
+    policyVersion: ACTIVE_SETTLEMENT_POLICY_VERSION,
+    currency,
+    description: `Restored a ${recipientType} debt that was repaid with money already used.`,
+    occurredAt: new Date().toISOString(),
+    entries: [
+      entry(recoveryAccount(recipientType, recipientId, currency), "debit", amount, "Record the debt again."),
+      entry(recipientAccount(recipientType, recipientId, "held", currency), "credit", amount, "Clear the overdrawn held balance."),
+    ],
+  });
+  await recordOwnerShortage(db, { ownerType: recipientType, ownerId: recipientId, amount }, currency, new Date().toISOString());
+}
+
+function returnedRepaymentKey(input: PaymentRecipient): string {
+  return `payment:${input.paymentId}:${input.recipientType}:repayment-returned`;
+}
+
+/**
+ * The stored debt is a copy of the ledger's. An earlier version could take one repayment off it twice. Raises it to the ledger's
+ * amount and never lowers it. Both change in one transaction, so a committed difference is always a mistake. A debt that other
+ * records do not prove is left for staff.
+ */
+export async function restoreStoredDebts(db: AppDatabase, ownerType: PayoutRecipientType, ownerId: string): Promise<void> {
+  const tooLow = await db.query<{ currency: Currency }>(
+    `SELECT currency FROM settlement_negative_balances n WHERE owner_type = $1 AND owner_id = $2 AND amount < ${LEDGER_DEBT}`,
+    [ownerType, ownerId],
+  );
+  for (const { currency } of tooLow) {
+    if (!await isDebtProven(db, ownerType, ownerId, currency)) continue;
+    await db.transaction(async (transaction) => {
+      // Waits for a change in progress. Later ones add to or subtract from what is stored here.
+      const before = await transaction.queryOne<{ amount: number }>(
+        "SELECT amount FROM settlement_negative_balances WHERE owner_type = $1 AND owner_id = $2 AND currency = $3 FOR UPDATE",
+        [ownerType, ownerId, currency],
+      );
+      const raised = await transaction.execute(
+        `UPDATE settlement_negative_balances n SET amount = ${LEDGER_DEBT}, updated_at = $4
+         WHERE owner_type = $1 AND owner_id = $2 AND currency = $3 AND amount < ${LEDGER_DEBT}`,
+        [ownerType, ownerId, currency, new Date().toISOString()],
+      );
+      if (raised.changes === 0) return;
+      await insertAuditLogAsync(transaction, {
+        actor: { actorType: "system", actorId: "financial-ledger" },
+        action: "settlement_debt.restored",
+        entityType: "settlement_negative_balance",
+        entityId: `${ownerType}:${ownerId}:${currency}`,
+        before,
+        after: await settlementNegativeBalance(transaction, { ownerType, ownerId, currency }),
+      });
+    });
+  }
+}
+
+/** What the ledger says the owner of row `n` in settlement_negative_balances owes. */
+const LEDGER_DEBT = `(
+  SELECT COALESCE(SUM(CASE WHEN e.direction = 'debit' THEN e.amount ELSE -e.amount END), 0)
+  FROM financial_accounts a INNER JOIN financial_journal_entries e ON e.account_id = a.id
+  WHERE a.owner_type = n.owner_type AND a.owner_id = n.owner_id AND a.currency = n.currency
+    AND a.account_code = n.owner_type || '_recovery_receivable')`;
+
+async function isDebtProven(db: AppDatabase, recipientType: PayoutRecipientType, recipientId: string, currency: Currency): Promise<boolean> {
+  const payments = await db.query<{ id: string }>(
+    `SELECT DISTINCT t.source_id AS id FROM financial_journal_transactions t
+     INNER JOIN financial_journal_entries e ON e.journal_transaction_id = t.id
+     INNER JOIN financial_accounts a ON a.id = e.account_id
+     WHERE a.owner_type = $1 AND a.owner_id = $2 AND a.currency = $3 AND a.account_code = $4`,
+    [recipientType, recipientId, currency, `${recipientType}_recovery_receivable`],
+  );
+  for (const payment of payments) {
+    if (!await isLedgerProven(db, { paymentId: payment.id, recipientType, recipientId, currency })) return false;
+  }
+  return true;
+}
+
+/**
+ * Whether other records account for all the money this payment's ledger shows for the owner: what was captured, less the refunds and
+ * chargebacks the provider reported and the transfers that were paid, with every repayment on record. An amount that only looks like
+ * a debt fails this. So does a debt next to money that is left on the sale, because a sale makes a debt only when nothing is left.
+ * One statement, so an earlier version cannot commit between the reads.
+ */
+async function isLedgerProven(db: AppDatabase, input: PaymentRecipient): Promise<boolean> {
+  const { paymentId, recipientType, recipientId, currency } = input;
+  const row = await db.queryOne<{ proven: boolean | null }>(
+    `SELECT ledger.others = 0
+        AND (ledger.debt = 0 OR ledger.payable <= 0)
+        AND ledger.repaid = (SELECT COALESCE(SUM(amount), 0) FROM settlement_recovery_allocations
+          WHERE recovery_payment_id = $1 AND owner_type = $3 AND owner_id = $4 AND currency = $2)
+        AND ledger.net = ledger.captured
+          - (SELECT COALESCE(SUM((owner_allocation_json::jsonb ->> $3)::bigint), 0) FROM payment_adjustment_evidence
+             WHERE payment_id = $1 AND outcome = 'applied' AND provider_status IN ('succeeded', 'lost'))
+          - (SELECT COALESCE(SUM(amount), 0) FROM payout_transfer_attempts
+             WHERE payment_id = $1 AND owner_type = $3 AND owner_id = $4 AND currency = $2 AND status = 'paid') AS proven
+     FROM (
+       SELECT SUM(CASE WHEN e.direction = 'credit' THEN e.amount ELSE -e.amount END) AS net,
+              SUM(e.amount) FILTER (WHERE t.transaction_type = 'capture_allocation') AS captured,
+              COALESCE(SUM(e.amount) FILTER (WHERE a.account_code = $5 AND e.direction = 'credit'), 0) AS repaid,
+              COALESCE(SUM(e.amount) FILTER (WHERE a.account_code = $5 AND e.direction = 'debit'), 0) AS debt,
+              SUM(CASE WHEN e.direction = 'credit' THEN e.amount ELSE -e.amount END) FILTER (WHERE a.account_code <> $5) AS payable,
+              COUNT(*) FILTER (WHERE t.transaction_type NOT IN ('capture_allocation', 'payable_release', 'payable_release_correction',
+                'payable_shortage_correction', 'settlement_reserve', 'settlement_reserve_release', 'negative_balance_recovery',
+                'payment_refund', 'payment_reversal', 'payment_chargeback', 'payout_transfer')) AS others
+       FROM financial_journal_entries e
+       INNER JOIN financial_journal_transactions t ON t.id = e.journal_transaction_id
+       INNER JOIN financial_accounts a ON a.id = e.account_id
+       WHERE t.source_type = 'payment' AND t.source_id = $1 AND t.currency = $2 AND a.owner_type = $3 AND a.owner_id = $4
+     ) ledger`,
+    [paymentId, currency, recipientType, recipientId, `${recipientType}_recovery_receivable`],
+  );
+  return row?.proven === true;
+}
+
+type OverRelease = { excess: number; shortage: number; isSent: boolean; corrections: number };
+
+async function findOverRelease(db: AppDatabase, input: PaymentRecipient): Promise<OverRelease | undefined> {
+  const { recipientType, recipientId, currency } = input;
+  const row = await db.queryOne<{
+    held: number | null; available: number | null; taken: number | null; repaid: number | null; sent: number; returned: number; corrections: number;
+  }>(
+    `SELECT SUM(CASE WHEN e.direction = 'credit' THEN e.amount ELSE -e.amount END) FILTER (WHERE a.account_code = $5) AS held,
+            SUM(CASE WHEN e.direction = 'credit' THEN e.amount ELSE -e.amount END) FILTER (WHERE a.account_code = $6) AS available,
+            SUM(CASE WHEN e.direction = 'debit' THEN e.amount ELSE -e.amount END) FILTER (WHERE a.account_code = $5
+              AND (t.idempotency_key = $7
+                OR t.transaction_type IN ('negative_balance_recovery', 'payment_refund', 'payment_reversal', 'payment_chargeback', 'payable_release_correction'))) AS taken,
+            SUM(e.amount) FILTER (WHERE a.account_code = $5 AND t.transaction_type = 'negative_balance_recovery') AS repaid,
+            COUNT(*) FILTER (WHERE t.transaction_type = 'payout_transfer') AS sent,
+            COUNT(*) FILTER (WHERE t.idempotency_key = $7) AS returned,
+            COUNT(DISTINCT t.id) FILTER (WHERE t.transaction_type = 'payable_release_correction') AS corrections
+     FROM financial_journal_entries e
+     INNER JOIN financial_journal_transactions t ON t.id = e.journal_transaction_id
+     INNER JOIN financial_accounts a ON a.id = e.account_id
+     WHERE t.source_type = 'payment' AND t.source_id = $1 AND t.currency = $2 AND a.owner_type = $3 AND a.owner_id = $4`,
+    [input.paymentId, currency, recipientType, recipientId, `${recipientType}_payable_held`, `${recipientType}_payable_available`, returnedRepaymentKey(input)],
+  );
+  const excess = -(row?.held ?? 0);
+  // `taken` leaves out what earlier corrections returned, so no loss explains two corrections.
+  if (!row || excess <= 0 || excess > (row.taken ?? 0)) return undefined;
+  const shortage = Math.max(0, excess - (row.available ?? 0));
+  // Only a repayment from this payment explains a shortage, only once, and only if other records prove the rest of its ledger.
+  if (shortage > 0 && (row.returned > 0 || shortage > (row.repaid ?? 0) || !await isLedgerProven(db, input))) return undefined;
+  return { excess, shortage, isSent: row.sent > 0, corrections: row.corrections };
+}
+
+async function correctedSettlementBalance(db: AppDatabase, input: PaymentRecipient): Promise<RecipientSettlementBalance> {
+  await correctOverRelease(db, input);
+  return await recipientSettlementBalance(db, input);
 }
 
 export async function postSettlementReserve(
@@ -553,7 +807,7 @@ export async function postSettlementReserve(
     const isTaken = existing.length > 0 || Boolean(await db.queryOne(
       "SELECT id FROM settlement_reserve_lots WHERE provider_case_reference = $1 AND owner_type = $2 LIMIT 1", [input.providerCaseReference, owner]));
     const caseReference = isTaken ? `${input.providerCaseReference}:payment:${input.paymentId}:${existing.length}` : input.providerCaseReference;
-    const balance = await recipientSettlementBalance(db, { paymentId: input.paymentId, recipientType: owner, recipientId: ownerId, currency: input.currency });
+    const balance = await correctedSettlementBalance(db, { paymentId: input.paymentId, recipientType: owner, recipientId: ownerId, currency: input.currency });
     const reservedFromAvailable = Math.min(amount, balance.available);
     const journal = await postJournalTransaction(db, {
       transactionType: "settlement_reserve",
@@ -726,7 +980,7 @@ async function debitOwnerSettlement(
   input: OwnerShortage & { paymentId: string; currency: Currency; takeFirst: "held" | "available" },
 ): Promise<{ entries: EntryInput[]; held: number; shortage: number }> {
   const { ownerType, ownerId, amount, currency } = input;
-  const balance = await recipientSettlementBalance(db, { paymentId: input.paymentId, recipientType: ownerType, recipientId: ownerId, currency });
+  const balance = await correctedSettlementBalance(db, { paymentId: input.paymentId, recipientType: ownerType, recipientId: ownerId, currency });
   const first = Math.min(amount, balance[input.takeFirst]);
   const second = Math.min(amount - first, balance[input.takeFirst === "held" ? "available" : "held"]);
   const [held, available] = input.takeFirst === "held" ? [first, second] : [second, first];
@@ -902,6 +1156,8 @@ async function applyOutstandingSettlementRecovery(
       if (existing) return;
       const negative = await settlementNegativeBalance(transaction, { ownerType, ownerId, currency: input.currency });
       if (negative.amount === 0) return;
+      // A refund, chargeback or transfer of this payment can use the same held money.
+      await transaction.queryOne("SELECT id FROM payments WHERE id = $1 FOR SHARE", [input.paymentId]);
       const balance = await recipientSettlementBalance(transaction, { paymentId: input.paymentId, recipientType: ownerType, recipientId: ownerId, currency: input.currency });
       const amount = Math.min(negative.amount, balance.held);
       if (amount === 0) return;

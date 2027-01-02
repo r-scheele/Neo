@@ -232,8 +232,11 @@ export async function refreshPayoutProviderBalance(
   return { id, provider: input.provider.name, actor: input.actor, createdAt: now, ...balance };
 }
 
+const PAYOUT_WAIT_WARNING_MS = 15 * 60 * 1_000;
+
 export async function payoutReconciliationOperationsPage(db: AppDatabase): Promise<{
   attempts: PayoutTransferAttempt[];
+  waiting: PayoutTransferAttempt[];
   evidence: PayoutReconciliationEvidence[];
   balances: PayoutProviderBalanceSnapshot[];
   stopped: StoppedPayout[];
@@ -245,7 +248,9 @@ export async function payoutReconciliationOperationsPage(db: AppDatabase): Promi
      WHERE NOT EXISTS (SELECT 1 FROM payout_provider_balance_snapshots newer WHERE newer.provider = b.provider AND newer.currency = b.currency AND (newer.observed_at > b.observed_at OR (newer.observed_at = b.observed_at AND newer.id > b.id)))
      ORDER BY b.provider, b.currency`,
   )).map(mapBalance);
-  return { attempts, evidence, balances, stopped: await stoppedPayouts(db) };
+  const waitingSince = Date.now() - PAYOUT_WAIT_WARNING_MS;
+  const waiting = attempts.filter((attempt) => attempt.status === "queued" && Date.parse(attempt.createdAt) <= waitingSince);
+  return { attempts, waiting, evidence, balances, stopped: await stoppedPayouts(db) };
 }
 
 async function applyEvidence(

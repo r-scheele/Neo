@@ -21,7 +21,7 @@ import {
   whyMoneyIsUnsure,
   type SettlementAdjustmentOwners,
 } from "../shared/finance/ledger";
-import { getOrder, type OrderRecord } from "./orders";
+import { getOrder, lockSellerForHold, type OrderRecord } from "./orders";
 import { executeOperationalEffect } from "../shared/operations/convergence-scanner";
 import { cancelQueuedPayoutTransfers, withOrderPayoutLocks } from "../shared/payout-execution";
 import {
@@ -119,6 +119,8 @@ export async function queuePaymentRefund(
   }
 
   return await withOrderPayoutLocks(db, payment.id, order.id, async () => await db.transaction(async (transaction) => {
+    // A payout view that corrects this payment also locks this row first. The two would deadlock otherwise.
+    await transaction.queryOne("SELECT id FROM payments WHERE id = $1 FOR NO KEY UPDATE", [payment.id]);
     const active = await transaction.queryOne<AttemptRow>("SELECT * FROM payment_adjustment_attempts WHERE payment_id = $1 AND status IN ('queued', 'processing', 'reconciling') LIMIT 1", [payment.id]);
     if (active) return await sameRefund(transaction, active, owners);
     const attemptId = randomUUID();
@@ -533,6 +535,8 @@ export async function processPaymentAdjustmentEvent(
     return { outcome: "unmatched" };
   }
   return await withOrderPayoutLocks(db, paymentRow.id, paymentRow.order_id, async () => await db.transaction(async (transaction) => {
+    // A payout sync locks this row before it posts to the ledger. Taking it first here too prevents a deadlock.
+    await transaction.queryOne("SELECT id FROM payments WHERE id = $1 FOR NO KEY UPDATE", [paymentRow.id]);
     const lockedDuplicate = await transaction.queryOne<{ payment_id: string }>(
       "SELECT payment_id FROM payment_adjustment_evidence WHERE provider = $1 AND provider_event_id = $2",
       [input.provider, input.event.eventId],
@@ -659,6 +663,7 @@ export async function processPaymentAdjustmentEvent(
     await transaction.execute("UPDATE payments SET status = $1, updated_at = $2 WHERE id = $3 AND status IN ('confirmed', 'partially_refunded')", [nextPaymentStatus, input.event.occurredAt, payment.id]);
     if (excess) await tellStaff("refund_exceeded_payment", `the provider sent this refund of ${amountText(input.event)} to the buyer. That is ${amountText({ amount: excess, currency: payment.currency })} more than was left, because a chargeback took money while the refund was on its way. Neo counted all of it and took nothing more from the seller. Ask the provider or the buyer for the money that was too much.`, "critical");
     if (cumulative === payment.amount && !isExtra && payment.status !== "refunded") {
+      await lockSellerForHold(transaction, order.merchantId);
       // The courier's updates need an order that is on its way, so one with a courier keeps its status. The seller's actions check the payment.
       await transaction.execute(`UPDATE orders SET status = 'refunded', updated_at = $1 WHERE id = $2 AND (status IN ('paid', 'completed', 'delivered', 'disputed', 'refund_requested')
         OR (status IN ('accepted', 'preparing', 'ready_for_dispatch') AND shipment_id IS NULL))`, [input.event.occurredAt, order.id]);
@@ -1072,6 +1077,7 @@ export async function restoreOrderAfterChargeback(db: AppDatabase, paymentId: st
   if (!status) return false;
   const payment = await getPayment(db, paymentId);
   const order = await getOrder(db, payment.orderId);
+  await lockSellerForHold(db, order.merchantId);
   if (payment.status === "partially_refunded") await returnUnusedReserves(db, paymentId, new Date().toISOString());
   await db.execute("UPDATE orders SET status = $1, updated_at = $2 WHERE id = $3 AND status = 'disputed'", [status, new Date().toISOString(), order.id]);
   await insertAuditLogAsync(db, { actor, action: payment.status === "confirmed" ? "order.provider_chargeback_won" : "order.provider_chargeback_partly_lost", entityType: "order", entityId: order.id, before: order, after: { order: await getOrder(db, order.id) } });

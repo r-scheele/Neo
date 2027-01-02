@@ -556,6 +556,25 @@ export async function getPublicStorefront(db: AppDatabase, storeSlug: string): P
   };
 }
 
+/** The page of an option that a buyer already ordered. It may be sold out or hidden by now. */
+export async function getOrderedProductPage(db: AppDatabase, storeSlug: string, variantId: string): Promise<PublicProductPage | undefined> {
+  const storefront = await getPublicStorefront(db, storeSlug);
+  if (!storefront) return undefined;
+  const { store, merchant } = storefront;
+  const variant = await getProductVariant(db, variantId);
+  const product = await getProduct(db, variant.productId);
+  if (product.storeId !== store.id) return undefined;
+  return {
+    ...storefront,
+    productRecentReviews: await publicReviewsForProduct(db, product.id),
+    productReviewSummary: await reviewSummaryForProduct(db, product.id),
+    selected: {
+      product, variant, storeId: store.id, merchantId: merchant.id, storeName: store.name, storeDescription: store.description,
+      merchantName: merchant.businessName, merchantVerificationStatus: merchant.verificationStatus, availableForSale: variant.availableForSale,
+    },
+  };
+}
+
 export async function getPublicProductPage(db: AppDatabase, storeSlug: string, productId: string): Promise<PublicProductPage | undefined> {
   const storefront = await storefrontBySlug(db, storeSlug);
 

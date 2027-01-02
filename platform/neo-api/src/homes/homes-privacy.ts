@@ -8,7 +8,7 @@ import {
 import { insertAuditLogAsync } from "../shared/audit";
 import { DURABLE_DISPATCH_COMMAND_TYPES } from "../shared/durable-queue";
 import type { AppDatabase } from "../shared/db";
-import { canonicalParticipantPhoneKeyOf, withCanonicalParticipantLock } from "../shared/identity";
+import { canonicalParticipantPhoneKeyOf, homesErasurePhoneKey, withCanonicalParticipantLock } from "../shared/identity";
 import { withHomesCapabilityDispatchGate } from "../shared/platform/homes-capability-dispatch";
 
 /** The confirmed request that authorizes an erasure. Its ID reaches the restricted redaction routine. */
@@ -81,7 +81,7 @@ export async function deleteHomesParticipantData(db: AppDatabase, input: {
     // The number pattern and the subject IDs select rows below; neither ever edits text.
     const selectors = phoneKey ? (await transaction.queryOne<{ pattern: string; subjects: string[] }>(
       "SELECT homes_privacy_phone_pattern($3) AS pattern, homes_privacy_subject_ids($1, $2, $3) AS subjects",
-      [input.tenantId, participant.id, phoneKey.slice(-10)],
+      [input.tenantId, participant.id, homesErasurePhoneKey(phoneKey)],
     ))! : undefined;
     // Safety reports still open when the request was made keep their evidence for staff. Held
     // first, so every step below can leave the held rows alone.
@@ -215,20 +215,48 @@ export async function deleteHomesParticipantData(db: AppDatabase, input: {
     : await db.transaction(erase));
 }
 
-/** Erases the Homes participant linked to a canonical user, for canonical account erasure. */
-export async function eraseLinkedHomesParticipant(
+const chatSearch = (who: string) => `SELECT 1 FROM homes_search_subscriptions s JOIN homes_search_events e ON e.subscription_id = s.id AND e.tenant_id = s.tenant_id
+  JOIN users u ON u.id = e.actor_id WHERE s.tenant_id = p.tenant_id AND s.participant_id = p.id AND e.event_type = 'search_draft_created' AND ${who}`;
+/**
+ * Participants that hold a home search a user ($1) started in the WhatsApp chat, which does not link them. The first event of that search
+ * names the user who sent the signed message. The same number alone is not enough. While one is left, a deletion is not complete.
+ */
+export const CHAT_HOME_PARTICIPANTS = `FROM homes_participants p WHERE p.erased_at IS NULL AND EXISTS (${chatSearch("u.id = $1")})`;
+
+/**
+ * The Homes participants a canonical account deletion concerns: the linked one, and those from the user's WhatsApp chat. Erasure takes a
+ * whole participant, so `erasable` is false when another account that is not erased started a search on it, or when it is not linked to
+ * this user and is linked to someone else or no longer holds the user's number. Staff separate those first.
+ */
+export async function homesParticipantsOf(db: AppDatabase, userId: string): Promise<{ id: string; tenant_id: string; linked: boolean; erasable: boolean }[]> {
+  return await db.query<{ id: string; tenant_id: string; linked: boolean; erasable: boolean }>(
+    `SELECT p.id, p.tenant_id, p.user_id IS NOT DISTINCT FROM $1 AS linked, NOT EXISTS (${chatSearch("u.id <> $1 AND u.identity_state <> 'erased'")}) AND (p.user_id IS NOT DISTINCT FROM $1
+       OR (p.user_id IS NULL AND p.canonical_phone = (SELECT phone_number FROM users WHERE id = $1))) AS erasable
+     FROM homes_participants p WHERE p.erased_at IS NULL AND (p.user_id = $1 OR p.id IN (SELECT p.id ${CHAT_HOME_PARTICIPANTS}))
+     ORDER BY p.user_id NULLS LAST, p.tenant_id, p.id`,
+    [userId],
+  );
+}
+
+/**
+ * Erases the Homes participants of a canonical user that are only theirs. `shared` are those left for staff. `holds` counts held safety reports.
+ * Erasure needs the user's link and ends it, and a user has one link at a time. So while the linked participant is shared, the others wait too.
+ */
+export async function eraseHomesParticipants(
   db: AppDatabase,
   input: { userId: string; requestId: string; now: string },
-): Promise<HomesErasureResult | undefined> {
-  const linked = await db.queryOne<{ id: string; tenant_id: string }>(
-    "SELECT id, tenant_id FROM homes_participants WHERE user_id = $1 AND erased_at IS NULL",
-    [input.userId],
-  );
-  if (!linked) return undefined;
-  return await deleteHomesParticipantData(db, {
-    tenantId: linked.tenant_id, participantId: linked.id, actorId: "privacy-fulfilment", sourceEventId: `privacy:${input.requestId}`,
-    traceId: `privacy:${input.requestId}`, authority: { kind: "canonical_privacy_request", requestId: input.requestId }, now: input.now,
-  });
+): Promise<{ holds: number; shared: string[] }> {
+  const participants = await homesParticipantsOf(db, input.userId);
+  const linkTaken = participants.some(({ linked, erasable }) => linked && !erasable);
+  let holds = 0;
+  for (const participant of participants.filter(({ erasable }) => erasable && !linkTaken)) {
+    await db.execute("UPDATE homes_participants SET user_id = $1 WHERE id = $2 AND user_id IS NULL AND erased_at IS NULL", [input.userId, participant.id]);
+    holds += (await deleteHomesParticipantData(db, {
+      tenantId: participant.tenant_id, participantId: participant.id, actorId: "privacy-fulfilment", sourceEventId: `privacy:${input.requestId}`,
+      traceId: `privacy:${input.requestId}`, authority: { kind: "canonical_privacy_request", requestId: input.requestId }, now: input.now,
+    })).holds;
+  }
+  return { holds, shared: participants.filter(({ erasable }) => !erasable).map(({ id }) => id) };
 }
 
 function authorityReference(authority: HomesErasureAuthority): string {
@@ -331,7 +359,7 @@ export async function releaseHomesErasureHold(
     const phoneKey = hold.retained_phone ? canonicalParticipantPhoneKeyOf(hold.retained_phone) : undefined;
     // Without a canonical number erasure replaced no registry text, and neither does release.
     const pattern = phoneKey
-      ? (await transaction.queryOne<{ pattern: string }>("SELECT homes_privacy_phone_pattern($1) AS pattern", [phoneKey.slice(-10)]))!.pattern
+      ? (await transaction.queryOne<{ pattern: string }>("SELECT homes_privacy_phone_pattern($1) AS pattern", [homesErasurePhoneKey(phoneKey)]))!.pattern
       : "$^";
     const textRedacted = phoneKey
       ? await replaceClassifiedParticipantText(transaction, { tenantId: hold.tenant_id, participantId: hold.participant_id, pattern, held: released })
@@ -374,13 +402,13 @@ const HELD_NUMBER_DIGITS = /[0-9\uff10-\uff19\u0660-\u0669\u06f0-\u06f9]/g;
  * whatever the text is about. Staff can read a held number in the held report, and what they write
  * goes to append-only history, staged confirmations and idempotency caches that no later erasure
  * scope reaches, so it is cut once at each such write boundary, before it is stored. Any match
- * holds 10 recognised digits, so text with fewer is returned as is; otherwise one indexed lookup of
- * the tenant's active holds, and the pattern runs only for holds whose 10 digits the text contains.
+ * holds at least 8 recognised digits, so text with fewer is returned as is; otherwise one indexed lookup of
+ * the tenant's active holds, and the pattern runs only for holds whose digits the text contains.
  * Once a hold has ended its number is gone and text written after that is kept as written
  * (ENG-PLAN-0088 2.9).
  */
 export async function cutHeldNumbersFromStaffText<T extends string | null | undefined>(db: AppDatabase, tenantId: string, text: T): Promise<T> {
-  if (!text || (text.match(HELD_NUMBER_DIGITS)?.length ?? 0) < 10) return text;
+  if (!text || (text.match(HELD_NUMBER_DIGITS)?.length ?? 0) < 8) return text;
   return (await db.queryOne<{ text: string }>("SELECT homes_privacy_cut_held_numbers($1, $2) AS text", [tenantId, text]))!.text as T;
 }
 
@@ -515,7 +543,7 @@ async function revokeHomesAccess(
   const key = canonicalParticipantPhoneKeyOf(phone) ?? phone;
   const count = async (sql: string, params: unknown[]) => Number((await db.execute(sql, params)).changes);
   const counts: Record<string, number> = {};
-  const digits = key.slice(-10);
+  const digits = homesErasurePhoneKey(key).replace(/^\+/, "");
   // Queue work first, while the challenge rows that bind auth sends still exist. Homes
   // conversation keys are `<route>:<number>`; they are read from the keys themselves, never
   // from payloads, which another fulfilment step may already have blanked.

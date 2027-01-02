@@ -79,7 +79,7 @@ export function mockProgrammePaystack(onInitialize: (details: {
     assert.equal(url.href, "https://api.paystack.co/transaction/initialize");
     assert.equal(init?.method, "POST");
     assert.equal(new Headers(init.headers).get("authorization"), `Bearer ${programmeSandboxSecret}`);
-    const details = JSON.parse(String(init.body));
+    const details = JSON.parse(await new Response(init.body).text());
     onInitialize(details);
     return Response.json({ status: true, data: { reference: details.reference, authorization_url: sandboxUrl } });
   };

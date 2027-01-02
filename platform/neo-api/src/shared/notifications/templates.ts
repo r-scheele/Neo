@@ -1,11 +1,12 @@
 import type { AppDatabase } from "../db";
 import type { ChannelRoute } from "../platform/channel-routing";
+import { JOB_REPORT_FIELDS, JOB_REPORT_TEMPLATE_NAME, type JobReportCopy } from "./job-report";
 import { hasOnlyKeys, instant, isInteger, isKey, isLanguage, isPurpose, notificationCategory, type NotificationIntent, type NotificationPurpose } from "./contract";
 
 const templateStatuses = ["draft", "pending", "approved", "rejected", "paused", "disabled", "unavailable"] as const;
 type TemplateStatus = typeof templateStatuses[number];
 type TemplateCategory = "utility" | "marketing" | "authentication";
-type Variable = { field: "count" | "phase" | "action"; maxLength: number; sensitivity: "public" | "private" };
+type Variable = { field: "count" | "phase" | "action" | typeof JOB_REPORT_FIELDS[number]; maxLength: number; sensitivity: "public" | "private" };
 type QuickReply = { index: number; choiceKey: string };
 type TemplateScope = { provider: string; accountId: string; environment: string };
 type TemplateDefinition = {
@@ -32,12 +33,22 @@ function validDefinition(definition: TemplateDefinition) {
     && isInteger(definition.version, 1, 2_147_483_647) && isPurpose(definition.purpose)
     && definition.category === notificationCategory(definition.purpose)
     && Array.isArray(definition.eventTypes) && definition.eventTypes.length > 0
-    && definition.eventTypes.every((event) => event === "task_progress" || event === "task_action_required")
+    && (definition.purpose === "item_match_alerts"
+      ? definition.eventTypes.length === 1 && definition.eventTypes[0] === "item_match"
+        && definition.variables?.length === 1 && definition.variables[0]?.field === "count"
+        && definition.variables[0].sensitivity === "public" && definition.quickReplies?.length === 0
+      : definition.eventTypes.includes("reminder")
+        // A reminder template says only that one is due, so it takes no values.
+        ? definition.purpose === "task_updates" && definition.eventTypes.length === 1 && definition.variables?.length === 0
+        : definition.eventTypes.every((event) => event === "task_progress" || event === "task_action_required"))
     && new Set(definition.eventTypes).size === definition.eventTypes.length
     && Array.isArray(definition.variables) && definition.variables.length <= 10
     && definition.variables.every((variable) => hasOnlyKeys(variable, ["field", "maxLength", "sensitivity"])
-      && ["count", "phase", "action"].includes(variable.field) && isInteger(variable.maxLength, 1, 128)
+      && ["count", "phase", "action", ...JOB_REPORT_FIELDS].includes(variable.field) && isInteger(variable.maxLength, 1, 128)
       && ["public", "private"].includes(variable.sensitivity))
+    // In a job report, one value repeated across slots reads as several different facts.
+    && (definition.name !== JOB_REPORT_TEMPLATE_NAME
+      || new Set(definition.variables.map(({ field }) => field)).size === definition.variables.length)
     && Array.isArray(definition.quickReplies) && definition.quickReplies.length <= 10
     && definition.quickReplies.every((reply) => hasOnlyKeys(reply, ["index", "choiceKey"])
       && isInteger(reply.index, 0, 9) && isKey(reply.choiceKey))
@@ -115,20 +126,31 @@ function sameScope(left: TemplateScope, right: TemplateScope) {
   return left.provider === right.provider && left.accountId === right.accountId && left.environment === right.environment;
 }
 
+export function currentNotificationTemplates(
+  templates: readonly NotificationTemplate[], route: ChannelRoute, language: string, purpose: NotificationPurpose, now: string, maxAgeMs: number,
+) {
+  const scoped = templates.filter(candidate => sameScope(candidate, route) && candidate.language === language);
+  return scoped.filter(template => {
+    const age = Date.parse(now) - Date.parse(template.lastVerifiedAt ?? "");
+    return template.purpose === purpose && template.status === "approved" && validDefinition(template)
+      && age >= 0 && age < maxAgeMs
+      && !scoped.some(other => other.name === template.name && other.version > template.version);
+  });
+}
+
 export function selectNotificationTemplate(
-  templates: readonly NotificationTemplate[], route: ChannelRoute, intents: readonly NotificationIntent[], now: string, maxAgeMs: number,
+  templates: readonly NotificationTemplate[], route: ChannelRoute, intents: readonly NotificationIntent[], now: string, maxAgeMs: number, report?: JobReportCopy,
 ): NotificationTemplateSelection | undefined {
   const [first] = intents;
-  if (!first || intents.some((intent) => intent.sensitivity !== "public")) return;
-  const scoped = templates.filter((candidate) => sameScope(candidate, route) && candidate.language === first.language);
+  if (!first || intents.some((intent) => intent.sensitivity !== "public" && intent.eventType !== "reminder")) return;
+  const scoped = currentNotificationTemplates(templates, route, first.language, first.purpose, now, maxAgeMs);
   for (const template of scoped.sort((a, b) => a.name.localeCompare(b.name, "en") || b.version - a.version)) {
-    const age = Date.parse(now) - Date.parse(template.lastVerifiedAt ?? "");
-    if (template.purpose !== first.purpose || template.status !== "approved" || !validDefinition(template)
-      || intents.some((intent) => !template.eventTypes.includes(intent.eventType))
-      || !(age >= 0 && age < maxAgeMs)
-      || scoped.some((other) => other.name === template.name && other.version > template.version)) continue;
+    // A job report is only ever told through its own template.
+    // The template words counts, so an outage must never fill it with zeros.
+    if (report && (report.outage || template.name !== JOB_REPORT_TEMPLATE_NAME)) continue;
+    if (intents.some((intent) => !template.eventTypes.includes(intent.eventType))) continue;
     const digest = first.delivery.mode === "daily_digest" || first.delivery.mode === "weekly_digest";
-    const values = digest ? { count: intents.length } : first.data;
+    const values = report ? report.values : digest ? { count: intents.length } : first.data;
     const bodyParameters = template.variables.map((variable) => {
       const value = Object.hasOwn(values, variable.field) ? String(values[variable.field as keyof typeof values]) : undefined;
       return variable.sensitivity === "public" && value && value.length <= variable.maxLength && !/[\r\n\t]/.test(value)

@@ -26,6 +26,10 @@ export type WhatsAppInboundWebhookEvent = {
   buyerCheckoutFlowResultDigest?: string;
   channelAddress?: { businessAccountId: string; phoneNumberId: string };
   channelRoute?: ChannelRoute;
+  /** Id of the message this message quotes (`message.context.id`), when present. */
+  quotedMessageId?: string;
+  /** Visible label of a tapped template quick reply (`button.text`) or interactive reply title. */
+  buttonText?: string;
 };
 
 export type WhatsAppInteractiveMessage =
@@ -99,6 +103,8 @@ export type WhatsAppOutboundMessage = WhatsAppOutboundMessagePayload & {
   channelAddress?: { businessAccountId: string; phoneNumberId: string; routeId?: string };
   commandContext?: { commandId: string; idempotencyKey: string; attempt: number; timeoutMs: number; traceId: string; statusCallbackData?: string };
   deliveryFailureFallback?: WhatsAppOutboundMessagePayload;
+  /** The turn this reply joins, when it must not replace a reply of that turn which is still queued. */
+  alongsideEventId?: string;
 };
 
 export type WhatsAppOutboundDelivery = {
@@ -118,6 +124,8 @@ export type WhatsAppProvider = {
   name: string;
   verifyWebhookSignature(rawBody: string, signature: string | undefined): boolean;
   parseInboundWebhook(rawBody: string): WhatsAppInboundWebhookEvent;
+  /** Parses every message in a Meta webhook delivery, in order, instead of only the first. */
+  parseInboundWebhookBatch?(rawBody: string): WhatsAppInboundWebhookEvent[];
   sendMessage(message: WhatsAppOutboundMessage): MaybePromise<WhatsAppOutboundDelivery>;
   prepareMessageSend?(message: WhatsAppOutboundMessage): Promise<() => MaybePromise<WhatsAppOutboundDelivery>>;
   downloadMedia?(media: NonNullable<WhatsAppInboundWebhookEvent["media"]>, options?: WhatsAppMediaDownloadOptions): Promise<WhatsAppDownloadedMedia>;

@@ -19,6 +19,7 @@ import { isPaymentReserved } from "./finance/ledger";
 import { executeOperationalEffect, OperationalEffectBlockedError, type OperationsEffectScope } from "./operations/convergence-scanner";
 import { hasUnreadAdjustment, paymentForOrder } from "./payments";
 import type { PendingDeliveryQuote, StagedDeliveryAddress } from "./pending-actions";
+import { sendOnce } from "./send-once";
 
 export type LogisticsAddress = { id: string; recipientName: string; phoneNumber: string; line1: string; line2?: string; city: string; state: string; country: string; landmark?: string; latitude?: number; longitude?: number; deliveryInstructions?: string; preferredDeliveryWindow?: string };
 
@@ -837,8 +838,8 @@ export function createSendboxLogisticsProviderFromEnv(env: RuntimeEnv): Logistic
   const callbackToken = createHmac("sha256", env.SENDBOX_WEBHOOK_SECRET).update("sendbox:webhook").digest("hex");
   const callbackUrl = new URL("/webhooks/sendbox", apiUrl(env));
   callbackUrl.searchParams.set("token", callbackToken);
-  const api = async <T>(path: string, body: Record<string, unknown>): Promise<T> => {
-    const response = await fetch(new URL(path, `${baseUrl}/`), {
+  const api = async <T>(path: string, body: Record<string, unknown>, send: typeof fetch | typeof sendOnce = fetch): Promise<T> => {
+    const response = await send(new URL(path, `${baseUrl}/`), {
       method: "POST",
       ...(env.APP_ENV === "staging" && { redirect: "error" as const }),
       headers: { Accept: "application/json", Authorization: env.SENDBOX_API_KEY!, "Content-Type": "application/json" },
@@ -915,7 +916,7 @@ export function createSendboxLogisticsProviderFromEnv(env: RuntimeEnv): Logistic
         callback_url: callbackUrl.toString(),
         rate_card_id: selectedRate.rate_card_id ?? request.quote.providerReference,
         service_code: selectedRate.service_code,
-      });
+      }, sendOnce);
       const statusCode = String(data.status_code ?? (data.status as Record<string, unknown> | undefined)?.code ?? "").toLowerCase();
       if (statusCode === "drafted") throw new Error("Sendbox shipment was drafted instead of booked; confirm the Sendbox wallet and shipment details.");
       if (data.fee !== undefined && Math.round(Number(data.fee) * 100) !== request.quote.fee) throw new Error("Sendbox booking fee does not match the accepted quote.");
@@ -973,7 +974,7 @@ export function createKwikLogisticsProviderFromEnv(env: RuntimeEnv): LogisticsPr
   const baseUrl = env.KWIK_API_BASE_URL;
   let session: Promise<{ accessToken: string; vendorId: number; userId: number }> | undefined;
   const api = async <T>(path: string, init: RequestInit = {}): Promise<T> => {
-    const response = await fetch(new URL(path, `${baseUrl}/`), { ...init, headers: { Accept: "application/json", ...(init.body ? { "Content-Type": "application/json" } : {}), ...init.headers }, signal: AbortSignal.timeout(15_000) });
+    const response = await (path === "create_task_via_vendor" ? sendOnce : fetch)(new URL(path, `${baseUrl}/`), { ...init, headers: { Accept: "application/json", ...(init.body ? { "Content-Type": "application/json" } : {}), ...init.headers }, signal: AbortSignal.timeout(15_000) });
     const payload = (await response.json()) as { status?: number | boolean; message?: string; data?: T };
     if (!response.ok || payload.status === false || payload.status === 100 || payload.status === 101 || payload.status === 404 || !payload.data) {
       throw Object.assign(new Error(payload.message ?? `Kwik request failed (${response.status}).`), { status: response.status });
@@ -1300,7 +1301,7 @@ function assertMinorUnits(value: number, label: string): void {
   }
 }
 
-function validateLogisticsQuote(quote: LogisticsQuote): LogisticsQuote {
+export function validateLogisticsQuote(quote: LogisticsQuote): LogisticsQuote {
   assertCurrency(quote.currency);
   assertMinorUnits(quote.fee, "Shipment quote fee");
   requireText(quote.providerReference, "Provider quote reference");
