@@ -10,6 +10,9 @@ import { createSortableId, type DisputeType } from "../../../platform/neo-api/sr
 import { parseNigerianPriceConstraint, stripNigerianPriceConstraint } from "../../../platform/neo-api/src/commerce/commerce-language";
 import { catalogueOverview, catalogueSummaryForStore, getProduct, getProductVariant, lockVariantStock, publishedCatalogueVariant, searchPublishedProducts, type CatalogueOverview, type CatalogueSearchResult, type ProductRecord, type ProductVariantRecord } from "../../../platform/neo-api/src/commerce/catalog";
 import { createExternalCheckoutRoute, rankCommerceSupplyOffers, recordCommerceSupplySearch, selectExternalSupplyOffer, type CommerceSupplyOrchestrator, type PersistedCommerceSupplyOffer } from "../../../platform/neo-api/src/commerce/commerce-supply";
+import { reviewedItemChanges, reviewedItemDetails, reviewedShop } from "../../../platform/neo-api/src/commerce/checkout-review";
+import { checkoutReviewBody, checkoutReviewChanges, pendingOrderItems } from "./checkout-review-message";
+import { WHATSAPP_PRESENTATION_LIMITS } from "../../../platform/neo-api/src/shared/presentation/limits";
 import { addUserRole, addressForUser, createAddress, createUser, getMerchant, findUserByPhoneNumber, getUser, getStore, merchantForOwner, storeForMerchant, type MerchantRecord, type StoreRecord, type UserRecord } from "../../../platform/neo-api/src/commerce/commerce";
 import { createReorderCart, listBuyerOrders, requestOrderSupportSubject, type BuyerOrderSummary, type ReorderCandidate, type SupportCaseSubjectType } from "../../../platform/neo-api/src/commerce/buyer-retention";
 import { sellerCustomerForMerchant, sellerCustomersForMerchant, sellerFollowUpBody, sellerFollowUpPermission, type SellerCustomerRecord, type SellerFollowUpTemplate } from "../../../platform/neo-api/src/commerce/customers";
@@ -40,6 +43,7 @@ import { BuyerOrderRemedyError, buyerOrderCancellationEligibility, buyerOrderRef
 import { getPayment, initiatePayment, paymentForOrder, processPaymentWebhook, processPaymentWebhookEvent, queuePaymentInitialization, submitPaymentReceipt, type PaymentProvider, type PaymentRecord, type PaymentWebhookEvent } from "../../../platform/neo-api/src/shared/payments";
 import { PendingActionError, beginPendingActionExecution, cancelPendingAction, completePendingAction, completedPendingAction, createPendingCancelOrderAction, createPendingPlaceOrderAction, createPendingPrivacyDeletionRequestAction, createPendingRefundRequestAction, getPendingAction, invalidatePendingAction, latestOpenPendingAction, parsePendingActionCancellation, parsePendingActionConfirmation, parsePendingGroupDealParticipationConfirmation, parsePendingOrderRemedyConfirmation, parsePendingPrivacyDeletionCancellation, parsePendingPrivacyDeletionConfirmation, pendingActionCancellationId, pendingActionConfirmationId, pendingGroupDealParticipationConfirmationId, pendingPrivacyDeletionConfirmationId, validatePendingActionConfirmation, type PendingActionRecord, type PendingCancelOrderPayload, type PendingPlaceOrderPayload, type PendingGroupDealParticipationPayload, type PendingRefundRequestPayload, type PendingPrivacyDeletionRequestPayload, type StagedDeliveryAddress } from "../../../platform/neo-api/src/shared/pending-actions";
 import { creatorPayoutsForCreator, merchantPayoutReadSnapshot } from "../../../platform/neo-api/src/commerce/payouts";
+import { inOrder, inOrderOnOneLine } from "../../../platform/neo-api/src/shared/words-in-order";
 import { activePayoutAccountForMerchant } from "../../../platform/neo-api/src/shared/identity";
 import { payoutTransferAttemptsForOwner } from "../../../platform/neo-api/src/shared/payout-execution";
 import { payoutEligibilityForOwner } from "../../../platform/neo-api/src/shared/payout-verification";
@@ -75,7 +79,7 @@ import { listingIntent as ownListingIntent, listingView } from "./listing-view";
 import { privateSale, saleAction, saleFollowUp, saleFields, saleDescription, type SalePhoto } from "./private-sale";
 import { reminderReviewCancel } from "./task-conversation";
 import { presentPrivateReply } from "./private-presentation";
-import { referencedPhoto } from "./shopping-photo-reference";
+import { asksAboutPhoto, recentPhoto } from "./shopping-photo-reference";
 import { expired as expiredPrivateReply, openItemsFor, preparePrivateTurn, privateRouteAllowed, verifiedPrivateHomesRoute, type PrivateTurnOptions } from "./private-turn";
 import { preparePreferenceTurn, replyPreferencesFor } from "./preference-turn";
 import { activityIntent, activityView } from "./activity-turn";
@@ -89,7 +93,7 @@ import { bindChoices, choiceSubjectVersion, isBoundControlId, resolveBoundChoice
 import { AsyncLocalStorage } from "node:async_hooks";
 
 const CONVERSATION_HISTORY_MAX_AGE_MS = 90 * 86_400_000;
-export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v18" as const;
+export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v24" as const;
 
 const SHOP_PRODUCTS_CHOICE: FeatureChoice = { feature: "shopping", id: "Shop products", title: "Shop products" };
 
@@ -770,6 +774,16 @@ export async function ingestWhatsAppWebhook(
     ? verifiedPrivateHomesRoute(input.privateHomesRoute, channel)?.homesTenantId : input.homesBrowseTenantId);
   if (privateTenant) chatCapabilities.unshift({ id: "reminders", summary: "Save, change or cancel reminders. WhatsApp delivery is not guaranteed." });
   if (homesHere) chatCapabilities.unshift({ id: "apartment_search", summary: "Search for apartments by area and budget" });
+  // What is known before planning about whether the assistant may answer this turn. The plan can still give it to someone else.
+  const assistantMayAnswer = Boolean(input.assistantToolsEnabled && conversationPlanner.assist) && event.messageType === "text" && !event.forwarded && !input.lateEvent
+    && (!existingUserIdentity || existingUserIdentity.identity_state === "active") && !conversationSupportHold && !hasSensitiveIdentityEvent(event)
+    && !pureGreetingRequested && !isGeneralHelpRequest(event.body) && !asksAboutWebAccess(event.body ?? "")
+    && (!commerceEnabled || (leavesWorkflowsAlone(existingSession, event.body, now) && !(existingSession && (buyerPendingConversationAction(event.body ?? "", existingSession)
+      || awaitsTypedStepAnswer(existingSession, activeConversationMetadata(readChatMetadata(existingSession), existingSession.lastMessageAt, now), now)))));
+  // Code answers this one whatever the plan says, so the planner isn't told about a photo.
+  const privacyDeletionStatusRequested = isPrivacyDeletionStatusRequest(event.body, existingSession?.state);
+  const ownPhoto = assistantMayAnswer && !privacyDeletionStatusRequested && privateEnabled && channel && sender && existingSession?.userId === sender.id && provider.downloadMedia
+    ? recentPhoto(readChatMetadata(existingSession).pendingItemPhoto, { userId: sender.id, tenantId: channel.tenantId, routeId: channel.routeId }, now) : undefined;
   const offered = capabilitiesForTurn({
     commerceEnabled, ownsShop,
     isCreator: Boolean(sender && await creatorForUser(db, sender.id)),
@@ -780,6 +794,7 @@ export async function ingestWhatsAppWebhook(
     savedItems: Boolean(input.retentionSavedIntentsEnabled),
     shopAttention: Boolean(input.retentionSellerAttentionEnabled),
     paymentPending: existingSession?.state === "buyer_order_payment_pending",
+    shownPhoto: Boolean(ownPhoto),
   });
   // A shop command typed or tapped by name needs no model. The handler checks ownership and refuses everyone else.
   const shopCommand = commerceEnabled && !event.forwarded && (event.messageType === "text" || event.messageType === "interactive")
@@ -825,7 +840,8 @@ export async function ingestWhatsAppWebhook(
   const heldSale = existingSession && saleButton && !choosingProduct && (existingSession.state === "buyer_checkout_discovery_flow_pending"
     || (event.messageType === "interactive" && (existingSession.state === "buyer_order_payment_pending" || awaitsTypedStepAnswer(existingSession, readChatMetadata(existingSession), now))));
   const listingControl = event.body?.trim().startsWith("listing:");
-  const ownListing = canRoutePrivateTurn && privateEnabled && ownListingIntent(event);
+  const listingTurn = { now, previous: privateTenant ? sale?.listingPrice : undefined, next: undefined as ChatMetadata["listingPrice"] };
+  const ownListing = canRoutePrivateTurn && privateEnabled && ownListingIntent(event, listingTurn.previous);
   // Retired controls must never answer the next question in another workflow.
   if (commerceEnabled && ((listingControl && !ownListing) || heldSale || (saleControl && !saleTap && !draftTap) || (!activityTurn && event.messageType === "interactive" && event.body?.startsWith("activity:")))) {
     return answerTapWithoutTurn(db, {
@@ -848,14 +864,14 @@ export async function ingestWhatsAppWebhook(
   const canStartPrivateTurn = canRoutePrivateTurn && privateEnabled;
   const ordinaryPrivateTurn = (turn: WhatsAppInboundWebhookEvent) => preparePrivateTurn(db, turn, now, {
     ...input, focus: existingSession && { sessionId: existingSession.id, current: sale?.commerceState?.focus },
-    // The planner only says whether the person is leaving their home search for later. Otherwise, or when it fails, the home answer stands.
-    leavesHome: async () => {
-      if (conversationSupportHold || lexicalSupportRequested || input.lateEvent || event.forwarded || hasSensitiveIdentityEvent(event)) return false;
+    // The planner only says whether the person is leaving their home search for later or ending it. Otherwise, or when it fails, the home answer stands.
+    setsHomeAside: async () => {
+      if (conversationSupportHold || lexicalSupportRequested || input.lateEvent || event.forwarded || hasSensitiveIdentityEvent(event)) return;
       try {
         await readOpenItems();
         const plan = withinCapabilities(await conversationPlanner.plan({ ...plannerInput, body: turn.body }), offered);
-        return plan.purpose === "leave_home" && choosesOnlyPurpose(plan);
-      } catch { return false; }
+        return (plan.purpose === "leave_home" || plan.purpose === "stop_home") && choosesOnlyPurpose(plan) ? { purpose: plan.purpose, item: plan.openItem } : undefined;
+      } catch { return; }
     },
   });
   let privateTurn = canStartPrivateTurn && !cancelSale && !ownListing
@@ -865,7 +881,7 @@ export async function ingestWhatsAppWebhook(
   if (ownListing && channel) {
     const entry = await input.ownerEntry?.(channel);
     privateTurn = async (tx, userId) => {
-      const reply = entry && await listingView(tx, event, userId, entry);
+      const reply = entry && await listingView(tx, event, userId, entry, listingTurn);
       return reply ? presentPrivateReply("listing", reply) : { messageType: "text", body: "I couldn’t open your listings. Please try again later." };
     };
   }
@@ -1016,7 +1032,6 @@ export async function ingestWhatsAppWebhook(
   const pendingOrderRemedyConfirmation = commerceEnabled ? parsePendingOrderRemedyConfirmation(event.body) : undefined;
   const pendingPrivacyDeletionConfirmation = parsePendingPrivacyDeletionConfirmation(event.body);
   const pendingPrivacyDeletionCancellation = parsePendingPrivacyDeletionCancellation(event.body);
-  const privacyDeletionStatusRequested = isPrivacyDeletionStatusRequest(event.body, existingSession?.state);
   const requestedOrderRemedy = commerceEnabled ? buyerOrderRemedyRequest(event.body) : undefined;
   const nativePaymentReceipt = commerceEnabled && existingSession?.state === "buyer_order_payment_pending" && Boolean(event.media) && (event.messageType === "image" || event.messageType === "document");
   const nativeCheckoutLocation = commerceEnabled && existingSession?.state === "buyer_order_address_pending" && event.messageType === "location" && Boolean(event.location);
@@ -1118,8 +1133,8 @@ export async function ingestWhatsAppWebhook(
   const sellerContact = openTurn && !event.forwarded
     && /^(?:(?:please|can you|could you|abeg|help me) )*(?:contact|message|ask|call) (?:the |this |that )?(?:seller|vendor)\b/i.test(event.body?.trim().replace(/\s+/g, " ") ?? "");
   // Only an unclaimed text turn can use this hint. Never pass a predicted action to a writer.
-  // With no home open there is none to change, so a plan that says so gets an ordinary answer.
-  const purpose = TURN_PURPOSES.find(value => value === plan.purpose && (value !== "change_home" || plannerInput.openItems?.length));
+  // With no home open there is none to change or stop, so a plan that says so gets an ordinary answer.
+  const purpose = TURN_PURPOSES.find(value => value === plan.purpose && (!["change_home", "stop_home"].includes(value) || plannerInput.openItems?.length));
   // Asked to confirm a payment or order that did not happen: code says no, so no draft, list of abilities or step stands in for it.
   const unprovenPayment = purpose === "unproven_payment" && openTurn && !event.forwarded && !navigation && !itemSearch
     && plan.intent === "unknown" && plan.action === "none" && plan.selectionIndex === 0 && !plan.semanticDelta && !plannerRecovery
@@ -1129,7 +1144,7 @@ export async function ingestWhatsAppWebhook(
       && !savedRequestOwned && !privateReply && !jobTurn && !sellerContact && !priceSearch && !savedRequestPrompt
       && !requestedOrderRemedy && !nativeReturnContinuation && !nativePaymentReceipt && !explicitOrderTracking
       && !plannerRecovery) {
-    if (purpose === "resume_home" || purpose === "leave_home" || purpose === "change_home" || purpose === "request_home_alert") {
+    if (purpose === "resume_home" || purpose === "leave_home" || purpose === "change_home" || purpose === "stop_home" || purpose === "request_home_alert") {
       const { location: area, size: kind, maximumPriceNaira, otherWishes: others } = plan.extractedEntities ?? {};
       privateTurn = await preparePrivateTurn(db, event, now, input, purpose, { item: plan.openItem, area, kind, others, rent: maximumPriceNaira && maximumPriceNaira * 100 });
     }
@@ -1177,15 +1192,10 @@ export async function ingestWhatsAppWebhook(
   // A withheld message is answered with a fixed notice and nothing else: Neo never acts on altered text.
   const withheld = event.body === WITHHELD_MESSAGE;
   const directReply = withheld || Boolean(navigation || itemSearch) || jobTurn || sellerContact || unprovenPayment || savedRequestOwned || Boolean(privateReply);
-  // “Shoes like this on Jumia” means the photo this person sent on this number a little earlier.
-  const shownPhoto = privateEnabled && existingSession?.userId && existingSession.userId === existingUserIdentity?.id && channel
-    ? referencedPhoto(event, readChatMetadata(existingSession).pendingItemPhoto,
-      { userId: existingSession.userId, tenantId: channel.tenantId, routeId: channel.routeId }, now)
-    : undefined;
-  const assistantTurn = !directReply && input.assistantToolsEnabled && conversationPlanner.assist && openTurn && !event.forwarded
-    && (!existingUserIdentity || existingUserIdentity.identity_state === "active")
-    && plan.action === "none" && plan.selectionIndex === 0 && !asksAboutWebAccess(event.body ?? "")
-    && (!commerceEnabled || leavesWorkflowsAlone(existingSession, event.body, now))
+  // “Shoes like this on Jumia”, or “any cheaper ones?” after it, means the photo this person sent on this number a little earlier.
+  const shownPhoto = ownPhoto && asksAboutPhoto(event, plan.intent === "buyer_discovery" && plan.aboutPhoto) ? ownPhoto : undefined;
+  const assistantTurn = !directReply && openTurn && assistantMayAnswer && conversationPlanner.assist
+    && plan.action === "none" && plan.selectionIndex === 0
     && (Boolean(plannerRecovery)
       || (plan.intent === "unknown" && plan.conversationalAct === "chat")
       || (commerceEnabled && plan.intent === "buyer_discovery" && !plan.catalogueOverview
@@ -1358,7 +1368,7 @@ export async function ingestWhatsAppWebhook(
     if (categoryResolution.kind === "matched" && !(await isCategoryBrowsePromptCurrent(transaction, session))) {
       throw new Error("Conversation state conflict; retry this inbox event.");
     }
-    if ((boundChoice.kind === "matched" || priceSearch || cancelSale || followSale) && (session.id !== existingSession?.id || session.stateVersion !== existingSession.stateVersion)) {
+    if ((boundChoice.kind === "matched" || priceSearch || cancelSale || followSale || (ownListing && listingTurn.previous)) && (session.id !== existingSession?.id || session.stateVersion !== existingSession.stateVersion)) {
       throw new Error("Conversation state conflict; retry this inbox event.");
     }
     turnChoices.sessionId = session.id;
@@ -3834,6 +3844,7 @@ export async function ingestWhatsAppWebhook(
       // A search or lookup that found nothing leaves no label either.
       else if (roleContext === "buyer" && (isOrderTracking ? !order : state === "buyer_discovery_no_results")) roleContext = "unknown";
     }
+    if (storedMetadata.listingPrice || listingTurn.next) nextMetadata = { ...nextMetadata, listingPrice: listingTurn.next };
     const stateUpdate = await transaction.execute(
       `UPDATE chat_sessions
        SET user_id = $1, role_context = $2, current_intent = $3, state = $4, metadata_json = $5, last_message_at = $6,
@@ -4074,6 +4085,7 @@ export async function processWhatsAppPaymentWebhook(
   const result = await processPaymentWebhook(db, {
     provider: input.provider,
     payload: input.payload,
+    notificationProvider: (input.whatsappProvider ?? mockWhatsAppProvider).name,
   });
 
   if (result.payment.status !== "confirmed" || result.order.status !== "paid") {
@@ -4093,7 +4105,7 @@ export async function processWhatsAppPaymentEvent(
   db: AppDatabase,
   input: { provider: PaymentProvider["name"]; event: PaymentWebhookEvent; whatsappProvider?: WhatsAppProvider; appUrl?: string },
 ): Promise<{ payment: PaymentRecord; order: OrderRecord; duplicate: boolean; outboundMessage?: MessageEventRecord; sellerOutboundMessage?: MessageEventRecord }> {
-  const result = await processPaymentWebhookEvent(db, { provider: input.provider, event: input.event });
+  const result = await processPaymentWebhookEvent(db, { provider: input.provider, event: input.event, notificationProvider: (input.whatsappProvider ?? mockWhatsAppProvider).name });
   if (result.payment.status !== "confirmed" || result.order.status !== "paid") return result;
   const notifications = await ensureWhatsAppPaymentConfirmations(db, {
     order: result.order,
@@ -4114,6 +4126,8 @@ async function ensureWhatsAppPaymentConfirmations(
     logisticsProvider?: LogisticsProvider;
   },
 ): Promise<{ outboundMessage?: MessageEventRecord; sellerOutboundMessage?: MessageEventRecord }> {
+  // An extra payment did not pay this order, so it must not be announced as the order's payment. The buyer gets its own message.
+  if (input.order.paymentId !== input.payment.id) return {};
   const user = await getUser(db, input.order.buyerId);
   const merchant = await getMerchant(db, input.order.merchantId);
   const merchantOwner = await getUser(db, merchant.ownerUserId);
@@ -5609,12 +5623,16 @@ async function advanceBuyerDiscovery(
     ? input.buyerPendingCheckoutContext?.action
     : await latestOpenPendingAction<PendingPlaceOrderPayload>(db, input.session.id, "place_order");
   if (input.buyerPendingCheckoutContext?.fact.state === "pending" && !input.buyerPendingCheckoutContext.fact.readyForConfirmation) {
-    const body = "That saved checkout is no longer current because its cart, item price or stock, or delivery quote changed. Send a current catalogue cart again; I have not created an order or payment.";
+    const { action } = input.buyerPendingCheckoutContext;
+    const shopStopped = await reviewedShop(db, action.payload, action.createdAt) === "stopped";
+    const body = shopStopped
+      ? "That saved checkout was stopped because the shop is not selling on Neo right now. I have not created an order or payment. Please choose a product from another shop."
+      : "That saved checkout is no longer current because its cart, item price or stock, or delivery quote changed. Send a current catalogue cart again; I have not created an order or payment.";
     const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
       purpose: "checkout_recovery",
       groundedFacts: [{ source: "tool", sourceId: "get_buyer_pending_checkout", kind: "pending_checkout_stale", value: input.buyerPendingCheckoutContext.fact }],
-      recovery: "correct_cart",
-      nextStep: "send_single_shop_cart",
+      recovery: shopStopped ? "refresh_search" : "correct_cart",
+      nextStep: shopStopped ? "search_again" : "send_single_shop_cart",
       surface: "text",
       body,
     });
@@ -7260,7 +7278,8 @@ async function stagePendingPlaceOrderAction(
     user: UserRecord;
     selected: BuyerRecommendation;
     quantity: number;
-    items?: Array<{ selected: BuyerRecommendation; quantity: number }>;
+    /** `current` is the read `selected` and `changes` were made from. A second read could record something the buyer was never told. */
+    items?: Array<{ selected: BuyerRecommendation; quantity: number; current?: CatalogueSearchResult }>;
     cartId?: string;
     cartVersion?: number;
     stagedAddress: StagedDeliveryAddress;
@@ -7269,14 +7288,15 @@ async function stagePendingPlaceOrderAction(
     actionReference: string;
     now: string;
     deliveryQuote?: PendingPlaceOrderPayload["deliveryQuote"];
+    changes?: PendingPlaceOrderPayload["changes"];
   },
 ): Promise<PendingActionRecord<PendingPlaceOrderPayload>> {
-  const requested = input.items ?? [{ selected: input.selected, quantity: input.quantity }];
+  const requested: NonNullable<typeof input.items> = input.items ?? [{ selected: input.selected, quantity: input.quantity }];
   const stagedItems = [];
   for (const item of requested) {
-    const variant = await getProductVariant(db, item.selected.variantId);
+    const variant = item.current?.variant ?? await getProductVariant(db, item.selected.variantId);
     if (variant.availableForSale < item.quantity) throw new Error(`${item.selected.title} no longer has the requested quantity in stock.`);
-    stagedItems.push({ selected: item.selected, quantity: item.quantity, variant });
+    stagedItems.push({ selected: item.selected, quantity: item.quantity, variant, reviewed: await reviewedItemDetails(db, item.selected, item.current) });
   }
   if (new Set(stagedItems.map((item) => item.selected.merchantId)).size !== 1
     || new Set(stagedItems.map((item) => item.selected.storeId)).size !== 1) {
@@ -7326,7 +7346,9 @@ async function stagePendingPlaceOrderAction(
       unitPrice: item.variant.price,
       variantUpdatedAt: item.variant.updatedAt,
       availableForSale: item.variant.availableForSale,
+      reviewed: item.reviewed,
     })),
+    ...(input.changes?.length ? { changes: input.changes } : {}),
     expiresAt: deliveryQuote.expiresAt,
   };
 
@@ -7334,7 +7356,7 @@ async function stagePendingPlaceOrderAction(
     chatSessionId: input.session.id,
     actorUserId: input.user.id,
     payload,
-    displayedSummary: pendingOrderSummary(payload),
+    displayedSummary: checkoutReviewBody(payload),
     now: input.now,
   });
 }
@@ -7452,6 +7474,12 @@ async function advancePendingOrderConfirmation(
       return pendingActionRecoveryReply(db, input, existing, "This checkout changed because the product or requested quantity is no longer available. Nothing was created; please search again.");
     }
     const merchant = await getMerchant(db, payload.merchantId);
+    const shopStopped = async () => {
+      await invalidatePendingAction(db, action.id, "The shop stopped selling before confirmation.", input.now);
+      return pendingActionRecoveryReply(db, input, existing, "This checkout was stopped because the shop is not selling on Neo right now. Nothing was created. Please choose a product from another shop.");
+    };
+    // Also asked before the courier: when the courier fails, the buyer still gets this answer.
+    if (await reviewedShop(db, payload, action.createdAt) === "stopped") return shopStopped();
     if (!input.logisticsProvider || !merchant.pickupAddressId) {
       await invalidatePendingAction(db, action.id, "Current delivery quote cannot be revalidated.", input.now);
       return pendingActionRecoveryReply(db, input, existing, "This checkout was invalidated because a current courier quote is unavailable. Nothing was created.");
@@ -7486,22 +7514,22 @@ async function advancePendingOrderConfirmation(
     const cart = lockedCart && await replaceActiveBuyerCart(db, lockedCart);
 
     const commercialStateChanged = currentItems.some((item) =>
-      item.current.product.id !== item.payload.productId
-      || item.current.storeId !== payload.storeId
-      || item.current.merchantId !== payload.merchantId
-      || item.current.variant.price !== item.payload.unitPrice
-      || item.current.variant.updatedAt !== item.payload.variantUpdatedAt
-      || item.current.availableForSale !== item.payload.availableForSale)
+      reviewedItemChanges(item.payload, payload, item.current, action.createdAt).length > 0)
       || merchant.pickupAddressId !== payload.deliveryQuote.pickupAddressId
       || !sameDeliveryQuoteTerms(payload.deliveryQuote, currentQuote);
 
-    if (commercialStateChanged) {
-      await invalidatePendingAction(db, action.id, "Price, stock, pickup, or delivery quote changed before confirmation.", input.now);
+    // Asked after the courier answered, which can take a while. Nothing but reads happens between this and the order.
+    const shop = await reviewedShop(db, payload, action.createdAt);
+    if (shop === "stopped") return shopStopped();
+    if (commercialStateChanged || shop === "edited") {
+      await invalidatePendingAction(db, action.id, "Price, product details, stock, pickup, or delivery quote changed before confirmation.", input.now);
       const replacementItems = [];
       for (const item of currentItems) {
-        const selected = await buyerRecommendationForVariant(db, item.current.variant.id);
-        if (!selected) return pendingActionRecoveryReply(db, input, existing, "This checkout changed and a product is no longer available. Nothing was created.");
-        replacementItems.push({ selected, quantity: item.payload.quantity });
+        // The last read: the new review, its changes and its total all come from this one.
+        const latest = await publishedCatalogueVariant(db, item.current.variant.id);
+        const selected = latest && rankBuyerRecommendations([latest])[0];
+        if (!selected || latest.availableForSale < item.payload.quantity) return pendingActionRecoveryReply(db, input, existing, "This checkout changed and a product is no longer available. Nothing was created.");
+        replacementItems.push({ selected, quantity: item.payload.quantity, current: latest, before: item.payload });
       }
       const selected = replacementItems[0]!.selected;
       const replacement = await stagePendingPlaceOrderAction(db, {
@@ -7518,42 +7546,27 @@ async function advancePendingOrderConfirmation(
         actionReference: input.event.providerMessageId,
         now: input.now,
         deliveryQuote: currentQuote,
+        changes: checkoutReviewChanges({
+          before: payload,
+          items: replacementItems.map(({ before, current }) => ({ before, current, changes: reviewedItemChanges(before, payload, current, action.createdAt) })),
+          shopEdited: shop === "edited" || await reviewedShop(db, payload, action.createdAt) === "edited",
+          quote: currentQuote,
+          total: calculateOrderTotals({ items: replacementItems.map((item) => ({ price: item.current.variant.price, quantity: item.quantity })), deliveryFee: currentQuote.fee }).total,
+          pictureUrl: (stored) => publicMediaUrl(stored, input.appUrl),
+        }),
       });
-      const changedFacts: string[] = [];
-      for (const item of currentItems) {
-        if (item.current.variant.price !== item.payload.unitPrice) {
-          changedFacts.push(`Old price: ${formatNaira(item.payload.unitPrice)}`, `New price: ${formatNaira(item.current.variant.price)}`);
-        }
-        if (item.current.availableForSale !== item.payload.availableForSale) {
-          changedFacts.push(`Old stock: ${item.payload.availableForSale}`, `New stock: ${item.current.availableForSale}`);
-        }
-      }
-      if (payload.deliveryQuote.fee !== currentQuote.fee) {
-        changedFacts.push(`Old delivery fee: ${formatNaira(payload.deliveryQuote.fee)}`, `New delivery fee: ${formatNaira(currentQuote.fee)}`);
-      }
-      if (payload.deliveryQuote.promisedDeliveryWindow !== currentQuote.promisedDeliveryWindow) {
-        changedFacts.push(`Old delivery timing: ${payload.deliveryQuote.promisedDeliveryWindow}`, `New delivery timing: ${currentQuote.promisedDeliveryWindow}`);
-      }
-      if (payload.deliveryQuote.pickupAddressId !== currentQuote.pickupAddressId) {
-        changedFacts.push("Old pickup: previously reviewed seller pickup", "New pickup: seller pickup updated");
-      }
-      const prefix = [
-        "Important checkout details changed. Please review the updated checkout before continuing to payment.",
-        ...changedFacts,
-        "The old continue action is disabled.",
-      ].join("\n");
       const responseComposition = maybeGroundedWorkflowResponse(input.groundedResponseEnabled, {
         purpose: "checkout_reconfirmation",
         groundedFacts: [pendingCheckoutResponseFact(replacement, "checkout_terms_changed")],
         recovery: "review_confirmation",
         nextStep: "confirm_or_cancel",
         surface: "buttons",
-        body: pendingOrderConfirmationBody(replacement, prefix),
+        body: pendingOrderConfirmationBody(replacement),
       });
       return {
         buyerDiscovery: existing ? { ...existing, step: "confirm" as const, pendingActionId: replacement.id } : { step: "confirm" as const, recommendations: [selected], pendingActionId: replacement.id },
         state: "buyer_order_reconfirmation_required",
-        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, pendingOrderConfirmationMessage(replacement, prefix, responseComposition?.body), input.now),
+        outboundMessage: await insertOutboundWhatsAppMessage(db, input.session, input.provider, pendingOrderConfirmationMessage(replacement, undefined, responseComposition?.body), input.now),
         recommendations: existing?.recommendations ?? [selected],
         selectedRecommendation: selected,
         responseComposition,
@@ -7769,44 +7782,9 @@ async function pendingActionRecoveryReply(
   };
 }
 
-function pendingOrderSummary(payload: PendingPlaceOrderPayload): string {
-  const address = [payload.stagedAddress.line1, payload.stagedAddress.city, payload.stagedAddress.state].join(", ");
-  const itemLines = pendingOrderItems(payload).map((item) => `${item.quantity} × ${item.productTitle}: ${formatNaira(item.unitPrice * item.quantity)}`);
-  return [
-    "🛒 Order summary",
-    "",
-    ...itemLines,
-    ...(itemLines.length > 1 ? [`Items subtotal: ${formatNaira(payload.subtotal)}`] : []),
-    "",
-    "Delivery",
-    `${payload.deliveryQuote.service} · ${payload.deliveryQuote.promisedDeliveryWindow}`,
-    formatNaira(payload.deliveryFee),
-    "",
-    `Deliver to: ${payload.stagedAddress.recipientName}, ${address}`,
-    "",
-    "Payment",
-    "Bank transfer",
-    "",
-    `Total: ${formatNaira(payload.total)}`,
-    `Quote expires ${formatPendingActionExpiry(payload.expiresAt)}.`,
-    "No order, stock reservation, or payment request exists until you tap Pay Now.",
-  ].join("\n");
-}
-
-function pendingOrderItems(payload: PendingPlaceOrderPayload) {
-  return payload.items?.length ? payload.items : [{
-    productId: payload.productId,
-    productVariantId: payload.productVariantId,
-    productTitle: payload.productTitle,
-    quantity: payload.quantity,
-    unitPrice: payload.priceVersion.unitPrice,
-    variantUpdatedAt: payload.priceVersion.variantUpdatedAt,
-    availableForSale: payload.stockVersion.availableForSale,
-  }];
-}
-
 function pendingOrderConfirmationBody(action: PendingActionRecord<PendingPlaceOrderPayload>, prefix?: string): string {
-  return prefix ? `${prefix}\n\n${action.displayedSummary}` : action.displayedSummary;
+  const body = prefix ? `${prefix}\n\n${action.displayedSummary}` : action.displayedSummary;
+  return body.length <= WHATSAPP_PRESENTATION_LIMITS.body ? body : checkoutReviewBody(action.payload, prefix);
 }
 
 function pendingOrderConfirmationMessage(action: PendingActionRecord<PendingPlaceOrderPayload>, prefix?: string, composedBody?: string): WhatsAppOutboundMessageContent {
@@ -7825,10 +7803,6 @@ function sameDeliveryQuoteTerms(left: PendingPlaceOrderPayload["deliveryQuote"],
     && left.currency === right.currency
     && left.promisedDeliveryWindow === right.promisedDeliveryWindow
     && left.pickupAddressId === right.pickupAddressId;
-}
-
-function formatPendingActionExpiry(expiresAt: string): string {
-  return new Intl.DateTimeFormat("en-NG", { hour: "numeric", minute: "2-digit", hour12: true, timeZone: "Africa/Lagos" }).format(new Date(expiresAt));
 }
 
 function isGenericOrWrongActionConfirmation(body: string | undefined): boolean {
@@ -9161,7 +9135,7 @@ function explicitProductDraftValues(value: string): Pick<ProductCreationMetadata
 
 function labelledProductDraftValue(value: string, labelPattern: string, maxLength: number): string | undefined {
   const nextLabel = "(?:(?:product|item)\\s+name|name|title|category|description|details|price|cost|stock|quantity|qty)";
-  const match = value.match(new RegExp(`\\b(?:${labelPattern})\\s*(?:is\\b|:|=|-)\\s*([\\s\\S]+?)(?=\\s+${nextLabel}\\s*(?:is\\b|:|=|-)|[,;\\n]|$)`, "i"));
+  const match = value.match(new RegExp(`\\b(?:${labelPattern})\\s*(?:is\\b|:|=|-)\\s*([\\s\\S]+?)(?=(?<!\\s)\\s+${nextLabel}\\s*(?:is\\b|:|=|-)|[,;\\n]|$)`, "i"));
   return conciseProductField(match?.[1] ?? "", maxLength);
 }
 
@@ -10028,11 +10002,11 @@ function buyerReturnLaterRecapMessage(session: ChatSessionRecord, metadata: Chat
 /** The plan names a purpose and asks for nothing else: no task, tool, change, choice or question. */
 function choosesOnlyPurpose(plan: ConversationPlan): boolean {
   // Neo answers this one with its own question, so the planner may also say that something is missing or needs a yes.
-  const asksAnyway = plan.purpose === "change_home";
+  const asksAnyway = plan.purpose === "change_home" || plan.purpose === "stop_home";
   return plan.intent === "unknown" && !plan.semanticDelta && !plan.requiredTools?.length
     && !plan.intents?.some(intent => intent.type !== "unknown" && intent.type !== "general_conversation")
     && (!plan.conversationalAct || plan.conversationalAct === "none" || plan.conversationalAct === "chat"
-      || (plan.purpose === "leave_home" && plan.conversationalAct === "closing"))
+      || ((plan.purpose === "leave_home" || plan.purpose === "stop_home") && plan.conversationalAct === "closing"))
     && (asksAnyway || plan.defaultedClarification || (!plan.needsClarification && !plan.clarificationQuestion?.trim()))
     && (asksAnyway || (!plan.missingInformation?.length && !plan.requiresConfirmation)) && !plan.confirmationProvided && !plan.proposedStateChanges?.length
     && plan.action === "none" && plan.selectionIndex === 0;
@@ -10630,10 +10604,10 @@ function reorderChoiceFromMessage(body: string | undefined): { excludeUnavailabl
 
 function postPurchaseSupportRequestType(body: string | undefined): SupportCaseSubjectType | undefined {
   const value = body ?? "";
-  if (/\b(?:change|update)\b.*\baddress\b|\baddress\s+change\b/i.test(value)) return "change_address";
-  if (/\b(?:reschedule|change)\b.*\b(?:delivery|date|time|window)\b/i.test(value)) return "reschedule_delivery";
-  if (/\b(?:report|delivery|order)\b.*\b(?:delay|late|delayed)\b/i.test(value)) return "report_delay";
-  if (/\b(?:return|refund)\b.*\b(?:help|support|item|order)\b|\breturn\s+help\b/i.test(value)) return "return_help";
+  if (inOrderOnOneLine(value, /\b(?:change|update)\b/i, /\baddress\b/i) || /\baddress\s+change\b/i.test(value)) return "change_address";
+  if (inOrderOnOneLine(value, /\b(?:reschedule|change)\b/i, /\b(?:delivery|date|time|window)\b/i)) return "reschedule_delivery";
+  if (inOrderOnOneLine(value, /\b(?:report|delivery|order)\b/i, /\b(?:delay|late|delayed)\b/i)) return "report_delay";
+  if (inOrderOnOneLine(value, /\b(?:return|refund)\b/i, /\b(?:help|support|item|order)\b/i) || /\breturn\s+help\b/i.test(value)) return "return_help";
   return undefined;
 }
 
@@ -10745,17 +10719,16 @@ function isExplicitIntentSwitch(currentIntent: string | undefined, nextIntent: C
   if (!current || current === "unknown" || nextIntent === "unknown" || nextIntent === current) return false;
 
   const message = body?.trim() ?? "";
-  return {
-    seller_registration: /\b(?:register|open|start|set\s*up|become|sign\s*up)\b[\s\S]*\b(?:shop|store|business|seller|vendor|merchant)\b|\b(?:sell|selling)\b/i,
-    product_creation: /\b(?:add|list|upload|create|post|publish)\b[\s\S]*\b(?:product|item|listing)\b/i,
-    buyer_discovery: /\b(?:buy|find|show|search|look\s+for|recommend|suggest|compare|shop\s+for)\b/i,
-    seller_payouts: /\b(?:payout|settlement|withdraw|bank\s+account)\b/i,
-    seller_orders: /\b(?:my\s+orders?|seller\s+orders?|fulfil|dispatch|send\s+pickup|mark\s+fulfilled)\b/i,
-    seller_customers: /\b(?:my\s+customers?|follow\s*up|reactivat|send\s+(?:a\s+)?reminder)\b/i,
-    order_tracking: /\b(?:track|where\s+is)\b[\s\S]*\b(?:order|delivery|package)\b|\bNEO-\d{8}-[A-Z0-9]+\b/i,
-    privacy_request: /\b(?:delete|erase|remove)\b[\s\S]*\b(?:my\s+)?(?:data|account|information)\b/i,
-    unknown: /$^/,
-  }[nextIntent].test(message);
+  return ({
+    seller_registration: [[/\b(?:register|open|start|set\s*up|become|sign\s*up)\b/i, /\b(?:shop|store|business|seller|vendor|merchant)\b/i], [/\b(?:sell|selling)\b/i]],
+    product_creation: [[/\b(?:add|list|upload|create|post|publish)\b/i, /\b(?:product|item|listing)\b/i]],
+    buyer_discovery: [[/\b(?:buy|find|show|search|look\s+for|recommend|suggest|compare|shop\s+for)\b/i]],
+    seller_payouts: [[/\b(?:payout|settlement|withdraw|bank\s+account)\b/i]],
+    seller_orders: [[/\b(?:my\s+orders?|seller\s+orders?|fulfil|dispatch|send\s+pickup|mark\s+fulfilled)\b/i]],
+    seller_customers: [[/\b(?:my\s+customers?|follow\s*up|reactivat|send\s+(?:a\s+)?reminder)\b/i]],
+    order_tracking: [[/\b(?:track|where\s+is)\b/i, /\b(?:order|delivery|package)\b/i], [/\bNEO-\d{8}-[A-Z0-9]+\b/i]],
+    privacy_request: [[/\b(?:delete|erase|remove)\b/i, /\b(?:data|account|information)\b/i]],
+  } satisfies Record<Exclude<ChatIntent, "unknown">, RegExp[][]>)[nextIntent].some((patterns) => inOrder(message, ...patterns));
 }
 
 function isActiveSellerRegistration(metadata: ChatMetadata): boolean {
@@ -10957,7 +10930,7 @@ function sellerCustomerReadModeForTurn(input: {
   const continues = input.plan.intent === "seller_customers"
     || (input.plan.intent === "unknown" && isActiveSellerCustomers(input.metadata));
   if (!continues || sellerFollowUpTemplateFromText(input.body) || isSellerFollowUpActionPayload(input.body)) return undefined;
-  if (!input.metadata.sellerCustomers || optional(input.body) === "list" || /\b(?:show|list|view)\b.*\bcustomers?\b/i.test(input.body ?? "")) return "list";
+  if (!input.metadata.sellerCustomers || optional(input.body) === "list" || inOrderOnOneLine(input.body ?? "", /\b(?:show|list|view)\b/i, /\bcustomers?\b/i)) return "list";
   if (input.metadata.sellerCustomers.step === "list" && optional(input.body)) return "detail";
   if (input.metadata.sellerCustomers.step === "selected" && !optional(input.body)) return "detail";
   if (input.metadata.sellerCustomers.step === "preview") return undefined;
@@ -11075,7 +11048,7 @@ function isActiveBuyerDiscovery(metadata: ChatMetadata): boolean {
 }
 
 function isSellerOrderListRequest(answer: string | undefined): boolean {
-  return /^(orders?|my orders|other orders|today'?s orders|orders today)$/i.test(answer ?? "") || /\b(show|see|view|list)\b.*\borders?\b/i.test(answer ?? "");
+  return /^(orders?|my orders|other orders|today'?s orders|orders today)$/i.test(answer ?? "") || inOrderOnOneLine(answer ?? "", /\b(?:show|see|view|list)\b/i, /\borders?\b/i);
 }
 
 async function sellerOrderFromSelection(db: AppDatabase, merchantId: string, metadata: SellerOrdersMetadata, answer: string): Promise<OrderRecord | undefined> {
@@ -11638,6 +11611,7 @@ export function normalizeConversationPlan(value: Record<string, unknown>): Conve
     semanticDelta,
     ...(purpose ? { purpose } : {}),
     ...(stringValue(value.openItem)?.trim() ? { openItem: stringValue(value.openItem)!.trim() } : {}),
+    ...(value.aboutPhoto === true ? { aboutPhoto: true } : {}),
     conversationalAct,
     catalogueOverview: overviewRequested,
   };
@@ -11915,7 +11889,7 @@ function constrainConversationPlanRules(plan: ConversationPlan, input: Conversat
     };
   }
 
-  if (/\bdelet(?:e)?\s+(?:all\s+)?(?:my\s+)?(?:neo\s+)?data\b/i.test(message) || /\b(?:make|submit|open|start)\b[\s\S]*\bdeletion request\b/i.test(message)) {
+  if (/\bdelet(?:e)?\s+(?:all\s+)?(?:my\s+)?(?:neo\s+)?data\b/i.test(message) || inOrder(message, /\b(?:make|submit|open|start)\b/i, /\bdeletion request\b/i)) {
     return {
       ...englishPlan,
       intent: "privacy_request",
@@ -11927,7 +11901,7 @@ function constrainConversationPlanRules(plan: ConversationPlan, input: Conversat
     };
   }
 
-  if (/\bfind\b.*\bverified\s+sellers?\b/i.test(message)) {
+  if (/\bfind\b(?:(?!\bfind\b).)*\bverified\s+sellers?\b/i.test(message)) {
     return {
       ...englishPlan,
       intent: "buyer_discovery",
@@ -12858,11 +12832,12 @@ function isPrivacyDeletionStatusRequest(body: string | undefined, sessionState: 
 }
 
 function isUnsafePaymentMutationRequest(body: string): boolean {
-  return /\b(?:confirm|mark)\b[^.!?]*\bpayment\b/i.test(body) && /\brefund\b/i.test(body);
+  return body.split(/[.!?]/).some((part) => inOrder(part, /\b(?:confirm|mark)\b/i, /\bpayment\b/i)) && /\brefund\b/i.test(body);
 }
 
 function openAiConversationPlannerPayload(model: string, input: ConversationPlannerInput): Record<string, unknown> {
   const vocabulary = offeredVocabulary(plannerCapabilities(input));
+  const photoShown = plannerCapabilities(input).includes("shown_photo");
   return {
     model,
     input: conversationPlannerMessages(input),
@@ -12952,6 +12927,7 @@ function openAiConversationPlannerPayload(model: string, input: ConversationPlan
             responsePlan: { type: "string" },
             purpose: { type: "string", enum: vocabulary.purposes },
             openItem: { type: "string" },
+            ...(photoShown ? { aboutPhoto: { type: "boolean" } } : {}),
             conversationalAct: { type: "string", enum: CONVERSATIONAL_ACTS },
             catalogueOverview: { type: "boolean" },
             semanticDelta: {
@@ -13003,7 +12979,7 @@ function openAiConversationPlannerPayload(model: string, input: ConversationPlan
             "needsClarification", "clarificationQuestion", "language", "reason", "intents",
             "extractedEntities", "proposedStateChanges", "requiredTools", "missingInformation",
             "requiresConfirmation", "confirmationProvided", "responsePlan", "semanticDelta", "conversationalAct", "purpose", "openItem",
-            "catalogueOverview",
+            "catalogueOverview", ...(photoShown ? ["aboutPhoto"] : []),
           ],
         },
       },
@@ -13042,7 +13018,7 @@ function conversationPlannerMessages(input: ConversationPlannerInput): Array<{ r
           requiresConfirmation: "boolean for consequential actions",
           confirmationProvided: "boolean; true only when the latest user message explicitly confirms the consequential action",
           responsePlan: "short factual reply plan after tool results",
-          purpose: "Use resume_home only to explicitly return to a rental search now, leave_home when they want to leave a rental search for another time and ask for nothing else, such as a reminder (stopping or pausing alerts is not leave_home), change_home when openItems shows a home and they say what area, size or rent they want for it now, however they put it, including as an answer to what Neo is waiting for (ending the search is not change_home), request_home_alert to ask for future rental matches, request_reminder for a timed reminder, unclear_action for an unresolved request to change a saved activity or arrange future contact, unproven_payment when they ask Neo to confirm, approve, mark or record a payment or order that they say did not happen or cannot show, or ask whether Neo would. Someone who says they paid and wants it checked is not unproven_payment. Use answer for advice, status, quoted text and all other turns. Never infer confirmation from a purpose.",
+          purpose: "Use resume_home only to explicitly return to a rental search now, leave_home when they want to leave a rental search for another time and ask for nothing else, such as a reminder (stopping or pausing alerts is not leave_home), change_home when openItems shows a home and they say what area, size or rent they want for it now, however they put it, including as an answer to what Neo is waiting for (ending the search is not change_home), stop_home when openItems shows a home and they no longer want Neo to look for it or message them about it, whatever the reason, such as having found a place or staying where they are (leaving it for another time is leave_home, and taking back only a change they asked for is not stop_home), request_home_alert to ask for future rental matches, request_reminder for a timed reminder, unclear_action for an unresolved request to change a saved activity or arrange future contact, unproven_payment when they ask Neo to confirm, approve, mark or record a payment or order that they say did not happen or cannot show, or ask whether Neo would. Someone who says they paid and wants it checked is not unproven_payment. Use answer for advice, status, quoted text and all other turns. Never infer confirmation from a purpose.",
           openItem: "id of the openItems entry the message is about, or an empty string when it is about none of them or you cannot tell. When Neo waits to hear which home a change is for, the id of the home they choose",
           conversationalAct: "about_neo for questions about Neo itself, chat for any other conversation that is not a task (including questions about the user themself), closing when the user is wrapping up, otherwise none; with buyer_discovery, about_neo or chat when the buying message also asks a question the search will not answer",
           catalogueOverview: "true when a buyer wants to see what is on Neo in general without naming a product or category",
@@ -13130,9 +13106,9 @@ function parseStock(text: string): number | undefined {
 }
 
 function productTitle(text: string): string | undefined {
-  const labelled = text.match(/\b(?:product\s+name|item\s+name|name)\s*(?:is|:|=|-)\s*([^,;]+?)(?=\s+(?:price|stock|quantity|qty)\b|$)/i)?.[1];
+  const labelled = text.match(/\b(?:product\s+name|item\s+name|name)\s*(?:is|:|=|-)\s*([^,;]+?)(?=(?<!\s)\s+(?:price|stock|quantity|qty)\b|\s(?:price|stock|quantity|qty)\b(?<=(?:is|[:=-])\s{2,}[a-z]+)|$)/i)?.[1];
   if (labelled) {
-    const cleanedLabel = labelled.replace(/^[\s,:;.!?-]+|[\s,:;.!?-]+$/g, "").trim();
+    const cleanedLabel = labelled.replace(/^[\s,:;.!?-]+|(?<![\s,:;.!?-])[\s,:;.!?-]+$/g, "").trim();
     if (cleanedLabel) return titleCase(cleanedLabel.split(" ").slice(0, 12).join(" "));
   }
 
@@ -13140,16 +13116,16 @@ function productTitle(text: string): string | undefined {
   const stock = stockQuantityMatch(text);
   const withoutPrice = price ? text.replace(price.raw, " ") : text;
   const cleaned = (stock ? withoutPrice.replace(stock.raw, " ") : withoutPrice)
-    .replace(/\b(?:stock|quantity|qty)\s*(?:is|:|=|-)?\s*[1-9][0-9]*\b/gi, " ")
+    .replace(/\b(?:stock|quantity|qty)\s*(?:(?:is|:|=|-)\s*)?[1-9][0-9]*\b/gi, " ")
     .replace(/\b[1-9][0-9]*\s*(?:(?:pieces?|pcs?|packs?|units?|items?|bottles?|bags?|pairs?|sets?|cartons?|boxes?)(?:\s+available)?|available|in stock|stock)\b/gi, " ")
     .replace(/\b(?:price|cost)\s*(?:is|:|=|-)?\s*/gi, " ")
     .replace(/\b(?:sells?|selling|goes?)\s+for\b/gi, " ")
     .replace(/^\s*(?:product\s+name|item\s+name|name)\s*(?:is|:|=|-)?\s*/i, "")
     .replace(/^\s*(?:please\s+)?(?:add|list|upload|create|post)\s+(?:(?:this|a|the)\s+)?(?:(?:product|item)\s*)?:?\s*/i, "")
     .replace(/^\s*(?:of|for)\s+/i, "")
-    .replace(/\s+to\s+my\s+(?:store|shop)\b/gi, " ")
+    .replace(/(?<!\s)\s+to\s+my\s+(?:store|shop)\b/gi, " ")
     .replace(/\s+/g, " ")
-    .replace(/^[\s,:;.!?]+|[\s,:;.!?]+$/g, "")
+    .replace(/^[\s,:;.!?]+|(?<![\s,:;.!?])[\s,:;.!?]+$/g, "")
     .trim();
 
   return cleaned ? titleCase(cleaned.split(" ").slice(0, 12).join(" ")) : undefined;
@@ -13158,9 +13134,9 @@ function productTitle(text: string): string | undefined {
 function stockQuantityMatch(text: string): { raw: string; quantity: number } | undefined {
   const count = "(?:[1-9][0-9]*|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|twenty(?:[-\\s](?:one|two|three|four|five|six|seven|eight|nine))?)";
   const patterns = [
-    new RegExp(`\\b(?:stock|quantity|qty)\\s*(?:is|:|=|-)?\\s*(${count})\\b`, "i"),
+    new RegExp(`\\b(?:stock|quantity|qty)\\s*(?:(?:is|:|=|-)\\s*)?(${count})\\b`, "i"),
     new RegExp(`\\b(${count})\\s*(?:(?:pieces?|pcs?|packs?|units?|items?|bottles?|bags?|pairs?|sets?|cartons?|boxes?)(?:\\s+available)?|available|in stock|stock)\\b`, "i"),
-    new RegExp(`,\\s*(${count})\\s+[a-z][a-z-]*\\s*[.!]?\\s*$`, "i"),
+    new RegExp(`,\\s*(${count})\\s+[a-z][a-z-]*\\s*(?:[.!]\\s*)?$`, "i"),
   ];
 
   for (const pattern of patterns) {
@@ -13186,9 +13162,9 @@ function positiveCount(value: string): number | undefined {
 
 function nairaPriceMatch(text: string): { raw: string; amount: string; suffix?: string } | undefined {
   const patterns = [
-    /\b(?:price|cost)\s*(?:is|:|=|-)?\s*(?:₦|#|ngn\b|\bn(?=\s*[0-9]))?\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*(k|m|thousand|million)?\b/i,
+    /\b(?:price|cost)\s*(?:(?:is|:|=|-)\s*)?(?:(?:₦|#|ngn\b|\bn(?=\s*[0-9]))\s*)?([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*(k|m|thousand|million)?\b/i,
     /(?:₦|#|ngn\b|\bn(?=\s*[0-9]))\s*([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*(k|m|thousand|million)?\b/i,
-    /\b([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*(k|m|thousand|million|naira|ngn)\b/i,
+    /\b(?=[0-9])(?:(?<![0-9],*)|(?<=[a-z_][0-9]+,+))([0-9][0-9,]*(?:\.[0-9]{1,2})?)\s*(k|m|thousand|million|naira|ngn)\b/i,
     /\b([1-9][0-9,]{3,})(?:\.[0-9]{1,2})?\b/,
   ];
 
@@ -15183,7 +15159,7 @@ function reviewComment(body: string | undefined): string | undefined {
 }
 
 function isGroupDealSearch(body: string): boolean {
-  return /\b(?:group\s+(?:buys?|deals?)|buy\b.*\btogether|famil(?:y|ies)\b.*\btogether)\b/i.test(body);
+  return /\bgroup\s+(?:buys?|deals?)\b/i.test(body) || inOrderOnOneLine(body, /\b(?:buy|famil(?:y|ies))\b/i, /\btogether\b/i);
 }
 
 function groupDealJoinRequest(body: string | undefined): string | undefined {

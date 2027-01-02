@@ -52,7 +52,7 @@ export async function merchantRiskContext(db: AppDatabase, merchantId: string): 
        (SELECT COUNT(*)
           FROM return_cases
           WHERE merchant_id = $1 AND status NOT IN ('approved', 'rejected', 'refunded', 'replacement_pending', 'closed')) AS disputes,
-       (SELECT COUNT(*)
+       (SELECT COUNT(DISTINCT o.id)
           FROM orders o
           JOIN payments p ON p.order_id = o.id
           WHERE o.merchant_id = $1

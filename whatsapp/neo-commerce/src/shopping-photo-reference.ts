@@ -25,18 +25,20 @@ const NOT_SHOPPING = /\b(?:sell|selling|sale|don['’]?t|not|no|without|stop|can
 /** The words ask to shop for something the person is showing. */
 export const pointsAtPhoto = (body: string) => REQUEST.test(body) && SHOPPING.test(body) && !NOT_SHOPPING.test(body);
 
-/**
- * The media id of the photo a typed request points at, when it is this customer's own, on this number, and still
- * recent. The caller downloads it again; nothing is copied or stored here.
- */
-export function referencedPhoto(
-  event: Pick<WhatsAppInboundWebhookEvent, "messageType" | "body" | "forwarded">,
+/** This customer's own photo on this number, while it is still recent. */
+export function recentPhoto(
   pending: ChatMetadata["pendingItemPhoto"],
   scope: { userId: string; tenantId: string; routeId: string },
   now: string,
 ): string | undefined {
-  if (!pending || event.messageType !== "text" || event.forwarded) return undefined;
-  if (pending.userId !== scope.userId || pending.tenantId !== scope.tenantId || pending.routeId !== scope.routeId
-    || !(pending.expiresAt > Date.parse(now))) return undefined;
-  return pointsAtPhoto(event.body ?? "") ? pending.mediaId : undefined;
+  return pending && pending.userId === scope.userId && pending.tenantId === scope.tenantId && pending.routeId === scope.routeId
+    && pending.expiresAt > Date.parse(now) ? pending.mediaId : undefined;
+}
+
+/**
+ * Whether a typed message is about that photo: the planner understood it so, or the words plainly say so. What a refusal, a sale or
+ * a link means is the planner's to judge, not a word list's. The caller downloads the photo again; nothing is copied or stored here.
+ */
+export function asksAboutPhoto(event: Pick<WhatsAppInboundWebhookEvent, "messageType" | "body" | "forwarded">, aboutPhoto?: boolean): boolean {
+  return event.messageType === "text" && !event.forwarded && (Boolean(aboutPhoto) || pointsAtPhoto(event.body ?? ""));
 }

@@ -54,11 +54,11 @@ test("one planner call supplies a bounded hint and old plans still work", async 
     calls++;
     const schema = JSON.parse(String(init.body)).text.format.schema;
     assert.ok(["purpose", "openItem"].every(field => schema.required.includes(field)));
-    assert.deepEqual(schema.properties.purpose.enum, ["answer", "unclear_action", "unproven_payment", "resume_home", "leave_home", "change_home", "request_home_alert", "request_reminder"]);
+    assert.deepEqual(schema.properties.purpose.enum, ["answer", "unclear_action", "unproven_payment", "resume_home", "leave_home", "change_home", "stop_home", "request_home_alert", "request_reminder"]);
     return Response.json({ output_text: JSON.stringify({ ...plan, purpose: "request_home_alert" }) });
   });
   const planner = createOpenAiConversationPlanner({ apiKey: "test", baseUrl: "https://model.invalid", maximumAttempts: 1 });
-  assert.equal(planner.promptVersion, "neo-whatsapp-planner-prompt-v18");
+  assert.equal(planner.promptVersion, "neo-whatsapp-planner-prompt-v24");
   assert.equal(planner.schemaVersion, "neo-whatsapp-conversation-plan-v6");
   assert.equal((await planner.plan({ messageType: "text", body: "Keep me posted", offered: capabilitiesForTurn({ commerceEnabled: true, privateTurns: true, homes: true }) })).purpose, "request_home_alert");
   assert.equal(calls, 1);
@@ -436,7 +436,7 @@ test("signed planner hints can open a review but never grant consent", async t =
   // The planner is told what this person has open, from their own records, and nothing about anyone else.
   handlers = runtime(true, true, true);
   let m = 0;
-  const person = () => "+23480197200" + String(++m).padStart(2, "0");
+  const person = () => "+2348019720" + String(++m).padStart(3, "0");
   const opened = async (phone: string, extra = {}) => {
     const before = calls;
     openItems = [{ id: "not read", kind: "", label: "" }];
@@ -670,6 +670,198 @@ test("signed planner hints can open a review but never grant consent", async t =
   const newest = buttons[0]!.id;
   await tell(late, "Don’t save it"); await send(late, newest, "interactive");
   assert.match(replies[0]!, /no longer current/);
+  // A button is for the homes as the question showed them. After either one changed it does nothing.
+  const shifted = await between();
+  await wants(shifted, "Three bedrooms would be better", "", { kind: "three bedroom" });
+  const [forNew, forSaved] = buttons.map(b => b.id);
+  await tell(shifted, "Change the apartment budget to ₦1m"); await tell(shifted, "Confirm rent"); await tell(shifted, "I need a duplex in Ajah");
+  assert.match(await send(shifted, forNew!, "interactive"), /no longer current/);
+  const shiftedSaved = await between();
+  await wants(shiftedSaved, "Three bedrooms would be better", "", { kind: "three bedroom" });
+  const old = buttons[1]!.id;
+  await tell(shiftedSaved, "Change the apartment budget to ₦1m"); await tell(shiftedSaved, "Confirm rent");
+  assert.ok(forSaved && forSaved !== old);
+  assert.match(await send(shiftedSaved, old, "interactive"), /no longer current/);
+  // “I’ve found a place” in any words: Neo names the home and asks. Only the answer stops the search.
+  const ends = async (phone: string, words: string, openItem = "", plan: typeof override = {}) => {
+    override = { openItem, conversationalAct: "closing", needsClarification: true, clarificationQuestion: "Stop it?", requiresConfirmation: true, ...plan };
+    try { return await tell(phone, words, "stop_home"); } finally { override = {}; }
+  };
+  const statuses = async (phone: string) => (await db.query<{ status: string }>(`SELECT s.status FROM homes_search_subscriptions s JOIN homes_participants p ON p.id=s.participant_id
+    WHERE p.canonical_phone=$1 ORDER BY s.created_at`, [phone])).map(row => row.status);
+  const press = (phone: string, title: string) => send(phone, buttons.find(b => b.title === title)!.id, "interactive");
+  const found = "I’ve found a place, thanks", ended = /^I stopped looking for that apartment\./, homeLekki = "two bedroom flat in Lekki, up to ₦900,000 a year";
+  const askStop = `Should I stop looking for this home: ${homeLekki}? This deletes your search. Nothing has changed yet.`;
+  generated.length = 0;
+  for (const [words, answer] of [[found, "Stop looking"], ["I no longer need the flat in Lekki", "yes please"], ["My landlord renewed my rent so I’m staying put", "stop looking."],
+    ["I’ve found an apartment already, no need to search again", "Yes"]] as const) {
+    const phone = await searching();
+    assert.equal(await ends(phone, words), askStop, words);
+    assert.deepEqual([await statuses(phone), titles(), generated], [["draft"], ["Stop looking", "Keep looking"], []], words);
+    assert.match(await tell(phone, answer), ended, answer);
+    assert.deepEqual(await statuses(phone), ["deleted"], answer);
+  }
+  // A fixed rule used to refuse “stop looking for” with a reason. It asks too, without the planner.
+  const costly = await searching();
+  started = calls;
+  assert.equal(await tell(costly, "Stop looking for the flat in Lekki, it’s too expensive"), askStop);
+  assert.equal(calls, started);
+  for (const keep of ["No", "Keep looking", "press"]) {
+    await ends(costly, found);
+    assert.equal(keep === "press" ? await press(costly, "Keep looking") : await tell(costly, keep), `Okay, nothing changed. Your search is still saved: ${homeLekki}.`, keep);
+  }
+  assert.deepEqual([await stored(costly), await statuses(costly)], [[lekki], ["draft"]]);
+  // After another topic the words are no answer. The button is, until the search changes or 15 minutes pass.
+  await ends(costly, found);
+  const stop = buttons[0]!.id;
+  await tell(costly, "How do I boil rice?", "answer");
+  for (const words of ["Yes", "Stop looking", "No"]) assert.match(await tell(costly, words, "answer"), /General guidance/, words);
+  assert.deepEqual(await statuses(costly), ["draft"]);
+  await tell(costly, "Change the apartment budget to ₦1m"); await tell(costly, "Confirm rent");
+  assert.match(await send(costly, stop, "interactive"), /no longer current/);
+  await ends(costly, found);
+  const expires = buttons[0]!.id;
+  t.mock.timers.tick(16 * 60_000);
+  assert.match(await send(costly, expires, "interactive"), /no longer current/);
+  assert.deepEqual(await statuses(costly), ["draft"]);
+  await ends(costly, found);
+  const used = buttons[0]!.id;
+  assert.match(await send(await searching(), used, "interactive"), /no longer current/, "someone else's button");
+  await tell(costly, "How do I boil rice?", "answer");
+  assert.match(await send(costly, used, "interactive"), ended);
+  assert.match(await send(costly, used, "interactive"), /no longer current/);
+  const alerting = async () => { const phone = await searching(); for (const words of ["Notify me", "Flexible", "Allow alerts"]) await tell(phone, words); return phone; };
+  // “Ok thanks” may only be polite, and a yes deletes the search.
+  const polite = await searching();
+  await ends(polite, found);
+  await tell(polite, "Ok thanks", "answer");
+  assert.deepEqual(await statuses(polite), ["draft"]);
+  // Not wanting Neo to keep looking never starts a search, with a home open or not.
+  for (const phone of [person(), await searching()]) for (const words of ["Don’t keep looking for a two bedroom flat in Yaba, 800k a year", "No need to keep looking for the apartment"]) {
+    const before = await stored(phone);
+    assert.equal(await tell(phone, words, "answer"), "Nothing was saved. Your searches and alerts are unchanged.", words);
+    assert.deepEqual(await stored(phone), before, words);
+  }
+  // The home is still what the chat is about after the answer.
+  for (const pick of ["Keep looking", "Pause alerts"]) {
+    const phone = await alerting();
+    await tell(phone, "How do I boil rice?", "answer");
+    await ends(phone, found);
+    await press(phone, pick);
+    started = calls;
+    assert.match(await tell(phone, "Anything new?"), /two bedroom flat in Lekki/, pick);
+    assert.equal(calls, started, pick);
+  }
+  // While alerts are on they can be paused instead. STOP stays immediate and leaves no alerts to pause.
+  for (const pick of ["Pause alerts", "pause alerts", "Stop looking"]) {
+    const phone = await alerting();
+    assert.match(await ends(phone, "No more apartment messages please"), /deletes your search and ends its alerts\. “Pause alerts” keeps the search\. Nothing has changed yet\.$/);
+    assert.deepEqual([titles(), await statuses(phone)], [["Stop looking", "Pause alerts", "Keep looking"], ["active"]]);
+    assert.match(pick === "pause alerts" ? await tell(phone, pick) : await press(phone, pick), pick === "Stop looking" ? ended : /^Property alerts are paused\. Your search is still saved\./);
+    assert.deepEqual(await statuses(phone), [pick === "Stop looking" ? "deleted" : "paused"]);
+  }
+  const quiet = await alerting();
+  await ends(quiet, found);
+  assert.match(await tell(quiet, "STOP"), /notifications are off/i);
+  await ends(quiet, found);
+  assert.deepEqual(titles(), ["Stop looking", "Keep looking"]);
+  // A home Neo is still asking about is dropped the same way, and “keep” shows its question again.
+  const unsaved = person();
+  await tell(unsaved, "I need a two bedroom flat in Lekki");
+  assert.equal(await ends(unsaved, "You can stop looking, I got a two bedroom flat in Yaba", "new_home"), "Should I stop looking for this home: two bedroom flat in Lekki? It is not saved yet. Nothing has changed yet.");
+  assert.equal(await press(unsaved, "Keep looking"), "Okay, nothing changed. So far I have: two bedroom flat, Lekki. What yearly rent limit should I check?");
+  await ends(unsaved, found);
+  assert.equal(await tell(unsaved, "Yes"), "Okay, I won’t look for that home. It was not saved.");
+  assert.match(await tell(unsaved, "900k a year", "answer"), /General guidance/);
+  assert.deepEqual(await statuses(unsaved), []);
+  const kindOnly = person();
+  await tell(kindOnly, "I need an apartment");
+  assert.match(await ends(kindOnly, "abeg forget it"), /^Should I stop looking for a home\?/);
+  await press(kindOnly, "Keep looking");
+  assert.deepEqual(titles(), ["Rent", "Buy", "Short stay"]);
+  // With a saved search and another home, one question covers both unless the planner could tell.
+  const pair = async (words = "I need a three bedroom flat in Ikeja, 2m a year") => { const phone = await searching(); await tell(phone, words); return phone; };
+  const ikejaHome = "three bedroom flat in Ikeja, up to ₦2,000,000 a year", askBoth = `Which should I stop looking for: the new home (${ikejaHome}), your saved search (${homeLekki}), or both? Stopping the saved search deletes it. Nothing changes until you choose.`;
+  const all = await pair();
+  assert.equal(await ends(all, found), askBoth);
+  assert.deepEqual([titles(), await statuses(all)], [["Stop both", "Only the new one", "Only my saved one"], ["draft"]]);
+  await wants(all, "How many homes are open?", "");
+  assert.deepEqual(openItems.filter(({ id }) => /_home$/.test(id)).map(({ waitingFor }) => waitingFor), ["whether to stop looking for this home", "whether to stop looking for this home"]);
+  await ends(all, found);
+  assert.match(await tell(all, "Yes", "answer"), /General guidance/, "yes does not say which");
+  await ends(all, found);
+  const again = await tell(all, "no");
+  assert.ok(again.startsWith(`Okay, nothing changed. Your search is still saved: ${homeLekki}. `) && /Replace your Lekki search with this one\?/.test(again));
+  assert.deepEqual(titles(), ["Replace search", "Keep search"]);
+  await ends(all, found);
+  // The offer that came back takes the words it asks for. After another topic only its buttons count.
+  for (const words of ["Replace search", "Keep search"]) {
+    const phone = await pair();
+    await ends(phone, found); await tell(phone, "no"); await tell(phone, "How do I boil rice?", "answer");
+    assert.match(await tell(phone, words), /no longer current/, words);
+    await ends(phone, found); await tell(phone, "no");
+    assert.doesNotMatch(await tell(phone, words), /no longer current/, words);
+    assert.deepEqual((await stored(phone)).map(({ area }) => area), [words === "Replace search" ? "Ikeja" : "Lekki"], words);
+  }
+  // “Keep looking” shows the other home's question again, also when only the saved search was named.
+  const onlySaved = await pair();
+  await ends(onlySaved, "I no want the Lekki one again", "saved_home");
+  assert.match(await press(onlySaved, "Keep looking"), /^Okay, nothing changed\. Your search is still saved: .* Replace your Lekki search with this one\?/);
+  assert.match(await tell(onlySaved, "Keep search"), /^I kept your Lekki search/);
+  // A third home that was offered in place of the saved search ends with it, and Neo says so.
+  for (const [item, pick, third] of [["", "Stop both", /^I stopped looking for both homes\..* The home I offered in its place is closed too: three bedroom flat in Ikeja, up to ₦2,000,000 a year\.$/],
+    ["saved_home", "Stop looking", /^I stopped looking for that apartment\..* closed too: three bedroom flat in Ikeja, up to ₦2,000,000 a year\. Are you looking to rent, buy/]] as const) {
+    const phone = await pair();
+    await tell(phone, "I need an apartment");
+    await ends(phone, found, item);
+    assert.match(await press(phone, pick), third);
+  }
+  // Neo can also be asking about a third home. The answer is for the home in the question.
+  for (const pick of ["Stop looking", "Yes", "Keep looking"]) {
+    const phone = await pair();
+    await tell(phone, "I need an apartment");
+    assert.match(await ends(phone, "forget the Ikeja one", "replacement_home"), /three bedroom flat in Ikeja/);
+    await wants(phone, "How many homes are open?", "");
+    assert.deepEqual(openItems.filter(({ waitingFor }) => waitingFor === "whether to stop looking for this home").map(({ id }) => id), ["replacement_home"]);
+    await ends(phone, "forget the Ikeja one", "replacement_home");
+    const reply = pick === "Yes" ? await tell(phone, pick) : await press(phone, pick);
+    if (pick === "Keep looking") assert.deepEqual(titles(), ["Replace search", "Keep search"]);
+    else assert.match(reply, /^Okay, I won’t look for that home\./);
+    assert.deepEqual([await statuses(phone), (await opened(phone)).map(({ id }) => id).sort()], [["draft"], ["new_home", ...(pick === "Keep looking" ? ["replacement_home"] : []), "saved_home"]], pick);
+  }
+  await ends(all, found);
+  assert.equal(await press(all, "Stop both"), "I stopped looking for both homes. You won’t get more alerts for your saved search.");
+  assert.deepEqual([await statuses(all), await opened(all)], [["deleted"], []]);
+  // When the offer it names has ended, a late button does nothing and says so. It never stops one home of the two.
+  const overdue = await pair();
+  t.mock.timers.tick(10 * 60_000);
+  await ends(overdue, found);
+  t.mock.timers.tick(6 * 60_000);
+  assert.match(await press(overdue, "Stop both"), /^That option is no longer current\. Nothing changed\. If I’m still looking/);
+  assert.deepEqual(await statuses(overdue), ["draft"]);
+  assert.equal(await ends(overdue, found), askStop);
+  for (const [item, pick] of [["", "Only the new one"], ["replacement_home", "Stop looking"]] as const) {
+    const phone = await pair();
+    await ends(phone, "forget the Ikeja one", item);
+    assert.equal(await press(phone, pick), `Okay, I won’t look for that home. It was not saved. Your saved search is unchanged: ${homeLekki}.`);
+    assert.deepEqual([await stored(phone), (await opened(phone)).map(({ id }) => id)], [[lekki], ["saved_home"]]);
+  }
+  for (const [item, pick] of [["", "Only my saved one"], ["saved_home", "Stop looking"]] as const) {
+    const phone = await pair();
+    await ends(phone, "I no want the Lekki one again", item);
+    // The other home no longer replaces anything, so Neo asks about it on its own.
+    assert.match(await press(phone, pick), /^I stopped looking for that apartment\..* So far I have: three bedroom flat, Ikeja, up to ₦2,000,000 a year\. Should I search for this\?$/);
+    assert.deepEqual(await statuses(phone), ["deleted"]);
+    await press(phone, "Yes");
+    assert.deepEqual(await statuses(phone), ["deleted", "draft"]);
+  }
+  const asked = await askedFor(await searching());
+  await tell(asked, "Ikeja"); await ends(asked, found);
+  assert.match(await press(asked, "Only my saved one"), /^I stopped looking for that apartment\..* So far I have: Ikeja\. What apartment type and yearly rent limit should I check\?$/);
+  // With no home open there is nothing to stop.
+  assert.equal(await ends(person(), found), "General guidance.");
+  assert.match(await tell(person(), "Stop looking for the flat in Lekki, it’s too expensive"), /^I couldn’t find a home search to stop/);
+  generated.length = 0;
   // With no home open the plan is wrong, so the message gets an ordinary answer. A saved search without its details is no home to change.
   assert.equal(await wants(person(), "between 300k and 500k", "saved_home", { rent: 500_000 }), "General guidance.");
   const thin = await searching();

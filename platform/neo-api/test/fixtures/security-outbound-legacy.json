@@ -44,7 +44,7 @@
     "calls": [
       "sellerWebResponse notificationWhatsAppProvider",
       "sendAdminStepUpLink notificationWhatsAppProvider",
-      "sendAdminStepUpLink sendWhatsAppMessage",
+      "sendAdminStepUpLink sendMessage",
       "sendBuyerOrderMagicLink notificationWhatsAppProvider",
       "sendBuyerOrderMagicLink sendWhatsAppMessage",
       "sendCreatorMagicLink notificationWhatsAppProvider",

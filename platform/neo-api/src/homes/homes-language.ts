@@ -1,6 +1,7 @@
 import { formatNaira } from "./homes-costs";
 import { localPeriod, negation, scanLocalValues, parseLocalDate } from "../shared/local-values";
 import { isKnownNigerianPlace, startsWithKnownPlace } from "./nigerian-places";
+import { inOrder } from "../shared/words-in-order";
 import type { HomesPendingBudget, HomesSearchSubscription } from "./homes-searches";
 import { replacePeriods } from "../shared/local-values";
 
@@ -29,7 +30,8 @@ export function isHomesDemandIntent(value: string): boolean {
 }
 
 export function isHomesSupplyIntent(value: string): boolean {
-  return new RegExp(String.raw`\b(?:moving|move)\s+out\b|\b(?:list|listing|share)\b[\s\S]*\b(?:flat|house|home|place|apartment|duplex|bungalow|studio|self[- ]contain(?:ed)?|${bedrooms})\b`, "i").test(value);
+  return /\b(?:moving|move)\s+out\b/i.test(value)
+    || inOrder(value, /\b(?:list|listing|share)\b/i, new RegExp(String.raw`\b(?:flat|house|home|place|apartment|duplex|bungalow|studio|self[- ]contain(?:ed)?|${bedrooms})\b`, "i"));
 }
 
 export type HomesDemandContext = {
@@ -57,10 +59,11 @@ export function extractHomesFollowUpDemandCriteria(body: string, now: string | u
   const rooms = apartment && /^(?:flat|apartment|house|home|duplex|bungalow)$/i.test(apartment[1]) ? roomsBeside(body, apartment.index!) : undefined;
   if (apartment) result.apartmentType = rooms ? rooms + " " + apartment[1].toLowerCase() : apartment[1].trim();
 
-  const requested = requestedLocation(body);
-  const located = requested ? requested.match : body.match(directLocation);
+  const places = hideOtherAfters(body);
+  const requested = requestedLocation(body, places);
+  const located = requested ? requested.match : places.match(directLocation);
   const directArea = requested?.priced ?? placeSpan(body, located, context.areaKnown);
-  const nearby = locationSpan(body.match(proximityLocation));
+  const nearby = locationSpan(body, places.match(proximityLocation));
   // “In a quiet area near a school” names no area, so the landmark stays a preference.
   // The same holds when the place of the home asked for could not be read.
   const landmarkOnly = !!directArea || (!!nearby && (!!requested || ((!!located || inDescription.test(body)) && !/^[A-Z]/.test(nearby.label))));
@@ -338,6 +341,8 @@ const plainWords = new RegExp(String.raw`₦|\b(?:(?:can|could|will|would|fit|go
   + String.raw`|i|we|me|us|my|our|own|it|it['’]s|e|the|a|an|this|that|what|which|is|na|be|are|am|will|would|should|must|can|could|fit|go|not|no|nothing|never|ready|willing|able|want|wan|need|have|looking|like|prefer|think|say|using|to|of|by|for|at|on|as|with|or|and`
   + String.raw`|ok|okay|yes|yeah|sure|alright|fine|abeg|please|pls|just|only|o|sir|ma|maybe|around|about|roughly|approximately|exactly|strictly|more|less|above|below|under|over|beyond|than|up|from|most|least|max|maximum|exceed(?:ing)?|pass|suppose|between|within`
   + String.raw`|(?:current\s+)?(?:budget|limit)|rent|rental|price|amount|figure|range|total|entire|whole|all[ -]?in|package|(?:paid )?upfront|naira|month|year|new|for now|earlier|flat|apartment|house|home|studio|duplex|bungalow|bedrooms?)\b`, "gi");
+// The lookbehind starts only at the first character of a run, so a long run of spaces is read once.
+const replyEnding = /(?<![\s.!])[\s.!]+$/;
 const agreement = /^\s*(?:yes|yeah|yep|yea|yh|correct|right|exactly|sure|ok(?:ay)?|na so|it is|that(?:['’]?s| is) (?:right|correct|it))\b/i;
 const packageAnswer = /^(?:(?:my|the) )?(?:total(?: package| upfront)?|(?:entire|whole) budget|all[ -]?in|package|upfront)(?: limit)?$/i;
 const rentAnswer = /^(?:(?:my|the) )?rent(?: limit)?$/i;
@@ -356,7 +361,7 @@ const locationCondition = String.raw`(?:[ \t]*,[ \t]*|[ \t]+)${conditionLead}`;
 const priceLead = String.raw`my\s+(?:entire\s+)?budget|entire\s+budget|annual\s+rent|monthly\s+rent|rent\b|total\b|upfront\b|nothing\s+pass|no\s+pass|under|below|max(?:imum)?|budget|up\s+to`;
 const clauseLead = String.raw`(?:${priceLead}|when|by|immediately|this\s+month|next\s+month|from\s+(?:next|this|\d+|(?:${monthName})\b)|close|near|within)`;
 // “In an estate” describes the home and does not name its area. “Move-in date” and “move in March” name a date. `wishLead` opens a wish, which also ends the area.
-const locationUntil = (wishLead: string, bracket = "") => String.raw`\b(?:around|in)\s+(?!an?\s|(?:very\s+)?(?:good|great|excellent|perfect|decent|nice|clean|fair)\s+(?:condition|shape)\b|(?:date|${monthName})\b)([A-Za-z][A-Za-z0-9 ,.'-]{1,60}?)(?=${locationCondition}|\s*(?:[.!?;\r\n]|${bracket},\s*(?:(?:and|but|with)\s+)?(?:${wishLead}\b|it\b|${clauseLead})|\s+(?:(?:with|and)\s+)?(?:${wishLead}\b|${clauseLead})\b|$))`;
+const locationUntil = (wishLead: string, bracket = "") => String.raw`\b(?:around|in)\s+(?!an?\s|(?:very\s+)?(?:good|great|excellent|perfect|decent|nice|clean|fair)\s+(?:condition|shape)\b|(?:date|${monthName})\b)([A-Za-z][A-Za-z0-9 ,.'-]{1,60}?)(?=${locationCondition}|\s*(?:[.!?;\r\n]|${bracket},\s*(?:(?:and|but|with)\s+)?(?:${wishLead}\b|it\b|${clauseLead})|$)|\s+(?:(?:with|and)\s+)?(?:${wishLead}\b|${clauseLead})\b)`;
 const wishLead = String.raw`(?:(?:(?:i|we)(?:['’]d)?\s+(?:would\s+)?)?prefer\w*|must|ideally|require)`;
 const directLocation = new RegExp(locationUntil(wishLead, String.raw`(?:\(|\s[-–—]\s)\s*(?:${wishLead}\b|in\s+an?\s)|`), "i");
 // A place this finds is clear without “preferably”, “ideally” or a bracket, so it is never taken for a remark.
@@ -387,14 +392,32 @@ function homeAreaBeforeNaira(body: string, areaKnown = false): LocationSpan | un
 }
 const proximityLocation = new RegExp(String.raw`\b(?:close|near|nearby)\s+(?:to\s+)?([A-Za-z0-9][A-Za-z0-9 &'-]{0,80}?)(?=${locationCondition}|\s*(?:[,.!?;\r\n]|\band\b|\bwithin\b|$))`, "i");
 
+/**
+ * "after … approved" is a condition only when nothing but words stand between the two. Looking ahead for "approved" from
+ * every "after" froze the server on a long message, so this reads each run of words once, from its end, and changes the
+ * first letter of every "after" that is not a condition. The text keeps its length.
+ */
+function hideOtherAfters(body: string): string {
+  return body.replace(/(?<![a-z'’-])[a-z][a-z'’-]*(?:[ \t]+[a-z][a-z'’-]*)+(?!\w)/gi, (run) => {
+    const parts = run.split(/([ \t]+)/);
+    let approved = false;
+    for (let i = parts.length - 1; i >= 0; i -= 2) {
+      const word = parts[i]!;
+      if (/^after$/i.test(word) && !approved && !/^approval\b/i.test(parts[i + 2] ?? "")) parts[i] = `x${word.slice(1)}`;
+      approved = /^approved\b/i.test(word) || approved && !/^(?:and|but)\b/i.test(word);
+    }
+    return parts.join("");
+  });
+}
+
 type LocationSpan = { label: string; start: number; end: number };
 
-function locationSpan(match: RegExpMatchArray | null): LocationSpan | undefined {
+function locationSpan(body: string, match: RegExpMatchArray | null): LocationSpan | undefined {
   if (!match) return undefined;
-  const raw = match[1]!;
-  const label = raw.trimEnd();
   const start = match.index ?? 0;
-  return { label, start, end: start + match[0].length - (raw.length - label.length) };
+  const end = start + match[0].length;
+  const label = body.slice(end - match[1]!.length, end).trimEnd();
+  return { label, start, end: end - (match[1]!.length - label.length) };
 }
 
 const priceWord = new RegExp(String.raw`\b(?:${priceLead}|limit)\b`, "i");
@@ -429,7 +452,7 @@ const requestedHome = new RegExp(String.raw`\b(?:need|want|would\s+like|dey\s+fi
  * “I stay in Kubwa. I need a flat in Gwarinpa”: the place of the home asked for, when the first place is only where someone lives or works, or is not wanted.
  * Without a `match` or `priced` place, Neo could not read that place and asks, instead of using the other one.
  */
-function requestedLocation(body: string): { match: RegExpMatchArray | null; priced?: LocationSpan; unread?: string } | undefined {
+function requestedLocation(body: string, places: string): { match: RegExpMatchArray | null; priced?: LocationSpan; unread?: string } | undefined {
   const first = body.search(/\b(?:in|around)\s/i), before = body.slice(0, Math.max(first, 0)).split(/[.!?;\n]/).pop()!;
   const clause = before.split(/,|\b(?:and|but|because|since|so|as|although|though)\b/i).pop()!;
   const refused = notWanted.test(before);
@@ -442,13 +465,13 @@ function requestedLocation(body: string): { match: RegExpMatchArray | null; pric
   if (!place || notAPlace.test(place.split(" ")[0]!) || /^an?\s/i.test(place) || noNewPlace.test(place)) return refused ? { match: null } : undefined;
   // “I need a 2 bedroom close to my place. I want to find a place in Ajah for my mum” asks for two homes.
   if (homeNearPlace.test(body.slice(first, request.index))) return { match: null, unread: place.replace(afterName, "") };
-  const found = body.slice(at).match(directLocation), match = found?.index === 0 ? Object.assign(found, { index: at }) : null;
-  const label = locationSpan(match)?.label.replace(descriptionTail, "").replace(/[\s,-]+$/, "");
+  const found = places.slice(at).match(directLocation), match = found?.index === 0 ? Object.assign(found, { index: at }) : null;
+  const label = locationSpan(body, match)?.label.replace(descriptionTail, "").replace(/[\s,-]+$/, "");
   // “Gwarinpa please” and “Gwarinpa for my family” name Gwarinpa. In a message all in capitals, capitals mark no name.
   const name = label?.replace(afterName, ""), isName = !!name && writtenAsName.test(name) && /[a-z]/.test(body.replace(/\d\w*(?:\s+(?:thousand|million))?/g, ""));
   // A lowercase place that the ordinary reading also finds is read as before.
-  if (label && !isName && body.match(directLocation)?.index === at) return undefined;
-  if (label && isName && name !== label) { const span = locationSpan(match)!; return { match: null, priced: { label: name!, start: span.start, end: span.end - (span.label.length - name!.length) } }; }
+  if (label && !isName && places.match(directLocation)?.index === at) return undefined;
+  if (label && isName && name !== label) { const span = locationSpan(body, match)!; return { match: null, priced: { label: name!, start: span.start, end: span.end - (span.label.length - name!.length) } }; }
   if (label) return isName ? { match } : { match: null, unread: label };
   const priced = homeAreaBeforeNaira(body.slice(request.index));
   return { match: null, unread: place, ...(priced ? { priced: { ...priced, start: priced.start + request.index, end: priced.end + request.index } } : {}) };
@@ -572,7 +595,7 @@ export function areaNamed(label: string): { place: string; sure: boolean; remark
 
 /** The place `directLocation` found, unless the message only describes the home or makes a remark with a price. */
 function placeSpan(body: string, match: RegExpMatchArray | null, areaKnown = false): LocationSpan | undefined {
-  const span = locationSpan(match);
+  const span = locationSpan(body, match);
   if (!match || !span) return undefined;
   const label = span.label.replace(descriptionTail, "").replace(/[\s,-]+$/, "");
   const end = span.end - (span.label.length - label.length), rest = body.slice(end);
@@ -717,10 +740,10 @@ function readBudgetAnswer(body: string, amounts: BudgetReading["amounts"]) {
   if (amounts.length && (!amount || !amount.money.ok || amount.range || !/^(?:exact|cap)$/.test(amount.qualifier)
     || amount.money.value.qualifier === "range" || !amount.money.value.minorUnits)) return undefined;
   let answer = amount ? `${body.slice(0, amount.at)} @ ${body.slice(amount.end)}` : body;
-  answer = answer.trim().replace(/[\s.!]+$/, "").replace(/\s+please$/i, "").replace(agreement, "").replace(/^[\s,]+/, "");
+  answer = answer.trim().replace(replyEnding, "").replace(/(?<!\s)\s+please$/i, "").replace(agreement, "").replace(/^[\s,]+/, "");
   // A separately stated income can accompany a direct reference to the figure already pending.
   let value = amount?.money.ok && amount.money.value.qualifier !== "range" ? amount.money.value.minorUnits : undefined;
-  const [income, choice, extra] = answer.split(/\s+but\s+/i);
+  const [income, choice, extra] = answer.split(/(?<!\s)\s+but\s+/i);
   if (value && !extra && choice && earlierBudget.test(choice) && /^(?:i|we) earn\s+@$/i.test(stripBudgetPeriod(income!).trim())) {
     answer = choice;
     value = undefined;
@@ -762,7 +785,7 @@ function readBudget(body: string, { allowBareBudget, budgetKnown, replacingBudge
 
   if (pending || replacingBudget) {
     const { minorUnits, unconfirmedPeriod } = pending ?? {};
-    const reply = body.trim().replace(/[\s.!]+$/, "");
+    const reply = body.trim().replace(replyEnding, "");
     if (minorUnits && /^(?:no|nope|nah)(?:,?\s+(?:thanks|thank you))?$/i.test(reply)) {
       return ask(budgetKnown ? "Okay, your saved limit has not changed."
         : `Okay, ${budgetAmount(minorUnits, unconfirmedPeriod)} is not your limit. What is your budget? For example: ₦2m rent a year, or ₦4m Total package.`, { unresolvedBudgetMinorUnits: null });
@@ -809,7 +832,7 @@ function readBudget(body: string, { allowBareBudget, budgetKnown, replacingBudge
     const period = periods.size === 1 ? [...periods][0] : undefined;
     const total = /\b(?:entire|total|all[ -]?in|package)\b/i.test(beside) || (!period && /\bupfront\b/i.test(beside));
     const governed = amount.qualifier === "cap" || /\b(?:budget|limit|max(?:imum)?)\b/i.test(beside) || canPay.test(left);
-    const alone = /^\W*(?:(?:annual|monthly|yearly)\s+)?(?:rent(?:\s+of)?)?\W*$/i.test(left);
+    const alone = /^\W*(?:(?:(?:annual|monthly|yearly)\s(?:\s*rent(?:\s+of)?)?|rent(?:\s+of)?)\W*)?$/i.test(left);
     const bare = left.replace(/\b(?:for|at)\s*$/i, "");
     // The amount belongs to something else when the clause before or after it says so: "My salary, 300k monthly" or "500k yearly, that is my salary".
     const explained = amountExplanation.exec(following.slice(right.length))?.[1];

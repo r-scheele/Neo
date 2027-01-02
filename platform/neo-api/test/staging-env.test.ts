@@ -216,6 +216,15 @@ test("staging reminders require a private route and exact no-charge evidence", (
   assert.throws(() => readEnv({ ...configured, STAGING_PRIVATE_TURNS_ENABLED: "false" }), /STAGING_REMINDER_ZERO_CHARGE/);
   const open = { ...configured, STAGING_OPEN_ACCESS_ENABLED: "true", STAGING_ALLOWED_RECIPIENT_PHONES: "", CLOSED_BETA_PHONE_NUMBERS: "" };
   assert.deepEqual(stagingReminderPermission(readEnv(open)), stagingReminderPermission(readEnv(configured)));
+  const defaultRoute = { ...open, WHATSAPP_NUMBER_ROUTES: undefined, WHATSAPP_ROUTE_ACCESS_TOKENS: undefined };
+  assert.deepEqual(stagingReminderPermission(readEnv(defaultRoute)), stagingReminderPermission(readEnv(open)));
+  for (const change of [{ routeId: "other" }, { accountId: "other" }, { phoneNumberId: "other" }]) {
+    assert.throws(() => readEnv({ ...defaultRoute, STAGING_REMINDER_ZERO_CHARGE: JSON.stringify({ ...evidence, ...change }) }),
+      /STAGING_REMINDER_ZERO_CHARGE/);
+  }
+  assert.throws(() => readEnv({ ...defaultRoute, STAGING_PRIVATE_TURNS_ENABLED: "false" }), /STAGING_REMINDER_ZERO_CHARGE/);
+  const disabled = stagingRoutes().routes.map(route => ({ ...route, enabled: false }));
+  assert.equal(stagingReminderPermission({ ...readEnv(defaultRoute), WHATSAPP_NUMBER_ROUTES: JSON.stringify(disabled) }), undefined);
   assert.deepEqual(stagingReminderPermission(readEnv(configured))?.zeroCharge, {
     use: "due_reminder_service_message", routeId: evidence.routeId, addressId: evidence.phoneNumberId,
     accountId: evidence.accountId, verifiedAt: evidence.verifiedAt, expiresAt: evidence.expiresAt,
@@ -273,16 +282,20 @@ test("staging startup refuses a missing enabled route token before PostgreSQL op
   const supplied = readEnv(withToken);
   assert.deepEqual(validateEnvironmentIsolation({ ...supplied, WHATSAPP_ROUTE_ACCESS_TOKENS: undefined }), ["WHATSAPP_ROUTE_ACCESS_TOKENS"]);
   const cwd = mkdtempSync(join(tmpdir(), "neo-staging-startup-"));
+  // Not process.exit(): Node 24 can hang there for ever (nodejs/node#64274), which failed this test at random.
   const postgresTrap = 'data:text/javascript,' + encodeURIComponent(
-    'import {Worker} from "node:worker_threads"; const post = Worker.prototype.postMessage; Worker.prototype.postMessage = function(message, ...args) { if (message?.operation === "init" && message.databaseUrl) { process.stderr.write("UNEXPECTED_POSTGRES"); process.exit(93); } return post.call(this, message, ...args); };',
+    'import {Worker} from "node:worker_threads"; const post = Worker.prototype.postMessage; Worker.prototype.postMessage = function(message, ...args) { if (message?.operation === "init" && message.databaseUrl) { process.stderr.write("UNEXPECTED_POSTGRES"); process.kill(process.pid, "SIGKILL"); } return post.call(this, message, ...args); };',
   );
   try {
     const start = (env: typeof staging) => offline(spawnSync(process.execPath, ["--import", import.meta.resolve("tsx"), "--import", networkGuard, "--import", postgresTrap,
-      fileURLToPath(new URL("../src/entry/dev-server.ts", import.meta.url))], { cwd, env, encoding: "utf8", timeout: 8_000 }));
+      fileURLToPath(new URL("../src/entry/dev-server.ts", import.meta.url))], { cwd, env, encoding: "utf8", timeout: 30_000 }));
     const invalid = start(staging);
+    assert.equal(invalid.error, undefined, `the refused start did not end: ${invalid.stderr}`);
     assert.equal(invalid.status, 1, invalid.stderr);
     assert.match(invalid.stderr, /WHATSAPP_ROUTE_ACCESS_TOKENS/);
     assert.doesNotMatch(invalid.stderr, /UNEXPECTED_POSTGRES/);
+    // Node prints this line when it ends the process itself, the way that can hang.
+    assert.doesNotMatch(invalid.stderr, /^Node\.js v/m);
     const badDirectory = start({ ...withToken, WHATSAPP_NUMBER_ROUTES: JSON.stringify(routes.map((route) => ({
       ...route, routeId: "sensitive-fixture-repeated-route",
     }))) });
@@ -290,7 +303,8 @@ test("staging startup refuses a missing enabled route token before PostgreSQL op
     assert.match(badDirectory.stderr, /WHATSAPP_NUMBER_ROUTES/);
     assert.doesNotMatch(badDirectory.stderr, /UNEXPECTED_POSTGRES|sensitive-fixture-repeated-route/);
     const valid = start(withToken);
-    assert.equal(valid.status, 93, valid.stderr);
+    assert.equal(valid.error, undefined, `the trapped start did not end: ${valid.stderr}`);
+    assert.equal(valid.signal, "SIGKILL", valid.stderr);
     assert.match(valid.stderr, /UNEXPECTED_POSTGRES/);
   } finally {
     rmSync(cwd, { recursive: true, force: true });

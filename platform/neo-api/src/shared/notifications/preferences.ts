@@ -305,6 +305,19 @@ export function verifiedNotificationIngress(route: ChannelRoute, event: WhatsApp
   return { phone, routeId: route.routeId, routeBinding: notificationRouteBinding(route), occurredAt: instant(event.occurredAt), command };
 }
 
+/** Stored by the statement that first stores the inbox event, so acceptance never loses a STOP. */
+export function notificationIngressAlongside(ingress: VerifiedNotificationIngress, receivedAt: string) {
+  const { command, occurredAt } = ingress;
+  return {
+    params: [ingress.phone, ingress.routeId, ingress.routeBinding, occurredAt && occurredAt <= receivedAt ? occurredAt : null,
+      command?.kind ?? null, command?.kind === "stop_purpose" ? command.purpose : null],
+    insert: (first: number) =>
+      `INSERT INTO neo_notification_ingress
+         (inbox_event_id, receipt_order, phone, route_id, route_binding, window_at, command, purpose)
+       SELECT id, receipt_order, $${first}, $${first + 1}, $${first + 2}, $${first + 3}, $${first + 4}, $${first + 5} FROM inserted`,
+  };
+}
+
 /** Call in the transaction that first stores the inbox event, so acceptance never loses a STOP. */
 export async function recordNotificationIngress(tx: AppDatabase, event: InboxEvent, ingress: VerifiedNotificationIngress) {
   const { command, occurredAt } = ingress;

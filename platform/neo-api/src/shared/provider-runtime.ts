@@ -3,7 +3,7 @@ import { answerAdminSignIn } from "../commerce/admin-chat-sign-in";
 import { recordReplyCost, settleReplyCost } from "./costs/whatsapp-pricing";
 import { reminderFallbackText } from "../../../../whatsapp/neo-commerce/src/task-conversation";
 import { verifiedPrivateHomesRoute } from "../../../../whatsapp/neo-commerce/src/private-turn";
-import { applyNotificationIngressForEvent, applyVerifiedNotificationIngress, recordNotificationIngress, verifiedNotificationIngress, withLegacyNotificationPolicy, type VerifiedNotificationIngress } from "./notifications/preferences";
+import { applyNotificationIngressForEvent, applyVerifiedNotificationIngress, notificationIngressAlongside, verifiedNotificationIngress, withLegacyNotificationPolicy, type VerifiedNotificationIngress } from "./notifications/preferences";
 import { claimRetentionSend, isCheckoutReminder, receiveVerifiedRetentionStatuses, releaseRetentionSend, retentionCallbackData, retentionSendUnproven } from "./retention-notifications";
 import { receiveVerifiedNotificationStatuses } from "./notifications/whatsapp";
 import { recordNotificationQueueFailure } from "./notifications/dispatch";
@@ -24,6 +24,7 @@ import { FIRECRAWL_DOMAIN, registerFirecrawlQueue } from "../neo-core/firecrawl-
 import { requireWhatsAppMessageAllowance } from "./whatsapp-message-allowance";
 import type { AppEnv, RuntimeEnv } from "./env";
 import type { CommerceSupplyOrchestrator } from "../commerce/commerce-supply";
+import { isErasedPhone } from "./domain";
 import { HOMES_DOMAIN_MODULE } from "../homes/homes-domain";
 import { processHomesRewardPaymentInbox } from "../homes/homes-mover-payments";
 import { homesRewardEvidenceFromRecords } from "../homes/homes-mover-evidence";
@@ -41,7 +42,7 @@ import { HOMES_ACCESS_STANDARD_ALERT_DELAY_MINUTES } from "../homes/mobile-acces
 import { AmbiguousProviderError, DeferredCommandError, homesMatchAlertSend, HomesMatchAlertNotSentError, isHomesMatchAlert, ProviderResponseError, TransientProviderError, enqueueOutboxCommand, getOutboxCommand, inboxEventPrivacyErased, isAmbiguousProviderFailure, isSentOnce, isRetryableDurablePreDispatchDatabaseError, isRetryablePostgresError, receiveInboxEvent, resolveOutboxReconciliation, REPLY_PRIORITY, refuseSecondSend, singleSendStarted, startSingleSend, type DeliveryMode, type InboxEvent, type OutboxCommand } from "./durable-queue";
 import { deliverPaymentInitializationCommand, recoverPaymentInitializationCommand, type PaymentInitializeCommandPayload, type PaymentProvider, type PaymentProviderInitiation, type PaymentWebhookEvent } from "./payments";
 import { deliverPaymentRefundCommand, processPaymentAdjustmentInboxEvent, type PaymentRefundCommandPayload } from "../commerce/payment-adjustments";
-import type { PaymentAdjustmentWebhookEvent, PaymentProviderEvent } from "./payments";
+import { withoutErasedPayer, type PaymentAdjustmentWebhookEvent, type PaymentProviderEvent } from "./payments";
 import { closeCancelledPayoutCommand, deliverPayoutTransferCommand, type PayoutTransferCommandPayload } from "./payout-execution";
 import { processPayoutCallbackEvent } from "./payout-reconciliation";
 import { disabledPayoutProvider, type PayoutProvider, type PayoutTransferProviderEvent } from "./payout-provider";
@@ -258,6 +259,10 @@ export async function deliverWhatsAppOutboxCommand(
     [queuedReference, `%\"commandId\":\"${command.id}\"%`],
   );
   if (alreadyDelivered) return { providerReference: alreadyDelivered.provider_message_id, response: alreadyDelivered.raw_payload ? JSON.parse(alreadyDelivered.raw_payload) : undefined };
+
+  // The recipient's data was erased, so nobody is left to write to. Erasure empties a command that was already queued and marks its key.
+  const wasEmptied = !command.payload.message && isErasedPhone(command.idempotencyKey);
+  if (wasEmptied || isErasedPhone(command.payload.message.toPhoneNumber)) return { providerReference: `cancelled:${command.id}`, response: { reasonCode: "recipient_erased" } };
 
   let homesMediaUrl: string | undefined;
   if (command.domain === "homes" && command.payload.message.mediaUrl) {
@@ -911,7 +916,8 @@ async function receiveVerifiedWhatsAppMessage(
     if (error instanceof WebhookReceiptError) throw error;
     throw new WebhookReceiptError(400, safeMalformedMessage(error, "Malformed signed WhatsApp event."));
   }
-  const receive = (tx: AppDatabase) => receiveInboxEvent(tx, {
+  const now = input.now ?? new Date().toISOString();
+  const receipt = await receiveInboxEvent(db, {
     tenantId: route?.tenantId,
     domain: route?.domain,
     eventContractVersion: route?.eventContractVersion,
@@ -924,24 +930,13 @@ async function receiveVerifiedWhatsAppMessage(
     payload: event,
     payloadHashSource: input.rawBody,
     traceId: input.traceId,
-    now: input.now,
+    now,
+    alongside: notificationIngress && notificationIngressAlongside(notificationIngress, now),
   });
-  if (!notificationIngress) return await receive(db);
-  const ingress = notificationIngress;
-  const store = () => db.transaction(async (tx) => {
-    const stored = await receive(tx);
-    if (!stored.duplicate) await recordNotificationIngress(tx, stored.event, ingress);
-    return stored;
-  });
-  // Ingress takes no participant lock. A concurrent copy of one message can lose the unique insert,
-  // which aborts its transaction; the second pass reads the stored winner.
-  const receipt = await store().catch((error: { code?: string }) => {
-    if (error.code !== "23505" && error.code !== "25P02") throw error;
-    return store();
-  });
+  if (!notificationIngress) return receipt;
   // Inbox acceptance survives a bookkeeping failure. Dispatch consumes the same durable facts
   // under the participant lock before any provider reservation and fails closed on pending work.
-  await applyVerifiedNotificationIngress(db, ingress.phone).catch(() => undefined);
+  await applyVerifiedNotificationIngress(db, notificationIngress.phone).catch(() => undefined);
   return receipt;
 }
 
@@ -1068,8 +1063,8 @@ export function parseVerifiedPaymentCallback(provider: PaymentProvider, payload:
 }
 
 export async function receivePaymentCallback(db: AppDatabase, input: { provider: PaymentProvider; payload: unknown; rawBody: string; traceId?: string; now?: string }) {
-  const event = parseVerifiedPaymentCallback(input.provider, input.payload);
-  const redacted = { ...event, rawPayload: redactProviderPayload(event.rawPayload) };
+  const event = await withoutErasedPayer(db, input.provider.name, parseVerifiedPaymentCallback(input.provider, input.payload));
+  const redacted = { ...event, ...("rawPayload" in event && { rawPayload: redactProviderPayload(event.rawPayload) }) };
   return await receiveInboxEvent(db, {
     provider: input.provider.name,
     eventType: event.kind === "adjustment" ? "payment_adjustment_callback" : "payment_callback",

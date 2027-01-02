@@ -1,5 +1,6 @@
 import { isWithheldMessage, redactSecrets, redactSecretsDeep, WITHHELD_IDENTITY_MESSAGE, WITHHELD_MESSAGE } from "./secret-redaction";
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
+import { isErasedPhone } from "./domain";
 import { ProviderResponseError } from "./durable-queue";
 import type { RuntimeEnv } from "./env";
 import { isBuyerCheckoutFlowKey } from "./whatsapp-flow-contracts";
@@ -402,7 +403,7 @@ const CONSENT_ID = `confirm_order:${UUID}:${DIGEST}|(?:dismiss_checkout|(?:confi
 // Every shape Neo emits as a button or list id. Add a new one here; a UUID alone earns no exemption.
 const ACTION_ID = new RegExp(`^(?:${[
   CONSENT_ID,
-  "pw:(?:(?:rent|edit|replace|activity|allow|which):)?[0-9a-f]{32}",
+  "pw:(?:(?:rent|edit|replace|activity|allow|which|stop):)?[0-9a-f]{32}",
   `rt:(?:due:(?:done|snooze|reschedule):)?${UUID}:\\d+`,
   `neo-notification:${UUID}:\\d`,
   `confirm_(?:cancel_order|refund_request|group_deal|privacy_request):${UUID}:${DIGEST}`,
@@ -439,7 +440,7 @@ export function redactSensitiveIdentityEvent(event: WhatsAppInboundWebhookEvent)
   // Outside the reply's own id field, a string that is only a button id is removed from the stored payload.
   const dropButtonId = (value: string) => ANY_CASE_ACTION_ID.test(value.trim()) ? REMOVED_BUTTON_CODE : value;
   const redact = (value: string) => dropUnbound(redactSecrets(value)
-    .replace(/(\b(?:provider\s+|verification\s+)?token\s*(?:is|:|=)?\s*)[A-Za-z0-9._-]{4,}/gi, "$1[REDACTED SECRET]")
+    .replace(/(\b(?:provider\s+|verification\s+)?token\s*(?:(?:is|:|=)\s*)?)[A-Za-z0-9._-]{4,}/gi, "$1[REDACTED SECRET]")
     .replace(/\b(?:Bearer\s+)?(?:tok|sk|pk|access|refresh|provider|verification)[_-](?:live|test)?[_-]?[A-Za-z0-9._-]{4,}\b/gi, "[REDACTED SECRET]")
     .replace(/\b\d{4,12}\b/g, "[REDACTED SECRET]"));
 
@@ -1024,6 +1025,8 @@ function metaInboundPhoneNumber(phoneNumber: string): string {
 }
 
 function metaRecipientPhoneNumber(phoneNumber: string): string {
+  // Its digits can look like a stranger's number.
+  if (isErasedPhone(phoneNumber)) throw new Error("WhatsApp recipient was erased; nothing was sent.");
   const digits = required(phoneNumber, "Meta WhatsApp recipient phone number").replace(/\D/g, "");
 
   if (!digits) {

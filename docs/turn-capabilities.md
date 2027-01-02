@@ -58,13 +58,25 @@ also fails when this table and the code differ.
   “Keep old search” and “Keep old rent” both end every waiting change.
   When both homes are open and the planner did not say which, Neo asks “Which home do you mean”, with the buttons “The new one” and “My
   saved search”. The change waits with that question for 15 minutes. A typed answer counts only right after the question, so “The new one”
-  after another topic goes to the planner. A button counts for the full 15 minutes.
+  after another topic goes to the planner. A button counts for the full 15 minutes, while the home it names is as the question showed it.
   Neo checks one area at a time, cannot search by street address, does not know every kind of home and cannot take other wishes here, such
   as a balcony. It leaves these out and says so, and a saved preference stays. A wrong reading by the planner is possible. The person sees it
   before anything changes.
+- No longer wanting Neo to look for a home has the purpose `stop_home`, whatever the wording or reason: “I’ve found a place, thanks” or
+  “my landlord renewed my rent”. It also covers no longer wanting messages about that home. It applies when a home is open.
+  `stopLookingFor` in `property-watch.ts` names the home and asks. Nothing stops before the answer. “Stop looking” deletes the saved
+  search, as “Cancel property watch” does, or drops a home that is not saved yet. While alerts are on, “Pause alerts” keeps the search.
+  With a saved search and another home open, and no sign which one they mean, one question offers “Stop both”, “Only the new one” and “Only my saved one”.
+  A typed answer, including yes or no, counts only right after the question. “Ok thanks” is not taken as a yes. A button counts for 15
+  minutes, or until the offer to replace the saved search ends, while the homes are as the question showed them. After “Keep looking” Neo
+  shows the question about the other home again. When only the saved search is stopped, Neo goes on with the
+  home that was to replace it. If Neo is also asking about a third home, it goes on with that one, closes the replacement and says so.
+  Other open questions, such as the move-in date, stay open but are not shown again. “Stop looking for the flat …” with other words after it gets the same question without the planner. The exact
+  commands “Cancel property watch” and “Stop looking for the apartment”, and STOP, still act at once. A wrong reading by the planner costs
+  one question. A message it reads as something else gets an ordinary answer, and nothing stops.
 - Most home messages are answered by fixed rules without the planner. When someone has a home search or an open home question and
   writes ordinary words about a home, without home details alone, an amount or a command, the planner is asked first. Only `leave_home`
-  changes the answer. With any other plan, or if the planner fails, the fixed rules answer as before.
+  and `stop_home` change the answer. With any other plan, or if the planner fails, the fixed rules answer as before.
 - Checkout, a payment claim and the shop attention list are offered only when they can be used: checkout is available, an
   order is waiting for payment, or the attention list is switched on.
 - Exact shop commands such as "View orders" go straight to their handler without a model call. The handler refuses anyone who
@@ -82,10 +94,11 @@ also fails when this table and the code differ.
 | `conversation` | Talk, answer a question, give advice, or explain Neo itself. | Always | Anyone. | None. It changes nothing. | A reply. | Say plainly that it could not answer. |
 | `human_support` | Hand over to a person on the Neo team. | Always | The verified sender, for their own conversation. | None. | An open support case. | Say the request was not sent. |
 | `privacy` | Take a request to delete the person's Neo data. | Always | The verified sender, for their own data. | A separate explicit confirmation. | A recorded request, never a claim that deletion is complete. | Say nothing was deleted. |
-| `homes` | Look for a home to rent, return to a rental search they already have, change it, leave it for later, or be told when one turns up. | This number can search rentals | The verified sender, for their own searches. | Saving a search, changing it and turning alerts on are each confirmed. | Published listings that match, or that there are none. | Keep the search and say what is missing. |
+| `homes` | Look for a home to rent, return to a rental search they already have, change it, stop it, leave it for later, or be told when one turns up. | This number can search rentals | The verified sender, for their own searches. | Saving a search, changing it, stopping it and turning alerts on are each confirmed. | Published listings that match, or that there are none. | Keep the search and say what is missing. |
 | `reminders` | Remind the person of something at a time. | Private turns are on for this number | The verified sender, for their own reminders. | The reminder is shown and confirmed before it is saved. | A saved reminder and whether it can be delivered. | Say nothing was saved and ask for the missing part. |
 | `activities` | Show or change something Neo is already keeping or doing for them. | Private turns are on for this number | The verified sender, for their own activities. | Each change is confirmed by the activity it belongs to. | The activities that exist, or one short question when two fit. | Say nothing changed. |
 | `shopping` | Find and compare products to buy, and keep a cart. | Commerce is on | Anyone may search. A cart belongs to the verified sender. | None to search or change a cart. Ordering is its own step. | Products that are listed now, with their real price and stock. | Say nothing matched and keep the request. |
+| `shown_photo` | Look again at the photo they sent a little earlier, to find, compare or price what it shows. | Commerce is on and they sent a photo on this number that can still be looked at | The verified sender, for their own recent photo on this number. | None. It changes nothing. | An answer that has looked at the photo. | Answer the words alone. |
 | `checkout` | Place and pay for an order from their cart. | Commerce is on and this sender can complete checkout here | The owner of that cart. | The exact order and total are confirmed before anything is placed. | The order and how to pay. | Say no order was placed and keep the cart. |
 | `pending_payment` | Check a payment they say they made for the order waiting for it. | An order of theirs is waiting for payment in this chat | The buyer of that order. | None. Saying it was paid never marks it paid. | What the payment provider has recorded. | Say the payment is not confirmed yet. |
 | `saved_items` | Keep an item or search to come back to, and choose whether to be told about it. | Saved items are on | The verified sender, for their own saved items. | Turning messages on is confirmed. | The saved items. | Say nothing was saved. |

@@ -24,6 +24,9 @@ type Request = {
 const RESERVED_BEGIN = "BEGIN; SET LOCAL lock_timeout = '3s'; SET LOCAL idle_in_transaction_session_timeout = '10s'";
 let pool: Pool | undefined;
 let reservedPool: Pool | undefined;
+// A lock taken outside a transaction keeps its connection until its work ends, also while that work waits for storage or
+// a provider. The database work inside runs on that same connection. Its own pool keeps such work from stopping the rest.
+let lockPool: Pool | undefined;
 let databaseUrl: string | undefined;
 let testSchema: string | undefined;
 let dropSchemaOnClose = false;
@@ -89,8 +92,8 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
     assertIdentifier(source);
     const name = cloneName(testSchema);
     await requiredPool().query(`DROP SCHEMA "${testSchema}"`);
-    await Promise.all([requiredPool().end(), reservedPool?.end()]);
-    pool = reservedPool = undefined;
+    await Promise.all([requiredPool().end(), reservedPool?.end(), lockPool?.end()]);
+    pool = reservedPool = lockPool = undefined;
     await administer(required(databaseUrl, "Postgres database URL"), async (admin) => {
       await admin.query(`CREATE DATABASE "${name}" TEMPLATE "${source}"`);
       // The runner drops what is left of its own copies, and only its own.
@@ -150,7 +153,7 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
   if (request.operation === "lock") {
     const held = request.transactionId ? transactions.get(request.transactionId) : request.lockId ? locks.get(request.lockId) : undefined;
     if ((request.transactionId || request.lockId) && !held) throw new Error("Postgres lock connection is not active.");
-    const client = held?.client ?? await activePool().connect();
+    const client = held?.client ?? await (request.reservedMs ? activePool() : (lockPool ??= createPool())).connect();
     const lockId = randomUUID();
     const key = required(request.key, "Advisory lock key");
     if (!held) saved.delete(client);
@@ -183,7 +186,7 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
     const reserved = new Set([...transactions.values()].filter((entry) => entry.timer).map((entry) => entry.client));
     // Take no new work from here on, or interrupted work could be recorded as failed for good.
     // Interrupted work can run again after a restart, so the server waits for its queue before it closes the database.
-    const ended = Promise.all([pool?.end(), reservedPool?.end()]);
+    const ended = Promise.all([pool?.end(), reservedPool?.end(), lockPool?.end()]);
     // Forget the work before undoing it: a commit that arrives later must fail, not report a save that was rolled back.
     for (const { timer } of transactions.values()) clearTimeout(timer);
     // An unlock still running must not release its connection too.
@@ -201,7 +204,7 @@ async function execute(request: Request): Promise<Record<string, unknown>> {
     }));
     await ended;
     pool = undefined;
-    reservedPool = undefined;
+    reservedPool = lockPool = undefined;
     if (dropSchemaOnClose && testSchema && databaseUrl) {
       await administer(databaseUrl, (admin) => admin.query(clone
         ? `DROP DATABASE IF EXISTS "${clone}" WITH (FORCE)`

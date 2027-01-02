@@ -1,6 +1,6 @@
 import type { AppDatabase } from "../shared/db";
 import type { WhatsAppInboundWebhookEvent, WhatsAppOutboundMessage } from "../shared/whatsapp-contracts";
-import { ADMIN_STEP_UP_CTA, adminVerifyPath, createAdminAuthChallenge, isAdminUser } from "./admin-auth";
+import { adminSignInText, adminVerifyPath, createAdminAuthChallenge, isAdminUser } from "./admin-auth";
 import { findUserByPhoneNumber } from "./commerce";
 
 /** An exact command, never read out of a longer sentence: it hands out staff access. */
@@ -33,9 +33,7 @@ export async function answerAdminSignIn(db: AppDatabase, input: {
     if (await transaction.queryOne("SELECT id FROM admin_auth_challenges WHERE id = $1", [challengeId])) return;
     const challenge = await createAdminAuthChallenge(transaction, user.phoneNumber, challengeId);
     const url = new URL(adminVerifyPath(challenge), appUrl).toString();
-    const { body, buttonText } = ADMIN_STEP_UP_CTA;
-    await input.send(transaction, challenge.id, { toPhoneNumber: challenge.phoneNumber, messageType: "interactive", body,
-      interactive: { type: "cta_url", body, buttonText, url } });
+    await input.send(transaction, challenge.id, { toPhoneNumber: challenge.phoneNumber, messageType: "text", body: adminSignInText(url) });
   });
   return true;
 }

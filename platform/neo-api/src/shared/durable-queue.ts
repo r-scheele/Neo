@@ -117,43 +117,43 @@ export async function receiveInboxEvent<T, TEventType extends string = InboxEven
   providerSequence?: string; payload: T; payloadHashSource?: string; traceId?: string; now?: string; maxAttempts?: number;
   /** Stores a receipt that needs no work as already completed, so no worker claims it. */
   completed?: { outcome: string; result: unknown };
+  /** A row another table keeps for this event, written from `inserted` by the same statement. */
+  alongside?: { params: unknown[]; insert: (firstParameter: number) => string };
 }): Promise<{ event: InboxEvent<T, TEventType>; duplicate: boolean }> {
   const now = input.now ?? new Date().toISOString();
-  const existing = await db.queryOne<InboxRow>("SELECT * FROM inbox_events WHERE provider = $1 AND event_type = $2 AND provider_event_id = $3", [input.provider, input.eventType, input.providerEventId]);
-  if (existing) return { event: mapInbox(existing) as InboxEvent<T, TEventType>, duplicate: true };
-
-  try {
-    return await db.transaction(async (transaction) => {
-      const duplicate = await transaction.queryOne<InboxRow>("SELECT * FROM inbox_events WHERE provider = $1 AND event_type = $2 AND provider_event_id = $3", [input.provider, input.eventType, input.providerEventId]);
-      if (duplicate) return { event: mapInbox(duplicate) as InboxEvent<T, TEventType>, duplicate: true };
-      const payloadJson = canonicalJson(input.payload);
-      const receipt = await transaction.queryOne<{ next: number }>(
-        "UPDATE queue_sequences SET next_value = next_value + 1 WHERE name = 'inbox_receipt' RETURNING next_value - 1 AS next",
-      );
-      if (!receipt) throw new Error("Inbox receipt sequence is unavailable.");
-      const id = randomUUID();
-      const traceId = newExecutionTraceId();
-      await transaction.execute(
-        `INSERT INTO inbox_events (
-          id, tenant_id, domain, event_contract_version, provider, event_type, provider_event_id, conversation_key, occurred_at, provider_sequence, receipt_order,
-          payload_json, payload_hash, status, attempts, max_attempts, next_attempt_at, trace_id, created_at, updated_at,
-          completed_at, outcome, result_json
-        ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $19, 0, $14, $15, $16, $17, $18, $20, $21, $22)`,
-        [id, input.tenantId ?? "neo", input.domain ?? "commerce", input.eventContractVersion ?? "neo-commerce-provider-events-v1",
-          input.provider, input.eventType, input.providerEventId, input.conversationKey, input.occurredAt ?? now,
-          input.providerSequence ?? null, receipt.next, payloadJson, sha256(input.payloadHashSource ?? payloadJson), input.maxAttempts ?? 8, now, traceId, now, now,
-          input.completed ? "completed" : "pending", input.completed ? now : null, input.completed?.outcome ?? null,
-          input.completed ? canonicalJson(input.completed.result) : null],
-      );
-      const event = await getInboxEvent<T, TEventType>(transaction, id);
-      return { event, duplicate: false };
-    });
-  } catch (error) {
+  const payloadJson = canonicalJson(input.payload);
+  const params = [
+    input.provider, input.eventType, input.providerEventId, randomUUID(), input.tenantId ?? "neo", input.domain ?? "commerce",
+    input.eventContractVersion ?? "neo-commerce-provider-events-v1", input.conversationKey, input.occurredAt ?? now, input.providerSequence ?? null,
+    payloadJson, sha256(input.payloadHashSource ?? payloadJson), input.completed ? "completed" : "pending", input.maxAttempts ?? 8, now, newExecutionTraceId(),
+    input.completed ? now : null, input.completed?.outcome ?? null, input.completed ? canonicalJson(input.completed.result) : null,
+  ];
+  // Every receipt takes its number from one row, which stays locked until the commit so that numbers become
+  // visible in order. One statement keeps that wait to a single trip and stores all of the receipt or none.
+  const store = async () => (await db.query<InboxRow & { stored_before: boolean }>(
+    `WITH existing AS (
+       SELECT * FROM inbox_events WHERE provider = $1 AND event_type = $2 AND provider_event_id = $3
+     ), receipt AS (
+       UPDATE queue_sequences SET next_value = next_value + 1
+       WHERE name = 'inbox_receipt' AND NOT EXISTS (SELECT 1 FROM existing) RETURNING next_value - 1 AS next
+     ), inserted AS (
+       INSERT INTO inbox_events (
+         provider, event_type, provider_event_id, id, tenant_id, domain, event_contract_version, conversation_key, occurred_at, provider_sequence,
+         receipt_order, payload_json, payload_hash, status, attempts, max_attempts, next_attempt_at, trace_id, created_at, updated_at,
+         completed_at, outcome, result_json
+       ) SELECT $1, $2, $3, $4, $5, $6, $7, $8, $9, $10, receipt.next, $11, $12, $13, 0, $14, $15, $16, $15, $15, $17, $18, $19 FROM receipt
+       RETURNING *
+     )${input.alongside ? `, alongside AS (${input.alongside.insert(params.length + 1)})` : ""}
+     SELECT *, FALSE AS stored_before FROM inserted UNION ALL SELECT *, TRUE FROM existing`,
+    [...params, ...input.alongside?.params ?? []],
+  ))[0];
+  // A copy that arrived at the same moment can win the unique insert; the second pass reads the stored winner.
+  const row = await store().catch((error: unknown) => {
     if (!isUniqueViolation(error)) throw error;
-    const duplicate = await db.queryOne<InboxRow>("SELECT * FROM inbox_events WHERE provider = $1 AND event_type = $2 AND provider_event_id = $3", [input.provider, input.eventType, input.providerEventId]);
-    if (!duplicate) throw error;
-    return { event: mapInbox(duplicate) as InboxEvent<T, TEventType>, duplicate: true };
-  }
+    return store();
+  });
+  if (!row) throw new Error("Inbox receipt sequence is unavailable.");
+  return { event: mapInbox(row) as InboxEvent<T, TEventType>, duplicate: row.stored_before };
 }
 
 type OutboxCommandInput<T, TCommandType extends string = OutboxCommandType> = {
@@ -418,6 +418,10 @@ export const REPLY_PRIORITY = 50;
 const REPLY_TURNS = 5;
 let outboxClaims = 0;
 
+/**
+ * Claims the next due command. Commands of one aggregate run in order, and an unresolved one holds back the later ones. A courier quote does not
+ * wait for payment requests: its handler needs a paid order, and an old request that was skipped or lost its answer says nothing about that.
+ */
 export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, options: {
   now?: string; leaseMs?: number; includeScheduledActions?: boolean; browserWorkspaceId?: string; includeNotifications?: boolean | ItemAlertScope; includeTaskWakes?: boolean;
   /** Aggregates and people the other lanes of this process hold. When given, the claim also keeps clear of other processes. */
@@ -468,6 +472,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
                    AND COALESCE(earlier.error_type IN ('ProviderOutcomeClosedUnknown', 'ErasedAttemptClosedUnknown'), FALSE)
                  )))
                AND NOT (command.command_type = 'whatsapp_send' AND earlier.status = 'dead_letter')
+               AND NOT (command.command_type = 'logistics_quote' AND earlier.command_type = 'payment_initialize')
                AND NOT (earlier.status = 'reconciling' AND ${sentOnce("earlier")} AND earlier.response_json::jsonb ->> 'homesMatchAlertSend' IS NULL)
                -- Alerts of one search about different homes do not depend on each other, so one with an unknown outcome waits alone.
                -- So does a refused one about which WhatsApp sent a receipt. Its queue entry stays as it is, for staff and for the operations scan.
@@ -553,6 +558,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
            AND NOT (earlier.status = 'pending' AND earlier.next_attempt_at > $1)
            AND NOT (earlier.status = 'dead_letter' AND earlier.reconciliation_status = 'failed')
            AND NOT (command.command_type = 'whatsapp_send' AND earlier.status = 'dead_letter')
+           AND NOT (command.command_type = 'logistics_quote' AND earlier.command_type = 'payment_initialize')
            AND NOT (earlier.status = 'reconciling' AND ${sentOnce("earlier")})
            AND NOT ${HELD_BY_ANOTHER_LANE_UNKNOWN}
        )

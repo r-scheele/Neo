@@ -1,5 +1,9 @@
+import { randomUUID } from "node:crypto";
+import { readChatDraft, updateChatDraft, invalidChatDraftFields } from "../../../platform/neo-api/src/commerce/chat-item-draft";
+import type { ChatMetadata } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
+import { parseLocalMoney } from "../../../platform/neo-api/src/shared/local-values";
 import { getPublicPersonalItem, eligibleOwner, type PersonalItemFacts } from "../../../platform/neo-api/src/commerce/personal-items";
-import { readSubmission, type Submission } from "../../../platform/neo-api/src/commerce/owner-publication";
+import { PublicationError, readSubmission, type Submission } from "../../../platform/neo-api/src/commerce/owner-publication";
 import { formatNaira } from "../../../platform/neo-api/src/homes/homes-costs";
 import type { AppDatabase } from "../../../platform/neo-api/src/shared/db";
 import { canonicalEntryFromVerifiedRoute, canonicalParticipantPhoneKeyOf, resolveCanonicalParticipant } from "../../../platform/neo-api/src/shared/identity";
@@ -7,7 +11,7 @@ import { WHATSAPP_PRESENTATION_LIMITS as L } from "../../../platform/neo-api/src
 import type { WhatsAppInboundWebhookEvent } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
 import type { PrivateReply } from "./private-presentation";
 
-// The sender's own drafts and listings, read only. A tap or a number carries no authority: ownership is read again.
+// The sender's own drafts and listings. A tap or a number carries no authority: ownership is read again.
 
 // Whole messages only, so a sentence that merely mentions an item stays with its own workflow.
 const ALL = /^(?:(?:please|abeg)[, ]+)?(?:(?:can you |could you )?(?:show|see|view|list|check)(?: me)? |what(?:['’]s| is| are) )?(?:all )?my (?:personal )?(?:listings?|drafts?|items?(?: for sale)?)(?:[, ]+(?:please|abeg))?$|^what am i selling$/i;
@@ -16,17 +20,28 @@ const REFERENCE = /^listing:([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-
 const back = { id: "listing:all", title: "My listings" };
 const unavailable = "I can’t show your listings here. Nothing was changed.";
 
-export type ListingIntent = { view: "all" } | { view: "item"; reference: string } | { view: "number"; number: number; title?: string };
+type PriceState = NonNullable<ChatMetadata["listingPrice"]>;
+const confirmPrice = "Confirm price";
+const keepPrice = "Keep old price";
+export type ListingIntent = { view: "price"; amount: string } | { view: "confirm" | "keep"; id?: string } | { view: "all" } | { view: "item"; reference: string } | { view: "number"; number: number; title?: string };
 
-export function listingIntent(event: WhatsAppInboundWebhookEvent): ListingIntent | undefined {
+export function listingIntent(event: WhatsAppInboundWebhookEvent, previous?: PriceState): ListingIntent | undefined {
   if (event.forwarded) return;
   const body = event.body?.trim().replace(/\s+/g, " ") ?? "";
   if (event.messageType === "interactive") {
+    const action = /^listing:(confirm|keep):([a-f0-9-]+)$/.exec(body);
+    if (action) return { view: action[1] === "confirm" ? "confirm" : "keep", id: action[2] };
     const reference = REFERENCE.exec(body)?.[1];
     return body === back.id ? { view: "all" } : reference ? { view: "item", reference } : undefined;
   }
   if (event.messageType !== "text") return;
   const text = body.replace(/[\s.?!]+$/, "");
+  if (previous && !event.quotedMessageId) {
+    const amount = /^(?:please )?(?:make|set|change|update) (?:the |its )?price (?:to )?(.+)$/i.exec(text)?.[1];
+    if (amount) return { view: "price", amount };
+    if (previous.review && text.toLowerCase() === confirmPrice.toLowerCase()) return { view: "confirm" };
+    if (previous.review && text.toLowerCase() === keepPrice.toLowerCase()) return { view: "keep" };
+  }
   if (ALL.test(text)) return { view: "all" };
   const number = NUMBER.exec(text)?.[1];
   if (number) return { view: "number", number: Number(number) };
@@ -36,7 +51,7 @@ export function listingIntent(event: WhatsAppInboundWebhookEvent): ListingIntent
   if (titled) return { view: "number", number: Number(titled), title };
 }
 
-type Row = { number: number; reference: string; state: string; facts: Partial<PersonalItemFacts>; web: boolean };
+type Row = { revision: number | null; number: number; reference: string; state: string; facts: Partial<PersonalItemFacts>; web: boolean };
 type Shown = Row & { name: string; status: string; note?: string };
 
 const clean = (value: string | undefined, fallback: string) => value?.replace(/\s+/g, " ").trim().slice(0, 80) || fallback;
@@ -54,7 +69,7 @@ function ownItems(tx: AppDatabase, userId: string, tenantId: string) {
        SELECT i.reference, row_number() OVER (ORDER BY v.recorded_at NULLS FIRST, i.reference)::int AS number
        FROM neo_personal_items i LEFT JOIN neo_personal_item_versions v ON v.reference = i.reference AND v.version = 1
        WHERE i.participant_id = $1)
-     SELECT n.number, i.reference, COALESCE(i.web_facts, i.facts) AS facts, s.id IS NOT NULL AS web,
+     SELECT n.number, s.revision, i.reference, COALESCE(i.web_facts, i.facts) AS facts, s.id IS NOT NULL AS web,
        CASE WHEN i.state IN ('published','paused') AND i.expires_at <= clock_timestamp() THEN 'expired' ELSE i.state END AS state
      FROM numbered n JOIN neo_personal_items i ON i.reference = n.reference
        LEFT JOIN personal_web_submissions s ON s.reference = i.reference AND s.user_id = i.participant_id
@@ -109,10 +124,10 @@ function detail(item: Shown, ownerEntry?: string): PrivateReply {
   return { body: lines.join("\n"), choices: [back] };
 }
 
-/** Undefined when the message is not about the sender's listings. Writes nothing. */
+/** Only a confirmed, current chat draft price can be written. */
 export async function listingView(tx: AppDatabase, event: WhatsAppInboundWebhookEvent, userId: string,
-  ownerEntry?: string): Promise<PrivateReply | undefined> {
-  const intent = listingIntent(event);
+  ownerEntry?: string, turn?: { now: string; previous?: PriceState; next?: PriceState }): Promise<PrivateReply | undefined> {
+  const intent = listingIntent(event, turn?.previous);
   if (!intent) return;
   const route = event.channelRoute;
   if (!route?.enabled || route.domain !== "commerce" || route.channel !== "whatsapp") return { body: unavailable };
@@ -123,15 +138,55 @@ export async function listingView(tx: AppDatabase, event: WhatsAppInboundWebhook
   }
   const rows = await ownItems(tx, userId, route.tenantId);
 
-  if (intent.view !== "all") {
+  const previous = turn?.previous;
+  const now = Date.parse(turn?.now ?? "");
+  const stale = { body: "Please open My listings again. Nothing was changed.", choices: [back] };
+  if (intent.view === "price" || intent.view === "confirm" || intent.view === "keep") {
+    if (!turn || !previous || previous.userId !== userId || previous.tenantId !== route.tenantId
+      || previous.routeId !== route.routeId || previous.expiresAt <= now) return stale;
+    const { target, review } = previous;
+    if (!target) return { body: "Which listing? Open a private draft by number, then send the price again.", choices: [back] };
+    const row = rows.find(r => r.reference === target.reference && r.revision === target.version);
+    const draft = row && await readChatDraft(tx, userId, target.reference);
+    if (!row || !draft || draft.version !== target.version) return stale;
+    if (intent.view === "price") {
+      const parsed = parseLocalMoney(intent.amount, { declaredCurrency: true });
+      const priceKobo = parsed.ok && parsed.value.qualifier === "exact" && !parsed.value.period ? parsed.value.minorUnits : undefined;
+      if (!priceKobo || invalidChatDraftFields({ priceKobo }).length) {
+        turn.next = { ...previous, review: undefined };
+        return { body: "Please send one price, for example “Set the price to ₦370,000”." };
+      }
+      const id = randomUUID();
+      turn.next = { ...previous, review: { id, priceKobo } };
+      return { body: `Listing ${row.number} · ${nameOf(row)}: change the private draft from ${price(row.facts.priceKobo)} to ${price(priceKobo)}? Nothing will be published. Reply “Confirm price” or “Keep old price”.`,
+        choices: [{ id: "listing:confirm:" + id, title: confirmPrice }, { id: "listing:keep:" + id, title: keepPrice }] };
+    }
+    if (!review || (intent.id && intent.id !== review.id)) return stale;
+    if (intent.view === "keep") return { body: "Kept the old price. Nothing was changed." };
+    try {
+      await updateChatDraft(tx, context, userId, { ...target, fields: { priceKobo: review.priceKobo } });
+    } catch (error) {
+      if (error instanceof PublicationError && ["stale", "unavailable"].includes(error.code)) return stale;
+      throw error;
+    }
+    return { body: `Updated ${nameOf(row)} to ${price(review.priceKobo)}. Your draft is still private.`, choices: [back] };
+  }
+  function remember(row?: Row) {
+    if (!turn) return;
+    turn.next = { userId, tenantId: route!.tenantId, routeId: route!.routeId, expiresAt: now + 15 * 60_000,
+      target: row?.state === "draft" && row.revision != null ? { reference: row.reference, version: row.revision } : undefined };
+  }
+  if (intent.view === "item" || intent.view === "number") {
     const row = rows.find(row => intent.view === "number" ? row.number === intent.number : row.reference === intent.reference);
     if (intent.view === "number" && intent.title !== undefined && (!row || rowTitle(row.number, nameOf(row)) !== intent.title)) return;
+    if (row) remember(row);
     return row ? detail(await describe(tx, userId, row), ownerEntry)
       : { body: "I can’t find that one among your listings. Nothing was changed.", choices: [back] };
   }
   if (!rows.length) {
     return { body: "I don’t have a saved draft or listing for you." + (ownerEntry ? `\nYou can add one here: ${ownerEntry}` : "") };
   }
+  remember(rows.length === 1 ? rows[0] : undefined);
   const first = Math.max(0, rows.length - L.listRows);
   const shown: Shown[] = [];
   for (const row of rows.slice(first)) shown.push(await describe(tx, userId, row));

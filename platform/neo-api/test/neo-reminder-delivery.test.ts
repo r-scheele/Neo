@@ -297,24 +297,29 @@ test("a deployment without a current no-charge confirmation composes nothing tha
   assert.equal(await composed.available(staging, phone), false);
   const { recordProviderCertification, requiredCertificationChecks } = await import("../src/shared/provider-certification");
   const at = new Date(now).toISOString();
-  await recordProviderCertification(f.db, {
+  const certify = (expiresAt: string) => recordProviderCertification(f.db, {
     actor: { actorType: "system", actorId: "fixture" }, target, idempotencyKey: randomUUID(),
-    startedAt: at, completedAt: at, expiresAt: new Date(now + hour).toISOString(),
+    startedAt: at, completedAt: at, expiresAt,
     checks: requiredCertificationChecks("whatsapp").map(name => ({ name, status: "passed", observedAt: at, evidence: { drill: name } })),
   });
   const due = new Date(now + 120000).toISOString();
+  const earlier = new Date(now + 60000).toISOString();
+  await certify(due);
   const budget = (estimatedMinor: number | null) => f.db.transaction(tx => composed.runtime.hasBudget!(tx,
     [{ eventType: "reminder", participantId: f.participantId, routeId: route.routeId } as NotificationIntent],
     { estimatedMinor, currency: "NGN" }, at));
   assert.equal(await budget(null), false);
   assert.equal(await budget(7), false);
-  assert.equal(await composed.available(staging, phone, due), false);
+  assert.equal(await composed.available(staging, phone, earlier), false);
   await f.db.execute(
     `INSERT INTO neo_cost_rates (id, provider, product, model, operation, market, category, unit, currency, effective_at,
        tiers, monthly_free_units, source_url, verified_on, confidence, expires_at)
      VALUES ($1,'meta','whatsapp','','send','NG','service','message','NGN',$2,$3::jsonb,0,
        'https://pricing.example.test/rates',$4,'verified',$5)`,
     [randomUUID(), at, JSON.stringify([{ from: "0", minorPerUnit: "0" }]), at.slice(0, 10), new Date(now + 300000).toISOString()]);
+  assert.equal(await composed.available(staging, phone, due), false,
+    "The route certification must still be valid when the reminder is due");
+  await certify(new Date(now + hour).toISOString());
   assert.equal(await composed.available(staging, phone, due), true);
   assert.equal(await budget(0), true);
   assert.equal(await composed.available(staging, phone, new Date(now + 360000).toISOString()), false);

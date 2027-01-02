@@ -742,11 +742,12 @@ function redactTraceValue(value: unknown): unknown {
 
 export function redactConversationText(value: string): string {
   return value
-    .replace(/[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi, "[redacted-email]")
+    // Takes each run of address characters once. Looking for "@" from every character of a long run froze the server.
+    .replace(/[A-Z0-9._%+-]+(@[A-Z0-9.-]+\.[A-Z]{2,})?/gi, (run, domain?: string) => domain ? "[redacted-email]" : run)
     .replace(/(?:\+?234|0)[\s()-]*[789][\d\s()-]{8,12}/g, "[redacted-phone]")
     .replace(/\b\d{10}\b/g, "[redacted-account]")
     .replace(/\b\d{11}\b/g, "[redacted-id]")
-    .replace(/\b(?:token|code|otp)\s*[:=]?\s*[A-Za-z0-9_-]{6,}\b/gi, "[redacted-secret]");
+    .replace(/\b(?:token|code|otp)\s*(?:[:=]\s*)?[A-Za-z0-9_-]{6,}\b/gi, "[redacted-secret]");
 }
 
 function maskPhoneNumber(value: string): string {

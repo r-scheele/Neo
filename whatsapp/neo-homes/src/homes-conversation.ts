@@ -555,7 +555,7 @@ export function parseRent(value: string): { rentMinorUnits: number; rentPeriod: 
 
 function parseUpfrontPeriods(value: string, rentPeriod?: "monthly" | "annual"): number | undefined {
   if (/^unknown$/i.test(value.trim())) return 0;
-  const match = value.trim().match(/^(\d+)\s*(months?|years?|periods?)?(?:\s+(?:of rent\s+)?upfront)?$/i);
+  const match = value.trim().match(/^(\d+)(?:\s*(months?|years?|periods?))?(?:\s+(?:of rent\s+)?upfront)?$/i);
   if (!match) return undefined;
   if (match[2] && !/^period/i.test(match[2]) && (rentPeriod === "monthly" ? !/^month/i.test(match[2]) : !/^year/i.test(match[2]))) return undefined;
   const periods = Number(match[1]);
@@ -591,7 +591,7 @@ const connector = new RegExp(String.raw`^(?=(${leading}))\1(?:${trailing}+$)?|(?
 
 function feeLabel(value: string): string {
   value = maskFeeCounts(value);
-  const tidy = (part: string) => maskPeriods(part.replace(uncertaintyTail, "")).replace(feeTerms, " ").replace(connector, "").replace(/\s+/g, " ").trim().slice(0, 100);
+  const tidy = (part: string) => maskPeriods(part.replace(uncertaintyTail, "")).replace(feeTerms, " ").replace(/\s+/g, " ").replace(connector, "").replace(/\s+/g, " ").trim().slice(0, 100);
   const first = localMoneyTokens(value)[0];
   const written = first && /^[a-z]/i.test(first[0]) && !/\d/.test(first[0]) ? first : undefined;
   const name = written ? tidy(value.slice(0, written.index)) || tidy(value.slice(written.index + written[0].length))

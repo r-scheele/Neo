@@ -2,7 +2,9 @@ import assert from "node:assert/strict";
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
 import test from "node:test";
 
+import type { AppDatabase } from "../src/shared/db";
 import type { RuntimeEnv } from "../src/shared/env";
+import { createCertifiedUploadStorage, type ProviderCertificationGate } from "../src/shared/provider-certification";
 import { createMinioCanaryStorageFromEnv, createUploadStorageFromEnv } from "../src/shared/uploads";
 
 async function withStorageServer(
@@ -111,4 +113,95 @@ test("private upload initialization never treats denied bucket access as a missi
     await assert.rejects(storage.put("private.png", { contentType: "image/png", data: Buffer.from("private") }));
   });
   assert.deepEqual(methods, ["HEAD"]);
+});
+
+test("reading a part of a private file asks storage for that part only, also through the certified storage", async () => {
+  const bytes = Buffer.from("0123456789");
+  const asked: (string | undefined)[] = [];
+  await withStorageServer(async (req, res) => {
+    if (req.method === "HEAD") { res.writeHead(200).end(); return; }
+    asked.push(req.headers.range);
+    const [, start, end] = /^bytes=(\d+)-(\d+)$/.exec(req.headers.range ?? "")!;
+    res.writeHead(206, { "content-range": `bytes ${start}-${end}/${bytes.length}` }).end(bytes.subarray(Number(start), Number(end) + 1));
+  }, async env => {
+    const storage = createCertifiedUploadStorage({} as AppDatabase, createUploadStorageFromEnv(env), {} as ProviderCertificationGate);
+    assert.deepEqual(await storage.getRange!("walk.mp4", 2, 4, 10), Buffer.from("234"));
+  });
+  assert.deepEqual(asked, ["bytes=2-4"]);
+});
+
+test("a part from storage is used only when it is exactly the part and the file size that were asked for", { timeout: 60_000 }, async () => {
+  const wrong: [string, number, Record<string, string>, string][] = [
+    ["whole file, range ignored", 200, {}, "0123456789"],
+    ["no range named", 206, {}, "234"],
+    ["other bytes, same length", 206, { "content-range": "bytes 3-5/10" }, "345"],
+    ["start of the file, same length", 206, { "content-range": "bytes 0-2/10" }, "012"],
+    ["other end", 206, { "content-range": "bytes 2-5/10" }, "234"],
+    ["other file size", 206, { "content-range": "bytes 2-4/11" }, "234"],
+    ["unknown file size", 206, { "content-range": "bytes 2-4/*" }, "234"],
+    ["no file size", 206, { "content-range": "bytes 2-4" }, "234"],
+    ["not satisfied form", 206, { "content-range": "bytes */10" }, "234"],
+    ["backwards", 206, { "content-range": "bytes 4-2/10" }, "234"],
+    ["other unit", 206, { "content-range": "items 2-4/10" }, "234"],
+    ["request form", 206, { "content-range": "bytes=2-4/10" }, "234"],
+    ["more behind it", 206, { "content-range": "bytes 2-4/10, bytes 5-7/10" }, "234"],
+    ["not numbers", 206, { "content-range": "bytes a-b/c" }, "234"],
+    ["empty", 206, { "content-range": "" }, "234"],
+    ["right name, one byte too many", 206, { "content-range": "bytes 2-4/10" }, "2345"],
+    ["right name, one byte too few", 206, { "content-range": "bytes 2-4/10" }, "23"],
+  ];
+  for (const chunked of [false, true]) for (const [name, status, headers, body] of wrong) {
+    await withStorageServer(async (req, res) => {
+      if (req.method === "HEAD") { res.writeHead(200).end(); return; }
+      res.writeHead(status, { ...headers, ...(chunked ? {} : { "content-length": String(body.length) }) });
+      res.write(body); res.end();
+    }, async env => { assert.equal(await createUploadStorageFromEnv(env).getRange!("walk.mp4", 2, 4, 10), undefined, `${name}${chunked ? ", chunked" : ""}`); });
+  }
+});
+
+test("storage that sends more than the part is stopped, not read to the end", { timeout: 60_000 }, async () => {
+  const size = 16_000_000, asked = 1_000_000;
+  for (const [name, headers] of [["without a length", {}], ["with a larger length", { "content-length": "400000000" }]] as const) {
+    let sent = 0, closed: () => void = () => undefined;
+    const stopped = new Promise<string>(resolve => { closed = () => resolve("stopped"); });
+    await withStorageServer(async (req, res) => {
+      if (req.method === "HEAD") { res.writeHead(200).end(); return; }
+      res.on("close", closed);
+      res.writeHead(206, { "content-range": `bytes 0-${asked - 1}/${size}`, ...headers });
+      const chunk = Buffer.alloc(65_536);
+      while (!res.destroyed && sent < 400_000_000) { sent += chunk.length; if (!res.write(chunk)) await Promise.race([new Promise(resolve => res.once("drain", resolve)), stopped]); }
+    }, async env => {
+      assert.equal(await createUploadStorageFromEnv(env).getRange!("walk.mp4", 0, asked - 1, size), undefined, name);
+      assert.equal(await Promise.race([stopped, new Promise(resolve => setTimeout(resolve, 5_000, "still sending").unref())]), "stopped", name);
+    });
+    // What the sockets of both sides hold comes on top of the part itself.
+    assert.ok(sent < 20_000_000, `${name}: ${sent} bytes sent`);
+  }
+});
+
+test("a read from storage ends when the person it is for has gone", { timeout: 60_000 }, async () => {
+  for (const stall of ["before the answer", "in the middle"]) {
+    let asked = 0, open = 0, entered: () => void = () => undefined;
+    await withStorageServer(async (req, res) => {
+      if (req.method === "HEAD") { res.writeHead(200).end(); return; }
+      asked += 1; open += 1; res.on("close", () => { open -= 1; });
+      if (stall === "in the middle") { res.writeHead(req.headers.range ? 206 : 200, { "content-length": "3000", ...(req.headers.range ? { "content-range": "bytes 0-2999/9000" } : {}) }); res.write(Buffer.alloc(100)); }
+      entered();
+    }, async env => {
+      const storage = createCertifiedUploadStorage({} as AppDatabase, createUploadStorageFromEnv(env), {} as ProviderCertificationGate);
+      for (const [name, read] of [["part", (signal: AbortSignal) => storage.getRange!("walk.mp4", 0, 2_999, 9_000, signal)], ["whole", (signal: AbortSignal) => storage.get("walk.mp4", signal)]] as const) {
+        const gone = new AbortController(), arrived = new Promise<void>(resolve => { entered = resolve; });
+        const result = read(gone.signal).then(() => "read", () => "ended");
+        await arrived; await new Promise(resolve => setTimeout(resolve, 50));
+        assert.equal(open, 1, `${name} ${stall}`);
+        gone.abort();
+        assert.equal(await Promise.race([result, new Promise(resolve => setTimeout(resolve, 1_000, "still waits").unref())]), "ended", `${name} ${stall}`);
+        for (let turn = 0; open > 0 && turn < 100; turn++) await new Promise(resolve => setTimeout(resolve, 10));
+        assert.equal(open, 0, `${name} ${stall}: the connection to storage is closed`);
+      }
+      assert.equal(asked, 2, "an ended read is not tried again");
+      await assert.rejects(storage.getRange!("walk.mp4", 0, 2_999, 9_000, AbortSignal.abort()));
+      assert.equal(asked, 2, "nothing is asked for someone who has already gone");
+    });
+  }
 });

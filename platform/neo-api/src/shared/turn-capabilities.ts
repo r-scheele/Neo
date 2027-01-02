@@ -8,7 +8,7 @@ import { SEMANTIC_TURN_DELTA_VERSION } from "./conversation-policy";
 import type { ConversationIntentType, ConversationToolName } from "./conversation-state";
 
 export const TURN_CAPABILITY_IDS = [
-  "conversation", "human_support", "privacy", "homes", "reminders", "activities", "shopping", "checkout", "pending_payment", "saved_items", "orders", "reorder",
+  "conversation", "human_support", "privacy", "homes", "reminders", "activities", "shopping", "shown_photo", "checkout", "pending_payment", "saved_items", "orders", "reorder",
   "sell_item", "shop", "shop_attention", "creator_payouts", "shopping_closed",
 ] as const;
 export type TurnCapabilityId = (typeof TURN_CAPABILITY_IDS)[number];
@@ -30,6 +30,8 @@ export type TurnCapabilityContext = {
   savedItems?: boolean;
   /** The list of shop work that needs attention is switched on. */
   shopAttention?: boolean;
+  /** They sent a photo on this number a little earlier, and it can still be looked at. */
+  shownPhoto?: boolean;
   /** An order of theirs is waiting for payment in this chat. */
   paymentPending?: boolean;
 };
@@ -88,13 +90,13 @@ export const TURN_CAPABILITIES: Record<TurnCapabilityId, Capability> = {
     guidance: "A privacy deletion request uses intent privacy_request, goal type privacy_deletion_intake, exactly one confirm dialogue act, no constraints, active_goal, and only record_privacy_request; it records intake for the verified subject and never claims deletion is complete. ",
   },
   homes: {
-    does: "Look for a home to rent, return to a rental search they already have, change it, leave it for later, or be told when one turns up.",
+    does: "Look for a home to rent, return to a rental search they already have, change it, stop it, leave it for later, or be told when one turns up.",
     requires: ["area", "bedrooms", "yearly rent limit"], optional: ["an estate or other preference"],
     available: (context) => Boolean(context.homes),
-    permission: "The verified sender, for their own searches.", confirmation: "Saving a search, changing it and turning alerts on are each confirmed.",
+    permission: "The verified sender, for their own searches.", confirmation: "Saving a search, changing it, stopping it and turning alerts on are each confirmed.",
     returns: "Published listings that match, or that there are none.", recovery: "Keep the search and say what is missing.", cost: noCost, controls: "Buttons and lists.",
-    intents: ["unknown"], purposes: ["resume_home", "leave_home", "change_home", "request_home_alert"],
-    guidance: "Renting a home is never shopping: a message about a flat, house, apartment, rent or an area to live in uses intent unknown, with purpose resume_home to return to, check or ask for news of a rental search now, leave_home to put one aside and come back to it another time without cancelling it or touching its alerts, change_home to give, correct or change the area, bedrooms or yearly rent of a home openItems shows, or request_home_alert to be told about future rentals. ",
+    intents: ["unknown"], purposes: ["resume_home", "leave_home", "change_home", "stop_home", "request_home_alert"],
+    guidance: "Renting a home is never shopping: a message about a flat, house, apartment, rent or an area to live in uses intent unknown, with purpose resume_home to return to, check or ask for news of a rental search now, leave_home to put one aside and come back to it another time without cancelling it or touching its alerts, change_home to give, correct or change the area, bedrooms or yearly rent of a home openItems shows, stop_home when they no longer want Neo to look for a home openItems shows or message them about it, such as having found one, or request_home_alert to be told about future rentals. ",
   },
   reminders: {
     does: "Remind the person of something at a time.",
@@ -196,6 +198,16 @@ export const TURN_CAPABILITIES: Record<TurnCapabilityId, Capability> = {
     cost: noCost, controls: "Buttons.",
     intents: ["seller_registration", "product_creation"],
     guidance: "Use product_creation only when the person wants to sell or list one specific item of their own, and seller_registration only when they ask to open a shop or start selling without naming an item. Wanting to buy, asking someone to sell to them, asking a selling price, or needing something for a shop, business or customers is not selling. Someone who asks Neo for the orders, customers or payouts of a shop you were not told they have also gets seller_registration, so the backend can say plainly that there is no shop here. ",
+  },
+  shown_photo: {
+    does: "Look again at the photo they sent a little earlier, to find, compare or price what it shows.",
+    requires: [], optional: ["colour", "budget", "shop"],
+    available: (context) => context.commerceEnabled && Boolean(context.shownPhoto),
+    permission: "The verified sender, for their own recent photo on this number.", confirmation: "None. It changes nothing.",
+    returns: "An answer that has looked at the photo.", recovery: "Answer the words alone.",
+    cost: noCost, controls: "Text.",
+    intents: ["buyer_discovery"],
+    guidance: "This person sent a photo a little earlier. Use buyer_discovery with aboutPhoto true when they want to find, compare or price what the photo shows, or carry on a search for it, in any wording: similar ones, another colour, cheaper ones, where to get it. Set aboutPhoto false when they refuse the photo in any wording, such as leave my picture out of it or not the one I sent, and when they name something else, ask about a link instead, want to sell, or change the subject. ",
   },
   shop: {
     does: "Run the shop they own on Neo: its stock, orders, customers, payouts and verification.",
