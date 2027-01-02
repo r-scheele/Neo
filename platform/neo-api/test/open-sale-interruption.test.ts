@@ -27,10 +27,10 @@ const OUT_OF_DATE = /out of date/;
 const photos: string[] = [];
 let receiptOrder = 0;
 
-async function send(phone: string, body: string, options: { tap?: boolean; image?: boolean; signIn?: boolean; queued?: boolean; form?: boolean; event?: Partial<WhatsAppInboundWebhookEvent>; plan?: Partial<ConversationPlan>; assist?: ConversationPlanner["assist"] } = {}) {
+async function send(phone: string, body: string, options: { tap?: boolean; image?: boolean; signIn?: boolean; queued?: boolean; form?: boolean; event?: Partial<WhatsAppInboundWebhookEvent>; plan?: Partial<ConversationPlan>; onPlan?: () => void; assist?: ConversationPlanner["assist"] } = {}) {
   const eventId = randomUUID();
   const planner: ConversationPlanner = { ...mockConversationPlanner, ...(options.plan
-    ? { plan: input => ({ ...(mockConversationPlanner.plan(input) as ConversationPlan), ...options.plan }) } : {}), ...(options.assist ? { assist: options.assist } : {}) };
+    ? { plan: input => (options.onPlan?.(), { ...(mockConversationPlanner.plan(input) as ConversationPlan), ...options.plan }) } : {}), ...(options.assist ? { assist: options.assist } : {}) };
   const result = await ingestWhatsAppWebhook(db, {
     verifiedEvent: { eventId, providerMessageId: eventId, fromPhoneNumber: phone, channelRoute: alertRoute, body, rawPayload: {},
       messageType: options.tap ? "interactive" : options.image ? "image" : "text", media: options.image ? { kind: "image", id: eventId } : undefined, ...options.event },
@@ -72,6 +72,31 @@ for (const between of [...TALK, ...OTHER]) test(`the preview can still be saved 
   await send(phone, between, label(between));
   assert.match((await send(phone, preview.id("Save private draft"), { tap: true })).text, /Private draft · iPhone 13 .*350,000/);
   assert.deepEqual(await drafts(phone), [{ price: 35000000, state: "draft" }]);
+});
+
+// These openings used to get the site's entry page, which replaced the open item and lost it.
+for (const message of ["Actually, I would take 345k for it", "Correction: 345k", "Actually never mind the area", "Edit", "The phone is used and I want 345k now"]) for (const saved of [false, true])
+  test(`“${message}” does not replace ${saved ? "a saved" : "an unsaved"} item with the site's entry page`, async () => {
+    const phone = person();
+    const preview = await send(phone, SALE);
+    if (saved) await send(phone, preview.id("Save private draft"), { tap: true });
+    let planned = 0;
+    const answer = await send(phone, message, { assist: async () => ({ reply: "What should I know?", toolsUsed: [], sourceUrls: [], latencyMs: 1 }), onPlan: () => planned++,
+      plan: { intent: "unknown", conversationalAct: "chat", needsClarification: false } });
+    assert.equal(planned, 1, "the message is understood like any other");
+    assert.doesNotMatch(answer.text, /Nothing was listed|example\.test\/sell/);
+    if (!saved) {
+      assert.deepEqual(await drafts(phone), []);
+      await send(phone, preview.id("Save private draft"), { tap: true });
+    }
+    assert.deepEqual(await drafts(phone), [{ price: 35000000, state: "draft" }]);
+  });
+
+test("without an open item, the same openings still get the site's entry page", async () => {
+  const phone = person();
+  await send(phone, "I want to sell");
+  for (const message of ["Actually, I would take 345k for it", "Correction: 345k"])
+    assert.match((await send(phone, message)).text, /Nothing was listed[^]*example\.test\/sell/);
 });
 
 test("a removed message leaves the sale as it was", async () => {

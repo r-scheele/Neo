@@ -923,7 +923,7 @@ export async function ingestWhatsAppWebhook(
     && !lexicalSupportRequested && !explicitSupportInteraction && !notificationControl && !savedIntentChoice
     && (!existingUserIdentity || existingUserIdentity.identity_state === "active")
     ? await personalSaleGuidance(db, photoChoice ? { ...event, messageType: "text", body: photoChoice } : event,
-        existingSession, now, listingIntent, input.ownerEntry) : undefined;
+        existingSession, now, listingIntent, Boolean(privateEnabled && saleDraftOpen), input.ownerEntry) : undefined;
   const startSale = privateEnabled && privateReply?.prompt === "private" && event.messageType === "text"
     && (listingIntent === "sell" ? saleFields(event.body ?? "")
       : sale?.personalSalePrompt === "private" && !currentSale?.draft && saleDescription(event.body ?? ""));
@@ -12680,7 +12680,7 @@ function personalListingIntent(body = "", managementEnabled: boolean) {
 
 // Routes without private draft capture still offer the separate owner form.
 async function personalSaleGuidance(db: AppDatabase, event: WhatsAppInboundWebhookEvent, session: ChatSessionRecord | undefined, now: string,
-  intent: ReturnType<typeof personalListingIntent>, ownerEntry?: (route: { tenantId: string; routeId: string }) => Promise<string | undefined>):
+  intent: ReturnType<typeof personalListingIntent>, itemOpen: boolean, ownerEntry?: (route: { tenantId: string; routeId: string }) => Promise<string | undefined>):
   Promise<{ body: string; prompt?: ChatMetadata["personalSalePrompt"] } | undefined> {
   if (event.forwarded || event.flowResponse || event.catalogOrder || event.referredProduct || event.location
     || hasSensitiveIdentityEvent(event) || isWithheldMessage(event.body) || !["text", "image", "audio"].includes(event.messageType)) return;
@@ -12709,6 +12709,8 @@ async function personalSaleGuidance(db: AppDatabase, event: WhatsAppInboundWebho
     if (entry) return { prompt: "private", body: `Sign in to enter your item and upload photos separately for review. Nothing from this chat is copied or published.\n${entry}` };
     return { prompt: "private", body: "Personal listings aren’t available here yet. To prepare privately, check the item’s condition, faults and asking price." };
   }
+  // An item is open in this chat. Sending the person to the site instead would replace it and lose what they entered.
+  if (itemOpen) return;
   // Keep item descriptions out of the planner. A bare year isn't a price, and "used" can be a verb.
   const saleDetails = prompt === "private" && event.messageType === "text"
     && /\b(?:new|used|tokunbo|refurbished|condition)\b/i.test(text)
