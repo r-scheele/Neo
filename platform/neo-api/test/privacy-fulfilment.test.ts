@@ -954,10 +954,11 @@ for (const category of ["private_uploads", "commerce_records"] as const) {
       const { request } = await createPrivacyDeletionRequest(db, { userId: buyer.id, phoneNumber: phone });
       const hold = await applyPrivacyLegalHold(db, { actor: admin, requestId: request.id, category, legalBasis: "court_order", scopeReference: category === "private_uploads" ? upload.id : `user:${buyer.id}`, notes: "Keep it.", now: "2026-07-28T00:00:00.000Z" });
       const review = async (now: string) => (await reviewPrivacyRequest(db, { actor: admin, requestId: request.id, status: "completed", notes: "Finish the deletion.", executionEnabled: true, uploadStorage, now })).status;
-      const first = await review("2026-07-28T01:00:00.000Z");
+      const open = async () => (await privacyFulfilmentTasksForRequest(db, request.id)).filter((task) => task.status !== "completed").map((task) => task.category);
+      assert.deepEqual([await review("2026-07-28T01:00:00.000Z"), await open()], ["completed", [category]]);
       assert.notEqual((await getUser(db, buyer.id))!.phoneNumber, phone);
       await releasePrivacyLegalHold(db, { actor: admin, holdId: hold.id, notes: "Ended.", now: "2026-07-28T02:00:00.000Z" });
-      assert.deepEqual([first, await review("2026-07-28T03:00:00.000Z")], ["partially_completed", "completed"]);
+      assert.deepEqual([await review("2026-07-28T03:00:00.000Z"), await open()], ["completed", []]);
     });
   });
 }
