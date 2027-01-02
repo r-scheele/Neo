@@ -774,7 +774,7 @@ function readBudget(body: string, { allowBareBudget, budgetKnown, replacingBudge
     const introduced = !governed && alone && !!prior && !wantedHome.test(prior) && hasOwnLabel(prior.replace(dwelling, "|"), dwelling.test(prior));
     const refused = (amount.qualifier === "exact" && negation.test(left)) || /\b(?:not|never|\w+n['’]?t)\s+(?:be\s+)?(?:my|our|the)\s+(?:budget|limit|max)/i.test(right);
     const amountTail = right.split(requirementBreak)[0]!;
-    const plain = !refused && !introduced && !(explained && hasOwnLabel(explained)) && !someonesHome.test(beside)
+    const plain = !refused && !introduced && !(explained && hasOwnLabel(explained)) && !ownHome.test(beside)
       && !hasOwnLabel(left.replace(wantedHome, "").replace(canPay, "").replace(dwelling, "|"), dwelling.test(left))
       && !hasOwnLabel(amountTail.replace(dwelling, "|"), dwelling.test(amountTail));
     const evidence = allowBareBudget || total || governed || alone || /^\W*(?:change|update|raise|lower|increase|reduce|set)\b/i.test(left)
