@@ -440,6 +440,8 @@ function bindHomesAllowance(command: OutboxCommand, wait: HomesAllowanceWait, ch
       wait.blockedUntil.delete(command.tenantId);
     }
     catch (error) {
+      // Releasing a lost delivery connection can replace the quota error. Keep the decision for this command.
+      if (error instanceof HomesMatchAlertQuotaDenied) throw wait.blocked = error;
       const restarting = /^57P0[23]$/.test((error as { code?: string } | null)?.code ?? "");
       if (!restarting && !(error instanceof TransientProviderError) && !isRetryableDurablePreDispatchDatabaseError(error)) throw error;
       const now = Date.now();
@@ -1409,7 +1411,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         try {
           return await deliverHomesDomainNotification(db, typed, once.provider, dependencies.uploadStorage, { baseUrl: dependencies.appUrl ?? "", secret: dependencies.identityHashSecret ?? "" }, { urgencyAccessEnabled: dependencies.homesUrgencyAccessEnabled });
         } catch (error) {
-          if (error instanceof HomesMatchAlertQuotaDenied && matchAlert) {
+          if (matchAlert && wait.blocked instanceof HomesMatchAlertQuotaDenied) {
             return await settleHomesMatchAlertQuotaDenial(db, typed, matchAlert.alertId);
           }
           if (wait.blocked) throw wait.blocked;
