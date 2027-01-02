@@ -661,7 +661,7 @@ test("a quote counts only for what the delivered message showed, and the link is
   // The same erasure a deletion request runs.
   const chats = privacyFulfilmentRegistry.find(handler => handler.category === "conversation_records")!;
   await chats.execute(db, { subject: { requestId: randomUUID(), userId: user!.id, phoneNumber: phone }, now: new Date().toISOString(),
-    task: { subjectReference: `user:${user!.id}` } } as Parameters<typeof chats.execute>[1]);
+    task: { subjectReference: `user:${user!.id}`, evidence: {} } } as Parameters<typeof chats.execute>[1]);
   assert.deepEqual(await db.query("SELECT id FROM message_events WHERE parsed_intent LIKE '%home:%' OR parsed_intent LIKE '%question:%'"), []);
 });
 
