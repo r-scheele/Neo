@@ -275,9 +275,10 @@ async function openPrompt(db: AppDatabase, input: Intent | Turn, userId: string)
 const answersKind = (text: string, now: string | undefined) => kindAnswer.test(text)
   || (detailsAnswer(text) && extractHomesFollowUpDemandCriteria(text, now).criteria.maxRentPeriod === "annual");
 
-/** `fresh`: another home, so nothing given before counts. `other`: what the home would be after a yes, when the message may be about something else.
- * `remark`: more than home details, such as a question or a friend's rent, so nothing is saved before a yes. */
-type Added = { remark?: boolean; criteria: Criteria; areaToConfirm?: string; other?: HomeDetails; fresh?: boolean; several?: "areas" | "rents" };
+/** `fresh`: another home, so nothing given before counts. `other`: what the home would be after a yes, when the message may be about something else. */
+type Added = { criteria: Criteria; areaToConfirm?: string; other?: HomeDetails; fresh?: boolean; several?: "areas" | "rents" };
+/** An upfront or monthly amount, which is not the yearly rent limit. */
+const otherPrice = (criteria: Criteria) => criteria.maxUpfrontMinorUnits || criteria.maxRentPeriod === "monthly" || criteria.unconfirmedBudgetPeriod === "monthly";
 const sameArea = (a: string | undefined, b: string | undefined) => a?.toLowerCase() === b?.toLowerCase();
 function merged(given: HomeDetails, { areaLabel, apartmentType, maxRentMinorUnits, preferences }: HomeDetails): HomeDetails {
   return { ...given, ...(areaLabel ? { areaLabel } : {}), ...(maxRentMinorUnits ? { maxRentMinorUnits } : {}), ...(preferences ? { preferences } : {}),
@@ -321,7 +322,11 @@ async function detailsAdded(db: AppDatabase, input: Intent, text: string, prompt
   // “The apartment I visited in Lekki was 3m” and a friend's flat in another area may not be what the person wants.
   if (found?.remark || another || (rent && !place))
     return { criteria: {}, areaToConfirm: area, other: merged(another ? {} : given, { areaLabel: place, apartmentType: criteria.apartmentType, maxRentMinorUnits: rent ?? undefined, preferences: criteria.preferences }) };
-  return { remark: true, criteria: { ...criteria, areaLabel: found?.sure ? place : undefined }, areaToConfirm: found?.sure ? undefined : place ?? area };
+  const sure = found?.sure ? place : undefined, unsure = sure ? undefined : place ?? area;
+  // It would complete the home, but it says more than the details, such as a question or a friend's rent. So it is only offered.
+  const home = merged(given, { ...criteria, areaLabel: sure, maxRentMinorUnits: rent ?? undefined });
+  if (!unsure && !missingDetails(home).length && !otherPrice(criteria) && !criteria.hardRequirements) return { criteria: {}, other: home };
+  return { criteria: { ...criteria, areaLabel: sure }, areaToConfirm: unsure };
 }
 
 async function current(db: AppDatabase, input: Intent, target?: HomeTarget) {
@@ -898,7 +903,7 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
     return { body: body + (row?.complete ? " Your " + row.area + " search is unchanged." : ""), choices: confirms ? [yesButton(pending.token)] : undefined };
   };
   let newSearch = !input.choiceId && !editing && begins(text);
-  let given: HomeDetails = {}, remark = false;
+  let given: HomeDetails = {};
   if (prompt) {
     const { version, given: before = {}, area, other: offered } = prompt.confirmation.payload;
     if (version === 0) {
@@ -919,7 +924,7 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
       const change = input.choiceId && input.choiceId === yesButton(prompt.token).id ? confirmedBy(prompt.confirmation.payload) : added;
       if (change) {
         newSearch = true;
-        ({ criteria, areaToConfirm, other, several, remark = false } = change);
+        ({ criteria, areaToConfirm, other, several } = change);
         if (!change.fresh) given = before;
       }
     } else if (asked) {
@@ -930,12 +935,11 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
   }
   if (newSearch) {
     const label = criteria.areaLabel && publicHomesAreaLabel(areaNamed(criteria.areaLabel.split(/,?\s+preferably\b/i)[0].trim()).place);
-    const otherPrice = criteria.maxUpfrontMinorUnits || criteria.maxRentPeriod === "monthly" || criteria.unconfirmedBudgetPeriod === "monthly";
-    const have = merged(given, { ...criteria, areaLabel: label, maxRentMinorUnits: otherPrice ? undefined : criteria.maxRentMinorUnits ?? criteria.unresolvedBudgetMinorUnits ?? undefined });
-    const note = (criteria.hardRequirements ? "I can’t save must-haves on this number yet. " : "") + (otherPrice || several === "rents" ? "I can only check one yearly rent limit. " : "")
+    const have = merged(given, { ...criteria, areaLabel: label, maxRentMinorUnits: otherPrice(criteria) ? undefined : criteria.maxRentMinorUnits ?? criteria.unresolvedBudgetMinorUnits ?? undefined });
+    const note = (criteria.hardRequirements ? "I can’t save must-haves on this number yet. " : "") + (otherPrice(criteria) || several === "rents" ? "I can only check one yearly rent limit. " : "")
       + (several === "areas" ? "I can only check one area at a time. " : "");
     areaToConfirm = publicHomesAreaLabel(areaToConfirm);
-    if (areaToConfirm || other || note || remark || missingDetails(have).length) return askDetails(have, { area: areaToConfirm, other, note });
+    if (areaToConfirm || other || note || missingDetails(have).length) return askDetails(have, { area: areaToConfirm, other, note });
     if (prompt) await cancelDomainConfirmation(db, prompts, { ...kind, token: prompt.token, now: input.now });
     criteria = { ...have, maxRentPeriod: "annual" };
   }

@@ -919,7 +919,7 @@ test("a complete request keeps its city, its rent and every word of its area", a
   }
   const phone = "+2348019700805";
   await send(phone, "I need an apartment"); await send(phone, "Rent");
-  assert.match(await send(phone, "A furnished 2 bedroom flat in Yaba, 2m"), /^So far I have: 2 bedroom flat, Yaba, up to ₦2,000,000 a year\. Should I search for this\?/);
+  assert.match(await send(phone, "A furnished 2 bedroom flat in Yaba, 2m"), /^Should I look for this: 2 bedroom flat, Yaba, up to ₦2,000,000 a year\?/);
   assert.match(await send(phone, "Yes"), /2 bedroom flat in Yaba, up to ₦2,000,000 a year/);
   const market = "+2348019700806";
   await send(market, "I need an apartment"); await send(market, "Rent");

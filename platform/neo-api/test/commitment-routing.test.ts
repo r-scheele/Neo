@@ -464,7 +464,7 @@ test("signed planner hints can open a review but never grant consent", async t =
   for (const words of ["What kind of apartment can 1m get me in Lagos?", "My friend pays 2m a year for a two bedroom flat in Lekki",
     "I used to pay 500k a year for a one bedroom flat in Ikeja", "My landlord wants 2m a year for my two bedroom flat in Surulere"]) {
     const phone = await askedFor();
-    assert.match(await tell(phone, words), /^So far I have: .+ Should I search for this\?$/, words);
+    assert.match(await tell(phone, words), /^Should I look for this: .+\?$/, words);
     assert.deepEqual(await searches(phone), [], words);
   }
   for (const [answer, saved] of [["Yes", 1], ["No", 0]] as const) {
@@ -473,6 +473,28 @@ test("signed planner hints can open a review but never grant consent", async t =
     await tell(phone, answer);
     assert.equal((await searches(phone)).length, saved, answer);
   }
+  // Until a yes, a detail or a correction changes only the home on offer, and a no keeps what the person gave before.
+  const friend = "My friend pays 2m a year for a two bedroom flat in Lekki";
+  for (const [words, offered] of [["1m", /two bedroom flat, Lekki, up to ₦1,000,000 a year\?$/], ["two bedroom", /two bedroom flat, Lekki, up to ₦2,000,000 a year\?$/],
+    ["I meant Ikeja", /two bedroom flat, Ikeja, up to ₦2,000,000 a year\?$/], ["Change the area", /\?$/], ["I need a 3 bedroom flat", /^So far I have: 3 bedroom flat\. What area and yearly rent limit/]] as const) {
+    const phone = await askedFor();
+    await tell(phone, friend);
+    assert.match(await tell(phone, words), offered, words);
+    assert.deepEqual(await searches(phone), [], words);
+  }
+  // A must-have keeps its own notice.
+  const mustHave = await askedFor();
+  assert.match(await tell(mustHave, "A furnished two bedroom flat in Lekki with a balcony, 900k a year, it must have parking"), /I can’t save must-haves on this number yet/);
+  assert.deepEqual(await searches(mustHave), []);
+  const topic = await askedFor();
+  await tell(topic, friend); await tell(topic, "How do I boil rice?");
+  assert.match(await tell(topic, "two bedroom flat"), /^So far I have: two bedroom flat\. What area and yearly rent limit/);
+  const own = await askedFor();
+  await tell(own, "3 bedroom flat in Lekki"); await tell(own, friend);
+  assert.match(await tell(own, "No"), /^So far I have: 3 bedroom flat, Lekki\. What yearly rent limit/);
+  assert.deepEqual(await searches(own), []);
+  await tell(own, "900k");
+  assert.equal((await searches(own)).length, 1);
   for (const words of ["Two bedroom flat in Lekki, 900k a year", "I want a two bedroom flat in Lekki, my budget is 900k a year"]) {
     const phone = await askedFor();
     await tell(phone, words);
