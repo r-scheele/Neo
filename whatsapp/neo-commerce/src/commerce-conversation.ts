@@ -76,7 +76,7 @@ import { privateSale, saleAction, saleFollowUp, saleFields, saleDescription, typ
 import { reminderReviewCancel } from "./task-conversation";
 import { presentPrivateReply } from "./private-presentation";
 import { referencedPhoto } from "./shopping-photo-reference";
-import { expired as expiredPrivateReply, preparePrivateTurn, privateRouteAllowed, verifiedPrivateHomesRoute, type PrivateTurnOptions } from "./private-turn";
+import { expired as expiredPrivateReply, openItemsFor, preparePrivateTurn, privateRouteAllowed, verifiedPrivateHomesRoute, type PrivateTurnOptions } from "./private-turn";
 import { preparePreferenceTurn, replyPreferencesFor } from "./preference-turn";
 import { activityIntent, activityView } from "./activity-turn";
 import { itemDeliveryIntent, itemDeliveryTurn } from "./item-delivery-turn";
@@ -89,7 +89,7 @@ import { bindChoices, choiceSubjectVersion, isBoundControlId, resolveBoundChoice
 import { AsyncLocalStorage } from "node:async_hooks";
 
 const CONVERSATION_HISTORY_MAX_AGE_MS = 90 * 86_400_000;
-export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v16" as const;
+export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v17" as const;
 
 const SHOP_PRODUCTS_CHOICE: FeatureChoice = { feature: "shopping", id: "Shop products", title: "Shop products" };
 
@@ -796,6 +796,7 @@ export async function ingestWhatsAppWebhook(
     capabilities: chatCapabilities.map((capability) => capability.summary),
     commerceEnabled,
     offered,
+    openItems: privateEnabled && homesHere ? await openItemsFor(db, event, now, homesHere) : undefined,
   };
   const activityTurn = personalRoute && (input.savedRequestsEnabled || privateEnabled) && activityIntent(event, privateEnabled);
   const sale = canNavigate && existingSession
@@ -3651,7 +3652,7 @@ export async function ingestWhatsAppWebhook(
           catalogueCart: Boolean(event.catalogOrder),
           flowType: event.flowResponse?.flow_type,
         },
-        plannerInput,
+        plannerInput: { ...plannerInput, openItems: undefined },
       },
       planner: {
         proposedOutput: planned,
@@ -13006,6 +13007,7 @@ function conversationPlannerMessages(input: ConversationPlannerInput): Array<{ r
         messageType: input.messageType,
         mediaUrl: input.mediaUrl,
         session: input.session ?? null,
+        openItems: input.openItems ?? [],
         neoCapabilities: input.capabilities ?? [],
         requiredOutput: {
           intent: "allowed intent",

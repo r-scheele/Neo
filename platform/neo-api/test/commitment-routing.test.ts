@@ -56,7 +56,7 @@ test("one planner call supplies a bounded hint and old plans still work", async 
     return Response.json({ output_text: JSON.stringify({ ...plan, purpose: "request_home_alert" }) });
   });
   const planner = createOpenAiConversationPlanner({ apiKey: "test", baseUrl: "https://model.invalid", maximumAttempts: 1 });
-  assert.equal(planner.promptVersion, "neo-whatsapp-planner-prompt-v16");
+  assert.equal(planner.promptVersion, "neo-whatsapp-planner-prompt-v17");
   assert.equal(planner.schemaVersion, "neo-whatsapp-conversation-plan-v5");
   assert.equal((await planner.plan({ messageType: "text", body: "Keep me posted", offered: capabilitiesForTurn({ commerceEnabled: true, privateTurns: true, homes: true }) })).purpose, "request_home_alert");
   assert.equal(calls, 1);
@@ -83,8 +83,10 @@ test("signed planner hints can open a review but never grant consent", async t =
   const generated: string[] = [];
   const parser = createOpenAiConversationPlanner({ apiKey: "test", baseUrl: "https://model.invalid", maximumAttempts: 1 });
   let calls = 0;
-  t.mock.method(globalThis, "fetch", async () => {
+  let openItems: { id: string; kind: string; label: string; waitingFor?: string }[] = [];
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
     calls++;
+    openItems = JSON.parse(JSON.parse(String(init.body)).input[1].content).openItems;
     return Response.json({ output_text: JSON.stringify({
       intent: "unknown", roleContext: "unknown", confidence: 0.9, replyMode: "text", action: "none", selectionIndex: 0,
       needsClarification: false, clarificationQuestion: "", language: "en-NG", reason: "chat",
@@ -423,4 +425,32 @@ test("signed planner hints can open a review but never grant consent", async t =
   assert.match(await tell(asking, "I need a two bedroom apartment in Lugbe"), /yearly rent limit/);
   assert.match(await tell(asking, later, "leave_home"), /yearly rent limit/);
   failure = false;
+  // The planner is told what this person has open, from their own records, and nothing about anyone else.
+  handlers = runtime(true, true, true);
+  const opened = async (phone: string) => {
+    const before = calls;
+    openItems = [{ id: "not read", kind: "", label: "" }];
+    await tell(phone, "What would you suggest?", "answer");
+    assert.equal(calls, before + 1, "the planner read this message");
+    return openItems;
+  };
+  const karsana = { id: "saved_home", kind: "home_search", label: "saved search: one-bedroom apartment in Karsana, up to ₦3,000,000 a year, alerts off" };
+  const open = "+2348019700051";
+  assert.deepEqual(await opened(open), []);
+  await tell(open, question);
+  assert.deepEqual(await opened(open), [karsana]);
+  assert.deepEqual(await opened("+2348019700052"), []);
+  await tell(open, "I’m looking for a two bedroom apartment in Lugbe, 2m per year");
+  const [kept, asked, ...rest] = await opened(open);
+  assert.deepEqual([kept, rest], [karsana, []]);
+  assert.match(asked!.waitingFor!, /Lugbe/);
+  assert.doesNotMatch(JSON.stringify(openItems), /[0-9a-f]{8}-[0-9a-f]{4}|2348019700051/);
+  const dated = "+2348019700053";
+  await tell(dated, question);
+  await tell(dated, "Notify me");
+  assert.deepEqual(await opened(dated), [{ ...karsana, waitingFor: "a move-in date, or that it is flexible" }]);
+  assert.deepEqual(await opened(watching), [{ ...karsana, label: karsana.label.replace("alerts off", "alerts paused") }]);
+  const records = JSON.stringify(await db.query("SELECT * FROM conversation_replay_envelopes"));
+  assert.match(records, /plannerInput/);
+  assert.doesNotMatch(records, /saved_home|openItems/);
 });

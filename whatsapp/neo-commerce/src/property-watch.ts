@@ -1,3 +1,4 @@
+import type { OpenItem } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
 import { recordFocus, resolveFocus, type ConversationFocus } from "../../../platform/neo-api/src/shared/conversation-focus";
 import { createHash } from "node:crypto";
 import { isCanonicalParticipantContext, type CanonicalParticipantContext } from "../../../platform/neo-api/src/shared/identity";
@@ -323,8 +324,8 @@ async function detailsAdded(db: AppDatabase, input: Intent, text: string, prompt
 }
 
 async function current(db: AppDatabase, input: Intent, target?: HomeTarget) {
-  const rows = await db.query<{ id: string; participant_id: string; step: Step; status: string; user_id: string; version: number; updated_at: string; complete: boolean; home: string; area: string | null }>(
-    `SELECT s.apartment_type||' in '||s.area_label AS home, s.area_label AS area, s.area_label IS NOT NULL AND s.apartment_type IS NOT NULL AND s.max_rent_minor_units IS NOT NULL AS complete,s.id,s.version,s.status,s.updated_at,s.participant_id,s.commerce_watch_step AS step,u.id AS user_id
+  const rows = await db.query<{ id: string; participant_id: string; step: Step; status: string; user_id: string; version: number; updated_at: string; complete: boolean; home: string; area: string | null; rent: number | string | null }>(
+    `SELECT s.apartment_type||' in '||s.area_label AS home, s.area_label AS area, s.max_rent_minor_units AS rent, s.area_label IS NOT NULL AND s.apartment_type IS NOT NULL AND s.max_rent_minor_units IS NOT NULL AS complete,s.id,s.version,s.status,s.updated_at,s.participant_id,s.commerce_watch_step AS step,u.id AS user_id
      FROM users u JOIN homes_participants p ON p.canonical_phone=u.phone_number
      JOIN homes_search_subscriptions s ON s.participant_id=p.id AND s.tenant_id=p.tenant_id
      WHERE u.identity_state='active' AND u.phone_number=$1 AND s.tenant_id=$2 AND (p.user_id IS NULL OR p.user_id=u.id) AND s.source_route_id=$3
@@ -558,6 +559,22 @@ export async function propertyAlertsPaused(db: AppDatabase, userId: string, now:
   const permission = await getNotificationPermission(db, userId, "purpose", "apartment_match_alerts");
   return prefs.optedOut || prefs.marketingOptedOut || permission?.granted === false
     || [prefs.pausedUntil, permission?.pausedUntil].some(until => Boolean(until && Date.parse(until) > Date.parse(now)));
+}
+
+const stepNeeds: Partial<Record<Step, string>> = { details: "the area, number of bedrooms and yearly rent limit, or one of them to change",
+  move: "a move-in date, or that it is flexible" };
+/** What this person has open about homes, for the planner to read: the saved search and the questions Neo is waiting on. */
+export async function openHomes(db: AppDatabase, input: Intent & { userId: string; now: string }): Promise<OpenItem[]> {
+  const row = await current(db, input);
+  const questions = await db.query<{ displayed_summary: string }>(`SELECT displayed_summary FROM platform_pending_confirmations
+    WHERE tenant_id=$1 AND domain='homes' AND actor_id=$2 AND session_id=$3 AND status='awaiting_confirmation' AND expires_at>$4 ORDER BY created_at DESC, id DESC`,
+    [input.homesBrowseTenantId, input.userId, propertyWatchIdentity(input, input.userId), input.now]);
+  const alerts = row?.status === "active" ? "on" : row?.status === "paused" ? "paused" : "off";
+  const saved: OpenItem[] = !row ? [] : [{ id: "saved_home", kind: "home_search",
+    label: row.ambiguous ? "more than one saved home search" : row.complete ? `saved search: ${row.home}, up to ${formatNaira(Number(row.rent))} a year, alerts ${alerts}` : "a home search without all its details",
+    ...(!row.ambiguous && stepNeeds[row.step] ? { waitingFor: stepNeeds[row.step] } : {}) }];
+  return [...saved, ...questions.map((question, index): OpenItem => ({ id: "home_question_" + (index + 1), kind: "home_search",
+    label: "a question Neo asked about a home", waitingFor: question.displayed_summary }))];
 }
 
 /** Neo is waiting for an answer about another home: its details, or whether it replaces the saved search. */

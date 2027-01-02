@@ -94,6 +94,11 @@ Offering a capability is not permission to act. Each handler checks ownership, v
 7. One transaction reads the session again, saves the inbound message, runs the handler, saves the reply and the decision, and
    updates the session. A `seller` label is not saved for someone without a shop.
 
+The planner also gets `openItems`: what this person has open with Neo, read from their own records on this number, and what Neo is
+waiting for. For now that is their saved home search and any open question about a home. Labels are redacted and carry no database
+ids. The list is data, never a request or a confirmation. It is not stored: the replay record leaves it out, so a replayed turn is
+planned without it. If it cannot be read, the planner works without it. Code: `openItemsFor` in `private-turn.ts`.
+
 ### What the model reads from earlier messages
 
 Before an earlier message goes back to a model, links become `[link]` and long numbers (six digits or more, however they are spaced)

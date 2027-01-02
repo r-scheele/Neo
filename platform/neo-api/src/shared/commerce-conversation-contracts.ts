@@ -376,6 +376,15 @@ export type ConversationPlan = {
   };
 };
 
+/** Something this person has open with Neo, read from their own records for the planner. `id` is a local name, never a database id. */
+export type OpenItem = {
+  id: string;
+  kind: "home_search" | "reminder_review" | "item_for_sale" | "saved_request";
+  label: string;
+  /** What Neo asked or needs next. */
+  waitingFor?: string;
+};
+
 export type ConversationPlannerInput = {
   body?: string;
   messageType: MessageType;
@@ -387,6 +396,8 @@ export type ConversationPlannerInput = {
   commerceEnabled?: boolean;
   /** The capabilities this person may use on this turn, decided from records and switches. Left out, no shop is assumed. */
   offered?: readonly TurnCapabilityId[];
+  /** Redacted, and sent to the planner only: it is left out of the record kept for replay. */
+  openItems?: readonly OpenItem[];
 };
 
 export type ConversationPlannerCapture = {
