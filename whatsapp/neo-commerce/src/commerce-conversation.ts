@@ -76,6 +76,7 @@ import { capabilitiesForTurn, offeredVocabulary, plannerInstructions, withinCapa
 import type { WhatsAppInboundWebhookEvent, WhatsAppProvider, WhatsAppOutboundMessage, WhatsAppOutboundDelivery, WhatsAppOutboundMessagePayload } from "../../../platform/neo-api/src/shared/whatsapp-contracts";
 import { DEFAULT_PRESENTATION_ROUTE_CAPABILITIES, offerIdFromControlId, renderPresentation, resolveOfferReply, type Interaction, type InteractionChoice, type InteractionScope, type PresentationOffer } from "../../../platform/neo-api/src/shared/presentation";
 import { TURN_PURPOSES, withoutBoundChoiceState } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
+import { readHomesDetails } from "../../../platform/neo-api/src/homes/homes-language";
 import { isWatchRequest, outsideShopIntent, outsideShopTurn } from "./outside-shop-turn";
 import { listingIntent as ownListingIntent, listingView } from "./listing-view";
 import { privateSale, saleAction, saleFollowUp, saleFields, saleDescription, type SalePhoto } from "./private-sale";
@@ -2892,7 +2893,8 @@ export async function ingestWhatsAppWebhook(
       // “watch the price”. Home searches are kept by Homes.
       if (preparedWebLookupReply.sourceUrls.length && readAs.intent === "buyer_discovery" && !event.forwarded && !homesSearch) {
         const product = namedProduct(readAs.extractedEntities?.productQuery) ?? "";
-        if (!product || !isHousingSearch(`${product} to rent`)) await transaction.execute(
+        // The Homes parser knows the spellings of a home (“self con”, “duplex”), whatever the planner called it.
+        if (!readHomesDetails(product || (event.body ?? ""), now)?.namesHome && !isHousingSearch(`${product} to rent`)) await transaction.execute(
           "UPDATE message_events SET parsed_intent = concat_ws(' ', parsed_intent, $2::text) WHERE id = $1",
           [outboundMessage.id, SEARCHED + encodeURIComponent(product)]);
       }
