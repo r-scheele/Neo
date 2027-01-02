@@ -1,3 +1,4 @@
+import "./support/block-network";
 import { homesErasureAuthority } from "./homes-erasure-fixture";
 import assert from "node:assert/strict";
 import test from "node:test";

@@ -144,11 +144,12 @@ export async function createPrivateUpload(
     orderId?: string;
     ownerUserId: string;
     purpose: PrivateUploadPurpose;
+    /** Set by a caller that records the object before writing it. */
+    id?: string;
   },
 ): Promise<PrivateUploadRecord> {
-  const id = randomUUID();
+  const id = input.id ?? randomUUID();
   const contentType = normalizeContentType(input.file.contentType);
-  const extension = uploadExtension(input.purpose, input.file.fileName, contentType);
   const originalName = safeFileName(input.file.fileName);
   const byteSize = input.file.data.byteLength;
 
@@ -165,7 +166,7 @@ export async function createPrivateUpload(
   }
 
   const now = new Date().toISOString();
-  const storageKey = `${input.purpose}/${id}${extension}`;
+  const storageKey = privateUploadKey(input.purpose, id, input.file);
 
   // Recorded before it is stored. A store that fails may still arrive, and erasure finds files by this record.
   const record = [id, input.ownerUserId, input.orderId ?? null, input.purpose, originalName, contentType, byteSize, storageKey, now];
@@ -201,6 +202,10 @@ async function recordPrivateUpload(db: AppDatabase, record: unknown[]): Promise<
     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (id) DO NOTHING`,
     record,
   );
+}
+
+export function privateUploadKey(purpose: PrivateUploadPurpose, id: string, file: Pick<IncomingUploadFile, "fileName" | "contentType">): string {
+  return `${purpose}/${id}${uploadExtension(purpose, file.fileName, normalizeContentType(file.contentType))}`;
 }
 
 export async function removePrivateUpload(db: AppDatabase, storage: UploadStorage, uploadId: string): Promise<void> {

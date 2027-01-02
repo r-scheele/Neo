@@ -1,3 +1,8 @@
+import "./support/block-network";
+import { homesErasureAuthority } from "./homes-erasure-fixture";
+import { deleteHomesParticipantData } from "../src/homes/homes-privacy";
+import { evaluateHomesListingMatches } from "../src/homes/homes-matching";
+import { createOrResumeHomesSearchDraft } from "../src/homes/homes-searches";
 import { stageRentalCostReview, confirmRentalCostReview } from "../src/homes/homes-rental-costs";
 import { processHomesSupplyConversation } from "../../../whatsapp/neo-homes/src/homes-conversation";
 import { mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
@@ -417,6 +422,9 @@ test("MV-L5 review is exact, a stale confirmation is refused, and publishing hap
       encodeURIComponent("I need a 2 bedroom flat in Gwarinpa, my salary is 90k monthly"));
     assert.equal(browse.status, 200);
     assert.ok(browse.body.listings.some((listing: { id: string }) => listing.id === draft.id));
+    // A place Neo could not read never turns into homes from anywhere.
+    const unread = await callRouteWithoutSession(db, "GET", "/api/homes/listings/browse?text=" + encodeURIComponent("i stay in kubwa. i need a flat in gwarinpa"));
+    assert.deepEqual(unread.body.listings, []); assert.match(unread.body.clarification, /not sure “gwarinpa” is an area/);
     assert.equal(view.status, "published");
     assert.equal(view.media.length, 2);
     assert.equal("latitude" in view, false);
@@ -805,6 +813,8 @@ test("mobile publication rolls back fresh matching failure and truthfully return
     assert.equal(current?.area_label, "Gwarinpa, Abuja");
     assert.equal((await db.query("SELECT id FROM homes_listing_events WHERE listing_id=$1 AND event_type='listing_published'", [draft.id])).length, 1);
     assert.equal((await call(sessionFor("+2348000000222"))).status, 404);
+    assert.equal((await call({ ...session, tenantId: "other-tenant" })).status, 404);
+    assert.equal((await call({ ...session, participantId: "other-owner" })).status, 403);
     assert.equal(calls, 3);
     const transaction = db.transaction.bind(db);
     db.transaction = async action => {
@@ -834,4 +844,55 @@ test("mobile publication rolls back fresh matching failure and truthfully return
     db.transaction = transaction;
     assert.equal((await call()).status, 409, "unrelated publication-state failures cannot enter matching fallback");
   } finally { await db.close(); }
+});
+
+test("mobile publish retry waits for owner erasure before locking the listing or matching", { timeout: 30_000 }, async () => {
+  const db = openTestDatabase();
+  await runMigrations(db);
+  const { storage } = memoryStorage();
+  const session = sessionFor("+2348000000223");
+  const { createHomesListingsRouteHandler } = await import("../src/homes/mobile-listings/routes");
+  const schema = (await db.queryOne<{ schema: string }>("SELECT current_schema() AS schema"))!.schema;
+  const publisher = openDatabase(testPostgresDatabaseUrl(), { schema, dropSchemaOnClose: false });
+  try {
+    const draft = await completeDraft(db, storage, session);
+    const review = await stageHomesMobileListingReview(db, session, { listingId: draft.id, expectedVersion: draft.version });
+    const token = { confirmationToken: review.confirmationToken };
+    await publishHomesMobileListing(db, session, { listingId: draft.id, ...token });
+    const { subscription } = await createOrResumeHomesSearchDraft(db, { tenantId: TENANT, sourceRouteId: ROUTE,
+      actorId: "seeker", phoneNumber: "+2348000000224", conversationIdentity: "homes:seeker", sourceEventId: "search", traceId: "search" });
+    await db.execute(`UPDATE homes_search_subscriptions SET status='active', apartment_type='2 bedroom flat', area_label='Gwarinpa, Abuja',
+      max_rent_minor_units=20000000, max_rent_period='monthly', currency='NGN', fee_treatment='rent_only',
+      move_in_start='2026-11-01', move_in_end='2026-11-30', notification_preference='standard', notification_consent=TRUE,
+      notification_consent_at=$2, notification_consent_event_id='consent', activated_at=$2 WHERE id=$1`, [subscription.id, new Date().toISOString()]);
+    const owner = (await db.queryOne<{ id: string }>("SELECT owner_participant_id AS id FROM homes_listings WHERE id=$1", [draft.id]))!.id;
+    const authority = await homesErasureAuthority(db, TENANT, owner);
+    let calls = 0, status = 0;
+    const handler = createHomesListingsRouteHandler({ storage, onPublished: async ({ db: tx, listingId, tenantId }) => {
+      calls++;
+      await evaluateHomesListingMatches(tx, { tenantId, listingId, routeId: ROUTE, sourceEventId: "retry", traceId: "retry",
+        channelAddress: { businessAccountId: "waba-homes", phoneNumberId: "phone-homes" } });
+    } });
+    const path = `/api/homes/listings/${draft.id}/publish`;
+    let retry: Promise<boolean> | undefined;
+    await db.transaction(async holder => {
+      await holder.queryOne("SELECT id FROM homes_participants WHERE id=$1 FOR UPDATE", [owner]);
+      retry = handler({ req: { headers: {} }, res: {}, url: new URL(`http://localhost${path}`), method: "POST", pathname: path,
+        db: publisher, env: {}, requireSession: async () => session, readJsonBody: async () => token,
+        sendJson: (code: number) => { status = code; } } as any);
+      for (let i = 0; !await holder.queryOne("SELECT 1 FROM pg_locks WHERE NOT granted AND pg_backend_pid() = ANY(pg_blocking_pids(pid))"); i++) {
+        assert.ok(i < 500, "retry must actually wait for erasure");
+        await new Promise(resolve => setTimeout(resolve, 10));
+      }
+      await deleteHomesParticipantData(holder, { tenantId: TENANT, participantId: owner, actorId: "homes-privacy",
+        sourceEventId: "erase-owner", traceId: "erase-owner", authority });
+    });
+    await retry;
+    assert.equal(status, 404);
+    assert.equal(calls, 0);
+    assert.deepEqual(await db.queryOne("SELECT status FROM homes_listings WHERE id=$1", [draft.id]), { status: "withdrawn" });
+    assert.deepEqual(await db.query("SELECT id FROM homes_matches WHERE listing_id=$1", [draft.id]), []);
+    assert.deepEqual(await db.query("SELECT id FROM homes_match_alerts"), []);
+    assert.deepEqual(await db.query("SELECT id FROM outbox_commands WHERE aggregate_type='homes_subscription'"), []);
+  } finally { await publisher.close(); await db.close(); }
 });

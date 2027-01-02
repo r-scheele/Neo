@@ -1,3 +1,4 @@
+import "./support/block-network";
 import { mkdtempSync, rmSync } from "node:fs";
 import type { Server } from "node:http";
 import { tmpdir } from "node:os";

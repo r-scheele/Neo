@@ -1,0 +1,314 @@
+{
+  "schemaVersion": "neo-conversation-replay-v1",
+  "chatSessionId": "520c8b46-ed2a-45f8-9c91-deb068a7ecba",
+  "turns": [
+    {
+      "decisionId": "9cd49188-6b70-4676-b840-7957cc5c9de5",
+      "chatSessionId": "520c8b46-ed2a-45f8-9c91-deb068a7ecba",
+      "messageEventId": "01a2c78f-d655-7000-9bcb-9c3e3cba5edf",
+      "createdAt": "2026-12-30T15:27:02.229Z",
+      "versions": {
+        "applicationRelease": "seller-registration-production-v1",
+        "runtime": "neo-conversation-runtime-v1",
+        "context": "neo-conversation-context-v1",
+        "stateSchema": 1,
+        "plannerProvider": "seller-registration-replay",
+        "plannerModel": "seller-registration-replay",
+        "plannerPrompt": "unversioned",
+        "plannerSchema": "unversioned",
+        "semanticSchema": "neo-semantic-turn-delta-v2",
+        "dialoguePolicy": "neo-dialogue-policy-v2",
+        "toolRegistry": "neo-conversation-tools-v23",
+        "responseComposer": "neo-grounded-response-v5"
+      },
+      "context": {
+        "message": {
+          "body": "Register my shop",
+          "messageType": "text",
+          "hasMedia": false,
+          "referredProduct": false,
+          "catalogueCart": false
+        },
+        "plannerInput": {
+          "body": "Register my shop",
+          "messageType": "text",
+          "capabilities": [
+            "Find products from sellers on Neo, browse categories and compare options",
+            "Track your orders and show what you have bought before",
+            "Cancel an order, ask for a refund, get help with a return, or rate an order you received",
+            "Open a shop on Neo with your WhatsApp number",
+            "Add products to your shop from a description or photos",
+            "Show your shop's orders and help you accept, prepare and dispatch them",
+            "Show your payout summary",
+            "Show your customers and help you follow up with them",
+            "Connect you with a person on the Neo team",
+            "Take a request to delete your Neo data"
+          ],
+          "commerceEnabled": true
+        }
+      },
+      "planner": {
+        "proposedOutput": {
+          "intent": "seller_registration",
+          "roleContext": "seller",
+          "confidence": 0.99,
+          "replyMode": "text",
+          "action": "none",
+          "selectionIndex": 0,
+          "needsClarification": false,
+          "clarificationQuestion": "",
+          "language": "en-NG",
+          "reason": "Create one seller workspace.",
+          "intents": [
+            {
+              "type": "seller_action",
+              "confidence": 0.99
+            }
+          ],
+          "extractedEntities": {},
+          "proposedStateChanges": [],
+          "requiredTools": [],
+          "missingInformation": [],
+          "requiresConfirmation": false,
+          "confirmationProvided": false,
+          "responsePlan": "Create the workspace without verification."
+        },
+        "effectiveOutput": {
+          "intent": "seller_registration",
+          "roleContext": "seller",
+          "confidence": 0.99,
+          "replyMode": "text",
+          "action": "none",
+          "selectionIndex": 0,
+          "needsClarification": false,
+          "clarificationQuestion": "",
+          "language": "en-NG",
+          "reason": "Create one seller workspace.",
+          "intents": [
+            {
+              "type": "seller_registration_action",
+              "confidence": 0.99
+            }
+          ],
+          "extractedEntities": {},
+          "proposedStateChanges": [],
+          "requiredTools": [
+            "create_seller_workspace"
+          ],
+          "missingInformation": [],
+          "requiresConfirmation": false,
+          "confirmationProvided": true,
+          "responsePlan": "Create or resume exactly one identity-bound seller workspace without starting verification.",
+          "semanticDelta": {
+            "schemaVersion": "neo-semantic-turn-delta-v2",
+            "dialogueActs": [
+              "confirm"
+            ],
+            "goal": {
+              "operation": "start",
+              "type": "seller_registration_action"
+            },
+            "constraints": [],
+            "reference": {
+              "type": "active_goal"
+            },
+            "clarification": "proceed"
+          }
+        }
+      },
+      "decision": {
+        "primaryIntent": "seller_registration",
+        "confidence": 0.99,
+        "trace": {
+          "id": "9cd49188-6b70-4676-b840-7957cc5c9de5",
+          "intents": [
+            {
+              "type": "seller_registration_action",
+              "confidence": 0.99
+            }
+          ],
+          "entities": {},
+          "proposedStateChanges": [],
+          "requiredTools": [
+            "create_seller_workspace"
+          ],
+          "missingInformation": [],
+          "requiresConfirmation": false,
+          "confirmationProvided": true,
+          "responsePlan": "Create or resume exactly one identity-bound seller workspace without starting verification.",
+          "semanticDelta": {
+            "schemaVersion": "neo-semantic-turn-delta-v2",
+            "dialogueActs": [
+              "confirm"
+            ],
+            "goal": {
+              "operation": "start",
+              "type": "seller_registration_action"
+            },
+            "constraints": [],
+            "reference": {
+              "type": "active_goal"
+            },
+            "clarification": "proceed"
+          },
+          "dialoguePolicyVersion": "neo-dialogue-policy-v2",
+          "dialoguePolicyApplied": true,
+          "dialoguePolicyRejections": []
+        },
+        "previousState": {
+          "buyer": {
+            "activeProductIds": [],
+            "cart": [],
+            "requestedVariants": []
+          },
+          "activeGoals": [],
+          "unresolvedQuestions": [],
+          "updatedAt": "2026-12-30T15:27:02.229Z"
+        },
+        "nextState": {
+          "buyer": {
+            "activeProductIds": [],
+            "cart": [],
+            "requestedVariants": []
+          },
+          "activeGoals": [],
+          "unresolvedQuestions": [],
+          "updatedAt": "2026-12-30T15:27:02.229Z"
+        },
+        "failures": []
+      },
+      "tools": {
+        "compiledPlan": [
+          {
+            "tool": "create_seller_workspace",
+            "kind": "action",
+            "dependencies": [],
+            "authorization": "verified_identity",
+            "idempotency": "unique_subject",
+            "requested": true
+          }
+        ],
+        "trace": {
+          "required": [
+            "create_seller_workspace"
+          ],
+          "executed": [
+            "create_seller_workspace"
+          ],
+          "missing": [],
+          "plan": [
+            {
+              "tool": "create_seller_workspace",
+              "kind": "action",
+              "dependencies": [],
+              "authorization": "verified_identity",
+              "idempotency": "unique_subject",
+              "requested": true
+            }
+          ],
+          "results": [
+            {
+              "tool": "create_seller_workspace",
+              "status": "executed",
+              "result": {
+                "authorization": {
+                  "kind": "verified_identity",
+                  "actorUserId": "52dab75b-60d9-404a-96c3-91556fe3ae7f",
+                  "subjectUserId": "52dab75b-60d9-404a-96c3-91556fe3ae7f"
+                },
+                "outcome": "created",
+                "merchantId": "f94737ea-03f5-4fd7-8957-b68847e76fea",
+                "storeId": "bf9c6499-155f-4274-947b-5322a18f4ce3",
+                "merchantName": "WhatsApp Shop 2599",
+                "merchantStatus": "draft",
+                "storeStatus": "draft",
+                "verificationStatus": "unverified",
+                "registrationSeparateFromVerification": true
+              },
+              "evidence": {
+                "receiptId": "8bf9147a-233b-4bcc-82ca-6c85d19150a4"
+              }
+            }
+          ],
+          "recommendationCount": 0
+        }
+      },
+      "response": {
+        "state": "seller_workspace_ready",
+        "composition": {
+          "version": "neo-grounded-response-v5",
+          "purpose": "seller_registration_completed",
+          "groundedFacts": [
+            {
+              "source": "tool",
+              "sourceId": "create_seller_workspace",
+              "kind": "authorized_seller_action_result",
+              "value": {
+                "authorization": {
+                  "kind": "verified_identity",
+                  "actorUserId": "52dab75b-60d9-404a-96c3-91556fe3ae7f",
+                  "subjectUserId": "52dab75b-60d9-404a-96c3-91556fe3ae7f"
+                },
+                "outcome": "created",
+                "merchantId": "f94737ea-03f5-4fd7-8957-b68847e76fea",
+                "storeId": "bf9c6499-155f-4274-947b-5322a18f4ce3",
+                "merchantName": "WhatsApp Shop 2599",
+                "merchantStatus": "draft",
+                "storeStatus": "draft",
+                "verificationStatus": "unverified",
+                "registrationSeparateFromVerification": true
+              }
+            }
+          ],
+          "recovery": "none",
+          "nextStep": "review_seller_workspace",
+          "surface": "text",
+          "body": "Let’s set up your store. We’ll start with the basics.\nStore: WhatsApp Shop 2599. Setup progress: 1 of 7 complete.\nYour seller workspace is ready. Next, choose your shop name. You can do this once."
+        },
+        "message": {
+          "messageType": "interactive",
+          "body": "Let’s set up your store. We’ll start with the basics.\nStore: WhatsApp Shop 2599. Setup progress: 1 of 7 complete.\nYour seller workspace is ready. Next, choose your shop name. You can do this once.",
+          "hasMedia": false
+        }
+      },
+      "metrics": {
+        "plannerLatencyMs": 0.129,
+        "totalLatencyMs": 130.936
+      },
+      "schemaVersion": "neo-conversation-replay-v1",
+      "integritySha256": "23964a5219ecdc3f30800ed6c77646ab7e68cd405e3304b8af4057a56700923b"
+    }
+  ],
+  "actionReceipts": {
+    "8bf9147a-233b-4bcc-82ca-6c85d19150a4": {
+      "receiptId": "8bf9147a-233b-4bcc-82ca-6c85d19150a4",
+      "actionType": "create_seller_workspace",
+      "idempotencyKey": "seller-workspace:52dab75b-60d9-404a-96c3-91556fe3ae7f",
+      "actorUserId": "52dab75b-60d9-404a-96c3-91556fe3ae7f",
+      "subjectType": "user",
+      "subjectId": "52dab75b-60d9-404a-96c3-91556fe3ae7f",
+      "payloadHash": "9c356e41d7f50031d15091145448e1a9494a37d960990f3e60eb6f8a663337d7",
+      "authorization": {
+        "actorUserId": "52dab75b-60d9-404a-96c3-91556fe3ae7f",
+        "kind": "verified_identity",
+        "subjectUserId": "52dab75b-60d9-404a-96c3-91556fe3ae7f"
+      },
+      "result": {
+        "authorization": {
+          "actorUserId": "52dab75b-60d9-404a-96c3-91556fe3ae7f",
+          "kind": "verified_identity",
+          "subjectUserId": "52dab75b-60d9-404a-96c3-91556fe3ae7f"
+        },
+        "merchantId": "f94737ea-03f5-4fd7-8957-b68847e76fea",
+        "merchantName": "WhatsApp Shop 2599",
+        "merchantStatus": "draft",
+        "outcome": "created",
+        "registrationSeparateFromVerification": true,
+        "storeId": "bf9c6499-155f-4274-947b-5322a18f4ce3",
+        "storeStatus": "draft",
+        "verificationStatus": "unverified"
+      },
+      "status": "completed"
+    }
+  }
+}

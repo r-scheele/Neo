@@ -36,7 +36,7 @@ test("buyer can complete checkout and the seller can accept the paid order", asy
   await page.getByTestId("lab-payment-confirm").click();
   const seller = page.getByTestId("lab-seller-messages");
   await expect(seller).toContainText(/payment confirmed|prepare the order/i);
-  await page.getByTestId("lab-seller-input").fill("What orders do I have today?");
+  await page.getByTestId("lab-seller-input").fill("View orders");
   await page.getByTestId("lab-send-seller").click();
   await seller.getByRole("button", { name: "Choose order" }).last().click();
   await page.getByRole("dialog", { name: "WhatsApp choices" }).getByRole("button", { name: /^1\. Black Leather Loafers/ }).click();

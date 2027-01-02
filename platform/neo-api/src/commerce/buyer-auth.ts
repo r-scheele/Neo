@@ -6,7 +6,7 @@ import { getOrder, getOrderByNumber, type OrderRecord } from "./orders";
 
 const BUYER_ORDER_SESSION_COOKIE = "neo_buyer_order_session";
 const CHALLENGE_TTL_MS = 15 * 60 * 1000;
-const CHALLENGE_RESEND_WINDOW_MS = 2 * 60 * 1000;
+export const CHALLENGE_RESEND_WINDOW_MS = 2 * 60 * 1000;
 const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 
 type BuyerOrderAuthChallengeRow = {
@@ -51,6 +51,29 @@ export type BuyerOrderSessionContext = {
   user: UserRecord;
 };
 
+export const buyerOrderSignInCta = (orderNumber: string) =>
+  ({ body: `Secure tracking for order ${orderNumber} is ready. This link expires in 15 minutes.`, buttonText: "Track order" });
+
+/** Read only: the live, unused challenge whose exact tracking link this is, for the buyer of that order.
+ *  The only extra parameters are the dispute continuation the claim page itself adds. */
+export async function pendingBuyerOrderSignInChallengeId(db: AppDatabase, cta: { body: string; buttonText: string; url: string }, phoneNumber: string, origin: string): Promise<string | undefined> {
+  const token = URL.canParse(cta.url) ? new URL(cta.url).searchParams.get("token") : null;
+  if (!token) return;
+  const challenge = await db.queryOne<BuyerOrderAuthChallengeRow & { order_number: string; buyer_id: string }>(
+    `SELECT c.*, o.order_number, o.buyer_id FROM buyer_order_auth_challenges c
+     JOIN users u ON u.id = c.user_id JOIN orders o ON o.id = c.order_id
+     WHERE c.token_hash = $1 AND c.consumed_at IS NULL AND c.expires_at > $2 AND c.phone_number = $3
+       AND u.phone_number = c.phone_number AND u.identity_state = 'active'`,
+    [hashToken(token), new Date().toISOString(), phoneNumber],
+  );
+  if (!challenge || challenge.buyer_id !== challenge.user_id) return;
+  const base = origin + buyerOrderVerifyPath({ order: { orderNumber: challenge.order_number } as OrderRecord, token });
+  const expected = buyerOrderSignInCta(challenge.order_number);
+  if (!cta.url.startsWith(base) || !/^(&next=dispute(&issue=[a-z_]{1,40})?)?$/.test(cta.url.slice(base.length))
+      || cta.body !== expected.body || cta.buttonText !== expected.buttonText) return;
+  return challenge.id;
+}
+
 export async function createBuyerOrderAuthChallenge(db: AppDatabase, orderNumber: string, phoneNumber: string): Promise<BuyerOrderAuthChallenge> {
   const order = await getOrderByNumber(db, required(orderNumber, "Order number"));
 
@@ -84,6 +107,10 @@ export async function createBuyerOrderAuthChallenge(db: AppDatabase, orderNumber
 }
 
 export async function hasRecentBuyerOrderAuthChallenge(db: AppDatabase, orderNumber: string, phoneNumber: string): Promise<boolean> {
+  return (await recentBuyerOrderAuthChallengeIds(db, orderNumber, phoneNumber)).length > 0;
+}
+
+export async function recentBuyerOrderAuthChallengeIds(db: AppDatabase, orderNumber: string, phoneNumber: string): Promise<string[]> {
   const order = await getOrderByNumber(db, required(orderNumber, "Order number"));
   if (!order) throw new Error("We could not find that order.");
   const buyer = await getUser(db, order.buyerId);
@@ -92,13 +119,13 @@ export async function hasRecentBuyerOrderAuthChallenge(db: AppDatabase, orderNum
   }
   const now = new Date();
   const cutoff = new Date(now.getTime() - CHALLENGE_RESEND_WINDOW_MS).toISOString();
-  const row = await db.queryOne<{ id: string }>(
+  const rows = await db.query<{ id: string }>(
     `SELECT id FROM buyer_order_auth_challenges
      WHERE order_id = $1 AND user_id = $2 AND consumed_at IS NULL AND expires_at > $3 AND created_at >= $4
-     ORDER BY created_at DESC LIMIT 1`,
+     ORDER BY created_at DESC`,
     [order.id, buyer.id, now.toISOString(), cutoff],
   );
-  return Boolean(row);
+  return rows.map((row) => row.id);
 }
 
 export async function verifyBuyerOrderAuthChallenge(db: AppDatabase, token: string): Promise<BuyerOrderSessionRecord> {

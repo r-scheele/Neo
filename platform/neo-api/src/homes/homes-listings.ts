@@ -549,11 +549,12 @@ export async function stageHomesListingPublication(
   input: HomesListingScope & { expectedVersion: number; sourceEventId: string; traceId: string; expiresAt: string; now?: string },
 ): Promise<{ listing: HomesListing; summary: string; token: string }> {
   validTimestamp(input.expiresAt, "Homes publication confirmation expiry");
+  const now = input.now ?? new Date().toISOString();
   const existing = await findOpenDomainConfirmation(db, HOMES_LISTING_CONFIRMATIONS, {
     tenantId: input.tenantId, actorId: input.actorId, subjectId: input.listingId,
     sessionId: input.conversationIdentity, actionType: "publish_listing",
   });
-  if (existing) {
+  if (existing && existing.confirmation.expiresAt > now) {
     const listing = await getHomesListingOwned(db, input);
     if (existing.confirmation.payload.listingVersion === listing.version && existing.confirmation.payload.reviewDigest === listing.reviewDigest) {
       return { listing, summary: existing.confirmation.displayedSummary, token: existing.token };
@@ -568,7 +569,6 @@ export async function stageHomesListingPublication(
     const media = await listHomesListingMedia(transaction, input);
     const nextVersion = current.version + 1;
     const reviewDigest = listingReviewDigest({ ...current, status: "review", version: nextVersion }, fees, media);
-    const now = input.now ?? new Date().toISOString();
     await transaction.execute(
       "UPDATE homes_listings SET status = 'review', version = $1, review_digest = $2, updated_at = $3 WHERE id = $4",
       [nextVersion, reviewDigest, now, current.id],

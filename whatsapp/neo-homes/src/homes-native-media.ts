@@ -3,7 +3,7 @@ import type { WhatsAppOutboundMessagePayload } from "../../../platform/neo-api/s
 import { homesCostDescription } from "../../../platform/neo-api/src/homes/homes-costs";
 import { homesReply, type HomesChoice } from "./homes-replies";
 import { chapterCount, preparedChapters, preparedPhoto } from "../../../platform/neo-api/src/homes/homes-media-variants";
-import { homesPropertyDetail, homesStaffOwnsConversation, requestHomesOperation, type HomesPropertyDetail, type HomesRenterScope } from "../../../platform/neo-api/src/homes/homes-renter-journey";
+import { homesPreviewTask, homesPropertyDetail, homesStaffOwnsConversation, requestHomesOperation, type HomesPropertyDetail, type HomesRenterScope } from "../../../platform/neo-api/src/homes/homes-renter-journey";
 import type { HomesSupplyConversationResult } from "./homes-conversation";
 import { UploadStorageTimeoutError } from "../../../platform/neo-api/src/shared/uploads";
 import type { MediaRow, MediaInput, Preference } from "../../../platform/neo-api/src/homes/homes-native-media";
@@ -38,7 +38,6 @@ export function homesPropertyDescription(detail: HomesPropertyDetail, fullCosts 
 }
 
 export async function homesMediaPreview(db: AppDatabase, input: Omit<MediaInput, 'event' | 'conversationIdentity'>, scope: HomesRenterScope, detail: HomesPropertyDetail, mediaId?: string): Promise<HomesSupplyConversationResult> {
-  const label = propertyLabel(detail);
   const description = homesPropertyDescription(detail);
   const body = description;
   const fallback = (outcome: string, body: string) => text(outcome, body, 0, propertyButtons(detail.id));
@@ -59,7 +58,7 @@ export async function homesMediaPreview(db: AppDatabase, input: Omit<MediaInput,
   } catch (error) {
     // The photo is fine. Storage is not, so staff cannot help with another one.
     if (error instanceof UploadStorageTimeoutError) return fallback('homes_property_photo_later', `${body}\nPhotos can't be loaded right now. Please try again in a few minutes.`);
-    await requestHomesOperation(db, scope, { kind: 'question', matchId: detail.id, question: `Approved photo for ${label} could not be prepared. Staff should obtain a usable permitted replacement.`, sourceEventId: input.sourceEventId });
+    await requestHomesOperation(db, scope, { kind: 'question', matchId: detail.id, question: homesPreviewTask(detail.listingId), sourceEventId: input.sourceEventId });
     return text('homes_property_photo_failed', `${body}\nPhoto failed to prepare. Staff has a replacement request; the text details remain available.`, 1, propertyButtons(detail.id));
   }
 }

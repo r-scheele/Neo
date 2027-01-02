@@ -3,6 +3,7 @@ import { randomBytes, randomUUID } from "node:crypto";
 import { type AuditActor, insertAuditLogAsync } from "./audit";
 import { hasTaskErasureStarted } from "../neo-core/task-privacy";
 import { getUser } from "../commerce/commerce";
+import { homesParticipantsOf } from "../homes/homes-privacy";
 import type { AppDatabase } from "./db";
 import { canonicalParticipantPhoneKeyOf, withCanonicalParticipantLock } from "./identity";
 import { withHomesCapabilityDispatchGate } from "./platform/homes-capability-dispatch";
@@ -248,12 +249,11 @@ export async function reviewPrivacyRequest(
     return after;
   }));
   if (input.status !== "completed" || input.executionEnabled === false) return review();
-  const participant = await db.queryOne<{ id: string; tenant_id: string }>(
-    `SELECT participant.id, participant.tenant_id FROM homes_participants participant
-     JOIN privacy_requests request ON request.user_id = participant.user_id
-     WHERE request.id = $1 AND participant.erased_at IS NULL`, [input.requestId],
-  );
-  return participant ? withHomesCapabilityDispatchGate(db, participant.tenant_id, [participant.id], review) : review();
+  const request = await db.queryOne<{ user_id: string }>("SELECT user_id FROM privacy_requests WHERE id = $1", [input.requestId]);
+  const participants = request ? (await homesParticipantsOf(db, request.user_id)).filter(({ erasable }) => erasable) : [];
+  // Dispatch takes these gates in ID order before the participant lock, so the deletion does too. The last one here is taken first.
+  return participants.sort((a, b) => b.tenant_id.localeCompare(a.tenant_id) || (a.id < b.id ? 1 : -1)).reduce<() => Promise<PrivacyRequestRecord>>((run, { id, tenant_id }) =>
+    () => withHomesCapabilityDispatchGate(db, tenant_id, [id], run), review)();
 }
 
 function privacyRequestAuditSnapshot(request: PrivacyRequestRecord): Record<string, unknown> {
