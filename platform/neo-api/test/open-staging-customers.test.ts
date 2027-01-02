@@ -717,20 +717,22 @@ test("signed rental interest after Nearby areas uses the saved search without tu
   await db.execute("UPDATE homes_search_subscriptions SET created_at=$1, updated_at=$1", [earlier]);
   await db.execute("UPDATE inbox_events SET created_at=$1, occurred_at=$1", [earlier]);
   const later = await app.send(phone, question);
-  assert.match(later.text, /draft.*Karsana.*alerts.*unavailable/is);
+  assert.match(later.text, /home search is for.*Karsana.*alerts.*unavailable/is);
 
   // Recheck the signed receipt with delivery available. Only the matching provider may offer the next step.
   const { payload } = await getInboxEvent<WhatsAppInboundWebhookEvent>(db, later.inboxEventId);
   const owner = await findUserByPhoneNumber(db, phone);
   assert.ok(owner);
+  const sessionId = (await db.queryOne<{ id: string }>("SELECT id FROM chat_sessions WHERE user_id=$1", [owner.id]))!.id;
   for (const name of ["mock", "meta"]) {
     const turn = await preparePrivateTurn(db, payload, new Date().toISOString(), {
       stagingCommerceEnv: env, privateTurnsEnabled: true, privateHomesRoute: privateHomesRoute(env),
       inboxEvent: { id: later.inboxEventId }, provider: { name }, propertyDeliveryAvailable: async () => true,
-    });
+      focus: { sessionId },
+    }, "request_home_alert");
     assert.ok(turn);
-    const reply = await db.transaction(tx => turn(tx, owner.id));
-    assert.match(reply.body ?? "", name === "meta" ? /move/i : /unavailable/i);
+    const reply = await db.transaction(tx => turn(tx, owner.id, { sessionId }));
+    assert.match(reply.body ?? "", name === "meta" ? /Choose Notify me to review alerts\. Alerts are still off/i : /unavailable/i);
   }
   assert.deepEqual(await db.query("SELECT status, notification_consent FROM homes_search_subscriptions"),
     [{ status: "draft", notification_consent: false }]);

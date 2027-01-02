@@ -160,6 +160,29 @@ test("a home rule gives up a message the planner could not read", async () => {
   }
 });
 
+test("a message about a home is not taken by a watch rule, read or not", async () => {
+  for (const body of ["Alert me when the price of a two bedroom flat drops", "Notify me when a 2 bedroom flat under 2m is available"]) {
+    const reply = await send(person(), body, { plan: UNCLEAR });
+    assert.equal(reply.text, ASK, body);
+  }
+  const home = { purpose: "start_home", intent: "unknown", extractedEntities: { size: "2 bedroom flat", maximumPriceNaira: 2_000_000 } } as Partial<ConversationPlan>;
+  const read = await send(person(), "Notify me when a 2 bedroom flat under 2m is available", { plan: home });
+  assert.match(read.text, /^So far I have: 2 bedroom flat, up to ₦2,000,000 a year\. What area/);
+});
+
+test("a message with an identity number, or sent while a person is helping, starts no home search", async () => {
+  const seen: ConversationPlannerInput[] = [], home = { purpose: "start_home", intent: "unknown", extractedEntities: { location: "Yaba", size: "two bedroom flat" } } as Partial<ConversationPlan>;
+  assert.match((await send(person(), "I need a two bedroom flat in Yaba", { plan: home })).text, /So far I have: two bedroom flat, Yaba/);
+  const number = await send(person(), "I need a two bedroom flat in Yaba. My NIN is 12345678901", { plan: home, seen });
+  assert.doesNotMatch(number.text, /So far I have/);
+  assert.doesNotMatch(JSON.stringify(seen), /12345678901/);
+  const phone = person();
+  await send(phone, "I want to speak to a human agent");
+  // A person took the whole conversation over.
+  assert.equal((await db.query("UPDATE support_cases SET automation_scope='conversation' RETURNING id")).length, 1);
+  assert.doesNotMatch((await send(phone, "I need a two bedroom flat in Yaba", { plan: home })).text, /So far I have/);
+});
+
 test("a bare yes to Neo's question does not answer an earlier sale prompt", async () => {
   const phone = person();
   await send(phone, "I want to sell");

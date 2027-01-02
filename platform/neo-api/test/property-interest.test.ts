@@ -371,7 +371,8 @@ test("a saved area changes only after an explicit answer, and alerts stay as the
   const means = (text: string, location: string, more = {}) => understood.set(text, { purpose: "change_home", extractedEntities: { ...(location ? { location } : {}), ...more } });
   means("Change the area", ""); means("Change the area to 12 Allen Avenue Ikeja", "12 Allen Avenue Ikeja"); means("Change the area to Lekki, must have a borehole", "Lekki", { otherWishes: "a borehole" });
   means("Change the area to Lekki and make it a 2 bedroom flat", "Lekki", { size: "2 bedroom flat" }); means("Make it Lekki, I move in next month", "Lekki", { otherWishes: "moving in next month" });
-  for (const [message, reply] of [["Change the area", /what should I change: the area.*nothing has changed/is], ["Change the area to 12 Allen Avenue Ikeja", /can’t search by exact address.*nothing has changed/is],
+  means("Yaba or Surulere will do", "Yaba or Surulere");
+  for (const [message, reply] of [["Yaba or Surulere will do", /one area at a time.*nothing has changed/is], ["Change the area", /what should I change: the area.*nothing has changed/is], ["Change the area to 12 Allen Avenue Ikeja", /can’t search by exact address.*nothing has changed/is],
     ["Change the area to Lekki, must have a borehole", /apartment in Lekki.*left the rest out.*nothing has changed/is], ["Change the area to Lekki and make it a 2 bedroom flat", /2 bedroom flat in Lekki.*nothing has changed/is],
     ["Make it Lekki, I move in next month", /apartment in Lekki.*left the rest out.*nothing has changed/is]] as const) {
     assert.match(await send(draft, message), reply, message);
@@ -514,9 +515,17 @@ test("a bare yes or no right after Neo asks to change or replace a saved search 
   // After another topic, a yes is not for the old question. The planner reads it.
   for (const request of ["Change the area to Wuse", "I need a 3 bedroom flat in Gwarinpa for ₦6m per year"]) {
     await send(phone, request); await send(phone, "How do I boil rice?");
-    assert.doesNotMatch(await send(phone, "yes"), /Wuse|Gwarinpa|updated your search/i);
+    assert.doesNotMatch(await send(phone, "yes"), /Wuse|Gwarinpa|updated your search|no longer current/i);
     assert.deepEqual(await areas(), ["Jabi"]);
   }
+  // The same holds for a home that is not saved yet.
+  const other = "+2348019700608";
+  understood.set("Near my office would suit", { purpose: "start_home", extractedEntities: { location: "Ikeja", size: "two bedroom", maximumPriceNaira: 1_000_000 } });
+  assert.match(await send(other, "Near my office would suit"), /Should I look for this: two bedroom, Ikeja/);
+  await send(other, "How do I boil rice?");
+  assert.doesNotMatch(await send(other, "yes"), /Ikeja/);
+  await send(other, "Near my office would suit");
+  assert.match(await send(other, "yes"), /two bedroom in Ikeja/);
 });
 
 /** Sends typed messages that may quote one of Neo's, and checks that a refusal leaves the search and its open questions alone. */

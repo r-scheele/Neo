@@ -988,6 +988,12 @@ test("signed planner hints can open a review but never grant consent", async t =
     assert.match(await wants(taken, words, "new_home", yaba), /Should I look for this: one bedroom, Yaba, up to ₦1,200,000 a year\?$/, words);
     assert.deepEqual([await areas(taken), titles()], [[], ["Yes"]], words);
   }
+  // A question, a price or a must-have is shown first, also when the planner and the words hold the same whole home.
+  for (const words of ["Two bedroom flat in Yaba for 2m?", "Two bedroom flat in Yaba is 2m", "Two bedroom flat, Yaba, it’s 2m", "Two bedroom flat in Yaba, 2m a year, must have a borehole"]) {
+    const phone = await askedHome();
+    assert.equal(await wants(phone, words, "new_home", { area: "Yaba", kind: "two bedroom flat", rent: 2_000_000 }), "Should I look for this: two bedroom flat, Yaba, up to ₦2,000,000 a year?", words);
+    assert.deepEqual(await areas(phone), [], words);
+  }
   // When the planner fails Neo takes nothing from the words, says so and keeps its question open. Commands and bare answers still work.
   const down = await askedHome(), unable = "I couldn’t read that just now, so nothing changed. ";
   await wants(down, "Near my office would suit", "new_home", { area: "Ikeja", kind: "two bedroom", rent: 1_000_000 });

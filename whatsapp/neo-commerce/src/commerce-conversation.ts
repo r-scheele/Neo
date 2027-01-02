@@ -901,8 +901,8 @@ export async function ingestWhatsAppWebhook(
   }
   const canStartPrivateTurn = canRoutePrivateTurn && privateEnabled;
   const privateTurnOptions = { ...input, focus: existingSession && { sessionId: existingSession.id, current: sale?.commerceState?.focus } };
-  const plannerMayRead = Boolean(privateTenant) && canStartPrivateTurn && event.messageType === "text" && !conversationSupportHold && !lexicalSupportRequested
-    && !input.lateEvent && !hasSensitiveIdentityEvent(event);
+  // `navigationAllowed` already keeps support, late and withheld messages out.
+  const plannerMayRead = Boolean(privateTenant) && canStartPrivateTurn && event.messageType === "text";
   const ordinaryPrivateTurn = async (turn: WhatsAppInboundWebhookEvent) => {
     const exact = await preparePrivateTurn(db, turn, now, privateTurnOptions);
     if (exact || turn.body === event.body || !plannerMayRead) return exact;
