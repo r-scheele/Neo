@@ -192,6 +192,25 @@ test("after a stop, a tap gives the reason and saves nothing", async () => {
   assert.equal(await watches(from), 0);
 });
 
+test("a notice that was never sent does not use up the watch", async () => {
+  const from = phone();
+  const variantId = await listed("Acha Sneakers");
+  await watch(from, "Acha Sneakers");
+  await openWindow(from);
+  await setPrice(variantId, 2_500_000);
+  await sweepPriceDrops(db, { route, covered });
+  const buyerId = await participant(from);
+  await db.execute("UPDATE neo_notification_intents SET suppressed_reason = 'match_stale' WHERE participant_id = $1", [buyerId]);
+  await db.execute("UPDATE neo_notification_deliveries SET state = 'suppressed' WHERE participant_id = $1", [buyerId]);
+  await sweepPriceDrops(db, { route, covered });
+  assert.equal(await notices(from), 1, "nothing new until the person writes again");
+  await delay(20);
+  await openWindow(from);
+  await sweepPriceDrops(db, { route, covered });
+  await sweepPriceDrops(db, { route, covered });
+  assert.equal(await notices(from), 2);
+});
+
 test("evidence that runs out stops the send at the last check", async () => {
   const runtime = composePriceDropDelivery(db, env, new Map([[route.routeId, route]]), new Map([[route.routeId, mockWhatsAppProvider]]),
     new Map([[route.routeId, propertyCertificationTarget(env, route, "mock")]]),

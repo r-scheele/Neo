@@ -14,8 +14,9 @@ export async function watchableVariant(db: AppDatabase, variantId: string): Prom
   return row && { variantId: row.id, productId: row.product_id, title: row.title, variant: row.name, price: Number(row.price) };
 }
 
-// One notice per watch: the key is the watch itself.
-const noticeKey = (intentId: string) => `price:${intentId}`;
+// A watch's notices are keyed `price:<watch>:<n>`. Only one that reached the provider uses the watch up.
+const noticeOf = (intent: string) => `n.participant_id = i.buyer_id AND n.deduplication_key LIKE 'price:' || ${intent} || ':%'`;
+const SENT = `EXISTS (SELECT 1 FROM neo_notification_attempts a WHERE a.delivery_id = n.delivery_id AND a.state <> 'rejected')`;
 
 /**
  * The tap that agrees: saves today's price and records consent. A watch that already had its notice starts afresh.
@@ -28,7 +29,8 @@ export async function startPriceWatch(db: AppDatabase, buyerId: string, variantI
   return await db.withAdvisoryLock(`price-watch:${buyerId}:${variantId}`, async () => {
     const existing = (await listBuyerSavedIntents(db, buyerId)).find((intent) => intent.productVariantId === variantId);
     const used = existing && await db.queryOne(
-      "SELECT 1 FROM neo_notification_intents WHERE participant_id = $1 AND deduplication_key = $2", [buyerId, noticeKey(existing.id)]);
+      `SELECT 1 FROM buyer_saved_intents i JOIN neo_notification_intents n ON ${noticeOf("i.id")}
+       WHERE i.id = $1 AND i.buyer_id = $2 AND ${SENT}`, [existing.id, buyerId]);
     if (existing && used) await removeBuyerSavedIntent(db, buyerId, existing.id);
     const intent = existing && !used ? existing : await saveBuyerIntent(db,
       { buyerId, intentType: "product", productId: found.productId, productVariantId: variantId });
@@ -66,13 +68,21 @@ export async function priceStillDropped(db: AppDatabase, buyerId: string, intent
 /**
  * One bounded page: publishes a notice for each watched price that has fallen, only while the person's 24-hour window
  * is open and the send is covered. Anything else is left for a later pass. It never sends.
+ * A notice that ended without being sent is published again only after the person next messages Neo.
  */
 export async function sweepPriceDrops(db: AppDatabase, input: {
   route: ChannelRoute; covered: (tx: AppDatabase, phone: string, at: string) => Promise<boolean>;
 }, now = new Date().toISOString(), after = ""): Promise<{ after: string; failed: number }> {
-  const rows = await db.query<{ id: string; buyer_id: string }>(
-    `SELECT i.id, i.buyer_id ${DROPPED} AND i.id > $1 AND NOT EXISTS (SELECT 1 FROM neo_notification_intents n
-       WHERE n.participant_id = i.buyer_id AND n.deduplication_key = 'price:' || i.id) ORDER BY i.id LIMIT 50`, [after]);
+  // A watch is left alone while a notice waits, once one was sent, and until a message follows an unsent one.
+  const rows = await db.query<{ id: string; buyer_id: string; earlier: number }>(
+    `SELECT i.id, i.buyer_id, (SELECT count(*)::int FROM neo_notification_intents n WHERE ${noticeOf("i.id")}) AS earlier
+     ${DROPPED} AND i.id > $1 AND NOT EXISTS (SELECT 1 FROM neo_notification_intents n
+       LEFT JOIN neo_notification_deliveries d ON d.id = n.delivery_id
+       WHERE ${noticeOf("i.id")} AND (${SENT}
+         OR (n.suppressed_reason IS NULL AND (d.state IN ('queued', 'deferred') OR (d.id IS NULL AND n.expires_at > $2::timestamptz)))
+         OR NOT EXISTS (SELECT 1 FROM neo_notification_windows w WHERE w.participant_id = i.buyer_id
+           AND w.route_id = n.route_id AND w.last_inbound_at > n.created_at)))
+     ORDER BY i.id LIMIT 50`, [after, now]);
   let failed = 0;
   for (const row of rows) {
     try {
@@ -85,7 +95,7 @@ export async function sweepPriceDrops(db: AppDatabase, input: {
         if (!window || !await input.covered(tx, phone, now) || !await priceStillDropped(tx, row.buyer_id, row.id)) return;
         await publishNotificationIntent(tx, { version: 1, eventType: "price_drop", data: { reference: row.id },
           participantId: row.buyer_id, routeId: input.route.routeId, purpose: "price_drop_alerts", priority: "normal",
-          delivery: { mode: "immediate" }, deduplicationKey: noticeKey(row.id), sensitivity: "private", language: "en",
+          delivery: { mode: "immediate" }, deduplicationKey: `price:${row.id}:${row.earlier}`, sensitivity: "private", language: "en",
           expiresAt: new Date(Date.parse(now) + 86_400_000).toISOString(),
           cost: { estimatedMinor: null, currency: "NGN" }, correlationId: row.id }, now);
       });

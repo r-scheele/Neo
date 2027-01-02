@@ -87,7 +87,9 @@ window, cost and receipt checks, and it never sends a paid template. It is off u
    watches only the item tapped. After WhatsApp has stopped Neo’s marketing messages for a
    person, a tap says so and saves nothing, as for item alerts.
 
-A drop seen while the window is closed or the send is not covered waits for a later sweep. Each watch gets one notice;
+A drop seen while the window is closed or the send is not covered waits for a later sweep. A notice that ends without
+being sent (quiet hours outlasting the window, a price that went back up) does not use up the watch: it is tried again
+after the person next messages Neo, if the price is still down. Each watch gets one sent notice;
 tapping **Watch price** again after it starts a new watch at the new price. Only Neo catalogue items are watched: other
 shops are not (#633, #497, #582, #583, #584). Check offline with
 `node --import tsx --test test/saved-variant-price-drop.test.ts` from `platform/neo-api`.
