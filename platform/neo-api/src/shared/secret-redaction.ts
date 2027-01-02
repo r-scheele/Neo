@@ -72,6 +72,12 @@ const pattern = (source: string) => new RegExp(source, "giu");
 // A field already cut says nothing more, so a second pass leaves it alone.
 const CUT_FIELD = pattern(String.raw`["'\\]*${KEY}["'\\]*\s*:\s*["'\\]*\[REDACTED SECRET\]`);
 
+const ONE_TIME_CODE = String.raw`(?:verification|confirmation|activation|authentication|login|log[\s-]in|sign[\s-]?in|one[\s-]time)\s+code`;
+// What may stand between the label and its number. An order, a price or a call to make is about another number.
+const CODE_GAP = String.raw`(?:(?!\b(?:order|budget|price|call|phone|number|since|neo-))[^\p{Nd}₦$.,!?]){0,30}`;
+// Four to ten digits, so a whole phone number beside these words is left alone.
+const CODE_DIGITS = String.raw`(?<!\p{Nd}[ \p{Pd}]?)\p{Nd}(?:[ \p{Pd}]?\p{Nd}){3,9}(?![ \p{Pd}]?\p{Nd})`;
+
 // Forms with an exact shape are cut out precisely.
 const PATTERNS: ReadonlyArray<[RegExp, string]> = [
   [pattern(String.raw`("${KEY}"\s*:\s*")${UNSET}(?:\\.|[^"\\\r\n])+`), `$1${REDACTED_SECRET}`],
@@ -81,6 +87,9 @@ const PATTERNS: ReadonlyArray<[RegExp, string]> = [
   [pattern(String.raw`([?&#](?:access_token|token|secret|password|pwd|api_?key)=)${UNSET}[^&\s#]+`), `$1${REDACTED_SECRET}`],
   [pattern(String.raw`(:\/\/[^\/\s:@]+:)${UNSET}[^\/\s@]+(?=@)`), `$1${REDACTED_SECRET}`],
   [/(\b[Bb]earer\s+)(?=[\w.-]*(?:\d|[a-z][A-Z]))[\w.-]{6,}/gu, `$1${REDACTED_SECRET}`],
+  [/\b(?:sk|pk|rk)[_-](?:live|test)[_-][\w-]{8,}/gu, REDACTED_SECRET],
+  [pattern(String.raw`(\b${ONE_TIME_CODE}\b${CODE_GAP})${CODE_DIGITS}`), `$1${REDACTED_SECRET}`],
+  [pattern(String.raw`${CODE_DIGITS}(?=\s+(?:is|na|as)\s+(?:\p{L}+\s+){0,3}${ONE_TIME_CODE}\b)`), REDACTED_SECRET],
   [pattern(String.raw`(?<![\p{Nd}])(?:\p{Nd}{4}[ \p{Pd}]){3}\p{Nd}{1,7}(?!\p{Nd})`), REDACTED_SECRET],
   [pattern(String.raw`(\bcard\b(?:[\s:=]|\b(?:number|no|is|na)\b)*)\p{Nd}{13,19}(?!\p{Nd})`), `$1${REDACTED_SECRET}`],
 ];
