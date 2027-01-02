@@ -336,11 +336,11 @@ export async function claimNextInboxEvent(db: AppDatabase, workerId: string, opt
 }
 
 /**
- * Who a command writes to (the table alias is `command`), or null when it sends nobody a message. Some payloads name the person by ID only. A payload is
+ * Who a command writes to, or null when it sends nobody a message. Some payloads name the person by ID only. A payload is
  * never parsed as JSON in SQL: customer text can hold characters that jsonb rejects. That text cannot imitate a key,
  * because its quotes are escaped.
  */
-export const RECIPIENT_PHONE = `CASE
+const RECIPIENT_PHONE = `CASE
   WHEN command.command_type = 'neo_notification' THEN (SELECT person.phone_number FROM neo_notification_deliveries delivery
     JOIN users person ON person.id = delivery.participant_id WHERE delivery.outbox_id = command.id)
   WHEN command.command_type = 'neo_application_message' THEN (SELECT person.phone_number FROM neo_application_messages message
@@ -351,8 +351,8 @@ export const RECIPIENT_PHONE = `CASE
     (SELECT substring(payload_json from '"fromPhoneNumber":"([^"]+)"') FROM inbox_events
       WHERE id = substring(command.canonical_payload_json from '"sourceId":"([^"]+)"')))
   END`;
-// OFFSET 0 keeps the lookup in one piece. Without it the query holds the whole lookup twice.
-const RECIPIENT = `(SELECT COALESCE(canonical_participant_phone_key(phone), phone) FROM (SELECT ${RECIPIENT_PHONE} AS phone OFFSET 0) recipient)`;
+/** The same as one key for every spelling of the number. The table alias is `command`. OFFSET 0 keeps the lookup in one piece. Without it the query holds the whole lookup twice. */
+export const RECIPIENT = `(SELECT COALESCE(canonical_participant_phone_key(phone), phone) FROM (SELECT ${RECIPIENT_PHONE} AS phone OFFSET 0) recipient)`;
 const AGGREGATE = "command.aggregate_type || ':' || command.aggregate_id";
 
 /**
@@ -1217,6 +1217,8 @@ async function settleOutboxClaim<T>(
   return await db.transaction(async (transaction) => {
     const leaseExpiresAt = await lockMessageClaim(transaction, command);
     if (leaseExpiresAt && (heldClaim || leaseExpiresAt > (time ?? new Date().toISOString()))) return await settle(transaction);
+    // A deletion closed it while it was being sent. Its result is still recorded.
+    if (await transaction.queryOne("SELECT id FROM outbox_commands WHERE id = $1 AND status = 'cancelled' AND error_type = 'privacy_erased_in_flight'", [command.id])) return await settle(transaction);
   });
 }
 

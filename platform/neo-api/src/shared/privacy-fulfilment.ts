@@ -8,7 +8,7 @@ import { erasePersonalNeoTasks, hasPersonalNeoTasks, neoTaskPrivacyReference, st
 
 import { type AuditActor, insertAuditLogAsync } from "./audit";
 import type { AppDatabase } from "./db";
-import { RECIPIENT_PHONE } from "./durable-queue";
+import { RECIPIENT } from "./durable-queue";
 import { canonicalParticipantPhoneKeyOf, homesErasurePhoneKey, withCanonicalParticipantLock } from "./identity";
 import { createPlatformLifecycleRecorder } from "./platform/domain-observability";
 import { fulfilRetentionPrivacyDeletion } from "./saved-intents";
@@ -348,7 +348,7 @@ async function closeUnsettledMessages(db: AppDatabase, phone: string, now: strin
   await db.execute(
     `UPDATE outbox_commands command SET status = 'cancelled', privacy_erased_at = $2, lease_owner = NULL, lease_expires_at = NULL,
        error_type = CASE WHEN status IN ('processing', 'reconciling') THEN 'privacy_erased_in_flight' ELSE 'privacy_erased' END, error_message = NULL, updated_at = $2
-     WHERE command_type = 'whatsapp_send' AND status NOT IN ('completed', 'cancelled') AND ($3::text IS NULL OR created_at <= $3) AND ${RECIPIENT_PHONE} = $1`,
+     WHERE command_type = 'whatsapp_send' AND status NOT IN ('completed', 'cancelled') AND ($3::text IS NULL OR created_at <= $3) AND ${RECIPIENT} = COALESCE(canonical_participant_phone_key($1), $1)`,
     [phone, now, until],
   );
 }

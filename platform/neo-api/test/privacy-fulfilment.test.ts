@@ -13,7 +13,7 @@ import { canonicalEntryFromVerifiedRoute, withCanonicalParticipantLock } from ".
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 import { confirmationWebHandoffStore } from "../src/shared/platform/web-handoff-store";
 import { issueScopedWebHandoff } from "../src/shared/presentation/web-handoff";
-import { claimNextOutboxCommand, completeOutboxCommand, enqueueOutboxCommand, failOutboxCommand, ProviderResponseError, receiveInboxEvent, replayOutboxCommand, TransientProviderError } from "../src/shared/durable-queue";
+import { claimNextOutboxCommand, completeOutboxCommand, enqueueOutboxCommand, failOutboxCommand, ProviderResponseError, receiveInboxEvent, replayOutboxCommand, runDurableWorkerOnce, TransientProviderError } from "../src/shared/durable-queue";
 import { createRuntimeWorkerHandlers } from "../src/shared/provider-runtime";
 import { evaluateOutcomeReleaseThresholds, loadOutcomeFunnelReport } from "../src/shared/outcome-funnels";
 import {
@@ -927,6 +927,27 @@ test("a deletion without a hold leaves no message open, so the number's next own
     const sent: string[] = [];
     for (let next; (next = await claimNextOutboxCommand(db, "worker", { now: "2026-07-28T03:00:00.000Z" }));) sent.push((next.payload as { message: { body: string } }).message.body);
     assert.deepEqual(sent.sort(), ["for the friend", "for the next owner"]);
+  });
+});
+
+test("a registration reply that WhatsApp takes while its person is deleted is recorded as sent", async () => {
+  await withPrivacyDb(async (db) => {
+    const phone = "+2348011100023", buyer = await createUser(db, { phoneNumber: phone, roles: ["buyer"], name: "Registering Buyer" }), admin = { actorType: "admin", actorId: (await createAdmin(db, "16")).id } as const;
+    const { event } = await receiveInboxEvent(db, { provider: "meta", eventType: "whatsapp_message", providerEventId: "form", conversationKey: `programme:${phone}`, payload: { fromPhoneNumber: phone } });
+    const { command: reply } = await enqueueOutboxCommand(db, { provider: "meta", orderingSequence: 0, domain: "neo-registration", commandContractVersion: "neo-registration-provider-commands-v1", commandType: "whatsapp_send",
+      aggregateType: "neo_registration_delivery", aggregateId: "form", payload: { kind: "help", sourceId: event.id }, idempotencyKey: "form" });
+    // The number without its country code is the same person.
+    const { command: local } = await enqueueOutboxCommand(db, { provider: "mock", orderingSequence: 0, commandType: "whatsapp_send", aggregateType: "conversation", aggregateId: "local",
+      payload: { message: { toPhoneNumber: "08011100023", body: "Local" } }, idempotencyKey: "local" });
+    await db.execute("UPDATE outbox_commands SET status = 'dead_letter' WHERE id = $1", [local.id]);
+    const { request } = await createPrivacyDeletionRequest(db, { userId: buyer.id, phoneNumber: phone });
+    const { outbox } = await runDurableWorkerOnce(db, { inbox: async () => ({}), outbox: async (command) => {
+      assert.equal(command.id, reply.id);
+      assert.equal((await reviewPrivacyRequest(db, { actor: admin, requestId: request.id, status: "completed", notes: "Finish the deletion.", executionEnabled: true, uploadStorage: memoryStorage() })).status, "completed");
+      return { providerReference: "wamid", response: { accepted: true } };
+    } });
+    assert.deepEqual([outbox?.status, outbox?.providerReference ?? null], ["completed", null]);
+    await assert.rejects(replayOutboxCommand(db, local.id, admin), /^Error: Only dead-letter/);
   });
 });
 
