@@ -907,10 +907,11 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
     const { version, given: before = {}, area, other: offered } = prompt.confirmation.payload;
     // A complete home is only offered, so a correction changes the offer and a no keeps the details given before.
     const other = offered ?? (missingDetails(before).length ? undefined : before);
-    const { several, areaToConfirm, ...said } = homesDetailsSaid(text, other ?? before, input.now), heard = Object.keys(said).length > 0;
+    const { several, areaToConfirm: unsure, ...said } = homesDetailsSaid(text, other ?? before, input.now), heard = Object.keys(said).length > 0;
+    const areaToConfirm = publicHomesAreaLabel(unsure);
     const home = merged(other ?? before, other ? { ...said, areaLabel: said.areaLabel ?? areaToConfirm } : said);
     if (version === 1 && (heard || areaToConfirm)) return other || (!areaToConfirm && !several && !missingDetails(home).length) ? askDetails(before, { area, other: home, note: several && onlyOne[several] })
-      : askDetails(home, { area: publicHomesAreaLabel(areaToConfirm) ?? (said.areaLabel ? undefined : area), note: several && onlyOne[several] });
+      : askDetails(home, { area: areaToConfirm ?? (said.areaLabel ? undefined : area), note: several && onlyOne[several] });
     return { body: (several ? onlyOne[several] : "I couldn’t tell what to add from that. ") + prompt.confirmation.displayedSummary,
       choices: version === 0 ? buttons({ id: prompt.confirmation.id, version: 0 }, "kind") : area || other ? [yesButton(prompt.token)] : undefined };
   }
@@ -1019,8 +1020,12 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
   if (input.changesHome) {
     if (await otherHomeSearch(db, input.userId, input.now)) return { body: "Which home search do you mean? Nothing changed." };
     remember();
-    const { several, areaToConfirm, ...said } = homesDetailsSaid(text, search, input.now), areaLabel = publicHomesAreaLabel(said.areaLabel ?? areaToConfirm);
-    const change: SearchEdit = { ...said, areaLabel: areaLabel ?? search.areaLabel! };
+    // “Three bedrooms”, then “and raise it to 1.5m”: the second adds to the change that still waits for an answer.
+    const asked = [await findOpenDomainConfirmation(db, searchChange, { ...rentScope, actionType: "change_search" }), await findOpenDomainConfirmation(db, rentChange, { ...rentScope, actionType: "change_rent" })]
+      .flatMap(open => open && open.confirmation.expiresAt > input.now && open.confirmation.payload.version === search.version ? [open.confirmation] : []).sort((a, b) => a.createdAt.localeCompare(b.createdAt));
+    const waiting: SearchEdit = Object.assign({ areaLabel: search.areaLabel! }, ...asked.map(({ payload }) => "edit" in payload ? payload.edit : { maxRentMinorUnits: payload.amount }));
+    const { several, areaToConfirm, ...said } = homesDetailsSaid(text, { ...search, ...waiting }, input.now), areaLabel = publicHomesAreaLabel(said.areaLabel ?? areaToConfirm);
+    const change: SearchEdit = { ...waiting, ...said, areaLabel: areaLabel ?? waiting.areaLabel };
     if (several || (!areaLabel && !said.apartmentType && !said.maxRentMinorUnits)) return { body: (several ? onlyOne[several] : "") + "What should I change: the area, number of bedrooms or yearly rent limit? Nothing has changed yet. Your search is for a " + summary(search) };
     return offerChange(change);
   }

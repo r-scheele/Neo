@@ -50,6 +50,7 @@ also fails when this table and the code differ.
   too far from my office, try Yaba”. It applies when the fixed rules did not already answer the message. The planner gives no area, size
   or amount. Neo reads them from the person's own words (`homesDetailsSaid`), shows the result and asks. A saved search gets “Confirm
   change” and “Keep old search”; a home Neo is still asking about gets its next question. Nothing is saved or changed before a yes.
+  A second change, such as “and we can go up to 1.5m”, adds to the one that still waits for an answer.
   With two new areas, sizes or amounts, or none that Neo can read, it says so and asks. When the message could be about a saved search or
   another home, it asks which one. An amount to add (“another 200k”) is read as the whole limit, and the review shows that.
 - Most home messages are answered by fixed rules without the planner. When someone has a home search or an open home question and

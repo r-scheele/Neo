@@ -468,6 +468,26 @@ test("signed planner hints can open a review but never grant consent", async t =
     await send(phone, buttons[0]!.id, "interactive");
     assert.deepEqual(await stored(phone), [{ ...lekki, ...change }], words);
   }
+  // A second change adds to the one that still waits. After “Keep old search” it starts from the saved search again.
+  const both = person();
+  await tell(both, "I’m looking for a two bedroom flat in Lekki. My budget is 900k per year.");
+  await tell(both, "Three bedrooms would be better", "change_home");
+  assert.match(await tell(both, "and we can go up to 1.5m", "change_home"), /Three bedroom flat in Lekki, up to ₦1,500,000 a year.*Nothing has changed yet\.$/s);
+  assert.deepEqual(await stored(both), [lekki]);
+  await tell(both, "Keep old search");
+  assert.match(await tell(both, "maybe Yaba sef", "change_home"), /two bedroom flat in Yaba, up to ₦900,000 a year/);
+  await tell(both, "Confirm change");
+  assert.deepEqual(await stored(both), [{ ...lekki, area: "Yaba" }]);
+  await tell(both, "Change my budget to ₦4m");
+  assert.match(await tell(both, "and three bedrooms please", "change_home"), /three bedroom flat in Yaba, up to ₦4,000,000 a year/);
+  // The newest value counts, a changed area waits too, and a change that was answered or is too old does not come back.
+  assert.match(await tell(both, "2m is the most we have", "change_home"), /three bedroom flat in Yaba, up to ₦2,000,000 a year/);
+  assert.match(await tell(both, "my madam prefers Ikeja", "change_home"), /three bedroom flat in Ikeja, up to ₦2,000,000 a year/);
+  assert.match(await tell(both, "a duplex sounds better", "change_home"), /duplex in Ikeja, up to ₦2,000,000 a year/);
+  await db.execute("UPDATE platform_pending_confirmations SET expires_at='2000-01-01T00:00:00.000Z' WHERE action_type IN ('change_search','change_rent') AND status='awaiting_confirmation'", []);
+  assert.match(await tell(both, "maybe Surulere sef", "change_home"), /two bedroom flat in Surulere, up to ₦900,000 a year/);
+  await tell(both, "Keep old search"); await tell(both, "Change my budget to ₦4m"); await tell(both, "three bedrooms please", "change_home"); await tell(both, "Confirm rent");
+  assert.match(await tell(both, "maybe Surulere sef", "change_home"), /two bedroom flat in Surulere, up to ₦4,000,000 a year/);
   // Two values, none, or a monthly rent: Neo says so and offers nothing to confirm.
   const vague = person();
   await tell(vague, "I’m looking for a two bedroom flat in Lekki. My budget is 900k per year.");
@@ -489,6 +509,18 @@ test("signed planner hints can open a review but never grant consent", async t =
   assert.deepEqual([await stored(answering), buttons.map(b => b.title)], [[], ["Yes"]]);
   await tell(answering, "Yes");
   assert.deepEqual(await stored(answering), [{ area: "Surulere", type: "two bedroom", rent: "150000000" }]);
+  // A complete home that waits for a yes is changed the same way, and a no goes back to it.
+  const whole = person();
+  await tell(whole, "I need an apartment"); await tell(whole, "Rent"); await tell(whole, "I need a two bedroom flat in Lekki, 900k a year, must have parking");
+  assert.match(await tell(whole, "That one sounds lovely", "change_home"), /^I couldn’t tell what to add from that\..*Should I search without that\?$/s);
+  assert.deepEqual(buttons.map(b => b.title), ["Yes"]);
+  assert.match(await tell(whole, "hmm let me stretch to 1.2 million", "change_home"), /Should I look for this: two bedroom flat, Lekki, up to ₦1,200,000 a year\?$/);
+  assert.match(await tell(whole, "No"), /two bedroom flat, Lekki, up to ₦900,000 a year\. Should I search for this\?$/);
+  assert.deepEqual(await stored(whole), []);
+  // A street address is never kept as an area.
+  const address = person();
+  await tell(address, "I need an apartment"); await tell(address, "Rent"); await tell(address, "The flat in Lekki was 3m");
+  assert.equal(await tell(address, "My madam wants a duplex in Plot 12 Gbogbonla", "change_home"), "Should I look for this: duplex, Lekki, up to ₦3,000,000 a year?");
   // With a saved search and an older question about another home, Neo asks which one.
   const two = person();
   await tell(two, "I’m looking for a two bedroom flat in Lekki. My budget is 900k per year.");
