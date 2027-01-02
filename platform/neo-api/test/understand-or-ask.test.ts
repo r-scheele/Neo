@@ -185,6 +185,12 @@ test("with the planner down, a message for a seller or about a job keeps its fix
   assert.match((await send(phone, "I need a job in Lagos", { fails: true })).text, /can’t start a new job search/);
 });
 
+test("with the planner down, a word such as house or bed blocks no ordinary answer, and a request for a home is not guessed at", async () => {
+  const ordinary = (await send(person(), "How do I clean my car?", { fails: true })).text;
+  for (const body of ["How do I clean my house?", "My house is on fire, help", "Do you have bed sheets?"]) assert.equal((await send(person(), body, { fails: true })).text, ordinary, body);
+  for (const body of ["I’m looking for an apartment", "two bedroom flat in Yaba, 2m a year"]) assert.match((await send(person(), body, { fails: true })).text, /^I couldn’t read that just now, so nothing changed\./, body);
+});
+
 test("a message with an identity number, or sent while a person is helping, starts no home search", async () => {
   const seen: ConversationPlannerInput[] = [], home = { purpose: "start_home", intent: "unknown", extractedEntities: { location: "Yaba", size: "two bedroom flat" } } as Partial<ConversationPlan>;
   assert.match((await send(person(), "I need a two bedroom flat in Yaba", { plan: home })).text, /So far I have: two bedroom flat, Yaba/);
