@@ -266,24 +266,26 @@ test("a later sentence of an explicit change is read or named, never dropped", (
 });
 
 test("home details are read in any order, and only when the message says nothing else", () => {
-  const now = "2027-01-01T10:00:00.000Z", read = (text: string, asked = false) => { const all = readHomesDetails(text, now, asked); if (!all) return; const { namesHome: _, ...rest } = all; return rest; };
+  const now = "2027-01-01T10:00:00.000Z", read = (text: string) => { const all = readHomesDetails(text, now); if (!all) return; const { namesHome: _, specific: _specific, ...rest } = all; return rest; };
   const all = { areaLabel: "Ilorin", apartmentType: "two bedroom apartment", maxRentMinorUnits: 50_000_000 };
   for (const text of ["Apartment for Ilorin, two bedroom, 500k per annum", "a two bedroom apartment in Ilorin, ₦500,000 a year", "I need an apartment in Ilorin, two bedroom, my budget is 500k",
     "Please find me a two bedroom apartment for Ilorin 500k yearly", "500k per annum, two bedroom apartment, Ilorin", "Apartment for my mum in Ilorin, two bedroom, 500k per annum"]) assert.deepEqual(read(text), all, text);
   for (const [text, expected] of [["apartment for ilorin, two bedroom, 500k per annum", { ...all, areaLabel: "ilorin" }], ["Ilorin", { areaLabel: "Ilorin" }], ["in ilorin please", { areaLabel: "ilorin" }],
     ["Ilorin, Kwara", { areaLabel: "Ilorin, Kwara" }], ["Yaba Lagos", { areaLabel: "Yaba Lagos" }], ["Lekki Phase 1, 2 bedrooms", { areaLabel: "Lekki Phase 1", apartmentType: "2 bedroom" }],
     ["ilorin 500k", { areaLabel: "ilorin", maxRentMinorUnits: 50_000_000 }], ["My budget is 500k and I want it in Ilorin", { areaLabel: "Ilorin", maxRentMinorUnits: 50_000_000 }],
-    ["self con in Ilorin, 200k", { areaLabel: "Ilorin", apartmentType: "self contain", maxRentMinorUnits: 20_000_000 }], ["N1.5m", { maxRentMinorUnits: 150_000_000 }], ["Between 400k and 500k", {}], ["Lekki, Ajah", {}],
+    ["self con in Ilorin, 200k", { areaLabel: "Ilorin", apartmentType: "self contain", maxRentMinorUnits: 20_000_000 }], ["N1.5m", { maxRentMinorUnits: 150_000_000 }], ["I can pay up to 900k", { maxRentMinorUnits: 90_000_000 }], ["not more than 900k", { maxRentMinorUnits: 90_000_000 }],
+    ["Between 400k and 500k", { several: "rents" }], ["Lekki, Ajah", { several: "areas" }], ["Yaba or Surulere, 2 bedroom, 1m", { several: "areas", apartmentType: "2 bedroom", maxRentMinorUnits: 100_000_000 }],
+    ["Ikeja, Lagos, Nigeria. 2 bedroom. 2m", { areaLabel: "Ikeja, Lagos, Nigeria", apartmentType: "2 bedroom", maxRentMinorUnits: 200_000_000 }], ["5 bedroom in Lekki, 5m", { areaLabel: "Lekki", apartmentType: "5 bedroom", maxRentMinorUnits: 500_000_000 }], ["Maybe Ajah", { areaLabel: "Ajah" }], ["Lekki instead", { areaLabel: "Lekki" }],
     ["two bedroom flat in Ilorin, preferably an estate", { areaLabel: "Ilorin", apartmentType: "two bedroom flat", preferences: "an estate" }]] as const)
-    assert.deepEqual(read(text, true), expected, text);
-  // A name that nothing shows to be a place is only offered: alone right after the question, or beside a home.
-  for (const text of ["Lafiagi", "Samsung", "Tunga Maje"]) { assert.deepEqual(read(text, true), { areaToConfirm: text }, text); assert.equal(read(text), undefined, text); }
-  assert.deepEqual(read("Apartment for Lafiagi, two bedroom"), { areaToConfirm: "Lafiagi", apartmentType: "two bedroom apartment" });
-  assert.deepEqual(read("two bedroom in Lafiagi"), { areaLabel: "Lafiagi", apartmentType: "two bedroom" });
+    assert.deepEqual(read(text), expected, text);
+  // A name that nothing shows to be a place is only offered, and only beside a home or after “in”. Alone it may be any reply.
+  assert.deepEqual(read("Apartment for Zanguwa, two bedroom"), { areaToConfirm: "Zanguwa", apartmentType: "two bedroom apartment" });
+  assert.deepEqual(read("in zanguwa"), { areaToConfirm: "zanguwa" });
+  assert.deepEqual(read("two bedroom in Zanguwa"), { areaLabel: "Zanguwa", apartmentType: "two bedroom" });
   for (const text of ["Increase the second budget by ₦10,000.", "I have two budgets: ₦100,000 for a phone and ₦30,000 for headphones.", "my budget for a phone is 100k", "iPhone 13, 500k", "Samsung 500k", "Uber 2k",
-    "Never mind", "I don't know", "Somewhere quiet", "Not Ajah", "not in Ajah", "Anywhere", "Furnished, two bedroom, 500k", "Lekki or Ajah", "March", "08031234567", "50k per month", "Total package 500k", "I need 50k", "Increase my apartment budget by 10k", "Share my apartment, 500k",
+    "Never mind", "I don't know", "Somewhere quiet", "Not Ajah", "not in Ajah", "Anywhere", "Furnished, two bedroom, 500k", "Zanguwa", "Samsung", "Alright", "Lol", "Forget it", "Pay Ojo 50k", "I am Ojo", "I'm in Lagos", "I am from Kano", "My house rent is 500k", "March", "08031234567", "50k per month", "Total package 500k", "I need 50k", "Increase my apartment budget by 10k", "Share my apartment, 500k",
     "I have an apartment in Ilorin, two bedroom, 500k per annum", "My friend has an apartment in Lekki for 3m", "The apartment I visited in Lekki was 3m a year and too small"])
-    assert.equal(read(text, true), undefined, text);
+    assert.equal(read(text), undefined, text);
 });
 
 test("the bedrooms on their own belong to the home asked for, and never to its area", () => {
