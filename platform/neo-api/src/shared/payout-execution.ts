@@ -7,13 +7,13 @@ import type { AppDatabase } from "./db";
 import { AmbiguousProviderError, DeferredCommandError, enqueueOutboxCommand, getOutboxCommand, isRetryablePostgresError, type OutboxCommand } from "./durable-queue";
 import type { Currency, PayoutRecipientType } from "./domain";
 import { latestReturnCaseForOrder } from "../commerce/disputes";
-import { amountOwedByOwner, ensurePaymentSettlement, lockOwnerDebt, postPayoutTransferJournal, recipientSettlementBalance, settlementRecoveryAllocatedForPayment } from "./finance/ledger";
+import { amountOwedByOwner, chargebackLosses, payoutWaitReason, ensurePaymentSettlement, lockOwnerDebt, postPayoutTransferJournal, recipientSettlementBalance, settlementRecoveryAllocatedForPayment } from "./finance/ledger";
 import { assertFinancialReconciliationClear } from "./finance/reconciliation";
 import { assertPayoutExecutionAllowed } from "./finance/settlement-policy";
 import { getOrder, withAdvisoryLocks } from "../commerce/orders";
 import { withProviderFailureDisposition } from "./observability";
 import { executeOperationalEffect, type OperationsEffectScope } from "./operations/convergence-scanner";
-import { getPayment } from "./payments";
+import { getPayment, hasUnreadAdjustment } from "./payments";
 import { PayoutTransferRejectedError, type PayoutProvider } from "./payout-provider";
 import { activePayoutRecipientForOwner, decryptPayoutRecipientReference, payoutEligibilityForOwner } from "./payout-verification";
 import { getPayout, type PayoutRecord } from "../commerce/payouts";
@@ -153,7 +153,9 @@ export async function queuePayoutTransfer(
 
     const payment = await getPayment(db, payout.paymentId);
     const order = await getOrder(db, payout.orderId);
-    if (payment.status !== "confirmed") throw new Error("Payout execution requires a confirmed payment.");
+    const losses = await chargebackLosses(db, payment);
+    if (!losses) throw new Error("Payout execution requires a confirmed payment.");
+    await assertNothingOpen(db, payment.id);
     if (order.status !== "completed") throw new Error("Payout execution requires a completed order.");
     if (await latestReturnCaseForOrder(db, order.id)) throw new Error("An open or historical return case blocks payout execution until operations review.");
     if (payout.recipientType === "merchant") {
@@ -179,7 +181,7 @@ export async function queuePayoutTransfer(
       amount: payout.amount,
       providerMinimum: input.provider.transferLimits.currency === payout.currency ? input.provider.transferLimits.minimum : undefined,
       providerMaximum: input.provider.transferLimits.currency === payout.currency ? input.provider.transferLimits.maximum : undefined,
-      recoveryOffset,
+      recoveryOffset: recoveryOffset + losses[payout.recipientType],
     });
     const balance = await recipientSettlementBalance(db, { paymentId: payment.id, recipientType: payout.recipientType, recipientId: payout.recipientId, currency: payout.currency });
     if (balance.held !== 0 || balance.available !== payout.amount) throw new Error("Payout amount is not backed by the exact funded, unheld ledger balance.");
@@ -258,6 +260,11 @@ async function deliverPayoutTransferCommandLocked(
   // A committed marker permits only the worker that wrote it to make the call.
   if (attempt.status !== "queued" || attempt.startedAt !== undefined) {
     return await reconcile(new Error("A previous delivery may have reached the provider. Check its status before resolving the payout."), attempt);
+  }
+
+  // The transfer stays queued. A chargeback cancels it when it is processed.
+  if (await hasUnreadAdjustment(db, await getPayment(db, attempt.paymentId))) {
+    throw new DeferredCommandError(new Date(Date.now() + 60_000).toISOString(), "A refund or chargeback of this payment is not processed yet.");
   }
 
   const stopBeforeCall = async (error: unknown): Promise<never> => {
@@ -473,6 +480,11 @@ async function persistPayoutTransferSuccess(
   }));
 }
 
+async function assertNothingOpen(db: AppDatabase, paymentId: string): Promise<void> {
+  const reason = await payoutWaitReason(db, paymentId);
+  if (reason) throw new Error(reason);
+}
+
 async function revalidateAttemptForDelivery(db: AppDatabase, payload: PayoutTransferCommandPayload, provider: PayoutProvider): Promise<void> {
   const payout = await getPayout(db, payload.payoutId);
   if (payout.status !== "processing" || payout.amount !== payload.amount || payout.currency !== payload.currency || payout.paymentId !== payload.paymentId) throw new Error("Payout changed after transfer queuing.");
@@ -482,7 +494,8 @@ async function revalidateAttemptForDelivery(db: AppDatabase, payload: PayoutTran
   if (!eligibility || eligibility.status !== "eligible" || eligibility.recipientId !== recipient.id) throw new Error("The payout owner is no longer eligible.");
   const payment = await getPayment(db, payload.paymentId);
   const order = await getOrder(db, payout.orderId!);
-  if (payment.status !== "confirmed" || order.status !== "completed") throw new Error("Payment or order became ineligible before payout delivery.");
+  if (!await chargebackLosses(db, payment) || order.status !== "completed") throw new Error("Payment or order became ineligible before payout delivery.");
+  await assertNothingOpen(db, payment.id);
   if (await latestReturnCaseForOrder(db, order.id)) throw new Error("A return or dispute case blocks payout delivery.");
   if (await db.queryOne("SELECT id FROM payment_adjustment_attempts WHERE payment_id = $1 AND status IN ('queued', 'processing', 'reconciling') LIMIT 1", [payload.paymentId])) {
     throw new Error("A payment adjustment is active for this payout.");

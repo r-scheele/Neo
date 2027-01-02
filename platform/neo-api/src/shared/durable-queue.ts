@@ -730,8 +730,8 @@ export async function deferOutboxCommand(db: AppDatabase, command: OutboxCommand
        attempts = CASE WHEN attempts > 0 THEN attempts - 1 ELSE 0 END,
        lease_owner = NULL, lease_expires_at = NULL, error_type = NULL, error_message = NULL, updated_at = $2,
        response_json = COALESCE($4, response_json)
-       WHERE id = $3 AND status = 'processing'`,
-      [until, now, command.id, response === undefined ? null : canonicalJson(response)],
+       WHERE id = $3 AND status = 'processing' AND (command_type <> 'logistics_book' OR lease_expires_at = $5)`,
+      [until, now, command.id, response === undefined ? null : canonicalJson(response), command.leaseExpiresAt ?? null],
     );
     if (Number(changed.changes) !== 1) {
       const erased = await erasedOutboxSettlement(transaction, command.id);
@@ -882,6 +882,8 @@ export async function runDurableWorkerOnce(db: AppDatabase, handlers: {
         if (usesDurableOutboxDispatch(outbox)) {
           throw new AmbiguousProviderError("Provider outcome requires verification.", result?.providerReference);
         }
+        // The refund itself is saved by now. The next run finds it there and ends the command.
+        if (outbox.commandType === "payment_refund") throw new DeferredCommandError(new Date(Date.now() + 60_000).toISOString(), errorMessage(error));
         if (isRegistrationDelivery(outbox) && result?.providerReference
           && typeof result.response === "object" && result.response !== null
           && "accepted" in result.response && result.response.accepted === true) {
@@ -929,7 +931,7 @@ function isRegistrationDelivery(command: { domain: string; commandType: string }
 function usesFencedOutboxClaim(command: { domain: string; commandType: string; aggregateType?: string; idempotencyKey: string }): boolean {
   return isSentOnce(command) || command.commandType === NEO_NOTIFICATION || (command.commandType === "whatsapp_send" && command.aggregateType === "retention_notification")
     || command.commandType === NEO_APPLICATION_MESSAGE || command.commandType === NEO_BROWSER_STEP
-    || command.commandType === NEO_PROCEDURE_STEP || usesDurableOutboxDispatch(command) || isRegistrationDelivery(command);
+    || command.commandType === NEO_PROCEDURE_STEP || command.commandType === "payment_refund" || usesDurableOutboxDispatch(command) || isRegistrationDelivery(command);
 }
 
 export function usesDurableOutboxDispatch(command: { commandType: string }): boolean {
@@ -1430,7 +1432,9 @@ export async function resolveOutboxReconciliation(
   if (before.commandType === "payment_refund") throw new Error("Payment refunds require the evidence-backed adjustment flow.");
   const lateMessageDelivery = input.outcome === "succeeded" && before.status === "dead_letter"
     && (before.commandType === NEO_APPLICATION_MESSAGE || before.commandType === NEO_NOTIFICATION);
-  if (before.status !== "reconciling" && !lateMessageDelivery) throw new Error("Only reconciling outbox commands can be resolved.");
+  // Staff looked at the courier: a booking that ended without an answer is not there, so another one may go out.
+  const endedBooking = input.outcome === "failed" && before.status === "dead_letter" && before.commandType === "logistics_book" && before.reconciliationStatus !== "failed";
+  if (before.status !== "reconciling" && !lateMessageDelivery && !endedBooking) throw new Error("Only reconciling outbox commands can be resolved.");
   // No stored receipt ties a failure to one of these, so a note or a supplied reference cannot settle it as unsent.
   if (input.outcome !== "succeeded" && isSentOnce(before)) throw new Error(UNKNOWN_SINGLE_SEND);
   // A saved search alert is settled only by its provider receipt, never by a supplied reference or note.
@@ -1499,9 +1503,9 @@ export async function resolveOutboxReconciliation(
         `UPDATE outbox_commands SET status = 'dead_letter', reconciliation_status = 'failed', error_type = $6,
          error_message = $1, updated_at = $2, provider_reference = CASE
            WHEN privacy_erased_at IS NULL THEN COALESCE($4, provider_reference) ELSE provider_reference END
-         WHERE id = $3 AND status = 'reconciling'
+         WHERE id = $3 AND (status = 'reconciling' OR ($7 AND status = 'dead_letter' AND reconciliation_status <> 'failed'))
            AND (NOT $5 OR (privacy_erased_at IS NULL AND (provider_reference IS NULL OR provider_reference = $4)))`,
-        [note, now, id, providerReference ?? null, durable, input.outcome === "not_received" ? "ProviderAttemptNotReceived" : "ReconciliationFailed"],
+        [note, now, id, providerReference ?? null, durable, input.outcome === "not_received" ? "ProviderAttemptNotReceived" : "ReconciliationFailed", endedBooking],
       );
     if (Number(changed.changes) !== 1) throw new Error("Outbox command is no longer available for reconciliation.");
     const after = await getOutboxCommand(transaction, id);

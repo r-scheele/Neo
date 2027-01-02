@@ -4437,7 +4437,7 @@ async function sellerPayoutReadReply(
     : undefined;
   const body = empty
     ? `Estimated net payout summary: no persisted payout items or settlement balance. ${fact.eligibilityReason} Continue in the protected flow for account-name confirmation, recipient version and cooling checks, eligibility, kill switch, provider evidence, reconciliation, and ledger controls. This read did not start verification, change an account or recipient, queue a transfer, contact a provider, or move money. Sandbox evidence is never live money movement.`
-    : `${transferUpdate ? `${transferUpdate} ` : ""}You have ${formatSellerNaira(fact.availableBalance)} available for payout and ${formatSellerNaira(fact.heldBalance)} on hold.${totals ? ` Recorded statuses: ${totals}.` : ""} ${fact.eligibilityReason} Continue in the protected flow for account-name confirmation, recipient version and cooling checks, eligibility, kill switch, provider evidence, reconciliation, and ledger controls. This read did not start verification, change an account or recipient, queue a transfer, contact a provider, or prove funds moved. Sandbox evidence is never live money movement.`;
+    : `${transferUpdate ? `${transferUpdate} ` : ""}You have ${formatSellerNaira(fact.availableBalance)} available for payout and ${formatSellerNaira(fact.heldBalance)} on hold.${fact.waitingReason ? ` ${fact.waitingReason}` : ""}${totals ? ` Recorded statuses: ${totals}.` : ""} ${fact.eligibilityReason} Continue in the protected flow for account-name confirmation, recipient version and cooling checks, eligibility, kill switch, provider evidence, reconciliation, and ledger controls. This read did not start verification, change an account or recipient, queue a transfer, contact a provider, or prove funds moved. Sandbox evidence is never live money movement.`;
   const purpose = empty ? "seller_payouts_empty" as const : "seller_payout_summary" as const;
   const responseComposition = input.groundedResponseEnabled
     ? composeGroundedSellerPayoutResponse({ purpose, fact, body })
@@ -8113,11 +8113,11 @@ async function advanceOrderTracking(
             orderNumber: order.orderNumber,
             expectedOrderStatus: order.status,
             expectedPaymentId: eligibility.payment!.id,
-            expectedPaymentStatus: "confirmed",
+            expectedPaymentStatus: eligibility.payment!.status === "partially_refunded" ? "partially_refunded" : "confirmed",
             reason,
             expiresAt,
           },
-          displayedSummary: orderRemedyRefundSummary(order, expiresAt),
+          displayedSummary: orderRemedyRefundSummary(order, payment, expiresAt),
           now: input.now,
         });
     const body = action.displayedSummary;
@@ -10280,6 +10280,7 @@ async function sellerReturnLaterRecapMessage(
           ? "Payout completed."
           : `Latest payout status: ${titleCase(latest.status === "queued" ? "submitted" : latest.status === "cancelled" ? "reversed" : latest.status)}.`
       : `You have ${formatSellerNaira(ledger.availableBalance)} available for payout and ${formatSellerNaira(ledger.heldBalance)} on hold.`;
+    if (ledger.waitingReason) changedFact += ` ${ledger.waitingReason}`;
   }
 
   const link = trackingLink(input.appUrl, path);

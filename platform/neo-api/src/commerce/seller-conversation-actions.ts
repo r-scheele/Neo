@@ -22,14 +22,15 @@ import { chatProductCode } from "../shared/conversation-replay";
 import { enqueueOutboxCommand, getOutboxCommand, type DeliveryMode } from "../shared/durable-queue";
 import type { MerchantStatus, MerchantVerificationStatus, StoreStatus } from "../shared/domain";
 import { getOrder, type OrderRecord } from "./orders";
-import { paymentForOrder } from "../shared/payments";
+import { chargebackLosses, isPaymentReserved } from "../shared/finance/ledger";
+import { hasUnreadAdjustment, paymentForOrder } from "../shared/payments";
 import { activePayoutAccountForMerchant } from "../shared/identity";
 import { payoutTransferAttemptsForOwner } from "../shared/payout-execution";
 import { activePayoutRecipientForOwner, latestPayoutVerificationAttemptForOwner, payoutEligibilityForOwner } from "../shared/payout-verification";
 import { merchantPayoutReadSnapshot } from "./payouts";
 import { normalizeNigerianWhatsAppPhone } from "../shared/phone";
 import { sellerCustomerForMerchant, sellerFollowUpBody, sellerFollowUpPermission, type SellerFollowUpTemplate } from "./customers";
-import { applySellerOrderAction, type SellerOrderActionIntent } from "./seller-orders";
+import { applySellerOrderAction, PaymentOnHoldError, type SellerOrderActionIntent } from "./seller-orders";
 import { getShipmentQuote, latestPendingShipmentQuote, queueShipmentQuote, shipmentForOrder, type LogisticsProvider } from "../shared/shipments";
 import { recordRetentionEvent } from "../shared/retention";
 
@@ -546,9 +547,11 @@ export async function executeSellerOrderFulfilmentAction(
     if (before.merchantId !== merchantId) throw new Error("Order is not linked to this seller.");
     if (before.status !== input.expectedOrderStatus) throw new Error("Seller order state is stale; refresh before acting.");
     const payment = await paymentForOrder(db, orderId);
-    if (payment?.status !== "confirmed" || !["paid", "accepted", "preparing", "ready_for_dispatch", "delivered"].includes(before.status)) {
+    // An order that came back after a chargeback was lost for a part goes on like any other paid order.
+    if (!payment || !await chargebackLosses(db, payment) || !["paid", "accepted", "preparing", "ready_for_dispatch", "delivered"].includes(before.status)) {
       throw new Error("Seller fulfilment requires a confirmed buyer payment and current paid order state.");
     }
+    if (await hasUnreadAdjustment(db, payment) || await isPaymentReserved(db, payment.id)) throw new Error("The payment for this order is on hold, so this order cannot go on. Contact Neo support before you send anything.");
     const shipmentBefore = await shipmentForOrder(db, orderId);
     if (input.action === "complete_order" && (!shipmentBefore
       || shipmentBefore.orderId !== before.id
@@ -612,7 +615,9 @@ export async function executeSellerOrderFulfilmentAction(
       });
       return { order: after, fact, replayed: false, receiptId };
     } catch (error) {
-      await db.execute("UPDATE conversation_action_receipts SET status = 'reconciling', updated_at = $1 WHERE id = $2 AND status = 'processing'", [now, receiptId]);
+      // Nothing was changed, so the same tap must work again when the payment is free.
+      if (error instanceof PaymentOnHoldError) await db.execute("DELETE FROM conversation_action_receipts WHERE id = $1 AND status = 'processing'", [receiptId]);
+      else await db.execute("UPDATE conversation_action_receipts SET status = 'reconciling', updated_at = $1 WHERE id = $2 AND status = 'processing'", [now, receiptId]);
       throw error;
     }
   });

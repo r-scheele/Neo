@@ -24,7 +24,7 @@ type Handlers = Parameters<typeof runDurableWorkerOnce>[1];
 let seen: string[] = [];
 const server = createServer((request, response) => {
   request.resume();
-  request.on("end", () => { seen.push(request.url!); response.writeHead(421).end(); });
+  request.on("end", () => { seen.push(`${request.method} ${request.url}`); response.writeHead(421).end(); });
 });
 let base = "";
 before(async () => {
@@ -59,7 +59,7 @@ test("a queued checkout answered with 421 stays unknown and is not sent again", 
 
     assert.equal((await queuePaymentInitialization(db, input)).id, payment.id);
     await runAgain(db, handlers);
-    assert.deepEqual(seen, ["/transaction/initialize"]);
+    assert.deepEqual(seen, ["POST /transaction/initialize"]);
     assert.equal((await getOutboxCommand(db, command.id)).status, "reconciling");
     const current = await getPayment(db, payment.id);
     assert.deepEqual([current.status, current.providerReference], ["pending", `outbox:${command.id}`]);
@@ -68,7 +68,7 @@ test("a queued checkout answered with 421 stays unknown and is not sent again", 
   });
 });
 
-test("a queued refund answered with 421 stays reconciling and is not sent again", async () => {
+test("a queued refund answered with 421 stays reconciling and is not sent again", async (t) => {
   await withOrder(async (db, { order, buyerId, adminId }) => {
     const paystack = createPaystackPaymentProvider({ secretKey: "sk_test_x", baseUrl: base });
     // The payment itself is taken by the local mock. Only the refund leaves the process.
@@ -85,12 +85,21 @@ test("a queued refund answered with 421 stays reconciling and is not sent again"
     const queued = await queuePaymentRefund(db, input);
     const handlers: Handlers = { inbox: () => undefined,
       outbox: (claimed) => deliverPaymentRefundCommand(db, claimed as Parameters<typeof deliverPaymentRefundCommand>[1], provider, true) };
-    const command = await drain(db, handlers);
+    const command = (await runDurableWorkerOnce(db, handlers)).outbox!;
+    assert.equal(command.status, "pending");
+    assert.equal((await getPaymentAdjustmentAttempt(db, queued.attempt.id)).status, "reconciling");
+    assert.deepEqual(seen, ["POST /refund"]);
 
     const repeated = await queuePaymentRefund(db, input);
     assert.deepEqual([repeated.attempt.id, repeated.duplicate], [queued.attempt.id, true]);
+    // The worker may look up the refund for one day, but must never submit it again.
+    t.mock.timers.enable({ apis: ["Date"], now: Date.parse(command.nextAttemptAt) });
+    assert.equal((await runDurableWorkerOnce(db, handlers)).outbox?.status, "pending");
+    t.mock.timers.setTime(Date.now() + 24 * 60 * 60_000);
+    assert.equal((await runDurableWorkerOnce(db, handlers)).outbox?.status, "reconciling");
     await runAgain(db, handlers);
-    assert.deepEqual(seen, ["/refund"]);
+    assert.ok(seen.length > 1);
+    for (const lookup of seen.slice(1)) assert.match(lookup, /^GET \/refund\?/);
     assert.equal((await getOutboxCommand(db, command.id)).status, "reconciling");
     assert.equal((await getPaymentAdjustmentAttempt(db, queued.attempt.id)).status, "reconciling");
     assert.equal((await getPayment(db, payment.id)).status, "confirmed");
@@ -110,7 +119,7 @@ test("a queued WhatsApp message answered with 421 stays reconciling and is not s
     const command = await drain(db, handlers);
 
     await runAgain(db, handlers);
-    assert.deepEqual(seen, ["/v25.0/555/messages"]);
+    assert.deepEqual(seen, ["POST /v25.0/555/messages"]);
     assert.equal((await getOutboxCommand(db, command.id)).status, "reconciling");
     assert.equal(await count(db, "outbox_commands WHERE command_type = 'whatsapp_send'"), 1);
   });

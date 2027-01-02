@@ -122,6 +122,7 @@ import { isExecutionTraceId, REQUEST_ID_HEADER, requestCorrelationId } from "../
 import { createQueueTelemetryWriter, queueOperationsHealth, readQueueTrace } from "../shared/queue-observability";
 import { adminSessionContext, sessionCsrfToken } from "../commerce/admin-auth";
 import { adminData, adminPage, prefersHtml, type AdminViewer } from "./admin-shell";
+import { recoverStuckRefunds } from "../commerce/payment-adjustments";
 import { NeoTenantIsolationError } from "../neo-core/tenant-isolation";
 import type { CommerceSupplyOrchestrator } from "../commerce/commerce-supply";
 
@@ -632,6 +633,9 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
         telemetryWriter?.prune(new Date(lastIdentityProofPurge).toISOString());
         await purgeExpiredCanonicalIdentityProofs(db).catch((error: unknown) => {
           if (env.APP_ENV !== "test") console.error("Identity proof purge failed", durableWorkerFailureCode(error));
+        });
+        await recoverStuckRefunds(db).catch((error: unknown) => {
+          if (env.APP_ENV !== "test") console.error("Stuck refund sweep failed", durableWorkerFailureCode(error));
         });
         // Each hold is released on its own; a failing one is named by its opaque ID only.
         await releaseExpiredHomesErasureHolds(db).then((sweep) => {
