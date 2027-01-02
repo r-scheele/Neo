@@ -239,6 +239,10 @@ export type ChatMetadata = {
     draft?: {
       userId: string; tenantId: string; routeId: string; sources: string[]; actions: string[];
       reference?: string; version?: number; addingPhoto: boolean;
+      /** Messages among `sources` that were read as one change, by message id. */
+      changes?: Record<string, SaleChange>;
+      /** A change to a saved draft that the person has not confirmed yet. */
+      pending?: { messageId: string; change?: SaleChange }[];
     };
   };
   pendingItemPhoto?: { mediaId: string; userId: string; tenantId: string; routeId: string; expiresAt: number };
@@ -338,10 +342,17 @@ export type ConversationReplyMode = "text" | "button" | "list" | "cta_url";
 
 export type ConversationAction = "none" | "payment_mark_paid" | "share_group_deal";
 
-export const TURN_PURPOSES = ["answer", "resume_home", "request_home_alert", "request_reminder", "unclear_action", "unproven_payment"] as const;
+export const TURN_PURPOSES = ["answer", "resume_home", "request_home_alert", "request_reminder", "unclear_action", "unproven_payment", "change_sale"] as const;
+
+/** What someone may change about an item they are selling in chat. */
+export const SALE_CHANGE_FIELDS = ["name", "price", "condition", "storage", "battery", "fault", "area"] as const;
+/** Where the new value stands in the person's own message. The value itself is never copied. */
+export type SaleChange = { field: typeof SALE_CHANGE_FIELDS[number]; start: number; end: number };
 
 export type ConversationPlan = {
   purpose?: typeof TURN_PURPOSES[number];
+  /** With change_sale: the field and the new value, as the person wrote it. Only a proposal until it is found in the message. */
+  saleChange?: { field: typeof SALE_CHANGE_FIELDS[number]; value: string; item?: string };
   /** Set locally when the unknown-intent rule alone supplied the question. */
   defaultedClarification?: true;
   intent: ChatIntent;

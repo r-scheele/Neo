@@ -389,7 +389,7 @@ const ACTION_ID = new RegExp(`^(?:${[
   `(?:cancel_privacy_request|edit_checkout|confirm_shop_name|continue_shop|listing):${UUID}`,
   `(?:confirm|cancel)_publish:${UUID}`,
   `(?:confirm|edit|cancel)_follow_up:${UUID}`,
-  `sale:(?:save|review|photo|discard|keep|cancel):(?:\\d+:)?${UUID}`,
+  `sale:(?:save|review|photo|discard|keep|apply|cancel):(?:\\d+:)?${UUID}`,
   `delivery:(?:status|cancel):${UUID}`,
   `saved-request:(?:offer|confirm|discard|allow):${UUID}`,
   `saved-request:(?:show|edit|pause|resume|fulfil|silence|cancel|each|daily|budget:\\d+):${UUID}:\\d+`,

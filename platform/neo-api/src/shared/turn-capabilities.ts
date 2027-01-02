@@ -9,7 +9,7 @@ import type { ConversationIntentType, ConversationToolName } from "./conversatio
 
 export const TURN_CAPABILITY_IDS = [
   "conversation", "human_support", "privacy", "homes", "reminders", "activities", "shopping", "checkout", "pending_payment", "saved_items", "orders", "reorder",
-  "sell_item", "shop", "shop_attention", "creator_payouts", "shopping_closed",
+  "sell_item", "open_sale", "shop", "shop_attention", "creator_payouts", "shopping_closed",
 ] as const;
 export type TurnCapabilityId = (typeof TURN_CAPABILITY_IDS)[number];
 
@@ -30,6 +30,8 @@ export type TurnCapabilityContext = {
   savedItems?: boolean;
   /** The list of shop work that needs attention is switched on. */
   shopAttention?: boolean;
+  /** They have an item in chat, as a preview or a private draft, that can still be changed. */
+  openSale?: boolean;
   /** An order of theirs is waiting for payment in this chat. */
   paymentPending?: boolean;
 };
@@ -197,6 +199,16 @@ export const TURN_CAPABILITIES: Record<TurnCapabilityId, Capability> = {
     intents: ["seller_registration", "product_creation"],
     guidance: "Use product_creation only when the person wants to sell or list one specific item of their own, and seller_registration only when they ask to open a shop or start selling without naming an item. Wanting to buy, asking someone to sell to them, asking a selling price, or needing something for a shop, business or customers is not selling. Someone who asks Neo for the orders, customers or payouts of a shop you were not told they have also gets seller_registration, so the backend can say plainly that there is no shop here. ",
   },
+  open_sale: {
+    does: "Change the item they are already selling here: its name, price, condition, storage, battery health, faults or area.",
+    requires: ["what to change"], optional: ["the new value"],
+    available: (context) => context.commerceEnabled && Boolean(context.openSale),
+    permission: "The verified sender, for their own item.", confirmation: "The changed details are shown and confirmed before they are saved.",
+    returns: "The item with the change, waiting for their confirmation.", recovery: "Say nothing was changed and show the item as it is.",
+    cost: noCost, controls: "Buttons.",
+    intents: ["unknown"], purposes: ["change_sale"],
+    guidance: "This person has an item for sale in this chat that is not listed yet. When the message changes or corrects that item in any wording, including only a new price, use intent unknown with purpose change_sale, never product_creation or chat. Put the detail in saleChange.field and copy the new value into saleChange.value exactly as they wrote it, such as 370k. Leave saleChange.value empty when they give no exact new value, such as asking for a lower price, a difference from the old one or a choice between two. Copy the words that name the item into saleChange.item, such as HP laptop, and leave it empty when they name none. A budget for something to buy, another item, a question or asking for advice is not a change. ",
+  },
   shop: {
     does: "Run the shop they own on Neo: its stock, orders, customers, payouts and verification.",
     requires: [], optional: ["order number", "customer", "product details"],
@@ -292,7 +304,8 @@ export function withinCapabilities(plan: ConversationPlan, offered: readonly Tur
     ...(plan.requiredTools ? { requiredTools: plan.requiredTools.filter((tool) => allowed.tools.includes(tool)) } : {}),
     ...(plan.intents ? { intents: decisions?.length ? decisions : [{ type: "unknown" as const, confidence: plan.confidence }] } : {}),
     action: allowed.actions.includes(plan.action) ? plan.action : "none",
-    ...(plan.purpose && !allowed.purposes.includes(plan.purpose) ? { purpose: "answer" as const } : {}),
+    ...(plan.purpose && !allowed.purposes.includes(plan.purpose) ? // Asked to change something there is not: say nothing was changed, never let a writer answer as if it was.
+      { purpose: plan.purpose === "change_sale" ? "unclear_action" as const : "answer" as const } : {}),
     semanticDelta: goal && !allowed.goals.includes(goal) ? undefined : plan.semanticDelta,
   };
 }

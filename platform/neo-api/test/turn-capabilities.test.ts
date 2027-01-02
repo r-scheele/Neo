@@ -124,6 +124,18 @@ test("switched-off actions and private purposes are not in the answer format, an
   assert.ok(full.schema.purpose.enum.includes("request_reminder"));
 });
 
+test("changing an item for sale is in the request only while there is one to change", async (t) => {
+  const without = await planned(t, { purpose: "change_sale", saleChange: { field: "price", value: "370k" } }, { body: "370k", offered: shopper });
+  assert.ok(!("saleChange" in without.schema) && !without.schema.purpose.enum.includes("change_sale"));
+  assert.equal(without.result.purpose, "unclear_action", "a change to an item they do not have is never left to a writer");
+  const open = capabilitiesForTurn({ commerceEnabled: true, openSale: true });
+  const offered = await planned(t, { purpose: "change_sale", saleChange: { field: "price", value: "370k", item: "my phone" } }, { body: "370k", offered: open });
+  assert.ok(offered.schema.purpose.enum.includes("change_sale"));
+  assert.deepEqual(offered.schema.saleChange.required, ["field", "value", "item"]);
+  assert.deepEqual([offered.result.purpose, offered.result.saleChange], ["change_sale", { field: "price", value: "370k", item: "my phone" }]);
+  assert.ok(!capabilitiesForTurn({ commerceEnabled: false, openSale: true }).includes("open_sale"));
+});
+
 test("every capability states its contract and the document lists the same ones", () => {
   const page = readFileSync(join(import.meta.dirname, "../../../docs/turn-capabilities.md"), "utf8");
   const rows = [...page.matchAll(/^\| `([a-z_]+)` \|/gm)].map((match) => match[1]);

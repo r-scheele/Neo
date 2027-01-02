@@ -42,6 +42,15 @@ also fails when this table and the code differ.
   paid and wants it checked goes to their order or pending payment as before. If they typed an order number, that order is looked up instead of saying "No",
   even when the planner also read the message as a goodbye. This holds while shopping is available and no order is waiting for
   payment or for a typed step, such as the delivery address; those come first. A forwarded message is not read as the person's own question.
+- A request to change something goes to code, not to a writer. For an item for sale in chat, the planner picks `change_sale` and names the
+  field, the new value and any words that name the item. Code accepts the value only when it is a whole value in the person's own
+  message, is not refused, a difference, a range or one of two choices there, and the item words fit the open item. A price must also
+  read as plain naira and be between half and twice the current one, or be sent on its own. A wrong figure that passes all of this is
+  shown beside the old one, and nothing is saved until the person confirms exactly what was shown. For anything else it picks `unclear_action`, and the reply is fixed: nothing was
+  saved or changed, and which one do you mean. When the planner reads a request as ordinary talk, a writer still answers it. For someone
+  with an item for sale, a reply that says or suggests the item was changed is replaced with a plain “I haven’t changed anything”
+  (`claimsSaleChange` in `private-sale.ts`). Limit: that check reads wording, so an unusual false claim could pass. It changes nothing. Test:
+  `platform/neo-api/test/sale-revision.test.ts`.
 - Checkout, a payment claim and the shop attention list are offered only when they can be used: checkout is available, an
   order is waiting for payment, or the attention list is switched on.
 - Exact shop commands such as "View orders" go straight to their handler without a model call. The handler refuses anyone who
@@ -69,6 +78,7 @@ also fails when this table and the code differ.
 | `orders` | Track, cancel, return, rate or get a refund for something they bought on Neo. | Commerce is on | The buyer of that order. | Cancelling, a refund and an address change are confirmed. | The recorded order status. | Say the order could not be found for this account. |
 | `reorder` | Buy something again from an earlier order. | Reordering is on | The buyer of that order. | The new cart is reviewed before checkout. | A cart checked against current prices and stock. | Say which items are no longer available. |
 | `sell_item` | Help someone sell something of their own. | Commerce is on | The verified sender, for their own item. It never makes them a shop owner. | Saving and listing are confirmed. | How to list the item here, or that listing is not open yet. | Say nothing was listed. |
+| `open_sale` | Change the item they are already selling here: its name, price, condition, storage, battery health, faults or area. | Commerce is on and they have an item in chat, as a preview or a private draft, that can still be changed | The verified sender, for their own item. | The changed details are shown and confirmed before they are saved. | The item with the change, waiting for their confirmation. | Say nothing was changed and show the item as it is. |
 | `shop` | Run the shop they own on Neo: its stock, orders, customers, payouts and verification. | Commerce is on and they own a shop | The owner of that shop, checked again when the record is read. | Publishing, dispatching and messaging a customer are confirmed. | The shop's own records. | Say access could not be verified. The person's role does not change. |
 | `shop_attention` | List what needs attention in the shop they own. | They own a shop and the attention list is on | The owner of that shop, checked again when the record is read. | None. It changes nothing. | The shop work that is waiting, or that nothing is. | Say access could not be verified. |
 | `creator_payouts` | Show what they have earned as a creator. | Commerce is on and they have a creator profile | The creator, for their own earnings. | Payout setup happens on a protected page. | Recorded earnings. | Say no payout was requested. |

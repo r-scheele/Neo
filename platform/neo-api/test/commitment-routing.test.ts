@@ -56,7 +56,7 @@ test("one planner call supplies a bounded hint and old plans still work", async 
     return Response.json({ output_text: JSON.stringify({ ...plan, purpose: "request_home_alert" }) });
   });
   const planner = createOpenAiConversationPlanner({ apiKey: "test", baseUrl: "https://model.invalid", maximumAttempts: 1 });
-  assert.equal(planner.promptVersion, "neo-whatsapp-planner-prompt-v11");
+  assert.equal(planner.promptVersion, "neo-whatsapp-planner-prompt-v12");
   assert.equal(planner.schemaVersion, "neo-whatsapp-conversation-plan-v5");
   assert.equal((await planner.plan({ messageType: "text", body: "Keep me posted", offered: capabilitiesForTurn({ commerceEnabled: true, privateTurns: true, homes: true }) })).purpose, "request_home_alert");
   assert.equal(calls, 1);
@@ -146,7 +146,6 @@ test("signed planner hints can open a review but never grant consent", async t =
     ["Show me black sneakers", { intent: "buyer_discovery", extractedEntities: { productQuery: "black sneakers" } }],
     ["Where is my order?", { intent: "order_tracking" }],
     ["Can you check it?", { requiredTools: ["search_products"] }],
-    ["Can you check it?", { needsClarification: true, clarificationQuestion: "Which product?" }],
     ["What are you?", { conversationalAct: "about_neo" }],
     ["Thanks for today", { conversationalAct: "closing" }],
   ];
@@ -160,6 +159,9 @@ test("signed planner hints can open a review but never grant consent", async t =
     purpose = "unclear_action";
     hinted.push(await send(fresh(), words));
   }
+  // A change Neo cannot place gets the fixed question even when the planner wrote one of its own.
+  override = { needsClarification: true, clarificationQuestion: "Shall I do it now?" };
+  assert.equal(await send(fresh(), "Shift it small"), "Nothing was saved or changed. Which one do you mean, and what should I change?");
   override = {};
   handlers = runtime(true, false);
   purpose = undefined;
