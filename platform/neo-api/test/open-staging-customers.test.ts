@@ -9,6 +9,7 @@ import { createAppServer } from "../src/entry/dev-server";
 import { createMerchant, createStore, createUser, findUserByPhoneNumber } from "../src/commerce/commerce";
 import { createProduct, createProductVariant, getPublicProductPage, publishProduct } from "../src/commerce/catalog";
 import { verifyAdminAuthChallenge } from "../src/commerce/admin-auth";
+import { answerAdminSignIn } from "../src/commerce/admin-chat-sign-in";
 import { createSubmission } from "../src/commerce/owner-publication";
 import { canonicalEntryFromVerifiedRoute } from "../src/shared/identity";
 import { createCreatorProfile } from "../src/commerce/creators";
@@ -514,6 +515,18 @@ test("an admin who messages admin login gets one sign-in link, and nobody else d
   assert.equal(links(customer, "/admin/verify").length, 0);
   const url = new URL((link.interactive as { url: string }).url);
   assert.ok((await verifyAdminAuthChallenge(db, url.searchParams.get("token")!)).id);
+
+  // Running the same message again issues nothing, and another Neo number does not hear the command.
+  const message = { eventId: "e", providerMessageId: "m", fromPhoneNumber: admin, messageType: "text" as const, body: "admin sign in", rawPayload: {},
+    channelAddress: { businessAccountId: "40001", phoneNumberId: "30001" } };
+  let sends = 0;
+  const ask = (eventId: string, phoneNumberId: string) => answerAdminSignIn(db, { message, eventId, receivedAt: new Date().toISOString(),
+    appUrl: "https://stage.example.test", phoneNumberId, send: async () => { sends += 1; } });
+  assert.equal(await ask("again-" + suffix, "30001"), true);
+  assert.equal(await ask("again-" + suffix, "30001"), true);
+  assert.equal(sends, 1);
+  assert.equal(await ask("elsewhere-" + suffix, "30002"), false);
+  assert.equal(sends, 1);
 });
 
 test("open staging sends shop, order and creator sign-in links only to their live owners", async t => {

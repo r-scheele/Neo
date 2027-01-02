@@ -145,6 +145,8 @@ export type RuntimeWorkerDependencies = PersonalShoppingRuntime & {
   whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>;
   domainQueueRegistrations?: DomainQueueRegistration[];
   homesMobileAuth?: { env: RuntimeEnv; route?: ChannelRoute };
+  /** The default WhatsApp number, which staff sign-in links are sent from. */
+  signInPhoneNumberId?: string;
 };
 
 export function createOutboxWhatsAppProvider(
@@ -1086,9 +1088,9 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
     handleTurn: async (turn) => {
       const event = turn.payload;
       let inbound = event.payload;
-      // Staff sign-in is not a conversation turn: it is answered before any of one, from the default number only.
+      // Staff sign-in is not a conversation turn: it is answered before any of one, on the default number only.
       const signedIn = await answerAdminSignIn(db, {
-        message: inbound, receivedAt: event.createdAt, appUrl: dependencies.appUrl,
+        message: inbound, eventId: event.id, receivedAt: event.createdAt, appUrl: dependencies.appUrl, phoneNumberId: dependencies.signInPhoneNumberId,
         send: async (transaction, challengeId, message) => await (dependencies.whatsappDeliveryMode === "outbox"
           ? createOutboxWhatsAppProvider(transaction, dependencies.whatsappProvider, { sourceEventId: `admin-challenge:${challengeId}`, aggregateId: message.toPhoneNumber, traceId: inboxTraceId(event) })
           : dependencies.whatsappProvider).sendMessage(message),

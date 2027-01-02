@@ -13,18 +13,25 @@ const FRESH_MS = 10 * 60_000;
  */
 export async function answerAdminSignIn(db: AppDatabase, input: {
   message: WhatsAppInboundWebhookEvent;
+  eventId: string;
   receivedAt: string;
+  /** The number sign-in links are sent from; the command is only heard there. */
+  phoneNumberId: string | undefined;
   appUrl: string | undefined;
   send: (database: AppDatabase, challengeId: string, message: WhatsAppOutboundMessage) => Promise<unknown>;
 }): Promise<boolean> {
   const { message, appUrl } = input;
   if (!appUrl || message.messageType !== "text" || message.forwarded || !COMMAND.test(message.body ?? "")) return false;
+  if (input.phoneNumberId && message.channelAddress && message.channelAddress.phoneNumberId !== input.phoneNumberId) return false;
   // A delayed or replayed delivery never issues a link.
   if (Date.now() - Date.parse(message.occurredAt ?? input.receivedAt) > FRESH_MS) return false;
   const user = await findUserByPhoneNumber(db, message.fromPhoneNumber);
   if (!user || !isAdminUser(user)) return false;
+  // One link per message, however often the worker runs it.
+  const challengeId = `chat-${input.eventId}`;
   await db.transaction(async (transaction) => {
-    const challenge = await createAdminAuthChallenge(transaction, user.phoneNumber);
+    if (await transaction.queryOne("SELECT id FROM admin_auth_challenges WHERE id = $1", [challengeId])) return;
+    const challenge = await createAdminAuthChallenge(transaction, user.phoneNumber, challengeId);
     const url = new URL(adminVerifyPath(challenge), appUrl).toString();
     const { body, buttonText } = ADMIN_STEP_UP_CTA;
     await input.send(transaction, challenge.id, { toPhoneNumber: challenge.phoneNumber, messageType: "interactive", body,
