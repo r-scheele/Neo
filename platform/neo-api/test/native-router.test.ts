@@ -32,7 +32,7 @@ test("Native offers only permitted routes and matching goals, and cannot confirm
     assert.ok(!routes.includes("shop") && !routes.includes("shown_photo"));
     const shopping = branches[routes.indexOf("shopping")].properties.args.properties;
     assert.deepEqual(shopping.semanticDelta.properties.goal.properties.type.enum.includes("buyer_order_tracking"), false);
-    return Response.json({ output_text: JSON.stringify({ decision: { name: "reminders", args } }) });
+    return Response.json({ output_text: JSON.stringify({ understood: true, decision: { name: "reminders", args } }) });
   });
   const plan = await planner.plan(input);
   assert.equal(plan.purpose, "request_reminder");
@@ -43,7 +43,7 @@ test("Native offers only permitted routes and matching goals, and cannot confirm
 
 test("Native rejects unoffered, incomplete or altered decisions before dispatch", async t => {
   let decision: unknown;
-  t.mock.method(globalThis, "fetch", async () => Response.json({ output_text: JSON.stringify({ decision }) }));
+  t.mock.method(globalThis, "fetch", async () => Response.json({ output_text: JSON.stringify({ understood: true, decision }) }));
   for (decision of [
     { name: "shop", args }, { name: "shown_photo", args }, { name: "reminders", args, extra: true },
     { name: "reminders", args: { purpose: "request_reminder" } },
@@ -52,4 +52,21 @@ test("Native rejects unoffered, incomplete or altered decisions before dispatch"
     { name: "reminders", args: { ...args, requiredTools: ["list_seller_customers"] } },
     { name: "homes", args: { ...args, purpose: "change_home", openItem: "saved_home", extractedEntities: {} } },
   ]) await assert.rejects(async () => planner.plan(input), /Invalid Native/);
+});
+
+test("Native asks without acting when an unclear reply also names a task", async t => {
+  const neoAsked = "Which request did you mean?";
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    const request = JSON.parse(String(init.body));
+    assert.equal(JSON.parse(request.input[1].content).neoAsked, neoAsked);
+    assert.ok(request.text.format.schema.required.includes("understood"));
+    return Response.json({ output_text: JSON.stringify({ understood: false,
+      decision: { name: "reminders", args: { ...args, clarificationQuestion: neoAsked } } }) });
+  });
+  const plan = await planner.plan({ ...input, body: "the second one", neoAsked });
+  assert.equal(plan.unclear, true);
+  assert.equal(plan.purpose, undefined);
+  assert.equal(plan.action, "none");
+  assert.deepEqual(plan.requiredTools, []);
+  assert.equal(plan.clarificationQuestion, neoAsked);
 });

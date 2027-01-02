@@ -31,16 +31,17 @@ test("signed Native turns resume the right rental after shopping and review a ch
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
     const request = JSON.parse(String(init.body));
     const common = { confidence: 0.99, clarificationQuestion: "", language: "en-NG", purpose };
-    const decision = purpose === "answer"
-      ? { name: "conversation", args: { ...common, conversationalAct: "chat" } }
+    const decision = purpose === "answer" || purpose === "unclear"
+      ? { name: "conversation", args: { ...common, purpose: "answer", conversationalAct: "chat" } }
       : { name: "homes", args: { ...common, openItem: "saved_home",
           extractedEntities: { productQuery: "", productId: "", colour: "", size: "", quantity: 0,
             location: purpose === "change_home" ? "Yaba" : "", deliveryTiming: "", minimumPriceNaira: 0,
             maximumPriceNaira: 0, orderReference: "", otherWishes: "", requestedVariants: [] } } };
     if (decision.name === "homes") assert.match(JSON.stringify(request.input), /saved_home/);
     if (purpose === "resume_home") assert.match(JSON.stringify(JSON.parse(request.input[1].content).recent), /My purchases/);
+    if (purpose === "change_home") assert.match(JSON.parse(request.input[1].content).neoAsked, /say it another way/i);
     decisions.push(purpose);
-    return Response.json({ output_text: JSON.stringify({ decision }) });
+    return Response.json({ output_text: JSON.stringify({ understood: purpose !== "unclear", decision }) });
   });
   const handlers = createRuntimeWorkerHandlers(db, {
     whatsappProvider: { ...mockWhatsAppProvider, async sendMessage(message) {
@@ -77,9 +78,11 @@ test("signed Native turns resume the right rental after shopping and review a ch
   decisions.length = 0;
   purpose = "resume_home";
   assert.match(await send("Back to that place I asked about"), /Lekki.*900,000/);
+  purpose = "unclear";
+  assert.match(await send("the other thing, sort of"), /say it another way/i);
   purpose = "change_home";
   assert.match(await send("I go to the office three days a week, so Yaba is better"), /Yaba.*Nothing has changed yet/is);
-  assert.deepEqual(decisions, ["resume_home", "change_home"]);
+  assert.deepEqual(decisions, ["resume_home", "unclear", "change_home"]);
   assert.deepEqual(await db.query("SELECT area_label, notification_consent FROM homes_search_subscriptions"),
     [{ area_label: "Lekki", notification_consent: false }]);
 });

@@ -45,6 +45,7 @@ export function nativeContext(input: ConversationPlannerInput) {
     lastTalkedAbout: session?.currentIntent && session.currentIntent !== "unknown" ? session.currentIntent : null,
     recent: input.recent ?? [],
     taskHints,
+    neoAsked: input.neoAsked ?? "",
     message: input.body ?? "",
     messageType: input.messageType,
     session: session ? { roleContext: session.roleContext, currentIntent: session.currentIntent, state: session.state } : null,

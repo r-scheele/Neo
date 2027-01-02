@@ -374,6 +374,8 @@ export type ConversationPlan = {
   semanticDelta?: SemanticTurnDelta;
   /** Set when the turn is conversation (about Neo, small talk or a polite closing) rather than a task; absent means none. */
   conversationalAct?: ConversationalAct;
+  /** The planner could not tell what the person wants. Neo asks, and does nothing else. */
+  unclear?: true;
   /** The buyer wants to see what is on Neo in general rather than a named product or category. */
   catalogueOverview?: boolean;
   providerResponseId?: string;
@@ -409,6 +411,8 @@ export type ConversationPlannerInput = {
   openItems?: readonly OpenItem[];
   /** Redacted recent turns for Native only, omitted from replay. */
   recent?: ConversationHistory["recent"];
+  /** The question Neo just asked because it did not understand, so the answer can be read with it. */
+  neoAsked?: string;
 };
 
 export type ConversationPlannerCapture = {
