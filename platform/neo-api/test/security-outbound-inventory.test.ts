@@ -218,6 +218,8 @@ test("outbound sender call sites match the guarded paths and reviewed legacy inv
     // Replies to the person who tapped, with fixed wording. A registered notificationTapHandlers reply
     // that includes personal data must pass the disclosure guard itself.
     ["platform/neo-api/src/shared/provider-runtime.ts", "answerNotificationTap sendMessage"],
+    // Staff "admin login": fixed wording and a one-use link, only to the stored number of the admin who sent it.
+    ["platform/neo-api/src/shared/provider-runtime.ts", "createRuntimeWorkerHandlers.handleTurn.send sendMessage"],
     // The signed inbound request and one-use browser challenge bind the reply to the sender and route.
     ["platform/neo-api/src/entry/dev-server.ts", "createAppServer.receive sendMessage"],
     // Restricted staging alone can use the older template delivery adapter.
