@@ -350,4 +350,73 @@ test("signed planner hints can open a review but never grant consent", async t =
   failure = true;
   await send("+2348019700083", "How do I change settings?");
   assert.deepEqual(generated, ["assist"]);
+  // The same sentence wherever the home search stands. Fixed rules cannot tell it from a request, so the planner is asked first.
+  const later = "Let’s come back to this apartment search later";
+  const nothing = "Okay, we can come back to it later. Nothing changed.";
+  const savedSearch = "Okay, we can come back to it later. Your search is still saved: one-bedroom apartment in Karsana, up to ₦3,000,000 a year, preferably an estate.";
+  const tell = async (phone: string, words: string, hint?: typeof purpose) => { purpose = hint; return send(phone, words); };
+  handlers = runtime(true, true, true);
+  generated.length = 0;
+  const asking = "+2348019700061";
+  assert.match(await tell(asking, "I need a two bedroom apartment in Lugbe"), /yearly rent limit/);
+  for (const hint of [undefined, "answer", "resume_home"] as const) assert.match(await tell(asking, later, hint), /yearly rent limit/, String(hint));
+  assert.equal(await tell(asking, later, "leave_home"), nothing);
+  assert.match(await tell(asking, "two bedroom apartment, 500k per annum"), /Lugbe, up to ₦500,000/);
+  const steps = "+2348019700062";
+  let started = calls;
+  await tell(steps, question);
+  assert.equal(calls, started, "a complete request needs no planner");
+  for (const words of ["I need to think about the apartment, let’s come back to it later", "I want to pause looking for an apartment for now", "Let’s leave the apartment I’m looking for till next week"]) {
+    const questions = await db.query("SELECT id FROM platform_pending_confirmations");
+    started = calls;
+    assert.equal(await tell(steps, words, "leave_home"), savedSearch + " Ask “Any updates on the apartment?” to check again.", words);
+    assert.equal(calls, started + 1);
+    assert.deepEqual(buttons, []);
+    assert.deepEqual(await db.query("SELECT id FROM platform_pending_confirmations"), questions);
+  }
+  assert.match(await tell(steps, "I need an apartment", "answer"), /rent, buy/i);
+  t.mock.timers.tick(16 * 60_000);
+  override = { intent: "buyer_discovery", extractedEntities: { productQuery: "apartment" } };
+  assert.match(await tell(steps, "I need an apartment", "leave_home"), /rent, buy/i);
+  override = {};
+  t.mock.timers.tick(16 * 60_000);
+  for (const words of ["Pause apartment alerts", "Any updates on the apartment?", "Change the apartment area to Jabi"]) {
+    started = calls;
+    assert.doesNotMatch(await tell(steps, words, "leave_home"), /come back to it later/, words);
+    assert.equal(calls, started, words);
+  }
+  // Neo asked whether another home replaces the saved one. Neither is named, and the question stays open.
+  const replacing = "+2348019700063";
+  await tell(replacing, question);
+  await tell(replacing, "I’m looking for a two bedroom apartment in Lugbe, 2m per year");
+  const tap = buttons.find(b => b.title === "Replace search")!.id;
+  assert.equal(await tell(replacing, later, "leave_home"), nothing);
+  purpose = undefined;
+  assert.match(await send(replacing, tap, "interactive"), /Lugbe/);
+  // “Any updates on the apartment?” is suggested only where it checks the listings.
+  const moving = "+2348019700064";
+  await tell(moving, question);
+  await tell(moving, "Edit search");
+  assert.equal(await tell(moving, later, "leave_home"), savedSearch);
+  const watching = "+2348019700065";
+  await tell(watching, question);
+  await tell(watching, "Notify me");
+  assert.equal(await tell(watching, later, "leave_home"), savedSearch);
+  await tell(watching, "Flexible");
+  assert.equal(await tell(watching, later, "leave_home"), savedSearch);
+  await tell(watching, "Allow alerts");
+  const watched = () => db.query("SELECT s.* FROM homes_search_subscriptions s JOIN homes_participants p ON p.id=s.participant_id WHERE p.canonical_phone=$1", [watching]);
+  const active = await watched();
+  assert.equal(active[0]!.status, "active");
+  assert.equal(await tell(watching, later, "leave_home"), savedSearch + " Alerts are still on. Send “Pause apartment alerts” to stop them. Ask “Any updates on the apartment?” to check again.");
+  assert.deepEqual(await watched(), active);
+  assert.match(await tell(watching, "Pause apartment alerts"), /paused/i);
+  assert.equal(await tell(watching, later, "leave_home"), savedSearch + " Ask “Any updates on the apartment?” to check again.");
+  assert.deepEqual(generated, []);
+  // A planner that fails leaves the home answer as it was.
+  failure = true;
+  handlers = runtime(true);
+  assert.match(await tell(asking, "I need a two bedroom apartment in Lugbe"), /yearly rent limit/);
+  assert.match(await tell(asking, later, "leave_home"), /yearly rent limit/);
+  failure = false;
 });

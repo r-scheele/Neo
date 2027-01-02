@@ -94,7 +94,7 @@ export const TURN_CAPABILITIES: Record<TurnCapabilityId, Capability> = {
     permission: "The verified sender, for their own searches.", confirmation: "Saving a search and turning alerts on are each confirmed.",
     returns: "Published listings that match, or that there are none.", recovery: "Keep the search and say what is missing.", cost: noCost, controls: "Buttons and lists.",
     intents: ["unknown"], purposes: ["resume_home", "leave_home", "request_home_alert"],
-    guidance: "Renting a home is never shopping: a message about a flat, house, apartment, rent or an area to live in uses intent unknown, with purpose resume_home to return to, check or ask for news of a rental search now, leave_home to put one aside and come back to it another time without cancelling it, or request_home_alert to be told about future rentals. ",
+    guidance: "Renting a home is never shopping: a message about a flat, house, apartment, rent or an area to live in uses intent unknown, with purpose resume_home to return to, check or ask for news of a rental search now, leave_home to put one aside and come back to it another time without cancelling it or touching its alerts, or request_home_alert to be told about future rentals. ",
   },
   reminders: {
     does: "Remind the person of something at a time.",

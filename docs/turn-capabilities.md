@@ -42,9 +42,13 @@ also fails when this table and the code differ.
   paid and wants it checked goes to their order or pending payment as before. If they typed an order number, that order is looked up instead of saying "No",
   even when the planner also read the message as a goodbye. This holds while shopping is available and no order is waiting for
   payment or for a typed step, such as the delivery address; those come first. A forwarded message is not read as the person's own question.
-- Leaving a home search for another time is not returning to it. The planner names it with the purpose `leave_home`, whatever the
-  wording, and also when it read the message as a goodbye. Neo says the search is still saved, shows no buttons and changes
-  nothing. It names the search only when there is exactly one it can mean. This covers home searches only.
+- Leaving a home search for another time is not returning to it. The planner names it with the purpose `leave_home`, also when it
+  read the message as a goodbye. Neo says the search is still saved, says so when its alerts are still on, shows no buttons and
+  changes nothing. It names the search only when there is exactly one it can mean, and not while Neo is asking about another home.
+  This covers home searches only.
+- Most home messages are answered by fixed rules without the planner. When someone has a home search or an open home question and
+  writes ordinary words about a home, without home details alone, an amount or a command, the planner is asked first. Only `leave_home`
+  changes the answer. With any other plan, or if the planner fails, the fixed rules answer as before.
 - Checkout, a payment claim and the shop attention list are offered only when they can be used: checkout is available, an
   order is waiting for payment, or the attention list is switched on.
 - Exact shop commands such as "View orders" go straight to their handler without a model call. The handler refuses anyone who

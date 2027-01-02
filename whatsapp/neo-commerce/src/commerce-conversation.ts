@@ -843,6 +843,14 @@ export async function ingestWhatsAppWebhook(
   const canStartPrivateTurn = canRoutePrivateTurn && privateEnabled;
   const ordinaryPrivateTurn = (turn: WhatsAppInboundWebhookEvent) => preparePrivateTurn(db, turn, now, {
     ...input, focus: existingSession && { sessionId: existingSession.id, current: sale?.commerceState?.focus },
+    // The planner only says whether the person is leaving their home search for later. Otherwise, or when it fails, the home answer stands.
+    leavesHome: async () => {
+      if (conversationSupportHold || lexicalSupportRequested || input.lateEvent || event.forwarded || hasSensitiveIdentityEvent(event)) return false;
+      try {
+        const plan = withinCapabilities(await conversationPlanner.plan({ ...plannerInput, body: turn.body }), offered);
+        return plan.purpose === "leave_home" && choosesOnlyPurpose(plan);
+      } catch { return false; }
+    },
   });
   let privateTurn = canStartPrivateTurn && !cancelSale && !ownListing
     ? await preparePreferenceTurn(event, now, input.inboxEvent?.id, ordinaryPrivateTurn) ?? await ordinaryPrivateTurn(event) : undefined;
@@ -1109,16 +1117,10 @@ export async function ingestWhatsAppWebhook(
     && plan.intent === "unknown" && plan.action === "none" && plan.selectionIndex === 0 && !plan.semanticDelta && !plannerRecovery
     && !savedRequestOwned && !privateReply && !jobTurn && !sellerContact && !explicitOrderTracking;
   if (purpose && purpose !== "answer" && purpose !== "unproven_payment" && openTurn && canStartPrivateTurn && !navigation && !itemSearch
-      && plan.intent === "unknown" && !plan.semanticDelta && !plan.requiredTools?.length
-      && !plan.intents?.some(intent => intent.type !== "unknown" && intent.type !== "general_conversation")
-      && (!plan.conversationalAct || plan.conversationalAct === "none" || plan.conversationalAct === "chat"
-        || (purpose === "leave_home" && plan.conversationalAct === "closing"))
-      && (plan.defaultedClarification || (!plan.needsClarification && !plan.clarificationQuestion?.trim()))
-      && !plan.missingInformation?.length
-      && !plan.requiresConfirmation && !plan.confirmationProvided && !plan.proposedStateChanges?.length
+      && choosesOnlyPurpose(plan)
       && !savedRequestOwned && !privateReply && !jobTurn && !sellerContact && !priceSearch && !savedRequestPrompt
       && !requestedOrderRemedy && !nativeReturnContinuation && !nativePaymentReceipt && !explicitOrderTracking
-      && plan.action === "none" && plan.selectionIndex === 0 && !plannerRecovery) {
+      && !plannerRecovery) {
     if (purpose === "resume_home" || purpose === "leave_home" || purpose === "request_home_alert") {
       privateTurn = await preparePrivateTurn(db, event, now, input, purpose);
     }
@@ -10012,6 +10014,18 @@ function buyerReturnLaterRecapMessage(session: ChatSessionRecord, metadata: Chat
   ]);
 }
 
+/** The plan names a purpose and asks for nothing else: no task, tool, change, choice or question. */
+function choosesOnlyPurpose(plan: ConversationPlan): boolean {
+  return plan.intent === "unknown" && !plan.semanticDelta && !plan.requiredTools?.length
+    && !plan.intents?.some(intent => intent.type !== "unknown" && intent.type !== "general_conversation")
+    && (!plan.conversationalAct || plan.conversationalAct === "none" || plan.conversationalAct === "chat"
+      || (plan.purpose === "leave_home" && plan.conversationalAct === "closing"))
+    && (plan.defaultedClarification || (!plan.needsClarification && !plan.clarificationQuestion?.trim()))
+    && !plan.missingInformation?.length
+    && !plan.requiresConfirmation && !plan.confirmationProvided && !plan.proposedStateChanges?.length
+    && plan.action === "none" && plan.selectionIndex === 0;
+}
+
 function isReturnLaterContinueRequest(body: string | undefined): boolean {
   return body?.trim().toLowerCase() === "continue current task";
 }
@@ -13011,7 +13025,7 @@ function conversationPlannerMessages(input: ConversationPlannerInput): Array<{ r
           requiresConfirmation: "boolean for consequential actions",
           confirmationProvided: "boolean; true only when the latest user message explicitly confirms the consequential action",
           responsePlan: "short factual reply plan after tool results",
-          purpose: "Use resume_home only to explicitly return to a rental search now, leave_home when they want to leave a rental search for another time and need nothing done now, request_home_alert to ask for future rental matches, request_reminder for a timed reminder, unclear_action for an unresolved request to change a saved activity or arrange future contact, unproven_payment when they ask Neo to confirm, approve, mark or record a payment or order that they say did not happen or cannot show, or ask whether Neo would. Someone who says they paid and wants it checked is not unproven_payment. Use answer for advice, status, quoted text and all other turns. Never infer confirmation from a purpose.",
+          purpose: "Use resume_home only to explicitly return to a rental search now, leave_home when they want to leave a rental search for another time and need nothing done now (stopping or pausing alerts is not leave_home), request_home_alert to ask for future rental matches, request_reminder for a timed reminder, unclear_action for an unresolved request to change a saved activity or arrange future contact, unproven_payment when they ask Neo to confirm, approve, mark or record a payment or order that they say did not happen or cannot show, or ask whether Neo would. Someone who says they paid and wants it checked is not unproven_payment. Use answer for advice, status, quoted text and all other turns. Never infer confirmation from a purpose.",
           conversationalAct: "about_neo for questions about Neo itself, chat for any other conversation that is not a task (including questions about the user themself), closing when the user is wrapping up, otherwise none; with buyer_discovery, about_neo or chat when the buying message also asks a question the search will not answer",
           catalogueOverview: "true when a buyer wants to see what is on Neo in general without naming a product or category",
         },
