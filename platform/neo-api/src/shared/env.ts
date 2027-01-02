@@ -838,7 +838,12 @@ export function stagingReminderPermission(env: RuntimeEnv) {
   try {
     const evidence = JSON.parse(env.STAGING_REMINDER_ZERO_CHARGE);
     if (!evidence || Object.keys(evidence).length !== 5) return;
-    const route = privateStagingRoutes(env, evidence.routeId)?.commerce;
+    // Open staging also receives private turns on the default sender without a route list.
+    const route = !env.WHATSAPP_NUMBER_ROUTES?.trim() && env.APP_ENV === "staging" && env.STAGING_OPEN_ACCESS_ENABLED
+      && env.STAGING_PRIVATE_TURNS_ENABLED && evidence.routeId === COMMERCE_DEFAULT_ROUTE_ID
+      && env.META_WHATSAPP_BUSINESS_ACCOUNT_ID && env.META_WHATSAPP_PHONE_NUMBER_ID
+      ? { routeId: COMMERCE_DEFAULT_ROUTE_ID, businessAccountId: env.META_WHATSAPP_BUSINESS_ACCOUNT_ID, phoneNumberId: env.META_WHATSAPP_PHONE_NUMBER_ID }
+      : privateStagingRoutes(env, evidence.routeId)?.commerce;
     const { verifiedAt, expiresAt } = evidence;
     if (!route || route.businessAccountId !== evidence.accountId || route.phoneNumberId !== evidence.phoneNumberId
       || !isUtcTimestamp(verifiedAt) || !isUtcTimestamp(expiresAt) || Date.parse(verifiedAt) >= Date.parse(expiresAt)) return;

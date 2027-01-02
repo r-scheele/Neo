@@ -61,7 +61,7 @@ export function composeReminderDelivery(db: AppDatabase, env: RuntimeEnv, routes
     && target.credentialVersion === route.operationalProfile.credentialVersion
     && route.addressId === env.META_WHATSAPP_PHONE_NUMBER_ID && route.accountId === env.META_WHATSAPP_BUSINESS_ACCOUNT_ID
     && !env.PRODUCTION_FORBIDDEN_PHONE_NUMBER_IDS?.includes(route.addressId) && (noCharge(Date.now()) || paid(Date.now())))) return;
-  const qualified = async (tx: AppDatabase) => fixture || Boolean(target && await validProviderCertification(tx, target));
+  const qualified = async (tx: AppDatabase, at?: string) => fixture || Boolean(target && await validProviderCertification(tx, target, at));
   const items = itemAlerts?.runtime;
   const runtime: NotificationRuntime = {
     ...items,
@@ -126,7 +126,7 @@ export function composeReminderDelivery(db: AppDatabase, env: RuntimeEnv, routes
         || candidate.routeId !== route.routeId || notificationRouteBinding(candidate) !== notificationRouteBinding(route)
         || !(due - now < SERVICE_WINDOW_MS) || (!noCharge(at) && !paid(at))) return false;
       return await (held ?? db).transaction(async (tx) => {
-        if (!await qualified(tx)) return false;
+        if (!await qualified(tx, new Date(at).toISOString())) return false;
         if (!fixture) {
           const rate = await estimateNotificationCost(tx, {
             provider: route.provider, phone, category: "service", occurredAt: new Date(at),

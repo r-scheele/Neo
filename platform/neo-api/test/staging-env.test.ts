@@ -216,6 +216,15 @@ test("staging reminders require a private route and exact no-charge evidence", (
   assert.throws(() => readEnv({ ...configured, STAGING_PRIVATE_TURNS_ENABLED: "false" }), /STAGING_REMINDER_ZERO_CHARGE/);
   const open = { ...configured, STAGING_OPEN_ACCESS_ENABLED: "true", STAGING_ALLOWED_RECIPIENT_PHONES: "", CLOSED_BETA_PHONE_NUMBERS: "" };
   assert.deepEqual(stagingReminderPermission(readEnv(open)), stagingReminderPermission(readEnv(configured)));
+  const defaultRoute = { ...open, WHATSAPP_NUMBER_ROUTES: undefined, WHATSAPP_ROUTE_ACCESS_TOKENS: undefined };
+  assert.deepEqual(stagingReminderPermission(readEnv(defaultRoute)), stagingReminderPermission(readEnv(open)));
+  for (const change of [{ routeId: "other" }, { accountId: "other" }, { phoneNumberId: "other" }]) {
+    assert.throws(() => readEnv({ ...defaultRoute, STAGING_REMINDER_ZERO_CHARGE: JSON.stringify({ ...evidence, ...change }) }),
+      /STAGING_REMINDER_ZERO_CHARGE/);
+  }
+  assert.throws(() => readEnv({ ...defaultRoute, STAGING_PRIVATE_TURNS_ENABLED: "false" }), /STAGING_REMINDER_ZERO_CHARGE/);
+  const disabled = stagingRoutes().routes.map(route => ({ ...route, enabled: false }));
+  assert.equal(stagingReminderPermission({ ...readEnv(defaultRoute), WHATSAPP_NUMBER_ROUTES: JSON.stringify(disabled) }), undefined);
   assert.deepEqual(stagingReminderPermission(readEnv(configured))?.zeroCharge, {
     use: "due_reminder_service_message", routeId: evidence.routeId, addressId: evidence.phoneNumberId,
     accountId: evidence.accountId, verifiedAt: evidence.verifiedAt, expiresAt: evidence.expiresAt,
