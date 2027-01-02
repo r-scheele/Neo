@@ -368,8 +368,8 @@ With `ASSISTANT_TOOLS_ENABLED=true` the model reads this person's first message,
 "call me …", "I am called …"). The name therefore survives a long chat. A name given any other way, such as
 "I'm Ada", is only remembered while it is within the last 30 messages.
 
-The assistant answers chat, any message the planner failed to read, and shopping requests Neo's catalogue cannot
-serve: no product named, nothing listed, or another shop (Jumia, Konga, Jiji, Temu, AliExpress, Amazon, Shein)
+The assistant answers chat and shopping requests Neo's catalogue cannot
+serve (a typed message the planner could not read is not answered by it; Neo asks for it again): no product named, nothing listed, or another shop (Jumia, Konga, Jiji, Temu, AliExpress, Amazon, Shein)
 asked for. Pending confirmations, payments, returns and seller steps never go to it.
 
 A JPEG, PNG or WEBP photo of up to 5 MB, with or without a caption, is sent to the model with the message. The photo

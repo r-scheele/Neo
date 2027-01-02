@@ -23,7 +23,7 @@ import { DELIVERY_ADDRESS_FLOW_KEY, DELIVERY_ADDRESS_FLOW_START_SCREEN, DELIVERY
 import { digestWhatsAppFlowToken, issueWhatsAppFlowToken, verifyWhatsAppFlowToken, WhatsAppFlowTokenError } from "../src/shared/whatsapp-flow-token";
 import { type CatalogueAiProvider, type ChatIntent, type ChatRoleContext, type ConversationAction, type ConversationPlan, type ConversationPlanner, type ConversationReplyMode } from "../src/shared/commerce-conversation-contracts";
 import { createMockWhatsAppSignature, createMetaWhatsAppProvider, createOpenAiJsonPlannerTransport, isMetaWhatsAppNonMessageWebhook, mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
-import { createOpenAiConversationPlanner, ensureWhatsAppShipmentMilestone, getChatSession, greetingForTurn, ingestWhatsAppWebhook, messageEventsForSession, normalizeConversationPlan, processWhatsAppPaymentWebhook, rankBuyerRecommendations, sendWhatsAppMessage } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
+import { createOpenAiConversationPlanner, ensureWhatsAppShipmentMilestone, getChatSession, greetingForTurn, ingestWhatsAppWebhook, messageEventsForSession, mockConversationPlanner, normalizeConversationPlan, processWhatsAppPaymentWebhook, rankBuyerRecommendations, sendWhatsAppMessage } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
 import { type WhatsAppProvider } from "../src/shared/whatsapp-contracts";
 import { cartLockKey, createOrderFromVariant, getOrder, replaceActiveBuyerCart, transitionOrderStatus } from "../src/commerce/orders";
 import { initiatePayment, mockPaymentProvider, paymentForOrder, type PaymentProvider } from "../src/shared/payments";
@@ -2538,7 +2538,7 @@ test("personal sale prompts keep photos, voice and corrections out of listings a
         messageType: kind ?? "text", media: kind && { id: "private-media", kind },
         assistantToolsEnabled: true,
         provider: { ...mockWhatsAppProvider, async downloadMedia() { calls.push("download"); throw new Error(); } },
-        conversationPlanner: { name: "private", plan() { calls.push("plan"); throw new Error(); },
+        conversationPlanner: { name: "private", plan(input) { return mockConversationPlanner.plan(input); },
           async assist() { calls.push("assist"); throw new Error(); } },
       });
     const photo = await send("private-photo", "", "image");

@@ -40,7 +40,7 @@ async function send(phone: string, body: string, options: { plan?: Partial<Conve
   });
   const controls = (result.outboundMessage?.rawPayload as WhatsAppOutboundMessagePayload | undefined)?.interactive;
   const buttons = controls?.type === "button" ? controls.buttons : [];
-  return { text: result.outboundMessage?.body ?? "", state: result.session.state, id: (title: string) => {
+  return { text: result.outboundMessage?.body ?? "", state: result.session.state, supportCase: result.supportCase, id: (title: string) => {
     const button = buttons.find((item) => item.title === title);
     assert.ok(button, `${title} in: ${result.outboundMessage?.body}`);
     return button.id;
@@ -168,4 +168,24 @@ test("a bare yes to Neo's question does not answer an earlier sale prompt", asyn
   const reply = await send(phone, "yes", { plan: { intent: "unknown", conversationalAct: "chat", needsClarification: false }, seen });
   assert.doesNotMatch(reply.text, /Nothing was listed/);
   assert.equal(seen[0]?.neoAsked, ASK);
+});
+
+test("with the model down, commands and asked-for answers still work, and other words do nothing", async () => {
+  for (const body of ["Turn off all", "My reminders", "Notification settings", "Return help"]) {
+    assert.doesNotMatch((await send(person(), body, { fails: true })).text, /couldn’t read that/, body);
+  }
+  const reminder = person();
+  await send(reminder, "Remind me to call Mum");
+  assert.doesNotMatch((await send(reminder, "tomorrow at 5pm", { fails: true })).text, /couldn’t read that/);
+  assert.ok((await send(person(), "I want to talk to a person", { fails: true })).supportCase);
+  assert.match((await send(person(), "I want to sell my generator", { fails: true })).text, /couldn’t read that/);
+});
+
+test("an unread message does not bring back a chat that had gone quiet", async () => {
+  const phone = person();
+  await send(phone, "Save request: iPhone 13");
+  await db.execute("UPDATE chat_sessions SET last_message_at = $1 WHERE user_id IN (SELECT id FROM users WHERE phone_number = $2)",
+    [new Date(Date.now() - 3 * 86_400_000).toISOString(), phone]);
+  await send(phone, "abeg the thing", { plan: UNCLEAR });
+  assert.doesNotMatch((await send(phone, "What is a good name for a cat?", { plan: { intent: "unknown", conversationalAct: "chat", needsClarification: false } })).text, /can’t save these conditions/);
 });

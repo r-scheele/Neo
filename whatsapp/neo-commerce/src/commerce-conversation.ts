@@ -973,11 +973,13 @@ export async function ingestWhatsAppWebhook(
   }
   const canStartPrivateTurn = canRoutePrivateTurn && privateEnabled;
 
-  // Neo reads a typed message before anything answers or acts on it. Only a whole-message command, a typed button label
-  // and the answer to a step that is waiting for one go on without a reading.
+  // Neo reads a typed message before anything answers or acts on it. A whole-message command and a typed button label go on
+  // without a reading. While a step waits for the person's answer, a reading that fails or is unclear leaves the answer to it.
   const preference = splitPreferenceRequest(event.body);
   const isCommand = Boolean(command || shopCommand || activityTurn || interestTurn || deliveryTurn)
     || Boolean(parseNotificationCommand(event.body) || ownListing || (preference && !preference.rest))
+    || Boolean(notificationControlFromMessage(event.body) || notificationControl || savedIntentChoice || returnIssueMenuRequested || returnIssueChoice || cancelSale || saleButton)
+    || /^(?:my orders|(?:show (?:me )?)?my reminders|cancel reminder|confirm reminder|view privacy status|cancel this task|verify my shop|notification settings|pause (?:my )?(?:apartment )?alerts)[.!?]*$/i.test(event.body?.trim() ?? "")
     || boundChoice.kind !== "none" || categoryResolution.kind !== "none" || explicitSupportInteraction || supportContinueRequested
     || pureGreetingRequested || returnLaterContinueRequested || returnLaterCloseRequested || categoryBrowseRequested
     || sellerEntryRequested || sellerHandoffRequested || checkoutRetryRequested || Boolean(checkoutEditActionId || selectedCategory)
@@ -988,8 +990,7 @@ export async function ingestWhatsAppWebhook(
     || /^(?:yes|y|no|n|ok|okay|cancel|stop|save|discard|buy|sell|\d{1,3})[.!]*$/i.test(event.body?.trim() ?? "");
   const readsFirst = event.messageType === "text" && Boolean(event.body?.trim()) && !isCommand && !event.forwarded && !input.lateEvent
     && !conversationSupportHold && !hasSensitiveIdentityEvent(event) && !isWithheldMessage(event.body)
-    && (!existingUserIdentity || existingUserIdentity.identity_state === "active")
-    && !(existingSession && awaitsTypedStepAnswer(existingSession, readChatMetadata(existingSession), now));
+    && (!existingUserIdentity || existingUserIdentity.identity_state === "active");
   let reading: ConversationPlan | undefined;
   if (readsFirst) {
     const startedAt = performance.now();
@@ -997,14 +998,22 @@ export async function ingestWhatsAppWebhook(
       reading = await conversationPlanner.plan(await inputForPlan());
     } catch { /* No reading: nothing below may act on the words. */ }
     const within = reading && withinCapabilities(reading, offered);
-    if (!within || within.unclear) {
+    // Neo asked for this answer (an address, a time, a detail of a draft), so a reading it cannot use does not withhold it.
+    const waiting = Boolean(savedRequestPrompt || saleAsked || saleDraftOpen)
+      || Boolean(existingSession && awaitsTypedStepAnswer(existingSession, readChatMetadata(existingSession), now))
+      || Boolean(plannerInput.openItems?.some((item) => item.waitingFor))
+      || Boolean(existingSession?.userId && await db.queryOne(
+        "SELECT 1 FROM platform_pending_confirmations WHERE actor_id=$1 AND status='awaiting_confirmation' AND expires_at>$2",
+        [existingSession.userId, now]));
+    // With no reading, words that plainly ask for a person still reach one.
+    if (!waiting && ((!within && !lexicalSupportRequested) || within?.unclear)) {
       const body = within ? await meaningQuestion(conversationPlanner, within, event.body ?? "", chatCapabilities) : COULD_NOT_READ;
       console.info(JSON.stringify({ event: "conversation.not_read", outcome: within ? "unclear" : "unavailable", planner: conversationPlanner.name, latencyMs: elapsedMilliseconds(startedAt) }));
       return answerTapWithoutTurn(db, {
         event, provider, now, routeConversationIdentity, inboxEvent: input.inboxEvent,
         respond: async (tx, session) => {
           const user = await findOrCreateWhatsAppUser(tx, event.fromPhoneNumber, "assistant", now, event.channelRoute);
-          await tx.execute("UPDATE chat_sessions SET user_id = $1, last_message_at = $2 WHERE id = $3", [session.userId ?? user.id, now, session.id]);
+          await tx.execute("UPDATE chat_sessions SET user_id = $1 WHERE id = $2", [session.userId ?? user.id, session.id]);
           // Native reads the next message in the light of this one, as it does after any other reply.
           const turn = within?.plannerTurn;
           if (turn) {

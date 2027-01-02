@@ -424,7 +424,9 @@ export function verifyAndParseWhatsAppWebhook(provider: WhatsAppProvider, rawBod
 }
 
 export function isSensitiveIdentityMessage(body: string | undefined): boolean {
-  return /\b(?:nin|bvn|account\s*(?:number|no\.?|#)|otp|one[- ]time\s+(?:password|code)|provider\s+token|verification\s+token)\b/i.test(body ?? "");
+  return /\b(?:nin|bvn|account\s*(?:number|no\.?|#)|otp|one[- ]time\s+(?:password|code)|provider\s+token|verification\s+token)\b/i.test(body ?? "")
+    // A national ID or passport is withheld when its number is in the message.
+    || /\b(?:national\s+id(?:entity|entification)?(?:\s+card)?|passport)(?:\s+(?:number|no\.?))?(?:\s+is)?[\s:#-]*[a-z]{0,2}\d{7,}/i.test(body ?? "");
 }
 
 // Neo's own button ids. “pw:” would otherwise read as “password”, and a generated UUID can hold four groups of
