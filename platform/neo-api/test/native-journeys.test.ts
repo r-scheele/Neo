@@ -37,8 +37,14 @@ test("signed Native turns resume the right rental after shopping and review a ch
           extractedEntities: { productQuery: "", productId: "", colour: "", size: purpose === "start_home" ? "two bedroom flat" : "", quantity: 0,
             location: purpose === "change_home" ? "Yaba" : purpose === "start_home" ? "Lekki" : "", deliveryTiming: "", minimumPriceNaira: 0,
             maximumPriceNaira: purpose === "start_home" ? 900_000 : 0, orderReference: "", otherWishes: "", saveHome: "", requestedVariants: [] } } };
+    if (request.tools) {
+      const record = request.tools[0].parameters.properties.record.enum.find((value: string) => value.startsWith("home search: "));
+      const [name, args] = purpose === "resume_home" || purpose === "change_home"
+        ? ["use_saved_record", { record, words: "", operation: purpose === "resume_home" ? "show" : "revise" }]
+        : purpose === "unclear" ? ["ask_which", { question: "Which one?" }] : ["talk", {}];
+      return Response.json({ output: [{ type: "function_call", name, arguments: JSON.stringify(args) }] });
+    }
     if (decision.name === "homes" && purpose !== "start_home") assert.match(JSON.stringify(request.input), /saved_home/);
-    if (purpose === "resume_home") assert.match(JSON.stringify(JSON.parse(request.input[1].content).recent), /My purchases/);
     if (purpose === "change_home") assert.match(JSON.parse(request.input[1].content).neoAsked, /say it another way/i);
     decisions.push(purpose);
     return Response.json({ output_text: JSON.stringify({ understood: purpose !== "unclear", decision }) });
@@ -83,7 +89,8 @@ test("signed Native turns resume the right rental after shopping and review a ch
   assert.match(await send("the other thing, sort of"), /say it another way/i);
   purpose = "change_home";
   assert.match(await send("I go to the office three days a week, so Yaba is better"), /Yaba.*Nothing has changed yet/is);
-  assert.deepEqual(decisions, ["resume_home", "unclear", "change_home"]);
+  // A step that waits for an answer takes the full request; the rest is one decision.
+  assert.deepEqual(decisions, ["unclear", "change_home"]);
   assert.deepEqual(await db.query("SELECT area_label, notification_consent FROM homes_search_subscriptions"),
     [{ area_label: "Lekki", notification_consent: false }]);
 });

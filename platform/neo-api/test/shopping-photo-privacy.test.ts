@@ -213,6 +213,12 @@ test("Native routing is never offered the photo or its ID, in shopping or a rent
   t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
     const request = JSON.parse(String(init.body));
     requests.push(String(init.body));
+    // The first decision is a tool call, and has no tool for a photo.
+    if (request.tools) {
+      assert.ok(request.tools.every((tool: any) => !/photo/i.test(tool.name)));
+      picked.push("decision");
+      return Response.json({ output: [{ type: "function_call", name: "talk", arguments: "{}" }] });
+    }
     const routes: any[] = request.text.format.schema.properties.decision.anyOf;
     const named = (name: string) => routes.find((route) => route.properties.name.enum[0] === name);
     const rental = /apartment/.test(JSON.parse(request.input[1].content).message);

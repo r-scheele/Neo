@@ -10,6 +10,7 @@ const surfaces = {
   property: { prefix: "pw:", button: "Choose an option" },
   shopping: { prefix: "shop:", button: "Choose size" },
   listing: { prefix: "listing:", button: "My listings" },
+  saved: { prefix: "saved-request:", button: "My request" },
 };
 export type PrivateWorkflow = keyof typeof surfaces;
 export type PrivateReply = {
