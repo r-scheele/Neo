@@ -303,8 +303,9 @@ conversation key of every message filed under that chat. A message to someone el
 text and is still sent, unless its text names the deleted person. The conversation's counter still holds the number (#1143). A message to
 another spelling of the number is closed but keeps its text.
 
-One limit while such a chat is kept: if the number's next owner also asks for deletion, their run deletes the held messages that are
-stored by number, because a hold counts only for its own request (#1124).
+Two limits while such a chat is kept. If the number's next owner also asks for deletion, their run deletes the held messages that are stored
+by number, because a hold counts only for its own request (#1124). And a message from that chat to someone else, such as an order update to a
+buyer, stays filed under the number: if WhatsApp never answers about it, replies to the number's next owner wait behind it (#1144).
 
 Releasing a hold waits for a run of the same request that is still working, and then opens the request again. So what that run kept is deleted
 by the next run. A person can have one open request at a time. If another one is open, staff finish that one before they release the hold.
