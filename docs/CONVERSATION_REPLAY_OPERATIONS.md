@@ -27,6 +27,14 @@ the copy also holds the merchant and draft IDs it was made from and the code mat
 because a seller can type one of any shape. Without this, a replay whose product code happened to contain such digits failed with "trusted
 receipt binding is invalid". `test/conversation-replay.test.ts` checks it.
 
+### Deletion requests confirmed with a tap
+
+Replay accepts a tapped "Confirm request" only when it is exactly that person's own button. The live turn first checks the button
+against the person, the conversation, its expiry and its content. It then stores the button's ID (`confirmationId`) in the signed action
+record. Replay refuses any other button, and any tap recorded before this field existed. Typed text is judged as before. Replay works on
+the copy alone: it reads and writes no database, so it never submits or deletes anything. The deletion test in `test/whatsapp.test.ts`
+checks all of this.
+
 ## Interval audit
 
 Run the current candidate against every conversation that has a new latest envelope:

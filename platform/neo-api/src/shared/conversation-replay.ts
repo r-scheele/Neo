@@ -24,6 +24,8 @@ export type ConversationActionReplayBinding = {
   resultIdentity: string;
   resultStatus: string;
   resultReference: string;
+  /** The button that confirmed the action, recorded only after the live turn checked it was this person's own. */
+  confirmationId?: string;
   resultDigestSha256: string;
   attestationHmacSha256: string;
 };

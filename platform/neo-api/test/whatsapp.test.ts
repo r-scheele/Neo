@@ -45,7 +45,7 @@ import {
   resolveBoundedSellerWorkflowReference,
 } from "../src/shared/conversation-reference";
 import { reviewPendingConversations } from "../src/shared/conversation-review";
-import { conversationActionReplayResultDigest, createConversationReplayEnvelope, loadConversationReplayTrace } from "../src/shared/conversation-replay";
+import { conversationActionReplayResultDigest, createConversationActionReplayBinding, createConversationReplayEnvelope, loadConversationReplayTrace } from "../src/shared/conversation-replay";
 import { reexecuteConversationReplayTrace } from "../src/shared/conversation-replay-runtime";
 import { createCommerceSupplyOrchestrator, createExternalFixtureProvider, externalCheckoutDestination, type CommerceSupplyOffer, type CommerceSupplyOrchestrator } from "../src/commerce/commerce-supply";
 import { formatWebLookupUnavailableReply, type WebLookupProvider } from "../src/shared/conversation-web-lookup";
@@ -1798,8 +1798,19 @@ test("WhatsApp data deletion is explicitly confirmed, durable, status-trackable,
     assert.equal(repeatedButtons[0]?.id, reviewButtons[0]?.id);
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM privacy_requests"))?.count, 0);
 
+    const stranger = await ingestMockWhatsApp(db, "wa-event-privacy-stranger", reviewButtons[0]!.id, "+2348011111112", {
+      intent: "unknown",
+      roleContext: "buyer",
+      messageType: "interactive",
+      assistantDialoguePolicyEnabled: true,
+      assistantGroundedResponseEnabled: true,
+    });
+    assert.equal(stranger.privacyRequest, undefined);
+    assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM privacy_requests"))?.count, 0);
+
     const confirmed = await ingestMockWhatsApp(db, "wa-event-privacy-confirm", reviewButtons[0]!.id, phoneNumber, {
       intent: "unknown",
+      messageType: "interactive",
       roleContext: "buyer",
       assistantDialoguePolicyEnabled: true,
       assistantGroundedResponseEnabled: true,
@@ -1862,12 +1873,43 @@ test("WhatsApp data deletion is explicitly confirmed, durable, status-trackable,
 
     const trace = await loadConversationReplayTrace(db, first.session.id);
     const bounded = { ...trace, turns: trace.turns.filter((turn) => turn.decisionId === firstDecision.id) };
+    const allRows = async () => JSON.stringify(await Promise.all(["users", "chat_sessions", "message_events", "pending_actions", "privacy_requests", "audit_logs"]
+      .map((table) => db.query(`SELECT * FROM ${table} ORDER BY id`))));
+    const rowsBefore = await allRows();
     const replayed = reexecuteConversationReplayTrace(bounded, { applicationRelease: "privacy-intake-candidate-v1", actionBindingVerificationKey: ACTION_REPLAY_ATTESTATION_KEY });
+    assert.equal(await allRows(), rowsBefore);
     assert.equal(replayed.coverage.databaseReads, 0);
     assert.equal(replayed.coverage.databaseWrites, 0);
     assert.equal(replayed.coverage.providerCalls, 0);
     assert.equal(replayed.trace.turns[0]?.response.composition && (replayed.trace.turns[0]!.response.composition as { purpose?: string }).purpose, "privacy_deletion_intake_recorded");
     assert.equal((await db.queryOne<{ count: number }>("SELECT COUNT(*) AS count FROM privacy_requests"))?.count, 1);
+
+    // Only the tap on this person's own button replays. Typed text is judged as before.
+    const ownButton = reviewButtons[0]!.id;
+    const recordedTurn = bounded.turns[0]!;
+    const { attestationHmacSha256: _attestation, resultDigestSha256: _digest, version: _version, ...signedFields } = recordedTurn.tools.actionBinding!;
+    assert.equal(signedFields.confirmationId, ownButton);
+    const replayAs = (messageType: string, body: string, confirmationId: string | undefined, signed = true) => {
+      const { integritySha256: _integrity, schemaVersion: _schema, ...turn } = structuredClone(recordedTurn);
+      turn.context.message = { ...turn.context.message, messageType, body };
+      const { confirmationId: _confirmation, ...fields } = signedFields;
+      const named = confirmationId === undefined ? fields : { ...fields, confirmationId };
+      turn.tools.actionBinding = signed
+        ? createConversationActionReplayBinding({ ...named, result: (turn.tools.trace as { results: Array<{ result: unknown }> }).results[0]!.result }, ACTION_REPLAY_ATTESTATION_KEY)
+        : { ...turn.tools.actionBinding!, confirmationId };
+      return reexecuteConversationReplayTrace({ ...bounded, turns: [createConversationReplayEnvelope(turn)] }, { applicationRelease: "privacy-tap-candidate-v1", actionBindingVerificationKey: ACTION_REPLAY_ATTESTATION_KEY });
+    };
+    const otherButton = ownButton.replace(/:[0-9a-f-]{36}:/, ":b3c1d2e4-0a1b-4c2d-8e3f-a1b2c3d4e5f6:");
+    assert.equal(replayAs("interactive", ownButton, ownButton).coverage.turnsReexecuted, 1);
+    assert.equal(replayAs("text", ownButton, undefined).coverage.turnsReexecuted, 1);
+    const notOwnButton = /this person's own confirmation/;
+    assert.throws(() => replayAs("interactive", otherButton, ownButton), notOwnButton);
+    assert.throws(() => replayAs("interactive", ownButton.toUpperCase(), ownButton), notOwnButton);
+    assert.throws(() => replayAs("interactive", reviewButtons[1]!.id, ownButton), notOwnButton);
+    assert.throws(() => replayAs("interactive", "Delete my Neo data", ownButton), notOwnButton);
+    assert.throws(() => replayAs("interactive", ownButton, undefined), notOwnButton);
+    assert.throws(() => replayAs("interactive", otherButton, otherButton, false), /independently attested action binding/i);
+    assert.throws(() => replayAs("image", ownButton, ownButton), /typed or tapped deletion request/);
 
     const tampered = structuredClone(bounded);
     const tamperedTrace = tampered.turns[0]!.tools.trace as { results: Array<{ result?: {

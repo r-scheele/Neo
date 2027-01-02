@@ -5,6 +5,7 @@ import {
   conversationBuyerActionReplayEvidence,
   diffConversationReplayTraces,
   replayConversationTrace,
+  redactConversationReplayEvidence,
   verifyConversationActionReplayBinding,
   CONVERSATION_RUNTIME_VERSION,
   type ConversationReplayDiff,
@@ -844,14 +845,15 @@ function reexecutePrivacyDeletionIntakeTurn(
   actionBindingVerificationKey?: string,
 ): { turn: ConversationReplayEnvelope; frozenToolFactsReused: number } {
   const purpose = replayPurpose(production);
-  if (production.context.message.messageType !== "text"
+  const tapped = production.context.message.messageType === "interactive";
+  if ((production.context.message.messageType !== "text" && !tapped)
     || production.context.message.hasMedia
     || production.context.message.referredProduct
     || production.context.message.catalogueCart
     || production.context.message.flowType
     || production.decision.primaryIntent !== "privacy_request"
     || (purpose !== "privacy_deletion_intake_recorded" && purpose !== "privacy_deletion_intake_duplicate")) {
-    throw new Error(`Candidate replay privacy intake requires a grounded text-only deletion request for decision ${production.decisionId}.`);
+    throw new Error(`Candidate replay privacy intake requires a typed or tapped deletion request for decision ${production.decisionId}.`);
   }
   const proposedOutput = structuredClone(record(candidateOutput?.plan ?? production.planner.proposedOutput, candidateOutput ? "candidate planner output" : "planner proposed output"));
   const normalizedPlan = normalizeConversationPlan(proposedOutput);
@@ -907,6 +909,11 @@ function reexecutePrivacyDeletionIntakeTurn(
     || actionBinding.resultStatus !== fact.status
     || actionBinding.resultReference !== fact.confirmationReference) {
     throw new Error(`Candidate replay privacy intake requires an independently attested action binding for decision ${production.decisionId}.`);
+  }
+  // The signed binding names the button the live turn accepted from this person. The recorded message may have digits hidden.
+  const ownButton = actionBinding.confirmationId && record(redactConversationReplayEvidence({ body: actionBinding.confirmationId }), "recorded confirmation").body;
+  if (tapped && (!ownButton || production.context.message.body !== ownButton)) {
+    throw new Error(`Candidate replay privacy intake requires the tapped button to be this person's own confirmation for decision ${production.decisionId}.`);
   }
   if (!groundedActionResultMatches(production, "record_privacy_request", "authorized_privacy_deletion_intake", fact)) {
     throw new Error(`Candidate replay privacy intake requires response evidence bound to the exact frozen action result for decision ${production.decisionId}.`);
