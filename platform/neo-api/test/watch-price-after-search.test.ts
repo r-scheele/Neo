@@ -108,7 +108,9 @@ test("a home search is never offered as an item", async () => {
   read.set("find me somewhere to stay", { intent: "unknown", extractedEntities: {} });
   read.set("find me a self con in Yaba", { extractedEntities: { productQuery: "self con" } });
   read.set("find a 3 bedroom duplex", { extractedEntities: {} });
-  for (const messages of [["find me a self contain in Yaba"], ["find a 2 bedroom apartment"], ["any cheaper home"], ["find me somewhere to stay"], ["find me a self con in Yaba"], ["find a 3 bedroom duplex"]]) {
+  read.set("find me a cheap self con in Yaba", { extractedEntities: { productQuery: "cheap self con in Yaba" } });
+  read.set("find a furnished self contain near Unilag", { extractedEntities: {} });
+  for (const messages of [["find me a self contain in Yaba"], ["find a 2 bedroom apartment"], ["any cheaper home"], ["find me somewhere to stay"], ["find me a self con in Yaba"], ["find a 3 bedroom duplex"], ["find me a cheap self con in Yaba"], ["find a furnished self contain near Unilag"]]) {
     const from = await chat(...messages);
     const answered = await watch(from);
     assert.doesNotMatch(text(answered), /Which item|private request/, messages[0]);
