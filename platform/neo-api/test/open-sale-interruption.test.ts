@@ -27,7 +27,7 @@ const OUT_OF_DATE = /out of date/;
 const photos: string[] = [];
 let receiptOrder = 0;
 
-async function send(phone: string, body: string, options: { tap?: boolean; image?: boolean; signIn?: boolean; queued?: boolean; form?: boolean; event?: Partial<WhatsAppInboundWebhookEvent>; plan?: Partial<ConversationPlan>; onPlan?: () => void; assist?: ConversationPlanner["assist"] } = {}) {
+async function send(phone: string, body: string, options: { tap?: boolean; image?: boolean; signIn?: boolean; queued?: boolean; form?: boolean; drafts?: boolean; event?: Partial<WhatsAppInboundWebhookEvent>; plan?: Partial<ConversationPlan>; onPlan?: () => void; assist?: ConversationPlanner["assist"] } = {}) {
   const eventId = randomUUID();
   const planner: ConversationPlanner = { ...mockConversationPlanner, ...(options.plan
     ? { plan: input => (options.onPlan?.(), { ...(mockConversationPlanner.plan(input) as ConversationPlan), ...options.plan }) } : {}), ...(options.assist ? { assist: options.assist } : {}) };
@@ -38,7 +38,7 @@ async function send(phone: string, body: string, options: { tap?: boolean; image
     ...(options.queued ? { provider: createOutboxWhatsAppProvider(db, mockWhatsAppProvider, { sourceEventId: eventId, aggregateId: phone, traceId: eventId }),
       inboxEvent: { id: eventId, occurredAt: new Date().toISOString(), receiptOrder: ++receiptOrder } } : {}),
     salePhoto: async (_tx, { media }) => { photos.push(media.id); return true; },
-    conversationPlanner: planner, assistantToolsEnabled: Boolean(options.assist), privateTurnsEnabled: true, savedRequestsEnabled: true, homesBrowseTenantId: "neo-homes",
+    conversationPlanner: planner, assistantToolsEnabled: Boolean(options.assist), privateTurnsEnabled: options.drafts ?? true, savedRequestsEnabled: true, homesBrowseTenantId: "neo-homes",
     reminderDeliveryAvailable: async () => true, ownerEntry: async () => options.signIn === false ? undefined : "https://example.test/sell",
     identityHashSecret: "test-only-replay-key-of-enough-length", metaCatalogId: "catalog-1", addressFlowId: "flow-address", paymentFlowId: "flow-payment",
     ...(options.form ? { buyerCheckoutFlowEnabled: true, buyerCheckoutFlowId: "flow-checkout" } : {}),
@@ -79,18 +79,27 @@ for (const message of ["Actually, I would take 345k for it", "Correction: 345k",
   test(`“${message}” does not replace ${saved ? "a saved" : "an unsaved"} item with the site's entry page`, async () => {
     const phone = person();
     const preview = await send(phone, SALE);
-    if (saved) await send(phone, preview.id("Save private draft"), { tap: true });
+    const review = saved ? (await send(phone, preview.id("Save private draft"), { tap: true })).id("Review listing") : undefined;
     let planned = 0;
     const answer = await send(phone, message, { assist: async () => ({ reply: "What should I know?", toolsUsed: [], sourceUrls: [], latencyMs: 1 }), onPlan: () => planned++,
       plan: { intent: "unknown", conversationalAct: "chat", needsClarification: false } });
     assert.equal(planned, 1, "the message is understood like any other");
     assert.doesNotMatch(answer.text, /Nothing was listed|example\.test\/sell/);
-    if (!saved) {
+    if (review) assert.match((await send(phone, review, { tap: true })).text, /iPhone 13 .*350,000/);
+    else {
       assert.deepEqual(await drafts(phone), []);
       await send(phone, preview.id("Save private draft"), { tap: true });
     }
     assert.deepEqual(await drafts(phone), [{ price: 35000000, state: "draft" }]);
   });
+
+test("a correction sent while private drafts are switched off leaves the open item to be saved later", async () => {
+  const phone = person();
+  const preview = await send(phone, SALE);
+  assert.doesNotMatch((await send(phone, "Correction: 345k", { drafts: false })).text, /Nothing was listed/);
+  assert.match((await send(phone, preview.id("Save private draft"), { tap: true })).text, /Private draft · iPhone 13 .*350,000/);
+  assert.deepEqual(await drafts(phone), [{ price: 35000000, state: "draft" }]);
+});
 
 test("without an open item, the same openings still get the site's entry page", async () => {
   const phone = person();

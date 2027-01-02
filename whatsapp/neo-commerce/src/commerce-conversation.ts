@@ -923,7 +923,7 @@ export async function ingestWhatsAppWebhook(
     && !lexicalSupportRequested && !explicitSupportInteraction && !notificationControl && !savedIntentChoice
     && (!existingUserIdentity || existingUserIdentity.identity_state === "active")
     ? await personalSaleGuidance(db, photoChoice ? { ...event, messageType: "text", body: photoChoice } : event,
-        existingSession, now, listingIntent, Boolean(privateEnabled && saleDraftOpen), input.ownerEntry) : undefined;
+        existingSession, now, listingIntent, saleDraftOpen, input.ownerEntry) : undefined;
   const startSale = privateEnabled && privateReply?.prompt === "private" && event.messageType === "text"
     && (listingIntent === "sell" ? saleFields(event.body ?? "")
       : sale?.personalSalePrompt === "private" && !currentSale?.draft && saleDescription(event.body ?? ""));
