@@ -427,7 +427,8 @@ export function buyerSearchQuery(body: string | undefined, state: CommerceSessio
     state.buyer.size ? `size ${state.buyer.size}` : undefined,
     priceConstraint,
     state.buyer.location ? `in ${state.buyer.location}` : undefined,
-    state.buyer.deliveryTiming,
+    // Every search word must match a product. These two only rank results, so "yesterday" or "by Friday" stays out.
+    state.buyer.deliveryTiming?.match(/\b(?:today|tomorrow)\b/i)?.[0],
   ].filter((value): value is string => Boolean(value?.trim()));
 
   if (parts.length > 0) return unique(parts.map((part) => part.trim())).join(" ");

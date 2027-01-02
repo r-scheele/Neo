@@ -131,7 +131,7 @@ A product page is useful only when its seller, publication state, variant, price
 
 `src/catalog.ts` owns products, variants, public search, seller catalogue reads, publication, and inventory changes.
 
-Discovery returns only published, active, currently available variants. Search facts are backend results, not model knowledge.
+Discovery returns only published, active, currently available variants. Search facts are backend results, not model knowledge. Every search word must match a product. A delivery day somebody mentioned is saved, but only “today” and “tomorrow” join the search, where they rank results and exclude nothing. “Yesterday” or “by Friday” never joins it, and search does not check delivery dates. `platform/neo-api/test/search-delivery-time.test.ts` checks this.
 
 Inventory uses an append-only ledger. Reservations, releases, dispatches, returns, and manual adjustments record deltas rather than rewriting history.
 
