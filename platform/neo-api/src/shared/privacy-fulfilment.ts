@@ -104,6 +104,8 @@ type PrivacyExecutionContext = {
   task: PrivacyFulfilmentTask;
   now: string;
   uploadStorage?: UploadStorage;
+  /** This kind of record was already erased once. Someone else's new message that only mentions the number then stays. */
+  again?: boolean;
 };
 
 export type RunPrivacyFulfilmentInput = {
@@ -315,6 +317,10 @@ const identityHandler = defineHandler({
   },
 });
 
+/** A message kept under someone else's number: conversation keys end with the number, and some queued messages use the chat's id. */
+const othersConversation = (key: string, phone: string) => `((regexp_replace(${key}, '^.*:', '') ~ '^[+][0-9]{7,15}$' AND regexp_replace(${key}, '^.*:', '') <> ${phone})
+  OR ${key} IN (SELECT id FROM chat_sessions WHERE phone_number <> ${phone}))`;
+
 const conversationHandler = defineHandler({
   category: "conversation_records",
   handlerVersion: "neo-privacy-conversation-v2",
@@ -339,7 +345,7 @@ const conversationHandler = defineHandler({
     }
     return inventory;
   },
-  async execute(db, { subject, task }) {
+  async execute(db, { subject, task, again = false }) {
     if (task.subjectReference === neoTaskPrivacyReference(subject.userId)) {
       await erasePersonalNeoTasks(db, subject.userId);
       return;
@@ -360,9 +366,9 @@ const conversationHandler = defineHandler({
            idempotency_key = 'deleted:' || $1 || ':' || id
        WHERE aggregate_id IN (
          SELECT id FROM chat_sessions WHERE user_id = $2 OR phone_number = $3
-       ) OR position($3 in canonical_payload_json) > 0
-         OR position($3 in COALESCE(response_json, '')) > 0`,
-      [subject.requestId, subject.userId, subject.phoneNumber],
+       ) OR ((position($3 in canonical_payload_json) > 0
+         OR position($3 in COALESCE(response_json, '')) > 0) AND NOT ($4::boolean AND ${othersConversation("aggregate_id", "$3")}))`,
+      [subject.requestId, subject.userId, subject.phoneNumber, again],
     );
     await db.execute(
       `UPDATE inbox_events
@@ -371,13 +377,13 @@ const conversationHandler = defineHandler({
            payload_hash = '44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a',
            result_json = CASE WHEN result_json IS NULL THEN NULL ELSE '{}' END,
            error_message = NULL
-       WHERE conversation_key = $2 OR position($2 in payload_json) > 0
-         OR position($2 in COALESCE(result_json, '')) > 0`,
-      [subject.requestId, subject.phoneNumber],
+       WHERE (conversation_key = $2 OR position($2 in payload_json) > 0
+         OR position($2 in COALESCE(result_json, '')) > 0) AND NOT ($3::boolean AND ${othersConversation("conversation_key", "$2")})`,
+      [subject.requestId, subject.phoneNumber, again],
     );
     await db.execute("DELETE FROM chat_sessions WHERE user_id = $1 OR phone_number = $2", [subject.userId, subject.phoneNumber]);
   },
-  async postcondition(db, { subject, task }) {
+  async postcondition(db, { subject, task, again = false }) {
     if (task.subjectReference === neoTaskPrivacyReference(subject.userId)) {
       return outcomeForCount(Number(await hasPersonalNeoTasks(db, subject.userId)));
     }
@@ -385,16 +391,20 @@ const conversationHandler = defineHandler({
       `SELECT
         (SELECT COUNT(*) FROM chat_sessions WHERE user_id = $1 OR phone_number = $2)
         + (SELECT COUNT(*) FROM inbox_events
-          WHERE conversation_key = $2 OR position($2 in payload_json) > 0
-            OR position($2 in COALESCE(result_json, '')) > 0)
+          WHERE (conversation_key = $2 OR position($2 in payload_json) > 0
+            OR position($2 in COALESCE(result_json, '')) > 0) AND NOT ($3::boolean AND ${othersConversation("conversation_key", "$2")}))
         + (SELECT COUNT(*) FROM outbox_commands
-          WHERE position($2 in canonical_payload_json) > 0
-            OR position($2 in COALESCE(response_json, '')) > 0) AS count`,
-      [subject.userId, subject.phoneNumber],
+          WHERE (position($2 in canonical_payload_json) > 0
+            OR position($2 in COALESCE(response_json, '')) > 0) AND NOT ($3::boolean AND ${othersConversation("aggregate_id", "$2")})) AS count`,
+      [subject.userId, subject.phoneNumber, again],
     );
     return outcomeForCount(row?.count);
   },
 });
+
+/** Each file has its own step and its own legal hold, and a step erases every file that is not held ($2: request, $3: now). */
+const NOT_HELD_UPLOAD = `id NOT IN (SELECT scope_reference FROM privacy_legal_holds WHERE privacy_request_id = $2 AND category = 'private_uploads'
+  AND status = 'active' AND (expires_at IS NULL OR expires_at > $3))`;
 
 const uploadHandler = defineHandler({
   category: "private_uploads",
@@ -412,11 +422,11 @@ const uploadHandler = defineHandler({
       evidence: { storageKey: row.storage_key },
     }));
   },
-  async execute(db, { subject, uploadStorage }) {
+  async execute(db, { subject, uploadStorage, now }) {
     if (!uploadStorage) throw new Error("Private upload storage is required for privacy fulfilment.");
     const rows = await db.query<{ id: string; storage_key: string }>(
-      "SELECT id, storage_key FROM private_uploads WHERE owner_user_id = $1 ORDER BY created_at, id",
-      [subject.userId],
+      `SELECT id, storage_key FROM private_uploads WHERE owner_user_id = $1 AND ${NOT_HELD_UPLOAD} ORDER BY created_at, id`,
+      [subject.userId, subject.requestId, now],
     );
     for (const row of rows) {
       await uploadStorage.remove(row.storage_key);
@@ -424,16 +434,17 @@ const uploadHandler = defineHandler({
     }
     // Objects from personal photo uploads that never committed. FOR UPDATE waits for one in progress.
     const unclaimed = await db.query<{ id: string; storage_key: string }>(
-      "SELECT id, storage_key FROM personal_web_upload_intents WHERE user_id = $1 ORDER BY id FOR UPDATE", [subject.userId],
+      `SELECT id, storage_key FROM personal_web_upload_intents WHERE user_id = $1 AND ${NOT_HELD_UPLOAD} ORDER BY id FOR UPDATE`,
+      [subject.userId, subject.requestId, now],
     );
     for (const row of unclaimed) {
       await uploadStorage.remove(row.storage_key);
       await db.execute("DELETE FROM personal_web_upload_intents WHERE id = $1", [row.id]);
     }
   },
-  async postcondition(db, { subject }) {
-    const row = await db.queryOne<{ count: number }>(`SELECT (SELECT COUNT(*) FROM private_uploads WHERE owner_user_id = $1)
-      + (SELECT COUNT(*) FROM personal_web_upload_intents WHERE user_id = $1) AS count`, [subject.userId]);
+  async postcondition(db, { subject, now }) {
+    const row = await db.queryOne<{ count: number }>(`SELECT (SELECT COUNT(*) FROM private_uploads WHERE owner_user_id = $1 AND ${NOT_HELD_UPLOAD})
+      + (SELECT COUNT(*) FROM personal_web_upload_intents WHERE user_id = $1 AND ${NOT_HELD_UPLOAD}) AS count`, [subject.userId, subject.requestId, now]);
     return outcomeForCount(row?.count);
   },
 });
@@ -845,6 +856,11 @@ export async function runPrivacyFulfilment(db: AppDatabase, input: RunPrivacyFul
   if (!input.executionEnabled) return await fulfilPrivacyRequest(db, input);
   const { userId, requestId, phoneNumber } = input.subject;
   const run = async (transaction: AppDatabase, canonicalPhone?: string) => {
+    // Another request already erased this account, so the number may be someone else's by now. Only the account's own id is used then.
+    if (await transaction.queryOne("SELECT 1 AS erased FROM users WHERE id = $1 AND identity_state = 'erased' AND phone_number <> $2", [userId, phoneNumber])) {
+      await stopPersonalNeoTasks(transaction, userId, requestId, input.now);
+      return await fulfilPrivacyRequest(transaction, { ...input, subject: { ...input.subject, phoneNumber: deletedSubjectReference(input.subject) } });
+    }
     await stopPersonalNeoTasks(transaction, userId, requestId, input.now, canonicalPhone);
     return await fulfilPrivacyRequest(transaction, input);
   };
@@ -907,6 +923,7 @@ async function fulfilPrivacyRequest(db: AppDatabase, input: RunPrivacyFulfilment
   ] satisfies PrivacyFulfilmentCategory[]) {
     const handler = privacyFulfilmentRegistry.find((candidate) => candidate.category === category)!;
     const tasks = (await privacyFulfilmentTasksForRequest(db, input.subject.requestId)).filter((task) => task.category === category);
+    const again = tasks.some((task) => task.status === "completed");
     for (const task of tasks) {
       if (task.status === "cancelled") continue;
       const holdScope = task.provider ?? task.subjectReference;
@@ -914,6 +931,11 @@ async function fulfilPrivacyRequest(db: AppDatabase, input: RunPrivacyFulfilment
       if (task.status === "completed" && !(input.executionEnabled && await leftSinceCompleted(db, handler, input, task, held))) continue;
       if (!input.executionEnabled) {
         await updateTask(db, task, "blocked", "execution_disabled", input.now, input.actor, {});
+        continue;
+      }
+      // Nothing was found at first. Records that came later have their own step, and maybe their own hold, so this one leaves them alone.
+      if (task.operation === "verify_postcondition" && tasks.length > 1 && handler !== identityHandler) {
+        await updateTask(db, task, "completed", "no_records", input.now, input.actor, {});
         continue;
       }
       // A Homes participant was left because it may hold someone else's data. Neither a legal hold nor another open step hides that. The
@@ -960,7 +982,7 @@ async function fulfilPrivacyRequest(db: AppDatabase, input: RunPrivacyFulfilment
           },
         });
         const processingTask = (await privacyFulfilmentTasksForRequest(db, input.subject.requestId)).find((candidate) => candidate.id === task.id) ?? currentTask;
-        const context = { subject: input.subject, task: processingTask, now: input.now, uploadStorage: input.uploadStorage };
+        const context = { subject: input.subject, task: processingTask, now: input.now, uploadStorage: input.uploadStorage, again };
         await handler.execute(db, context);
         const result = await handler.postcondition(db, {
           ...context,
@@ -1013,16 +1035,16 @@ async function fulfilPrivacyRequest(db: AppDatabase, input: RunPrivacyFulfilment
 }
 
 /**
- * While a deletion waits on a later step, the account can still be used. A step that already completed then runs again when its proof
- * no longer holds. The identity step comes last, so nothing follows it. A new upload gets its own step, and so does the first record of a
- * kind that had none, each with its own hold: repeating the older step would delete a record that only the new step knows is held.
+ * While a deletion waits on a later step, the account can still be used. A step that already completed then runs again when its proof no
+ * longer holds, or when the legal hold it stopped for has ended. A step that found nothing stays done: what came later has its own step.
+ * The identity step has no such proof. It comes last, so it runs again only after a hold.
  */
 async function leftSinceCompleted(
   db: AppDatabase, handler: PrivacyDomainHandler, { subject, now }: RunPrivacyFulfilmentInput, task: PrivacyFulfilmentTask, held: boolean,
 ): Promise<boolean> {
-  if (handler === identityHandler || handler === uploadHandler || task.operation === "verify_postcondition") return false;
-  if (held && task.reasonCode === "legal_hold_applied") return false;
-  return !(await handler.postcondition(db, { subject, task, now })).fulfilled;
+  const heldBefore = task.reasonCode === "legal_hold_applied";
+  if (task.operation === "verify_postcondition" || (held && heldBefore)) return false;
+  return handler === identityHandler ? heldBefore : !(await handler.postcondition(db, { subject, task, now, again: true })).fulfilled;
 }
 
 export async function privacyFulfilmentTasksForRequest(db: AppDatabase, requestId: string): Promise<PrivacyFulfilmentTask[]> {
