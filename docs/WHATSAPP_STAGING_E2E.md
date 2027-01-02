@@ -382,6 +382,8 @@ The AI model decides what each message means, in any wording. “Samsung 500k”
 Report a message it read wrongly, with the words you sent.
 When you write a whole home plainly (“I need a two bedroom flat in Lekki, 900k a year”), Neo saves it as a draft. In every other case it first asks
 “Should I look for this: two bedroom flat, Lekki, up to ₦900,000 a year?”. **Yes** uses exactly that. **No** keeps the home that was waiting. A detail or a correction instead of an answer, such as “1m” or “Ikeja is better”, changes the home on offer, and Neo asks again.
+Add anything else, such as “150k pm”, “furnished” or “did you find…”, and Neo asks first.
+Say in any words that it should not be saved, also in a later message. Neo shows the result with “Nothing was saved.”, and “Any updates on the apartment?” then finds no search.
 If Neo cannot read a message at that moment, it says “I couldn’t read that just now, so nothing changed” and repeats its question. Send the message again.
 
 “Bodija, Ibadan” is one area. Neo says when it cannot use a wish such as a balcony, two areas (“Yaba or Surulere”) or an exact address. A rent per month is shown as the amount for a year, so check it before you say yes.

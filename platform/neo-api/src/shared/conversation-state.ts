@@ -141,6 +141,8 @@ export type ConversationEntities = {
   orderReference?: string;
   /** What else someone wants in a home, apart from its area, size and rent. */
   otherWishes?: string;
+  /** They do not want this home or search saved. */
+  doNotSave?: boolean;
   requestedVariants?: Array<{
     size?: string;
     colour?: string;

@@ -3216,7 +3216,8 @@ test("Commerce property watch keeps the rental criteria, verifies consent and ne
     assert.deepEqual(await db.query("SELECT id FROM homes_participants"), []);
     assert.equal(await propertyWatchIntent(db, { ...scope, text: "Buy", now: "2026-08-03T11:16:00.000Z" }), false);
     for (const option of ["Buy", "Short stay", "Rent"]) {
-      assert.equal(await propertyWatchIntent(db, { ...scope, text: option }), true);
+      // It answers the question only in the chat where Neo just asked it. There is no chat here. See property-interest.test.ts.
+      assert.equal(await propertyWatchIntent(db, { ...scope, text: option }), false);
       assert.match((await turn(option))!.body, option === "Rent" ? /yearly rent/ : /only check long-term rentals/);
     }
     assert.equal(await propertyWatchIntent(db, { ...scope, text: "Buy" }), false);
@@ -3225,7 +3226,7 @@ test("Commerce property watch keeps the rental criteria, verifies consent and ne
     for (const [text, expected] of [
       ["I need a 2 bed flat around Gwarinpa, budget 2m", /2 bed flat in Gwarinpa, up to ₦2,000,000/i],
       ["I'm looking for a 2 bed flat around Gwarinpa, budget 3m", /2 bed flat in Gwarinpa, up to ₦3,000,000/i],
-      ["I'm looking for a 2 bedroom flat in Yaba, offering 2m per year", /2 bedroom flat in Yaba, up to ₦2,000,000/i],
+      ["I'm looking for a 2 bedroom flat in Yaba, budget 2m per year", /2 bedroom flat in Yaba, up to ₦2,000,000/i],
     ] as const) {
       const before = await searches(), preview = await turn(text, undefined, false);
       assert.match(preview!.body, expected);

@@ -24,7 +24,7 @@ export type TurnFocus = { sessionId: string; current?: ConversationFocus; next?:
   answeredBy?: "property" | "reminder" };
 /** `item`: the open item it is about, as named in `openItemsFor`. `rent`: the most for a year, in kobo. `others`: anything else they want in the home. */
 /** `starts`: a home that is not open yet. */
-export type HomeChange = { starts?: true; item?: string; area?: string; kind?: string; rent?: number; others?: string };
+export type HomeChange = { starts?: true; item?: string; area?: string; kind?: string; rent?: number; others?: string; doNotSave?: boolean };
 type Turn = {
   focus?: TurnFocus;
   inboundEventId?: string;
@@ -52,8 +52,11 @@ const pause = /^pause (?:my |the )?(?:property|apartment) alerts[.!]?$/i;
 const resume = /^resume (?:my |the )?(?:property|apartment) alerts[.!]?$/i;
 const noExactAddress = "I can’t search by exact address. ";
 const isExactAddress = (area: string | undefined) => !!area && !publicHomesAreaLabel(area);
-/** `unconfirmed`: a detail came from the planner, so a complete home is shown for a yes before it is saved. */
-type HomeDetails = { areaLabel?: string; apartmentType?: string; maxRentMinorUnits?: number; preferences?: string; unconfirmed?: true };
+/**
+ * `unconfirmed`: a detail came from the planner, so a complete home is shown for a yes before it is saved.
+ * `unsaved`: they said not to save it. Neo then shows what there is once it knows the whole home, and saves nothing.
+ */
+type HomeDetails = { areaLabel?: string; apartmentType?: string; maxRentMinorUnits?: number; preferences?: string; unconfirmed?: true; unsaved?: true };
 /**
  * `property_kind` version 0 asks “rent, buy or short stay?” and version 1 asks for the details of the home. Everything given so far waits in `given`,
  * so nothing is saved until it is complete.
@@ -118,13 +121,6 @@ const replaceButtons = (token: string) => ["Replace search", "Keep search"].map(
   title, id: "pw:replace:" + hash(token, title).slice(0, 32),
 }));
 const refusesSave = /\b(?:(?:do\s+not|don['’]?t|never|no need to|not to|must not|should not)\b(?:\s+\w+){0,5}\s+(?:sav(?:e|ed|ing)|stor(?:e|ed|ing)|keep|kept|remember(?:ed)?|record(?:ed)?)\b|without\s+(?:saving|storing|keeping|recording)|no sav(?:e|ing)\b)/i;
-function unsupportedRent(text: string) {
-  // A move-in delay is not the period covered by the quoted rent.
-  const rent = text.replace(/\b(?:wait|move in|move-in|moving in)\s+(?:for|in)\s+(?:six|\d+)[ -](?:months?|weeks?)\b/gi, "");
-  return /\b(?:weekly|monthly|daily|quarterly|fortnightly|semi[- ]?annual(?:ly)?|half[- ]yearly)\b/i.test(rent)
-    || /(?:\b(?:per|a|each|every|for)\s+|\/\s*)(?:(?:\d+|six)[ -]*)?(?:weeks?|wks?|months?|mos?|days?|quarter|half a year)\b/i.test(rent)
-    || /\b(?:six|6)[ -]*months?\b/i.test(rent);
-}
 const resumeWatch = (text: string) => resume.test(text) || /^notify me[.!]?$/i.test(text);
 const isHousing = (text: string) => /\b(?:apartment|duplex|bungalow|bedroom)\b/i.test(text)
   || /\b(?:flat|studio)\b/i.test(text) && /\b(?:rent|renting|lease|yearly|annual|per year|(?:flat|studio)\s+(?:to let\s+)?(?:in|around|at)\s+\p{L}+)/iu.test(text);
@@ -223,8 +219,23 @@ function merged(given: HomeDetails, { areaLabel, apartmentType, maxRentMinorUnit
   return { ...given, ...(areaLabel ? { areaLabel } : {}), ...(maxRentMinorUnits ? { maxRentMinorUnits } : {}), ...(preferences ? { preferences } : {}),
     ...(apartmentType ? { apartmentType: given.apartmentType ? changedHomeType(given.apartmentType, apartmentType) : apartmentType } : {}) };
 }
-/** The words may be a question, or may say what a home is like: “Is the flat in Yaba?”, “It costs 2m”. */
-const asksOrTells = /\?|\bit['’]?s\b|(?<!\b(?:area|location|type|budget|limit|max(?:imum)?)\s+)\b(?:is|costs?)\b/i;
+/** The usual words of a request for a home. They never decide what a message means. See `isPlainRequest`. */
+const requestWords = new Set(("i i'm im am we we're need want would like i'd looking look for find get me us rent to a an the in at around and of my our max maximum "
+  + "budget limit area location type home yes yeah yep correct sure please pls abeg hi hello hey like about preferably naira").split(" "));
+/**
+ * True when the message holds these details, one amount and the usual words of a request, and nothing else. Anything more may be a question, a
+ * price, another period, a second home or a wish not to save, so Neo then shows the home and asks. An unknown word can only lead to that question.
+ */
+function isPlainRequest(text: string, details: HomeDetails) {
+  const words = (value = "") => value.toLowerCase().match(/[\p{L}\d']+|[^\s\p{L}\d'.,;:!()–-]/gu) ?? [];
+  const known = new Set(words([details.areaLabel, details.apartmentType, details.preferences].join(" ")));
+  const rest = text.toLowerCase().replace(/’/g, "'")
+    .replace(/(?:₦|\bngn|\bn(?=\d))\s*\d[\d,.]*\s*(?:k|m|mil|million|thousand)?(?![\p{L}\d])|\b\d[\d,.]*\s*(?:k|m|mil|million|thousand)\b|\b\d[\d,]{4,}\b/u, " ")
+    .replace(/(?:\/|\b(?:per|a|each|every)\b)\s*(?:year|yr|annum)\b|\b(?:yearly|annually|annual|p\.?a)\b/, " ")
+    .replace(/\b(?:not (?:more than|above|over)|no more than|up to|at most|under|below|within)\b/, " ")
+    .replace(/\b(budget|limit|area|location|type) is\b/g, "$1");
+  return words(rest).every(word => requestWords.has(word) || known.has(word) || known.has(word.replace(/s$/, "")));
+}
 /** A bare yes or no right after Neo asked about a home. “Yes, 900k” says more, so the planner reads it. */
 async function promptAnswer(db: AppDatabase, input: Intent, { confirmation: { id, payload } }: Prompt): Promise<"yes" | "no" | undefined> {
   const text = input.text?.trim() ?? "", answer = yes.test(text) ? "yes" : no.test(text) ? "no" : undefined;
@@ -232,11 +243,9 @@ async function promptAnswer(db: AppDatabase, input: Intent, { confirmation: { id
 }
 /**
  * The fixed reader, used only to check the planner: what the person typed, when the words hold exactly the details that the planner read.
- * Undefined when they differ, or when the words may be a question or about another home. Such a home is shown for a yes before it is saved.
+ * Undefined when they differ. Such a home is shown for a yes before it is saved.
  */
 function typedDetails(text: string, { areaLabel, apartmentType, maxRentMinorUnits }: HomeDetails, now: string): HomeDetails | undefined {
-  // “50k a month” is turned into a yearly rent by the planner, so the person sees that amount first.
-  if (asksOrTells.test(text) || unsupportedRent(text)) return;
   const list = readHomesDetails(text, now);
   if (list ? list.unsure || list.several : !isHomesDemandIntent(text)) return;
   const { criteria } = list ? { criteria: undefined } : extractHomesFollowUpDemandCriteria(text, now);
@@ -245,7 +254,7 @@ function typedDetails(text: string, { areaLabel, apartmentType, maxRentMinorUnit
   const same = sameArea(area, areaLabel) && (type && apartmentType ? sameHomeKind(type, apartmentType) : !apartmentType) && (rent ?? undefined) === maxRentMinorUnits;
   return same ? { areaLabel, apartmentType, maxRentMinorUnits, ...(preferences ? { preferences } : {}) } : undefined;
 }
-/** What the planner understood, checked. `note` says what was left out. `written`: the person's own words hold the same details. `typed`: and nothing was left out. */
+/** What the planner understood, checked. `note` says what was left out. `written`: the person's own words hold the same details. `typed`: as a plain request, with nothing else in it and nothing left out. */
 function checkedChange({ area, kind, rent, others }: HomeChange, text: string, now: string): { wanted: HomeDetails; written: boolean; typed: boolean; note: string } {
   const clean = (value = "") => value.replace(/\s+/g, " ").replace(/\p{C}/gu, "").trim().replace(/^(?:null|none)$/i, "");
   const wanted: HomeDetails = {}, notes: string[] = [], place = clean(area), home = homeKind(clean(kind));
@@ -256,16 +265,16 @@ function checkedChange({ area, kind, rent, others }: HomeChange, text: string, n
   if (home) wanted.apartmentType = home;
   else if (clean(kind)) notes.push("I don’t know that kind of home, so I left it out. ");
   if (rent) wanted.maxRentMinorUnits = rent;
-  const typed = typedDetails(text, wanted, now);
-  const mustHaves = extractHomesFollowUpDemandCriteria(text, now).criteria.hardRequirements;
-  if (typed?.preferences && !mustHaves) wanted.preferences = typed.preferences;
+  const read = typedDetails(text, wanted, now), written = !!read;
+  if (read?.preferences && !extractHomesFollowUpDemandCriteria(text, now).criteria.hardRequirements) wanted.preferences = read.preferences;
   else if (clean(others)) notes.push("I can only use the area, size and yearly rent here, so I left the rest out. ");
-  return { wanted, written: !!typed, typed: !!typed && !notes.length && !mustHaves, note: notes.join("") };
+  return { wanted, written, typed: !!read && !notes.length && isPlainRequest(text, read), note: notes.join("") };
 }
 /** The part of `wanted` that is new for a home with these details. “Apartment” alone leaves the number of bedrooms open. */
 function newDetails(known: HomeDetails, wanted: HomeDetails): HomeDetails {
   const type = wanted.apartmentType && changedHomeType(known.apartmentType, wanted.apartmentType);
-  const details = { ...wanted, apartmentType: type && !/^(?:flat|apartment|house|home)$/i.test(type) && !sameHomeKind(type, known.apartmentType) ? type : undefined };
+  const { unconfirmed: _, unsaved: __, ...given } = wanted;
+  const details = { ...given, apartmentType: type && !/^(?:flat|apartment|house|home)$/i.test(type) && !sameHomeKind(type, known.apartmentType) ? type : undefined };
   return Object.fromEntries(Object.entries(details).filter(([key, value]) => value && String(value).toLowerCase() !== String(known[key as keyof HomeDetails]).toLowerCase()));
 }
 async function current(db: AppDatabase, input: Intent, target?: HomeTarget) {
@@ -356,7 +365,7 @@ export async function propertyWatchIntent(db: AppDatabase, input: Intent): Promi
     return !!which && await justAsked(db, input, questionMark(which.confirmation.id));
   }
   const row = await current(db, owner), prompt = cancel.test(text) ? undefined : await openPrompt(db, input, userId);
-  if (prompt && (prompt.confirmation.payload.version === 0 ? kindAnswer.test(text) : updates.test(text) ? !row?.complete : !!await promptAnswer(db, owner, prompt))) return true;
+  if (prompt && (prompt.confirmation.payload.version === 0 ? kindAnswer.test(text) && await justAsked(db, input, questionMark(prompt.confirmation.id)) : updates.test(text) ? !row?.complete : !!await promptAnswer(db, owner, prompt))) return true;
   if (!row) return false;
   if (await savedAnswer(db, { ...owner, now: input.now ?? new Date().toISOString() }, row)) return true;
   const about = await quotedSearch(db, owner, row);
@@ -598,9 +607,9 @@ async function askHome(db: AppDatabase, input: Turn, row: Row | undefined, given
   return { body: body + (row?.complete ? " Your " + row.area + " search is unchanged." : ""), choices: confirms ? [yesButton(pending.token)] : undefined };
 }
 
-async function askKind(db: AppDatabase, input: Turn): Promise<Reply> {
+async function askKind(db: AppDatabase, input: Turn, given?: HomeDetails): Promise<Reply> {
   const body = "Are you looking to rent, buy or book a short stay?", kind = kindScope(input, input.userId);
-  const pending = await createDomainConfirmation(db, prompts, { ...kind, payload: { version: 0 }, displayedSummary: body, expiresAt: inMinutes(input.now, 15), now: input.now, idempotencyKey: kind.sessionId + ":" + input.eventId });
+  const pending = await createDomainConfirmation(db, prompts, { ...kind, payload: { version: 0, ...(given ? { given } : {}) }, displayedSummary: body, expiresAt: inMinutes(input.now, 15), now: input.now, idempotencyKey: kind.sessionId + ":" + input.eventId });
   return { body, choices: buttons({ id: pending.confirmation.id, version: 0 }, "kind") };
 }
 
@@ -687,16 +696,22 @@ async function changeHome(db: AppDatabase, input: Turn & { phone: string }, chos
   const aboutSaved = savedItems.includes(item), wantsToRent = input.homeChange?.starts, starts = wantsToRent && !(aboutSaved ? search : otherItems.includes(item) && other), aboutOther = starts || otherItems.includes(item);
   const quote = input.homeChange && !starts ? await quotesAnother(db, input, row, other?.confirmation.id, which?.confirmation.id) : undefined;
   if (quote === "older" && row) return wrongQuote(row);
-  const { wanted: saidNow, written, typed: asTyped, note } = checkedChange(input.homeChange ?? {}, text, now), typed = asTyped && !quote, keep = !refusesSave.test(text);
+  const { wanted: saidNow, written, typed: asTyped, note } = checkedChange(input.homeChange ?? {}, text, now), typed = asTyped && !quote;
   // A change that waited for “Which home do you mean?” is not for a home they start now.
   const { about, ...waits } = which && !starts && (answer || await justAsked(db, input, questionMark(which.confirmation.id))) ? which.confirmation.payload : {};
   const wanted = merged(waits, saidNow);
+  // They said so now, or before about a home that is still open. The words alone count only for a home that is not saved: a saved search asks before any change.
+  const notSavedYet = starts || (other && !(search && aboutSaved)) ? other?.confirmation.payload : undefined;
+  const unsaved = !!(input.homeChange?.doNotSave || waits.unsaved || notSavedYet?.given?.unsaved || notSavedYet?.other?.unsaved || ((starts || notSavedYet) && refusesSave.test(text)));
+  const marked = (home: HomeDetails): HomeDetails => unsaved ? { ...home, unsaved: true } : home;
+  const showUnsaved = async (home: HomeDetails): Promise<Reply> => ({ body: note + await browse(db, { tenantId, ...home, maxRentPeriod: "annual", feeTreatment: "rent_only" }, now)
+    + " Nothing was saved." + (search ? " Your " + search.areaLabel + " search is unchanged." : "") });
   /** “A flat in Yaba” is enough of a kind when the person wrote it so. “I need an apartment” alone leaves the bedrooms open. */
   const details = (known: HomeDetails) => ({ ...(written && !known.apartmentType && wanted.apartmentType && (wanted.areaLabel || wanted.maxRentMinorUnits) ? { apartmentType: wanted.apartmentType } : {}), ...newDetails(known, wanted) });
   if (search && other && !aboutSaved && !aboutOther && !(prompt && await justAsked(db, input, questionMark(prompt.confirmation.id)))) {
     const { given, other: offered } = other.confirmation.payload, place = offered?.areaLabel ?? given?.areaLabel;
     const body = note + "Which home do you mean: the new one" + (place ? " in " + place : "") + ", or your saved search in " + search.areaLabel + "? Nothing changed.";
-    const pending = await createDomainConfirmation(db, whichHome, { ...whichScope(input, userId), payload: { ...wanted, about: { search: { id: search.id, version: search.version }, other: other.confirmation.id } }, displayedSummary: body, expiresAt: inMinutes(now, 15), now,
+    const pending = await createDomainConfirmation(db, whichHome, { ...whichScope(input, userId), payload: { ...marked(wanted), about: { search: { id: search.id, version: search.version }, other: other.confirmation.id } }, displayedSummary: body, expiresAt: inMinutes(now, 15), now,
       idempotencyKey: "property-which:" + propertyWatchIdentity(input, userId) + ":" + input.eventId });
     return { body, choices: whichButtons(pending.token) };
   }
@@ -704,31 +719,35 @@ async function changeHome(db: AppDatabase, input: Turn & { phone: string }, chos
   if (answer && (aboutOther ? !other || other.confirmation.id !== about?.other : !search || search.id !== about?.search?.id || search.version !== about.search.version)) return stale;
 
   if (other && !(search && aboutSaved)) {
-    const { given: before = {}, other: offered } = other.confirmation.payload, question = other.confirmation, asksKind = !replaces && question.payload.version === 0;
+    const { given = {}, other: offer } = other.confirmation.payload, before = marked(given), offered = offer && marked(offer), question = other.confirmation, asksKind = !replaces && question.payload.version === 0;
     // “To rent please, my lease is ending” answers whether they want to rent, buy or book a short stay.
     if (wantsToRent && asksKind && !Object.keys(wanted).length) return askHome(db, input, row, before, { note });
     // A complete home is only offered, so a correction changes the offer and a no keeps the details given before.
     const offering = offered ?? (missingDetails(before).length ? undefined : before);
     // Another home takes nothing from this one and is only offered, so a no keeps this one.
     // A request that repeats all of it, and maybe adds the rent, is the same home.
-    const second = starts && !asksKind && !!homeLimits(offering ?? before) && Object.keys(newDetails(wanted, offering ?? before)).some(key => key !== "unconfirmed"), from = second ? {} : offering ?? before;
-    const repeat = (left = note) => asksKind ? { ...askAgain(), body: left + question.displayedSummary } : askHome(db, input, row, before, { other: offered, note: left });
+    const second = starts && !asksKind && !!homeLimits(offering ?? before) && Object.keys(newDetails(wanted, offering ?? before)).length > 0, from = second ? {} : offering ?? before;
+    const repeat = (left = note) => asksKind ? unsaved && !given.unsaved ? askKind(db, input, before) : { ...askAgain(), body: left + question.displayedSummary } : askHome(db, input, row, before, { other: offered, note: left });
     // The same home asked for again is not another one.
     if (second && !replaces && Object.keys(wanted).length && !Object.keys(newDetails(offering ?? before, wanted)).length) return repeat();
-    const said = details(from), home = merged(from, said);
+    const said = details(from), home = marked(merged(from, said));
     // The offer is the first home too, unless it is another one or changes what was given before.
-    const sameHome = offering && !Object.keys(newDetails(offering, { ...before, unconfirmed: undefined })).length;
+    const sameHome = offering && !Object.keys(newDetails(offering, before)).length;
     const kept = second && offering ? { ...(sameHome ? offering : before), unconfirmed: true as const } : before;
     // From here this home has one question, like any other home that is not saved.
     if (replaces) await dropOther();
-    const complete = !missingDetails(home).length, replacesDetail = Object.keys(newDetails(home, before)).some(key => key !== "unconfirmed");
+    const complete = !missingDetails(home).length, replacesDetail = Object.keys(newDetails(home, before)).length > 0;
+    if (complete && unsaved) {
+      if (!replaces) await dropOther();
+      return showUnsaved(home);
+    }
     // A whole new home takes the place of one that was only offered instead of the saved search.
-    if (complete && typed && keep && second && replaces) return { save: home };
+    if (complete && typed && second && replaces) return { save: home };
     // The home Neo offered, written out again in full, is a yes to it.
-    if (starts && typed && keep && !second && !missingDetails(saidNow).length) return { save: home };
-    if (complete && typed && keep && (!before.unconfirmed || (!missingDetails(saidNow).length && !Object.keys(newDetails(saidNow, home)).length)) && !replacesDetail && !second && !offering && !replaces) return { save: home };
+    if (starts && typed && !second && !missingDetails(saidNow).length) return { save: home };
+    if (complete && typed && (!before.unconfirmed || (!missingDetails(saidNow).length && !Object.keys(newDetails(saidNow, home)).length)) && !replacesDetail && !second && !offering && !replaces) return { save: home };
     // “Yes, Lekki” repeats what Neo offered, so it is a yes to it.
-    if (offering && typed && keep && !replaces && agrees.test(text) && !Object.keys(said).length && await justAsked(db, input, questionMark(question.id)))
+    if (offering && typed && !replaces && agrees.test(text) && !Object.keys(said).length && await justAsked(db, input, questionMark(question.id)))
       return missingDetails(offering).length ? askHome(db, input, row, offering) : { save: offering };
     if (Object.keys(said).length) return second || offering || complete ? askHome(db, input, row, kept, { other: home, note })
       : askHome(db, input, row, { ...home, ...(typed ? {} : { unconfirmed: true }) }, { note });
@@ -738,10 +757,11 @@ async function changeHome(db: AppDatabase, input: Turn & { phone: string }, chos
   // A new home. What the planner understood is shown, and nothing is saved before a yes. A saved search stays as it is.
   if (starts) {
     const home = details({}), given = Object.keys(home).length > 0, complete = !missingDetails(home).length;
-    if (complete && typed) return keep ? { save: home } : { body: await browse(db, { tenantId, ...home, maxRentPeriod: "annual", feeTreatment: "rent_only" }, now) + " Nothing was saved." };
+    if (complete && unsaved) return showUnsaved(home);
+    if (complete && typed) return { save: home };
     // “I’m looking for an apartment” does not say whether they want to rent.
-    if (!given && !note && isHousing(text) && !/\b(?:rent|lease)/i.test(text)) return askKind(db, input);
-    return askHome(db, input, row, complete ? {} : { ...home, ...(given && !typed ? { unconfirmed: true as const } : {}) }, { note, ...(complete ? { other: home } : {}) });
+    if (!given && !note && isHousing(text) && !/\b(?:rent|lease)/i.test(text)) return askKind(db, input, unsaved ? { unsaved } : undefined);
+    return askHome(db, input, row, complete ? {} : { ...marked(home), ...(given && !typed ? { unconfirmed: true as const } : {}) }, { note, ...(complete ? { other: home } : {}) });
   }
   if (!search || !scope) return;
   if (await otherHomeSearch(db, userId, now)) return { body: "Which home search do you mean? Nothing changed." };
@@ -750,6 +770,7 @@ async function changeHome(db: AppDatabase, input: Turn & { phone: string }, chos
   // “Three bedrooms”, then “and raise it to 1.5m”: the second adds to the change that still waits for an answer.
   const waiting = live(await findOpenDomainConfirmation(db, searchChange, { ...scope, actionType: "change_search" }))?.confirmation.payload.edit;
   const edit = merged(waiting ?? {}, newDetails({ ...search, ...waiting }, wanted)), saved = summary(search);
+  if (unsaved && Object.keys(wanted).length) return showUnsaved({ ...search, ...edit });
   if (Object.keys(newDetails(search, edit)).length) return offerHomeChange(db, input, search, { areaLabel: search.areaLabel!, ...edit }, note && " " + note.trim());
   await dropChanges(db, scope);
   return { body: note + (Object.keys(wanted).length ? "Your search has that already. Nothing changed. It is for a " + saved
@@ -862,7 +883,7 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
       const choices = buttons({ id: prompt.confirmation.id, version: 0 }, "kind");
       const selection = choices.find(c => input.choiceId ? c.id === input.choiceId : c.title.toLowerCase() === text.toLowerCase());
       if (selection && selection.title !== "Rent") return { body: "I can only check long-term rentals here. Would you like to rent?", choices };
-      if (selection) return askHome(db, input, row, before, Object.keys(before).length ? {} : { first: "Send the area, number of bedrooms and yearly rent limit together." });
+      if (selection) return askHome(db, input, row, before, homeLimits(before) || before.preferences ? {} : { first: "Send the area, number of bedrooms and yearly rent limit together." });
     } else if (!input.choiceId && updates.test(text) && !row?.complete) return askHome(db, input, row, before, { other: offered });
     else if (answer === "no") {
       // The no was to another home, so the one that was waiting keeps its own question.

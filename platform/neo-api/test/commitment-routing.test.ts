@@ -296,8 +296,9 @@ test("signed planner hints can open a review but never grant consent", async t =
     purpose = "leave_home";
     assert.equal(await send(leaver, "Let’s come back to this later"), "Okay, we can come back to it later. Nothing changed.");
     assert.deepEqual(await snapshot(), before);
-    purpose = undefined;
-    assert.match(await send(leaver, "Rent"), /area, number of bedrooms and yearly rent.*Karsana search is unchanged/);
+    // “Rent” no longer follows the question directly, so the planner reads it, with that question in view.
+    purpose = "start_home";
+    assert.match(await send(leaver, "Rent"), /What area, apartment type and yearly rent limit.*Karsana search is unchanged/);
     // Someone without a search learns nothing about anyone else’s.
     purpose = "leave_home";
     assert.equal(await send(enabled ? "+2348019700073" : "+2348019700074", "Let’s leave the flat for now"), "Okay, we can come back to it later. Nothing changed.");
@@ -1088,7 +1089,7 @@ test("signed planner hints can open a review but never grant consent", async t =
   // A rent per month is shown as the yearly rent the planner worked out. “Don’t save” never saves, whatever the plan says.
   const plain = await askedHome();
   assert.equal(await wants(plain, "a flat in Yaba, 50k a month", "new_home", { area: "Yaba", kind: "flat", rent: 600_000 }), "So far I have: Yaba, up to ₦600,000 a year. What apartment type should I check?");
-  assert.match(await wants(plain, "I don’t want you to save a two bedroom flat in Yaba for 1m", "new_home", { area: "Yaba", kind: "two bedroom flat", rent: 1_000_000 }), /Should I look for this/);
+  assert.match(await wants(plain, "I don’t want you to save a two bedroom flat in Yaba for 1m", "new_home", { area: "Yaba", kind: "two bedroom flat", rent: 1_000_000 }), /Yaba, up to ₦1,000,000 a year\..* Nothing was saved\.$/s);
   assert.deepEqual(await areas(plain), []);
   generated.length = 0;
   // With no home open the plan is wrong, so the message gets an ordinary answer. A saved search without its details is no home to change.
@@ -1108,8 +1109,8 @@ test("signed planner hints can open a review but never grant consent", async t =
     ["a saved search", [question], [home("off")]],
     ["being edited", [question, "Edit search"], [home("off", details)]],
     ["edited, then another topic", [question, "Edit search", "What would you suggest?"], [home("off")]],
-    ["another home", [question, lugbe], [home("off"), replacement]],
-    ["another home, refused", [question, lugbe, "Keep search"], [home("off")]],
+    ["another home", [question, lugbe, "Yes"], [home("off"), replacement]],
+    ["another home, refused", [question, lugbe, "Yes", "Keep search"], [home("off")]],
     ["a new rent", [question, "Change the apartment budget to ₦4m"], [home("off"), rentChange]],
     ["a new rent, then cancelled", [question, "Change the apartment budget to ₦4m", "Cancel property watch"], []],
     ["a new area", [question, "Change the apartment area to Jabi"], [home("off"),
@@ -1118,8 +1119,8 @@ test("signed planner hints can open a review but never grant consent", async t =
       { id: "search_change", label: "a change to the saved search, not made yet", waitingFor: "whether to change it to Two bedroom apartment in Karsana, with other preferences" }]],
     ["a new area added to the new rent, then accepted", [question, "Change the apartment budget to ₦4m", "Change the apartment area to Jabi", "Confirm change"],
       [{ id: "saved_home", label: home("off").label.replace("Karsana", "Jabi").replace("3,000", "4,000") }]],
-    ["another home, not to be saved", [question, lugbe, "Don’t save it"], [home("off")]],
-    ["another home while alerts are on", [question, "Notify me", "Flexible", "Allow alerts", lugbe], [home("on")]],
+    ["another home, not to be saved", [question, lugbe, "Yes", "Don’t save it"], [home("off")]],
+    ["another home while alerts are on", [question, "Notify me", "Flexible", "Allow alerts", lugbe, "Yes"], [home("on")]],
     ["another home instead", ["I need an apartment", "Rent", "two bedroom apartment in Lugbe", inLekki],
       [{ id: "new_home", label: "a home they asked about, not saved: two bedroom apartment in Lugbe", waitingFor: "whether to look for two bedroom apartment in Lekki, up to ₦3,000,000 a year instead" }]],
     ["a move-in date", [question, "Notify me"], [home("off", "a move-in date, or that it is flexible")]],
@@ -1150,14 +1151,14 @@ test("signed planner hints can open a review but never grant consent", async t =
   // The call that asks whether they are leaving the search reads the same list.
   assert.deepEqual(openItems, [{ kind: "home_search", ...home("off", details) }]);
   assert.deepEqual(await opened(left), [home("off")]);
-  await tell(left, lugbe);
+  await tell(left, lugbe); await tell(left, "Yes");
   assert.deepEqual(await opened(left, { forwarded: true }), []);
   handlers = runtime(true, true, true, undefined);
   assert.deepEqual(await opened(left), []);
   handlers = runtime(true, true, true);
   // Neo takes no “Replace search” across a forwarded message, so the question is gone until it is asked again.
   assert.deepEqual(await opened(left), [home("off")]);
-  await tell(left, lugbe);
+  await tell(left, lugbe); await tell(left, "Yes");
   assert.deepEqual(await opened(left), [home("off"), replacement]);
   // A question about an earlier version of the search is no longer answered, so it is not listed.
   const bump = (by: number) => db.execute("UPDATE homes_search_subscriptions SET version=version+$2 WHERE participant_id IN (SELECT id FROM homes_participants WHERE canonical_phone=$1)", [left, by]);

@@ -36,7 +36,7 @@ test("signed Native turns resume the right rental after shopping and review a ch
       : { name: "homes", args: { ...common, openItem: purpose === "start_home" ? "" : "saved_home",
           extractedEntities: { productQuery: "", productId: "", colour: "", size: purpose === "start_home" ? "two bedroom flat" : "", quantity: 0,
             location: purpose === "change_home" ? "Yaba" : purpose === "start_home" ? "Lekki" : "", deliveryTiming: "", minimumPriceNaira: 0,
-            maximumPriceNaira: purpose === "start_home" ? 900_000 : 0, orderReference: "", otherWishes: "", requestedVariants: [] } } };
+            maximumPriceNaira: purpose === "start_home" ? 900_000 : 0, orderReference: "", otherWishes: "", doNotSave: false, requestedVariants: [] } } };
     if (decision.name === "homes" && purpose !== "start_home") assert.match(JSON.stringify(request.input), /saved_home/);
     if (purpose === "resume_home") assert.match(JSON.stringify(JSON.parse(request.input[1].content).recent), /My purchases/);
     if (purpose === "change_home") assert.match(JSON.parse(request.input[1].content).neoAsked, /say it another way/i);

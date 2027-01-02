@@ -47,11 +47,18 @@ also fails when this table and the code differ.
   offers (“Yes”, “Rent”, “Confirm change”) skip it. `propertyWatchIntent` in `property-watch.ts` is the whole list. The planner reads a message that
   names a home, or comes while a home is open, before any other rule can take it, and the turn uses that one reading.
   If the planner cannot tell, Neo asks its question. If the planner fails, Neo says “I couldn’t read that just now, so nothing changed”
-  and repeats its open question about the home. It never falls back to guessing from the words.
-- The fixed reader in `homes-language.ts` only checks the planner. When the person typed a whole home and it reads exactly the same area, kind
-  and rent as the planner, the home is saved at once as a draft without alerts. Otherwise Neo shows the home and saves it after a yes: when the two differ, when the
-  message may be a question or a price (“Two bedroom flat in Yaba for 2m?”), when the rent is per month, or when Neo left something out.
-  “Don’t save” never saves. Without a model, local runs and tests use `offline-home-reading.ts` as a stand-in. Live planners never use it.
+  and repeats its open question about the home. It never falls back to guessing from the words. A sale, a saved request or a price watch that
+  only mentions a home word, such as a bed frame for sale, then keeps its own rules, as without that word.
+  The text of a saved request can therefore reach the planner. The owner decided this on 2 January 2027.
+- The fixed reader in `homes-language.ts` only checks the planner. A home is saved at once, as a draft without alerts, only when the person typed
+  a whole home as a plain request: the reader finds exactly the same area, kind and rent as the planner, and the message holds nothing else but the usual words
+  of a request (`isPlainRequest` in `property-watch.ts`). Otherwise Neo shows the home and saves it after a yes: when the two differ, or when any word is left
+  over, because it may be a question, a price, another period (“150k pm”), a second home or a wish. An unknown word can only lead to that question.
+- Not wanting a home saved is read by the planner in any words (`doNotSave`) and stays with that home until its details are complete. Neo then shows what it found,
+  says “Nothing was saved.” and ends the question. About a saved search, Neo shows the result of the change without offering it, and the search stays as it is.
+  For a home that is not saved yet, clear words such as “don’t save it” count even when the planner missed them.
+- “Rent”, “Buy” and “Short stay” answer Neo's question only right after it. Later the planner reads them like any other message.
+- Without a model, local runs and tests use `offline-home-reading.ts` as a stand-in. Live planners never use it.
 - Leaving a home search for another time is not returning to it. The planner names it with the purpose `leave_home`, also when it
   read the message as a goodbye. Neo says the search is still saved, says so when its alerts are still on, shows no buttons and
   changes nothing. It names the search only when there is exactly one it can mean, and not while Neo is asking about another home.
@@ -69,8 +76,8 @@ also fails when this table and the code differ.
   home and says that it left the rest out, without naming it.
 - Changing an open home search, or answering Neo's question about a home, has the purpose `change_home`, whatever the wording: “Lekki is
   too far from my office, try Yaba”. It applies when a home is open. The planner
-  gives what the person now wants (`extractedEntities`: `location`, `size`, the yearly `maximumPriceNaira`, and `otherWishes` for anything
-  else) and which open home they mean (`openItem`). `changeHome` in `property-watch.ts` checks them, shows the result and asks.
+  gives what the person now wants (`extractedEntities`: `location`, `size`, the yearly `maximumPriceNaira`, `otherWishes` for anything
+  else, and `doNotSave`) and which open home they mean (`openItem`). `changeHome` in `property-watch.ts` checks them, shows the result and asks.
   A saved search changes only after “Confirm change”, or a plain yes right after that question. A plain no keeps it. The same holds for “Replace search” and “Keep search”.
   A new home with a detail that only the planner read is shown complete before it is saved.
   There are at most two homes: the saved search, and another home that Neo is asking about or that may replace the saved search. A saved

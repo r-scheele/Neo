@@ -160,14 +160,22 @@ test("a home rule gives up a message the planner could not read", async () => {
   }
 });
 
-test("a message about a home is not taken by a watch rule, read or not", async () => {
-  for (const body of ["Alert me when the price of a two bedroom flat drops", "Notify me when a 2 bedroom flat under 2m is available"]) {
-    const reply = await send(person(), body, { plan: UNCLEAR });
-    assert.equal(reply.text, ASK, body);
-  }
+test("a message about a home is not taken by a watch rule", async () => {
   const home = { purpose: "start_home", intent: "unknown", extractedEntities: { size: "2 bedroom flat", maximumPriceNaira: 2_000_000 } } as Partial<ConversationPlan>;
   for (const body of ["Alert me when the price of a two bedroom flat drops", "Notify me when a 2 bedroom flat under 2m is available"])
     assert.match((await send(person(), body, { plan: home })).text, /^So far I have: 2 bedroom flat, up to ₦2,000,000 a year\. What area/, body);
+});
+
+test("a word such as bed or home never stops a sale or saved request that the planner could not read", async () => {
+  for (const options of [{ fails: true }, { plan: UNCLEAR }]) {
+    for (const thing of ["bed frame", "home theatre"]) {
+      const sale = await send(person(), `I want to sell my ${thing}, fairly used, for 50k around Yaba`, options);
+      assert.match(sale.text, /Save these details as a private draft/, thing);
+      const wanted = await send(person(), `Find me a used ${thing} under 50k around Yaba and tell me when you find one`, options);
+      const plain = await send(person(), "Find me a used fridge under 50k around Yaba and tell me when you find one", options);
+      assert.equal(wanted.text, plain.text.replaceAll("fridge", thing), thing);
+    }
+  }
 });
 
 test("a message with an identity number, or sent while a person is helping, starts no home search", async () => {
