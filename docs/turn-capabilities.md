@@ -76,6 +76,27 @@ also fails when this table and the code differ.
 
 Offering a capability is not permission to act. Each handler checks ownership, version and confirmation again when it runs.
 
+## Asking for a person
+
+A support case opens when the sender asks to reach somebody at Neo. Mentioning a person does not open one, so "Mention one person
+on the team" and "a gift for a person who likes football" are ordinary messages.
+
+1. `isHumanSupportRequest` in `support.ts` opens a case without a model call for clear English and Pidgin wordings. It needs the
+   way of asking and who is asked for. It is written to skip refusals, reminders, quoted words, other companies and somebody
+   else's request, and to leave anything doubtful to the planner.
+2. Every other wording goes to the planner. When the planner names the request, the backend fills in the fixed fields itself, so a
+   slip in one of them does not lose it. This also covers text typed as a new shop name, which is otherwise taken
+   as the name.
+3. One step uses no model on purpose: a saved request that is waiting for details. There, only the direct check opens a case. Every
+   other reply to text that step cannot use tells the sender to send "talk to support".
+4. When the planner fails, the fixed reply tells the sender to send "talk to support". Those words need no model. The assistant
+   turn and the facts Neo knows about itself give the same words.
+
+A case opened this way does not pause the chat. Neo keeps answering, and "keep using Neo" goes back to the last task. Asking again
+adds to the open case. Neo never closes a case, whether it is open or assigned: staff claim it and close it with a note at
+`/admin/support`. A case opened by mistake therefore stays for staff to close, and the sender can carry on meanwhile. Only a hold
+on the whole conversation pauses Neo, and only staff release it.
+
 ## From a message to the reply
 
 1. `provider-runtime.ts` takes a verified inbox event and calls `ingestWhatsAppWebhook` in `commerce-conversation.ts`.
@@ -123,7 +144,8 @@ measured: the tests use scripted plans.
 
 ```bash
 cd platform/neo-api
-npm run test:postgres:sharded -- test/turn-capabilities.test.ts
+npm run test:postgres:sharded -- test/turn-capabilities.test.ts test/support-request.test.ts
+node --test --import tsx test/support.test.ts   # wordings that do and do not ask for a person
 # The "No" to an unmade payment, and the payment offer before and after certification
 npm run test:postgres:sharded -- test/neutral-entry-boundary.test.ts test/reply-preferences-live.test.ts
 ```
