@@ -215,42 +215,45 @@ export async function deleteHomesParticipantData(db: AppDatabase, input: {
     : await db.transaction(erase));
 }
 
+const chatSearch = (who: string) => `SELECT 1 FROM homes_search_subscriptions s JOIN homes_search_events e ON e.subscription_id = s.id AND e.tenant_id = s.tenant_id
+  JOIN users u ON u.id = e.actor_id WHERE s.tenant_id = p.tenant_id AND s.participant_id = p.id AND e.event_type = 'search_draft_created' AND ${who}`;
 /**
- * Participants a user ($1) got by starting a home search in the WhatsApp chat, which does not link them. The first event of that
- * search names the user who sent the signed message. The same number alone is not enough. While one is left, a deletion is not complete.
+ * Participants that hold a home search a user ($1) started in the WhatsApp chat, which does not link them. The first event of that search
+ * names the user who sent the signed message. The same number alone is not enough. While one is left, a deletion is not complete.
  */
-export const CHAT_HOME_PARTICIPANTS = `FROM homes_participants p WHERE p.user_id IS NULL AND p.erased_at IS NULL
-  AND EXISTS (SELECT 1 FROM homes_search_subscriptions s JOIN homes_search_events e ON e.subscription_id = s.id AND e.tenant_id = s.tenant_id
-    WHERE s.tenant_id = p.tenant_id AND s.participant_id = p.id AND e.event_type = 'search_draft_created' AND e.actor_id = $1)`;
+export const CHAT_HOME_PARTICIPANTS = `FROM homes_participants p WHERE p.erased_at IS NULL AND EXISTS (${chatSearch("u.id = $1")})`;
 
 /**
- * The Homes participants a canonical account deletion may erase: the linked one, and those from the user's WhatsApp chat. One from the chat
- * counts only while it still holds the user's number and nobody else with an account started a search on it, because erasure takes the
- * whole participant. Any other stays, and the deletion is not complete until someone has looked at it.
+ * The Homes participants a canonical account deletion concerns: the linked one, and those from the user's WhatsApp chat. Erasure takes a
+ * whole participant, so `erasable` is false when another account that is not erased started a search on it, or when it is not linked to
+ * this user and is linked to someone else or no longer holds the user's number. Staff separate those first.
  */
-export async function homesParticipantsToErase(db: AppDatabase, userId: string): Promise<{ id: string; tenant_id: string }[]> {
-  return await db.query<{ id: string; tenant_id: string }>(
-    `SELECT p.id, p.tenant_id FROM homes_participants p WHERE p.erased_at IS NULL AND (p.user_id = $1 OR (p.id IN (SELECT p.id ${CHAT_HOME_PARTICIPANTS})
-       AND p.canonical_phone = (SELECT phone_number FROM users WHERE id = $1)
-       AND NOT EXISTS (SELECT 1 FROM homes_search_subscriptions s JOIN homes_search_events e ON e.subscription_id = s.id AND e.tenant_id = s.tenant_id
-         JOIN users u ON u.id = e.actor_id WHERE s.tenant_id = p.tenant_id AND s.participant_id = p.id AND u.id <> $1 AND u.identity_state <> 'erased')))
+export async function homesParticipantsOf(db: AppDatabase, userId: string): Promise<{ id: string; tenant_id: string; erasable: boolean }[]> {
+  return await db.query<{ id: string; tenant_id: string; erasable: boolean }>(
+    `SELECT p.id, p.tenant_id, NOT EXISTS (${chatSearch("u.id <> $1 AND u.identity_state <> 'erased'")}) AND (p.user_id IS NOT DISTINCT FROM $1
+       OR (p.user_id IS NULL AND p.canonical_phone = (SELECT phone_number FROM users WHERE id = $1))) AS erasable
+     FROM homes_participants p WHERE p.erased_at IS NULL AND (p.user_id = $1 OR p.id IN (SELECT p.id ${CHAT_HOME_PARTICIPANTS}))
      ORDER BY p.user_id NULLS LAST, p.tenant_id, p.id`,
     [userId],
   );
 }
 
-/** Erases every Homes participant of a canonical user, for canonical account erasure. Returns how many safety reports are held. */
-export async function eraseHomesParticipants(db: AppDatabase, input: { userId: string; requestId: string; now: string }): Promise<number> {
+/** Erases the Homes participants of a canonical user that are only theirs. `shared` are those left for staff. `holds` counts held safety reports. */
+export async function eraseHomesParticipants(
+  db: AppDatabase,
+  input: { userId: string; requestId: string; now: string },
+): Promise<{ holds: number; shared: string[] }> {
+  const participants = await homesParticipantsOf(db, input.userId);
   let holds = 0;
   // A user has one linked participant at a time. Erasure removes the link, so the next one can take it.
-  for (const participant of await homesParticipantsToErase(db, input.userId)) {
+  for (const participant of participants.filter(({ erasable }) => erasable)) {
     await db.execute("UPDATE homes_participants SET user_id = $1 WHERE id = $2 AND user_id IS NULL AND erased_at IS NULL", [input.userId, participant.id]);
     holds += (await deleteHomesParticipantData(db, {
       tenantId: participant.tenant_id, participantId: participant.id, actorId: "privacy-fulfilment", sourceEventId: `privacy:${input.requestId}`,
       traceId: `privacy:${input.requestId}`, authority: { kind: "canonical_privacy_request", requestId: input.requestId }, now: input.now,
     })).holds;
   }
-  return holds;
+  return { holds, shared: participants.filter(({ erasable }) => !erasable).map(({ id }) => id) };
 }
 
 function authorityReference(authority: HomesErasureAuthority): string {

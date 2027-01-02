@@ -31,6 +31,7 @@ export type PrivacyFulfilmentReasonCode =
   | "provider_evidence_required"
   | "legal_hold_applied"
   | "dependency_pending"
+  | "homes_participant_shared"
   | "postcondition_failed"
   | "execution_failed"
   | "historical_completion_unassessed";
@@ -874,8 +875,10 @@ async function fulfilPrivacyRequest(db: AppDatabase, input: RunPrivacyFulfilment
   // Loss of access comes before any category: the person's Homes participant is erased (its
   // sessions, proofs and queued work keyed by the number) while the number and the queue keys
   // are still intact, and a legal hold on a category never keeps that access alive.
+  let sharedHomes: string[] = [];
   if (input.executionEnabled) {
-    const holds = await eraseHomesParticipants(db, { userId: input.subject.userId, requestId: input.subject.requestId, now: input.now });
+    const { holds, shared } = await eraseHomesParticipants(db, { userId: input.subject.userId, requestId: input.subject.requestId, now: input.now });
+    sharedHomes = shared;
     // An open Homes safety report and its evidence stay with the safety team until it is closed,
     // at most HOMES_ERASURE_HOLD_DAYS. Recorded for the request's history; counts only.
     if (holds) {
@@ -916,6 +919,12 @@ async function fulfilPrivacyRequest(db: AppDatabase, input: RunPrivacyFulfilment
           .some((candidate) => candidate.category !== category && candidate.status !== "completed" && candidate.status !== "cancelled");
         if (otherIncomplete) {
           await updateTask(db, task, "blocked", "dependency_pending", input.now, input.actor, {});
+          continue;
+        }
+        // Another person's home search is on the same Homes participant. The account keeps its number until staff have
+        // separated them, so the next run can still find this person's participant.
+        if (sharedHomes.length) {
+          await updateTask(db, task, "blocked", "homes_participant_shared", input.now, input.actor, { homesParticipantIds: sharedHomes });
           continue;
         }
       }

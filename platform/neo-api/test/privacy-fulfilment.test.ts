@@ -20,6 +20,7 @@ import {
   releasePrivacyLegalHold,
   reviewPrivacyRequest,
 } from "../src/shared/privacy";
+import { SEARCH_ACTIONS } from "../src/homes/homes-searches";
 import { HOMES_CHAT_QUESTIONS } from "../src/shared/privacy-fulfilment";
 import { createPrivateUpload, findPrivateUpload, type UploadStorage } from "../src/shared/uploads";
 
@@ -112,29 +113,59 @@ test("deletion reaches a WhatsApp home search through who started it, never thro
     Object.assign(db, { tryWithAdvisoryLock: tryLock, withAdvisoryLock: lock });
     assert.deepEqual(taken.slice(0, 3), ["homes-capability-dispatch:neo-homes", "homes-capability-dispatch:second-homes", "privacy-request"]);
     assert.deepEqual(await areas(both.phoneNumber), []);
-    // Two accounts searched under one number, one after the other. Neither deletion may take the other's search, so both wait for staff.
-    const moved = "+2348011100016", first = await person(moved, "First holder");
-    await search(first.id, "Lekki");
-    await db.execute("UPDATE users SET phone_number='+2348011100017' WHERE id=$1", [first.id]);
-    const second = await person(moved, "Second holder");
-    await search(second.id, "Yaba");
-    const before = await areas(moved);
-    assert.ok(before.includes("Lekki") || before.includes("Yaba"));
-    for (const user of [second, { ...first, phoneNumber: "+2348011100017" }]) {
-      assert.equal(await (await remove(user))(), "fulfilment_blocked", user.name ?? "");
-      assert.deepEqual(await areas(moved), before);
+    // Two accounts searched under one number, one after the other. Neither deletion takes the other's search, whoever the participant is
+    // linked to. Each stops with a reason before the account loses its number, and finishes once staff have separated the two.
+    for (const [index, link] of (["nobody", "first", "second"] as const).entries()) {
+      const moved = "+234801110002" + index, own = "+234801110003" + index, first = await person(moved, "First " + link);
+      await search(first.id, "Lekki");
+      await db.execute("UPDATE users SET phone_number=$2 WHERE id=$1", [first.id, own]);
+      const second = await person(moved, "Second " + link);
+      await search(second.id, "Yaba");
+      const shared = (await db.queryOne<{ id: string }>("SELECT id FROM homes_participants WHERE canonical_phone=$1", [moved]))!.id;
+      if (link !== "nobody") await db.execute("UPDATE homes_participants SET user_id=$1 WHERE id=$2", [link === "first" ? first.id : second.id, shared]);
+      assert.deepEqual(await areas(moved), ["Lekki", "Yaba"]);
+      const runs = [await remove(second), await remove({ ...first, phoneNumber: own })];
+      for (const run of runs) assert.equal(await run(), "fulfilment_blocked", link);
+      assert.deepEqual([await areas(moved), (await getUser(db, first.id)).phoneNumber, (await getUser(db, second.id)).phoneNumber], [["Lekki", "Yaba"], own, moved], link);
+      const reasons = await db.query<{ reason_code: string; evidence_json: string }>("SELECT reason_code, evidence_json FROM privacy_fulfilment_tasks WHERE category='identity_profile' AND status='blocked'");
+      assert.deepEqual(reasons.map(row => [row.reason_code, JSON.parse(row.evidence_json).homesParticipantIds]), [["homes_participant_shared", [shared]], ["homes_participant_shared", [shared]]], link);
+      await db.execute("INSERT INTO homes_participants (id, tenant_id, canonical_phone, source_channel, created_at, updated_at) SELECT $1, tenant_id, $2, source_channel, created_at, updated_at FROM homes_participants WHERE id=$3", ["own-" + link, own, shared]);
+      await db.execute("UPDATE homes_search_subscriptions SET participant_id=$1 WHERE participant_id=$2 AND area_label='Lekki'", ["own-" + link, shared]);
+      if (link === "first") await db.execute("UPDATE homes_participants SET user_id=NULL WHERE id=$1", [shared]);
+      assert.equal(await runs[0]!(), "completed", link);
+      assert.deepEqual([await areas(moved), await areas(own)], [[], ["Lekki"]], link);
+      assert.equal(await runs[1]!(), "completed", link);
+      assert.deepEqual(await areas(own), [], link);
     }
-    // The first holder's account is gone, but their search was left behind. It never takes the next holder's with it, and goes with that account.
+    // A search left on a number its owner no longer has may be on someone else's participant by now, so staff look at that one too.
+    const left = "+2348011100019", mover = await person(left, "Moved on");
+    await search(mover.id, "Lekki");
+    await db.execute("UPDATE users SET phone_number='+2348011100040' WHERE id=$1", [mover.id]);
+    assert.equal(await (await remove({ ...mover, phoneNumber: "+2348011100040" }))(), "fulfilment_blocked");
+    assert.deepEqual(await areas(left), ["Lekki"]);
+    // A deletion completed under an older plan left the search behind: here the participant is out of sight while it runs.
     const reused = "+2348011100018", gone = await person(reused, "Deleted before");
     await search(gone.id, "Lekki");
-    const again = await remove(gone);
-    await db.execute("UPDATE users SET phone_number='deleted:' || id, identity_state='erased' WHERE id=$1", [gone.id]);
+    const again = await remove(gone), hide = (at: string | null) => db.execute("UPDATE homes_participants SET erased_at=$1 WHERE canonical_phone=$2", [at, reused]);
+    await hide("2026-07-28T00:00:00.000Z");
+    assert.equal(await again(), "completed");
+    await hide(null);
+    const proof = async () => {
+      const task = (await privacyFulfilmentTasksForRequest(db, (await db.queryOne<{ id: string }>("SELECT id FROM privacy_requests WHERE user_id=$1", [gone.id]))!.id)).find(({ category }) => category === "identity_profile")!;
+      return (await privacyFulfilmentRegistry[0]!.postcondition(db, { subject: { requestId: task.requestId, userId: gone.id, phoneNumber: "deleted:" + gone.id }, task, now: "2026-07-28T00:00:00.000Z" })).fulfilled;
+    };
+    assert.equal(await proof(), false, "the proof sees what is left by itself");
+    await db.execute(`UPDATE privacy_fulfilment_tasks SET plan_version='neo-privacy-fulfilment-v1', idempotency_key='v1:' || id WHERE privacy_request_id IN (SELECT id FROM privacy_requests WHERE user_id=$1)`, [gone.id]);
+    await db.execute(`INSERT INTO privacy_fulfilment_assessments (id, privacy_request_id, plan_version, outcome, category_results_json, assessed_at)
+      SELECT 'older-plan', id, 'neo-privacy-fulfilment-v1', 'complete', '[]', $2 FROM privacy_requests WHERE user_id=$1`, [gone.id, new Date().toISOString()]);
+    // Run again after the number was reused, it does not take the next holder's search. The leftover goes with that holder's own deletion.
     const next = await person(reused, "Next holder");
     await search(next.id, "Yaba");
     assert.equal(await again(), "fulfilment_blocked");
-    assert.ok((await areas(reused)).length);
+    assert.deepEqual(await areas(reused), ["Lekki", "Yaba"]);
     assert.equal(await (await remove(next))(), "completed");
-    assert.deepEqual(await areas(reused), []);
+    assert.deepEqual([await areas(reused), await proof()], [[], true]);
+    assert.equal(await again(), "completed");
   });
 });
 
@@ -142,7 +173,7 @@ test("deletion knows every question the WhatsApp home chat can ask", () => {
   const chat = readFileSync(new URL("../../../whatsapp/neo-commerce/src/property-watch.ts", import.meta.url), "utf8");
   const types = [...chat.matchAll(/defineDomainConfirmationRegistration<"homes", ("\w+"(?: \| "\w+")*)/g)].flatMap(([, names]) => names!.match(/\w+/g)!);
   assert.ok(types.length >= 6 && chat.split("defineDomainConfirmationRegistration<").length - 1 === chat.split('defineDomainConfirmationRegistration<"homes", "').length - 1);
-  for (const type of types) assert.ok(HOMES_CHAT_QUESTIONS.includes(`'${type}'`), type);
+  for (const type of [...types, ...Object.keys(SEARCH_ACTIONS.codecs)]) assert.ok(HOMES_CHAT_QUESTIONS.includes(`'${type}'`), type);
 });
 
 test("local privacy handlers converge idempotently and prove every postcondition", async () => {
