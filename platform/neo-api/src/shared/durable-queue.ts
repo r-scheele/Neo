@@ -399,6 +399,12 @@ const HELD_BY_ANOTHER_LANE_UNKNOWN = `(earlier.aggregate_type = 'retention_notif
 /** The notices a restricted worker may send. Item matches unless `items` is false; reminders only when asked. */
 export type ItemAlertScope = { routeId: string; items?: boolean; reminders?: boolean; properties?: boolean };
 
+/** Replies go ahead of standard work (100) and behind paid-pass alerts (10) and notifications that need an action (20). */
+export const REPLY_PRIORITY = 50;
+// Every fifth claim gives replies no head start, so constant replies cannot hold standard work back for good.
+const REPLY_TURNS = 5;
+let outboxClaims = 0;
+
 export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, options: {
   now?: string; leaseMs?: number; includeScheduledActions?: boolean; browserWorkspaceId?: string; includeNotifications?: boolean | ItemAlertScope; includeTaskWakes?: boolean;
   /** Aggregates and people the other lanes of this process hold. When given, the claim also keeps clear of other processes. */
@@ -406,6 +412,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
 } = {}): Promise<OutboxCommand | undefined> {
   const now = options.now ?? new Date().toISOString();
   const fencedLeaseOwner = `${workerId}:${randomUUID()}`;
+  const priority = ++outboxClaims % REPLY_TURNS ? "command.priority" : `CASE command.priority WHEN ${REPLY_PRIORITY} THEN 100 ELSE command.priority END`;
   const leaseExpiresAt = new Date(Date.parse(now) + (options.leaseMs ?? 30_000)).toISOString();
   return await db.transaction(async (transaction) => {
     if (transaction.dialect === "postgres") {
@@ -451,7 +458,7 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
                AND NOT (earlier.status = 'reconciling' AND ${sentOnce("earlier")})
                AND NOT ${HELD_BY_ANOTHER_LANE_UNKNOWN}
            )`;
-      const inOrder = "ORDER BY command.priority, command.created_at, command.ordering_sequence";
+      const inOrder = `ORDER BY ${priority}, command.created_at, command.ordering_sequence`;
       const claim = async (only: string, busy: string[], ...picked: unknown[]) => await transaction.queryOne<OutboxRow>(
         `WITH candidate AS (
            SELECT command.id,
