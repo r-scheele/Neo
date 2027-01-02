@@ -126,7 +126,7 @@ test("signed apartment, shopping and reminder turns stay separate across worker 
   const back = await send("Any updates on the apartment?");
   const alert = await send("Please create an alert for this.");
   const budget = await send("Change my apartment budget to ₦3,500,000 a year.");
-  const edited = budget.buttons.some(b => b.title === "Confirm rent") ? await tap(budget, "Confirm rent") : budget;
+  const edited = await tap(budget, "Confirm change");
   const cancel = await send("Cancel my shopping request.");
   const after = cancel.buttons.some(b => b.title === "Confirm") ? await tap(cancel, "Confirm") : cancel;
   const schema = await db.queryOne<{ name: string }>("SELECT current_schema() AS name");
@@ -149,7 +149,6 @@ test("signed apartment, shopping and reminder turns stay separate across worker 
   assert.deepEqual(after.state.reminders, saved.state.reminders);
   assert.deepEqual(restarted, after.state);
   assert.deepEqual(next.state.reminders, saved.state.reminders);
-  assert.ok(budget.buttons.some(b => b.title === "Confirm rent"), budget.text);
   assert.equal(edited.state.homes[0]?.id, search.state.homes[0]?.id);
   assert.equal(Number(edited.state.homes[0]?.max_rent_minor_units), 350000000);
   assert.ok(cancel.buttons.some(b => b.title === "Confirm"), cancel.text);

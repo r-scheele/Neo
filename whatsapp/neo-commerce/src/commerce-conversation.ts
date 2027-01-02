@@ -800,8 +800,8 @@ export async function ingestWhatsAppWebhook(
   const privateTenant = privateEnabled && channel && await isCanonicalParticipantTenant(db, channel.tenantId);
   const homesHere = privateTenant && (channel.environment === "staging"
     ? verifiedPrivateHomesRoute(input.privateHomesRoute, channel)?.homesTenantId : input.homesBrowseTenantId);
-  // Where Neo keeps home searches the planner reads these messages. Elsewhere one fixed answer explains what Neo can do about homes.
-  const homesSearch = canNavigate && !homesHere && event.messageType === "text" && isHousingSearch(event.body);
+  // In a private chat the planner reads these messages. Elsewhere one fixed answer explains what Neo can do about homes.
+  const homesSearch = canNavigate && !privateTenant && event.messageType === "text" && isHousingSearch(event.body);
   if (privateTenant) chatCapabilities.unshift({ id: "reminders", summary: "Save, change or cancel reminders. WhatsApp delivery is not guaranteed." });
   if (homesHere) chatCapabilities.unshift({ id: "apartment_search", summary: "Search for apartments by area and budget" });
   // What is known before planning about whether the assistant may answer this turn. The plan can still give it to someone else.
@@ -818,7 +818,8 @@ export async function ingestWhatsAppWebhook(
     commerceEnabled, ownsShop,
     isCreator: Boolean(sender && await creatorForUser(db, sender.id)),
     privateTurns: Boolean(privateTenant),
-    homes: Boolean(homesHere),
+    // Without a rental catalogue on this number the planner still tells these requests apart, and Neo says that it cannot check.
+    homes: Boolean(privateTenant),
     canCheckout: checkoutOpen,
     canReorder: chatCapabilities.some((capability) => capability.id === "reorder"),
     savedItems: Boolean(input.retentionSavedIntentsEnabled),
@@ -900,7 +901,7 @@ export async function ingestWhatsAppWebhook(
   }
   const canStartPrivateTurn = canRoutePrivateTurn && privateEnabled;
   const privateTurnOptions = { ...input, focus: existingSession && { sessionId: existingSession.id, current: sale?.commerceState?.focus } };
-  const plannerMayRead = Boolean(homesHere) && canStartPrivateTurn && event.messageType === "text" && !conversationSupportHold && !lexicalSupportRequested
+  const plannerMayRead = Boolean(privateTenant) && canStartPrivateTurn && event.messageType === "text" && !conversationSupportHold && !lexicalSupportRequested
     && !input.lateEvent && !hasSensitiveIdentityEvent(event);
   const ordinaryPrivateTurn = async (turn: WhatsAppInboundWebhookEvent) => {
     const exact = await preparePrivateTurn(db, turn, now, privateTurnOptions);
@@ -13229,7 +13230,7 @@ function conversationPlannerMessages(input: ConversationPlannerInput): Array<{ r
           requiresConfirmation: "boolean for consequential actions",
           confirmationProvided: "boolean; true only when the latest user message explicitly confirms the consequential action",
           responsePlan: "short factual reply plan after tool results",
-          purpose: "Use start_home when they want to find a home to rent, for themselves or someone they help, and openItems does not show that home yet, however they put it, and with or without an area, size or rent, or answer that they want to rent (buying, selling, a short stay, a question about prices and a remark about a home someone else has are not start_home), resume_home only to explicitly return to a rental search now, leave_home when they want to leave a rental search for another time and ask for nothing else, such as a reminder (stopping or pausing alerts is not leave_home), change_home when openItems shows a home and they say what area, size or rent they want for it now, however they put it, including as an answer to what Neo is waiting for (ending the search is not change_home), stop_home when openItems shows a home and they no longer want Neo to look for it or message them about it, whatever the reason, such as having found a place or staying where they are (leaving it for another time is leave_home, and taking back only a change they asked for is not stop_home), request_home_alert to ask for future rental matches, request_reminder for a timed reminder, unclear_action for an unresolved request to change a saved activity or arrange future contact, unproven_payment when they ask Neo to confirm, approve, mark or record a payment or order that they say did not happen or cannot show, or ask whether Neo would. Someone who says they paid and wants it checked is not unproven_payment. Use answer for advice, status, quoted text and all other turns. Never infer confirmation from a purpose.",
+          purpose: "Use start_home when they want to find a home to rent, for themselves or someone they help, and openItems does not show that home yet, however they put it, and with or without an area, size or rent, or answer that they want to rent (buying, selling, a short stay, a question about prices and a remark about a home someone else has are not start_home), resume_home when openItems shows a home and they return to it now, or ask whether there is anything new for it, whether it is saved or whether its alerts are on (a question about a home Neo showed or about renting in general is not resume_home), leave_home when they want to leave a rental search for another time and ask for nothing else, such as a reminder (stopping or pausing alerts is not leave_home), change_home when openItems shows a home and they say what area, size or rent they want for it now, however they put it, including as an answer to what Neo is waiting for (ending the search is not change_home), stop_home when openItems shows a home and they no longer want Neo to look for it or message them about it, whatever the reason, such as having found a place or staying where they are (leaving it for another time is leave_home, and taking back only a change they asked for is not stop_home), request_home_alert when they want to hear about rentals that turn up later, however they put it, including a yes to Neo’s offer to keep looking, request_reminder for a timed reminder, unclear_action for an unresolved request to change a saved activity or arrange future contact, unproven_payment when they ask Neo to confirm, approve, mark or record a payment or order that they say did not happen or cannot show, or ask whether Neo would. Someone who says they paid and wants it checked is not unproven_payment. Use answer for advice, any other status, quoted text and all other turns. Never infer confirmation from a purpose.",
           openItem: "id of the openItems entry the message is about, or an empty string when it is about none of them or you cannot tell. Words about another home than the ones openItems shows, such as one for their mother as well, are about none of them. When Neo waits to hear which home a change is for, the id of the home they choose",
           conversationalAct: "about_neo for questions about Neo itself, chat for any other conversation that is not a task (including questions about the user themself), closing when the user is wrapping up, otherwise none; with buyer_discovery, about_neo or chat when the buying message also asks a question the search will not answer",
           catalogueOverview: "true when a buyer wants to see what is on Neo in general without naming a product or category",

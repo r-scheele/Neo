@@ -1,4 +1,5 @@
 import "./support/block-network";
+import { homeReading } from "./support/home-reading";
 import { propertyWatch } from "../../../whatsapp/neo-commerce/src/property-watch";
 import assert from "node:assert/strict";
 import test from "node:test";
@@ -152,7 +153,7 @@ test("activity shows a mapped saved rental once, only for the verified conversat
   const saved = await db.transaction(tx => propertyWatch(tx, {
     tenantId: alertRoute.tenantId, routeId: alertRoute.routeId, homesBrowseTenantId: tenant,
     userId: "ada", eventId: randomUUID(), now,
-    text: "I’m looking for a one-bedroom apartment in Karsana under ₦3 million per year.",
+    text: "I’m looking for a one-bedroom apartment in Karsana under ₦3 million per year.", ...homeReading("I’m looking for a one-bedroom apartment in Karsana under ₦3 million per year."),
   }));
   assert.match(saved!.body, /saved your search/);
   const ask = (mapped?: string, user = "ada", phone = ADA, route = alertRoute) => db.transaction(tx =>

@@ -80,6 +80,7 @@ test("the planner's product is offered, reviewed and confirmed, with nothing fil
 
 test("ordinary named products are offered as named", async () => {
   for (const item of ["Nike Air Force One sneakers", "Xbox One", "bedroom furniture", "flat iron", "house slippers", "all in one printer"]) {
+    read.set(`find ${item}`, { purpose: "answer", extractedEntities: { productQuery: item } });
     const offered = await watch(await chat(`find ${item}`));
     assert.match(text(offered), new RegExp(item), text(offered));
     assert.ok(buttons(offered).some((button) => button.title === "Save request"), item);

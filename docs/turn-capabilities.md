@@ -42,15 +42,25 @@ also fails when this table and the code differ.
   paid and wants it checked goes to their order or pending payment as before. If they typed an order number, that order is looked up instead of saying "No",
   even when the planner also read the message as a goodbye. This holds while shopping is available and no order is waiting for
   payment or for a typed step, such as the delivery address; those come first. A forwarded message is not read as the person's own question.
+- **The planner decides what a message about a home means.** No rule looks for words inside a sentence. Only a button, a whole message that
+  is one of Neo's commands (“Notify me”, “Edit search”, “Pause apartment alerts”, “Cancel property watch”, STOP) and a bare answer that Neo's open question
+  offers (“Yes”, “Rent”, “Confirm change”) skip it. `propertyWatchIntent` in `property-watch.ts` is the whole list. The planner reads a message that
+  names a home, or comes while a home is open, before any other rule can take it, and the turn uses that one reading.
+  If the planner cannot tell, Neo asks its question. If the planner fails, Neo says “I couldn’t read that just now, so nothing changed”
+  and repeats its open question about the home. It never falls back to guessing from the words.
+- The fixed reader in `homes-language.ts` only checks the planner. When the person typed a whole home and it reads exactly the same area, kind
+  and rent as the planner, the home is saved at once as a draft without alerts. Otherwise Neo shows the home and saves it after a yes: when the two differ, when the
+  message may be a question or a price (“Two bedroom flat in Yaba for 2m?”), when the rent is per month, or when Neo left something out.
+  “Don’t save” never saves. Without a model, local runs and tests use `offline-home-reading.ts` as a stand-in. Live planners never use it.
 - Leaving a home search for another time is not returning to it. The planner names it with the purpose `leave_home`, also when it
   read the message as a goodbye. Neo says the search is still saved, says so when its alerts are still on, shows no buttons and
   changes nothing. It names the search only when there is exactly one it can mean, and not while Neo is asking about another home.
   This covers home searches only.
 - Wanting a home to rent has the purpose `start_home`, whatever the wording and with or without details: “I want to move out of my
-  parents’ house by March, maybe a one bedroom in Yaba”. It applies when the fixed rules did not already answer the message. The planner
+  parents’ house by March, maybe a one bedroom in Yaba”. The planner
   gives the area, size and yearly rent as it does for `change_home`. Neo asks for what is missing, then shows the whole home: “Should I
-  look for this: …?”. It is saved after a yes. “Ok thanks” may only be polite, so it is not a yes. “Yes, 900k” is a yes with a
-  correction, and saves the home with that rent. “Yes, is 2m okay?” is not, so the planner reads it. A saved search stays as it is until the person chooses “Replace search”.
+  look for this: …?”. It is saved after a yes. “Ok thanks” may only be polite, so it is not a yes. “Yes, 900k” changes the home
+  on offer, and Neo shows it again with that rent. “I’m looking for an apartment” alone is asked “rent, buy or a short stay?” first. A saved search stays as it is until the person chooses “Replace search”.
   The open home the plan names in `openItem` gets the new details and keeps its others, also when the planner calls it a start: “Yaba
   would be better”. Without one it is another home, such as one for their mother. Neo holds the details of one unsaved home at a time,
   so another home takes nothing from the first one and is only offered: a no keeps the first home, a yes starts the other one instead.
@@ -58,15 +68,15 @@ also fails when this table and the code differ.
   When the message also asks for something Neo cannot use here, such as a move-in date, a lowest rent or a fridge, Neo still takes the
   home and says that it left the rest out, without naming it.
 - Changing an open home search, or answering Neo's question about a home, has the purpose `change_home`, whatever the wording: “Lekki is
-  too far from my office, try Yaba”. It applies when the fixed rules did not already answer the message and a home is open. The planner
+  too far from my office, try Yaba”. It applies when a home is open. The planner
   gives what the person now wants (`extractedEntities`: `location`, `size`, the yearly `maximumPriceNaira`, and `otherWishes` for anything
-  else) and which open home they mean (`openItem`). `changeHome` in `property-watch.ts` checks them, shows the result and asks. The words
-  of the message are not read again there. A saved search changes only after a yes. A new home with a detail from the planner is shown
-  complete before it is saved, also when a fixed rule reads the last detail. Then a yes saves it, or a correction in the person's own words.
+  else) and which open home they mean (`openItem`). `changeHome` in `property-watch.ts` checks them, shows the result and asks.
+  A saved search changes only after “Confirm change”, or a plain yes right after that question. A plain no keeps it. The same holds for “Replace search” and “Keep search”.
+  A new home with a detail that only the planner read is shown complete before it is saved.
   There are at most two homes: the saved search, and another home that Neo is asking about or that may replace the saved search. A saved
   search gets “Confirm change” and “Keep old search”; the other home gets its next question, or “Should I look for this: …?” when it is
   complete, and a no keeps what was given before. A second change, such as “and we can go up to 1.5m”, adds to the one that still waits.
-  “Keep old search” and “Keep old rent” both end every waiting change.
+  “Keep old search” ends every waiting change.
   When both homes are open and the planner did not say which, Neo asks “Which home do you mean”, with the buttons “The new one” and “My
   saved search”. The change waits with that question for 15 minutes. A typed answer counts only right after the question, so “The new one”
   after another topic goes to the planner. A button counts for the full 15 minutes, while the home it names is as the question showed it.
@@ -81,18 +91,13 @@ also fails when this table and the code differ.
   A typed answer, including yes or no, counts only right after the question. “Ok thanks” is not taken as a yes. A button counts for 15
   minutes, or until the offer to replace the saved search ends, while the homes are as the question showed them. After “Keep looking” Neo
   shows the question about the other home again. When only the saved search is stopped, Neo goes on with the
-  home that was to replace it. If Neo is also asking about a third home, it goes on with that one, closes the replacement and says so.
-  Other open questions, such as the move-in date, stay open but are not shown again. “Stop looking for the flat …” with other words after it gets the same question without the planner. The exact
+  home that was to replace it.
+  Other open questions, such as the move-in date, stay open but are not shown again. The exact
   commands “Cancel property watch” and “Stop looking for the apartment”, and STOP, still act at once. A wrong reading by the planner costs
   one question. A message it reads as something else gets an ordinary answer, and nothing stops.
-- Most home messages are answered by fixed rules without the planner. When someone has a home search or an open home question and
-  writes ordinary words about a home, without home details alone, an amount or a command, the planner is asked first. Only `leave_home`
-  and `stop_home` change the answer. With any other plan, or if the planner fails, the fixed rules answer as before.
-- The planner is also asked first right after Neo asked for the details of a home, when the message is more than those details: “My friend pays
-  2m a year for a two bedroom flat in Yaba”, or when they are a question or a price: “Two bedroom flat in Yaba for 2m?”, “Two bedroom in Lekki is 3m”, “The rent is 2m …”. If it is about the home they want, the planner's values are shown. If not, it gets an ordinary
-  answer and Neo's question stays open. If the planner fails, a fixed rule offers what it read: “Should I look for this: …?”. Such words never
-  save a search without a yes. A later detail is not that yes: after “900k” Neo shows the whole home again and asks. A message with a request verb, such as “looking for” or
-  “find”, is still read by the fixed rules alone, and can save a draft even when it is about someone else. Details alone, such as “Yaba, 2 bedroom, 1.5m”, need no planner. The turn uses this same reading, so there is one planner call.
+- Asking to hear about a home, in any words, has the purpose `request_home_alert`, and asking for news has `resume_home`. Both show the one saved
+  search and its alerts, also after another topic. They never press a button: alerts start only after “Notify me”, a move-in date and “Allow alerts”.
+  With nothing saved yet, asking for news repeats Neo's open question about the home.
 - Checkout, a payment claim and the shop attention list are offered only when they can be used: checkout is available, an
   order is waiting for payment, or the attention list is switched on.
 - Exact shop commands such as "View orders" go straight to their handler without a model call. The handler refuses anyone who

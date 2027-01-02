@@ -15,6 +15,7 @@ import { canonicalEntryFromVerifiedRoute, resolveCanonicalParticipant } from "..
 import { cancelReminder, createReminder, listReminders } from "../src/neo-core/reminders";
 import { insertFixtureHomesParticipant, insertFixtureUser } from "./canonical-participant-fixture";
 import { alertRoute } from "./neo-demand-receipt-fixture";
+import { homeReading } from "./support/home-reading";
 
 const binding = { sessionId: "chat", actorUserId: "person", tenantId: "tenant", routeId: "route", now: "2027-01-01T10:00:00Z" };
 const home = { kind: "home_search", id: "home", revision: 1, label: "Apartment in Karsana", state: "saved", updatedAt: "2026-12-31T10:00:00Z" } satisfies TurnCandidate;
@@ -160,6 +161,7 @@ test("saved searches and reminders are resolved and rechecked against PostgreSQL
   const firstTurn = await db.transaction(tx => propertyWatch(tx, {
     tenantId: alertRoute.tenantId, routeId: alertRoute.routeId, homesBrowseTenantId: homesTenantId,
     userId: "person", eventId: randomUUID(), now, text: "I’m looking for a one-bedroom apartment in Karsana under ₦3 million per year.",
+    ...homeReading("I’m looking for a one-bedroom apartment in Karsana under ₦3 million per year."),
   }));
   assert.match(firstTurn?.body ?? "", /saved your search/i);
   await db.execute(`INSERT INTO chat_sessions(id,channel,user_id,phone_number,role_context,state,started_at,last_message_at,conversation_identity)

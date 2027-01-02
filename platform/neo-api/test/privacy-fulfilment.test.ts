@@ -1,5 +1,6 @@
 import "./support/block-network";
 import assert from "node:assert/strict";
+import { homeReading } from "./support/home-reading";
 import { mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
@@ -31,6 +32,9 @@ import { SEARCH_ACTIONS } from "../src/homes/homes-searches";
 import { HOMES_CHAT_QUESTIONS } from "../src/shared/privacy-fulfilment";
 import { createPrivateUpload, findPrivateUpload, type UploadStorage } from "../src/shared/uploads";
 import { createMockWhatsAppSignature } from "../src/shared/whatsapp-provider";
+
+/** A home request as the chat hands it over: the words and what the planner read in them. */
+const typed = (text: string) => ({ text, ...homeReading(text) });
 
 test("privacy review loads the same latest assessments as individual reads in one query", async (t) => {
   await withPrivacyDb(async (db) => {
@@ -113,7 +117,7 @@ test("deletion reaches a WhatsApp home search through who started it, never thro
     for (const [state, number, erased] of [["linked", "+2348011100011", true], ["not linked", "+2348011100012", true], ["someone else's", "+2348011100013", false]] as const) {
       let user = await createUser(db, { phoneNumber: number, roles: ["buyer"], name: state });
       await propertyWatch(db, { tenantId: "neo", homesBrowseTenantId: "neo-homes", routeId: "commerce-primary", userId: user.id, eventId: "search-" + number,
-        now: "2026-07-28T00:00:00.000Z", text: "I’m looking for a two bedroom flat in Lekki. My budget is 900k per year." });
+        now: "2026-07-28T00:00:00.000Z", ...typed("I’m looking for a two bedroom flat in Lekki. My budget is 900k per year.") });
       const search = (await db.queryOne<{ id: string }>("SELECT s.id FROM homes_search_subscriptions s JOIN homes_participants p ON p.id=s.participant_id WHERE p.canonical_phone=$1", [number]))!.id;
       if (state === "linked") await db.execute("UPDATE homes_participants SET user_id=$1 WHERE canonical_phone=$2", [user.id, number]);
       // The number had another holder before, who started this search.
@@ -134,7 +138,7 @@ test("deletion reaches a WhatsApp home search through who started it, never thro
     const identity = async (requestId: string) => (await privacyFulfilmentTasksForRequest(db, requestId)).find(({ category }) => category === "identity_profile")!;
     const search = async (userId: string, area: string, homes = "neo-homes") => {
       await propertyWatch(db, { tenantId: "neo", homesBrowseTenantId: homes, routeId: "commerce-primary", userId, eventId: [homes, userId].join("-"),
-        now: "2026-07-28T00:00:00.000Z", text: `I’m looking for a two bedroom flat in ${area}. My budget is 900k per year.` });
+        now: "2026-07-28T00:00:00.000Z", ...typed(`I’m looking for a two bedroom flat in ${area}. My budget is 900k per year.`) });
     };
     const remove = async (user: { id: string; phoneNumber: string }) => {
       const { request } = await createPrivacyDeletionRequest(db, { userId: user.id, phoneNumber: user.phoneNumber });
@@ -243,20 +247,23 @@ test("local privacy handlers converge idempotently and prove every postcondition
     );
     const { propertyWatch } = await import("../../../whatsapp/neo-commerce/src/property-watch");
     const home = { tenantId: "neo", homesBrowseTenantId: "neo-homes", routeId: "commerce-primary", userId: buyer.id, now: "2026-07-28T00:00:00.000Z" };
-    await propertyWatch(db, { ...home, eventId: "privacy-property-saved", text: "I’m looking for a two bedroom flat in Lekki. My budget is 900k per year." });
-    await propertyWatch(db, { ...home, eventId: "privacy-property-replace", text: "I need a three bedroom flat in Ikeja, 2m a year" });
-    await propertyWatch(db, { ...home, eventId: "privacy-property-area", text: "Change the apartment area to Yaba" });
-    await propertyWatch(db, { ...home, eventId: "privacy-property-rent", text: "Change the apartment budget to ₦4m" });
-    await propertyWatch(db, { ...home, eventId: "privacy-property", text: "I'm looking for an apartment." });
+    await propertyWatch(db, { ...home, eventId: "privacy-property-saved", ...typed("I’m looking for a two bedroom flat in Lekki. My budget is 900k per year.") });
+    await propertyWatch(db, { ...home, eventId: "privacy-property-replace", ...typed("I need a three bedroom flat in Ikeja, 2m a year") });
+    await propertyWatch(db, { ...home, eventId: "privacy-property-area", text: "Yaba is better for the saved one", homeChange: { item: "saved_home", area: "Yaba" } });
+    await propertyWatch(db, { ...home, eventId: "privacy-property", text: "My mum needs a place in Ibadan too", homeChange: { starts: true, area: "Ibadan" } });
     await propertyWatch(db, { ...home, eventId: "privacy-property-which", text: "Surulere, 2.5m", homeChange: { area: "Surulere", rent: 250_000_000 } });
     await propertyWatch(db, { ...home, eventId: "privacy-property-stop", text: "I’ve found a place", homeStop: {} });
+    // A rent question from before this release is still erased.
+    await db.execute(`INSERT INTO platform_pending_confirmations SELECT (jsonb_populate_record(NULL::platform_pending_confirmations, to_jsonb(c)
+      || jsonb_build_object('id', c.id || '-rent', 'action_type', 'change_rent', 'idempotency_key', c.idempotency_key || '-rent'))).*
+      FROM platform_pending_confirmations c WHERE c.actor_id=$1 AND c.action_type='change_search'`, [buyer.id]);
     const prompts = () => db.query<{ action_type: string }>("SELECT action_type FROM platform_pending_confirmations WHERE actor_id=$1 AND domain='homes' ORDER BY action_type", [buyer.id]);
     assert.deepEqual((await prompts()).map(row => row.action_type), ["change_rent", "change_search", "property_kind", "replace_search", "stop_home", "which_home"]);
     // The WhatsApp chat does not link the participant. Someone else's search stays.
     const homes = () => db.query<{ phone: string; status: string; area: string | null }>(`SELECT p.canonical_phone AS phone, s.status, s.area_label AS area
       FROM homes_participants p JOIN homes_search_subscriptions s ON s.participant_id=p.id ORDER BY s.created_at, s.id`);
     const other = await createUser(db, { phoneNumber: "+2348011100004", roles: ["buyer"], name: "Other" });
-    await propertyWatch(db, { ...home, userId: other.id, now: "2026-07-28T00:00:01.000Z", eventId: "privacy-property-other", text: "I’m looking for a two bedroom flat in Wuse. My budget is 900k per year." });
+    await propertyWatch(db, { ...home, userId: other.id, now: "2026-07-28T00:00:01.000Z", eventId: "privacy-property-other", ...typed("I’m looking for a two bedroom flat in Wuse. My budget is 900k per year.") });
     assert.deepEqual(await homes(), [{ phone: buyer.phoneNumber, status: "draft", area: "Lekki" }, { phone: other.phoneNumber, status: "draft", area: "Wuse" }]);
     const enrolledFrom = await receiveInboxEvent(db, {
       provider: "meta",
