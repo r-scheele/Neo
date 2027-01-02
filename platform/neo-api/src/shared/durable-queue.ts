@@ -411,7 +411,7 @@ const HELD_BY_ANOTHER_LANE_UNKNOWN = `(earlier.aggregate_type = 'retention_notif
     AND unknown.status = 'reconciling' AND unknown.ordering_sequence <= earlier.ordering_sequence))`;
 
 /** The notices a restricted worker may send. Item matches unless `items` is false; reminders only when asked. */
-export type ItemAlertScope = { routeId: string; items?: boolean; reminders?: boolean; properties?: boolean };
+export type ItemAlertScope = { routeId: string; items?: boolean; reminders?: boolean; properties?: boolean; prices?: boolean };
 
 /** Replies go ahead of standard work (100) and behind paid-pass alerts (10) and notifications that need an action (20). */
 export const REPLY_PRIORITY = 50;
@@ -447,7 +447,9 @@ export async function claimNextOutboxCommand(db: AppDatabase, workerId: string, 
             OR ($5::jsonb->>'reminders' = 'true' AND i.purpose = 'task_updates'
               AND (i.intent->>'eventType') IS NOT DISTINCT FROM 'reminder')
             OR ($5::jsonb->>'properties' = 'true' AND i.purpose = 'apartment_match_alerts'
-              AND (i.intent->>'eventType') IS NOT DISTINCT FROM 'property_match')))
+              AND (i.intent->>'eventType') IS NOT DISTINCT FROM 'property_match')
+            OR ($5::jsonb->>'prices' = 'true' AND i.purpose = 'price_drop_alerts'
+              AND (i.intent->>'eventType') IS NOT DISTINCT FROM 'price_drop')))
       )` : "$5";
       const search = [now, options.includeScheduledActions === true, options.browserWorkspaceId ?? null, DURABLE_DISPATCH_COMMAND_TYPES, scope ? JSON.stringify(scope) : options.includeNotifications === true, options.includeTaskWakes === true];
       const lapsedOrDue = `((command.status IN ('pending', 'retry') AND command.next_attempt_at <= $1)

@@ -7,6 +7,8 @@ import type { ConversationPlan, ConversationPlanner } from "../src/shared/commer
 import { openTestDatabase, runMigrations } from "../src/shared/db";
 import type { ChannelRoute } from "../src/shared/platform/channel-routing";
 import { mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
+import { createProduct, createProductVariant, publishProduct } from "../src/commerce/catalog";
+import { createMerchant, createStore, createUser } from "../src/commerce/commerce";
 
 const db = openTestDatabase();
 before(async () => { await runMigrations(db); });
@@ -31,12 +33,12 @@ const provider = Object.assign({}, mockWhatsAppProvider, { downloadMedia: async 
 
 let numbers = 22999000;
 const phone = () => `+23480${numbers++}`;
-async function send(body: string | undefined, from: string, messageType: "text" | "image" | "interactive" = "text", alerts = false, forwarded = false) {
+async function send(body: string | undefined, from: string, messageType: "text" | "image" | "interactive" = "text", alerts = false, forwarded = false, priceAlertsAvailable = false) {
   const eventId = randomUUID();
   return (await ingestWhatsAppWebhook(db, {
     verifiedEvent: { eventId, providerMessageId: eventId, fromPhoneNumber: from, channelRoute, body, messageType, rawPayload: {}, forwarded,
       ...(messageType === "image" ? { media: { id: "media-1", kind: "image" as const } } : {}) },
-    provider, conversationPlanner: planner, privateTurnsEnabled: true, commerceEnabled: true, assistantToolsEnabled: true, savedRequestsEnabled: true, itemAlertsAvailable: alerts,
+    provider, conversationPlanner: planner, privateTurnsEnabled: true, commerceEnabled: true, assistantToolsEnabled: true, savedRequestsEnabled: true, itemAlertsAvailable: alerts, priceAlertsAvailable,
   })).outboundMessage as any;
 }
 const text = (message: any) => String(message?.body);
@@ -131,6 +133,21 @@ test("an unclear message, a forwarded one or no search at all offers nothing", a
   }
   const own = await chat("find black sneakers");
   assert.equal(buttons(await send("Watch the price for me.", own, "text", false, true)).length, 0);
+});
+
+test("after a web answer, an item selected earlier is not what gets watched", async () => {
+  const owner = await createUser(db, { phoneNumber: phone(), roles: ["merchant_owner"] });
+  const merchant = await createMerchant(db, { ownerUserId: owner.id, businessName: "Kuli Shop", category: "fashion", whatsappNumber: owner.phoneNumber, status: "active", verificationStatus: "verified" });
+  const store = await createStore(db, { merchantId: merchant.id, name: "Kuli Shop", slug: `watch-${randomUUID()}`, status: "active" });
+  const product = await createProduct(db, { storeId: store.id, title: "Kuli Sneakers", category: "fashion", basePrice: 3_000_000 });
+  const variant = await createProductVariant(db, { productId: product.id, sku: randomUUID(), name: "42", price: 3_000_000, initialStock: 5 });
+  await publishProduct(db, product.id);
+  const from = await chat("find black sneakers");
+  await db.execute(`UPDATE chat_sessions SET metadata_json = jsonb_set(metadata_json::jsonb, '{buyerDiscovery}', $2::jsonb)::text
+    WHERE phone_number = $1`, [from, JSON.stringify({ step: "results", selectedVariantId: variant.id })]);
+  const asked = await send("Watch the price", from, "text", false, false, true);
+  assert.match(text(asked), /Save request|private request/i);
+  assert.ok(!buttons(asked).some((item) => item.title === "Watch price"), text(asked));
 });
 
 test("the photo Find similar button asks which item", async () => {
