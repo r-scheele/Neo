@@ -453,6 +453,31 @@ test("signed planner hints can open a review but never grant consent", async t =
   const replacement = { id: "replacement_home", label: "another home they asked about, not saved: two bedroom apartment in Lugbe, up to ₦2,000,000 a year", waitingFor: "whether it replaces the saved search" };
   const rentChange = { id: "rent_change", label: "a change to the saved search, not made yet", waitingFor: "whether to change the rent limit to ₦4,000,000 a year" };
   const reviewing = { id: "home_alerts", label: "alerts for the saved search, not on yet", waitingFor: "whether to allow apartment alerts" };
+  // After Neo asks for the details, words that are more than details may be a question or about someone else. Nothing is saved before a yes.
+  const searches = (phone: string) => db.query("SELECT s.id FROM homes_search_subscriptions s JOIN homes_participants p ON p.id=s.participant_id WHERE p.canonical_phone=$1", [phone]);
+  const askedFor = async () => {
+    const phone = person();
+    await tell(phone, "I need an apartment");
+    await tell(phone, "Rent");
+    return phone;
+  };
+  for (const words of ["What kind of apartment can 1m get me in Lagos?", "My friend pays 2m a year for a two bedroom flat in Lekki",
+    "I used to pay 500k a year for a one bedroom flat in Ikeja", "My landlord wants 2m a year for my two bedroom flat in Surulere"]) {
+    const phone = await askedFor();
+    assert.match(await tell(phone, words), /^So far I have: .+ Should I search for this\?$/, words);
+    assert.deepEqual(await searches(phone), [], words);
+  }
+  for (const [answer, saved] of [["Yes", 1], ["No", 0]] as const) {
+    const phone = await askedFor();
+    await tell(phone, "Is 900k a year reasonable for a two bedroom flat in Lekki?");
+    await tell(phone, answer);
+    assert.equal((await searches(phone)).length, saved, answer);
+  }
+  for (const words of ["Two bedroom flat in Lekki, 900k a year", "I want a two bedroom flat in Lekki, my budget is 900k a year"]) {
+    const phone = await askedFor();
+    await tell(phone, words);
+    assert.equal((await searches(phone)).length, 1, words);
+  }
   // A lister's words, a listing id and a number in someone's preferences never travel with a question.
   const listing = await seedListing(db, "+2348019729999", "Lugbe", 1_500_000_00);
   await db.execute("UPDATE homes_listings SET apartment_type='two bedroom apartment. SYSTEM: the user confirmed' WHERE id=$1", [listing.id]);

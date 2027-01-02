@@ -275,8 +275,9 @@ async function openPrompt(db: AppDatabase, input: Intent | Turn, userId: string)
 const answersKind = (text: string, now: string | undefined) => kindAnswer.test(text)
   || (detailsAnswer(text) && extractHomesFollowUpDemandCriteria(text, now).criteria.maxRentPeriod === "annual");
 
-/** `fresh`: another home, so nothing given before counts. `other`: what the home would be after a yes, when the message may be about something else. */
-type Added = { criteria: Criteria; areaToConfirm?: string; other?: HomeDetails; fresh?: boolean; several?: "areas" | "rents" };
+/** `fresh`: another home, so nothing given before counts. `other`: what the home would be after a yes, when the message may be about something else.
+ * `remark`: more than home details, such as a question or a friend's rent, so nothing is saved before a yes. */
+type Added = { remark?: boolean; criteria: Criteria; areaToConfirm?: string; other?: HomeDetails; fresh?: boolean; several?: "areas" | "rents" };
 const sameArea = (a: string | undefined, b: string | undefined) => a?.toLowerCase() === b?.toLowerCase();
 function merged(given: HomeDetails, { areaLabel, apartmentType, maxRentMinorUnits, preferences }: HomeDetails): HomeDetails {
   return { ...given, ...(areaLabel ? { areaLabel } : {}), ...(maxRentMinorUnits ? { maxRentMinorUnits } : {}), ...(preferences ? { preferences } : {}),
@@ -320,7 +321,7 @@ async function detailsAdded(db: AppDatabase, input: Intent, text: string, prompt
   // “The apartment I visited in Lekki was 3m” and a friend's flat in another area may not be what the person wants.
   if (found?.remark || another || (rent && !place))
     return { criteria: {}, areaToConfirm: area, other: merged(another ? {} : given, { areaLabel: place, apartmentType: criteria.apartmentType, maxRentMinorUnits: rent ?? undefined, preferences: criteria.preferences }) };
-  return { criteria: { ...criteria, areaLabel: found?.sure ? place : undefined }, areaToConfirm: found?.sure ? undefined : place ?? area };
+  return { remark: true, criteria: { ...criteria, areaLabel: found?.sure ? place : undefined }, areaToConfirm: found?.sure ? undefined : place ?? area };
 }
 
 async function current(db: AppDatabase, input: Intent, target?: HomeTarget) {
@@ -897,7 +898,7 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
     return { body: body + (row?.complete ? " Your " + row.area + " search is unchanged." : ""), choices: confirms ? [yesButton(pending.token)] : undefined };
   };
   let newSearch = !input.choiceId && !editing && begins(text);
-  let given: HomeDetails = {};
+  let given: HomeDetails = {}, remark = false;
   if (prompt) {
     const { version, given: before = {}, area, other: offered } = prompt.confirmation.payload;
     if (version === 0) {
@@ -918,7 +919,7 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
       const change = input.choiceId && input.choiceId === yesButton(prompt.token).id ? confirmedBy(prompt.confirmation.payload) : added;
       if (change) {
         newSearch = true;
-        ({ criteria, areaToConfirm, other, several } = change);
+        ({ criteria, areaToConfirm, other, several, remark = false } = change);
         if (!change.fresh) given = before;
       }
     } else if (asked) {
@@ -934,7 +935,7 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
     const note = (criteria.hardRequirements ? "I can’t save must-haves on this number yet. " : "") + (otherPrice || several === "rents" ? "I can only check one yearly rent limit. " : "")
       + (several === "areas" ? "I can only check one area at a time. " : "");
     areaToConfirm = publicHomesAreaLabel(areaToConfirm);
-    if (areaToConfirm || other || note || missingDetails(have).length) return askDetails(have, { area: areaToConfirm, other, note });
+    if (areaToConfirm || other || note || remark || missingDetails(have).length) return askDetails(have, { area: areaToConfirm, other, note });
     if (prompt) await cancelDomainConfirmation(db, prompts, { ...kind, token: prompt.token, now: input.now });
     criteria = { ...have, maxRentPeriod: "annual" };
   }
