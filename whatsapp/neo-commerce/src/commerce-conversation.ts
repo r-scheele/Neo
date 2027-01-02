@@ -927,6 +927,8 @@ export async function ingestWhatsAppWebhook(
   const startSale = privateEnabled && privateReply?.prompt === "private" && event.messageType === "text"
     && (listingIntent === "sell" ? saleFields(event.body ?? "")
       : sale?.personalSalePrompt === "private" && !currentSale?.draft && saleDescription(event.body ?? ""));
+  // An item is open in this chat. Unless this starts another one, sending the person to the site would replace it and lose what they entered.
+  if (saleDraftOpen && privateReply?.prompt === "private" && !startSale) privateReply = undefined;
   const draftEntry = channel && (startSale || followSale || (cancelSale && currentSale?.draft && privateEnabled))
     ? await input.ownerEntry?.(channel) : undefined;
   if (photoChoice === "Find similar" || photoChoice === "Identify item") {
