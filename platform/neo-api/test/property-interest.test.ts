@@ -919,7 +919,9 @@ test("a complete request keeps its city, its rent and every word of its area", a
   }
   const phone = "+2348019700805";
   await send(phone, "I need an apartment"); await send(phone, "Rent");
-  assert.match(await send(phone, "A furnished 2 bedroom flat in Yaba, 2m"), /2 bedroom flat in Yaba, up to ₦2,000,000 a year/);
+  // “Furnished” is more than the details Neo saves, so the home is shown first.
+  assert.equal(await send(phone, "A furnished 2 bedroom flat in Yaba, 2m"), "Should I look for this: 2 bedroom flat, Yaba, up to ₦2,000,000 a year?");
+  assert.match(await send(phone, "Yes"), /2 bedroom flat in Yaba, up to ₦2,000,000 a year/);
   // A home at a street address is not offered. Neo still replies, and what the person gave before stays and is saved only after a yes.
   const address = "+2348019700807";
   await send(address, "I need an apartment"); await send(address, "Rent");

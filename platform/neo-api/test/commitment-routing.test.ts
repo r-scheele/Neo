@@ -900,6 +900,38 @@ test("signed planner hints can open a review but never grant consent", async t =
   }
   assert.match(await starts(person(), "I want a castle with a pool at 12 Allen Avenue, 1m", { area: "12 Allen Avenue", kind: "castle", rent: 1_000_000, others: "a pool" }),
     /^So far I have: up to ₦1,000,000 a year\. I can’t search by exact address\. I don’t know that kind of home, so I left it out\. I can only use the area, size and yearly rent here, so I left the rest out\. What area and apartment type should I check\?$/);
+  // Right after Neo asked, words that say more than the details may be a question or about someone else. They never save a search by themselves.
+  const askedHome = async () => { const phone = person(); await tell(phone, "I’m looking for an apartment"); await tell(phone, "Rent"); return phone; };
+  for (const words of ["My friend pays 2m a year for a two bedroom flat in Yaba", "Is 1.5m a year fair for a two bedroom flat in Surulere?", "My brother just rented a three bedroom flat in Ikeja for 4m",
+    "The two bedroom flat we saw in Lekki was 3m, too much"]) {
+    const phone = await askedHome();
+    started = calls;
+    assert.equal(await tell(phone, words, "answer"), "General guidance.", words);
+    assert.deepEqual([await areas(phone), calls - started], [[], 1], words);
+    // Neo's question is still open.
+    await tell(phone, "Yaba, two bedroom flat, 1.5m a year", "answer");
+    assert.deepEqual(await areas(phone), ["Yaba"], words);
+    const offline = await askedHome();
+    failure = true; handlers = runtime(true);
+    assert.match(await tell(offline, words), /^Should I look for this: .*\?$/, words);
+    failure = false; handlers = runtime(true, true, true);
+    assert.deepEqual([await areas(offline), titles()], [[], ["Yes"]], words);
+  }
+  const said = "Like the two bedroom flat in Yaba my friend pays 2m for, but 1.5m at most";
+  for (const purpose of ["change_home", "start_home"] as const) {
+    const phone = await askedHome();
+    started = calls;
+    assert.equal(await wants(phone, said, "new_home", { area: "Yaba", kind: "two bedroom flat", rent: 1_500_000 }, purpose), "Should I look for this: two bedroom flat, Yaba, up to ₦1,500,000 a year?");
+    assert.deepEqual([await areas(phone), calls - started], [[], 1]);
+    await tell(phone, "yes");
+    assert.deepEqual(await stored(phone), [{ area: "Yaba", type: "two bedroom flat", rent: "150000000" }]);
+  }
+  // Details alone and the fixed refusals need no planner.
+  const plain = await askedHome();
+  started = calls;
+  assert.match(await tell(plain, "a flat in Yaba with parking, 50k a month"), /only check yearly rent/);
+  assert.match(await tell(plain, "I don’t want you to save a flat in Yaba for 1m"), /^Nothing was saved/);
+  assert.equal(calls, started);
   generated.length = 0;
   // With no home open the plan is wrong, so the message gets an ordinary answer. A saved search without its details is no home to change.
   assert.equal(await wants(person(), "between 300k and 500k", "saved_home", { rent: 500_000 }), "General guidance.");
@@ -950,7 +982,8 @@ test("signed planner hints can open a review but never grant consent", async t =
   ];
   for (const [name, words, expected] of states) {
     const phone = person();
-    for (const text of words) await tell(phone, text, "answer");
+    // Without a reading from the planner, a remark about a home is offered as another home.
+    for (const text of words) await tell(phone, text, name === "another home instead" ? undefined : "answer");
     assert.deepEqual(await opened(phone), expected, name);
   }
   const left = person();

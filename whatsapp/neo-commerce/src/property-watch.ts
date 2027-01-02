@@ -322,7 +322,8 @@ const answersKind = (text: string, now: string | undefined) => kindAnswer.test(t
   || (detailsAnswer(text) && extractHomesFollowUpDemandCriteria(text, now).criteria.maxRentPeriod === "annual");
 
 /** `fresh`: another home, so nothing given before counts. `other`: what the home would be after a yes, when the message may be about something else. */
-type Added = { criteria: Criteria; areaToConfirm?: string; other?: HomeDetails; fresh?: boolean; several?: "areas" | "rents" };
+/** `loose`: a detail read from words that say more than the details of a home, so they may be a question or about someone else. */
+type Added = { loose?: boolean; criteria: Criteria; areaToConfirm?: string; other?: HomeDetails; fresh?: boolean; several?: "areas" | "rents" };
 const sameArea = (a: string | undefined, b: string | undefined) => a?.toLowerCase() === b?.toLowerCase();
 function merged(given: HomeDetails, { areaLabel, apartmentType, maxRentMinorUnits, preferences }: HomeDetails): HomeDetails {
   return { ...given, ...(areaLabel ? { areaLabel } : {}), ...(maxRentMinorUnits ? { maxRentMinorUnits } : {}), ...(preferences ? { preferences } : {}),
@@ -383,10 +384,15 @@ async function detailsAdded(db: AppDatabase, input: Intent, text: string, prompt
   // Words about a home that are not only details: “a furnished flat in Ilorin with a balcony, 500k”.
   const { criteria } = extractHomesFollowUpDemandCriteria(text, now), found = criteria.areaLabel && !/^the\s+\p{Ll}/u.test(criteria.areaLabel) ? areaNamed(criteria.areaLabel) : undefined;
   const rent = criteria.maxRentMinorUnits ?? criteria.unresolvedBudgetMinorUnits, place = found?.place, another = !!place && !!known && !sameArea(place, known);
+  const loose = !!(place || rent || (criteria.apartmentType && !/^(?:flat|apartment|house|home)$/i.test(criteria.apartmentType)));
   // “The apartment I visited in Lekki was 3m” and a friend's flat in another area may not be what the person wants.
   if (found?.remark || another || (rent && !place))
-    return { criteria: {}, areaToConfirm: area, other: merged(another ? {} : given, { areaLabel: place, apartmentType: criteria.apartmentType, maxRentMinorUnits: rent ?? undefined, preferences: criteria.preferences }) };
-  return { criteria: { ...criteria, areaLabel: found?.sure ? place : undefined }, areaToConfirm: found?.sure ? undefined : place ?? area };
+    return { loose, criteria: {}, areaToConfirm: area, other: merged(another ? {} : given, { areaLabel: place, apartmentType: criteria.apartmentType, maxRentMinorUnits: rent ?? undefined, preferences: criteria.preferences }) };
+  // These words may also be a question or about someone else. So when they would complete the home, it is only offered, with a notice for what Neo cannot save.
+  const { areaLabel: _area, apartmentType, maxRentMinorUnits: _rent, unresolvedBudgetMinorUnits: _unresolved, preferences, ...notice } = criteria;
+  const home = merged(given, { areaLabel: place, apartmentType, preferences, maxRentMinorUnits: rent ?? undefined });
+  if (!missingDetails(home).length) return { loose, criteria: notice, other: home };
+  return { loose, criteria: { ...criteria, areaLabel: found?.sure ? place : undefined }, areaToConfirm: found?.sure ? undefined : place ?? area };
 }
 
 async function current(db: AppDatabase, input: Intent, target?: HomeTarget) {
@@ -701,16 +707,18 @@ function asksAboutHome(db: AppDatabase, input: Intent, userId: string, now: stri
 }
 
 /**
- * Ordinary words about a home while there is one to set aside: “let’s come back to this apartment later” or “I no longer need the flat”.
- * The rules here cannot tell that from a request, so the planner is asked. Commands, home details and a request with an amount are clear without it.
+ * Ordinary words about a home that the rules here cannot be sure of, so the planner is asked. Commands, home details and a request with an amount are clear without it.
+ * `loose`: a detail may be in them, right after Neo asked for one: “My friend pays 2m for a flat in Yaba”. `aside`: they may set a home aside: “I no longer need the flat”.
  */
-export async function maySetHomeAside(db: AppDatabase, input: Intent): Promise<boolean> {
+export async function homeWords(db: AppDatabase, input: Intent): Promise<"loose" | "aside" | undefined> {
   const text = input.text?.trim() ?? "", now = input.now ?? new Date().toISOString();
-  if (!input.userId || input.choiceId || !(isHousing(text) || /\b(?:flat|studio)\b/i.test(text)) || changesSaved(text, now) || interestIntent(text)
-      || [updates, catalogue, stopLooking, declineReplacement, refusesSave].some(r => r.test(text)) || newRentalIntent(text) || readHomesDetails(text, now)) return false;
+  if (!input.userId || input.choiceId || changesSaved(text, now) || [updates, catalogue, stopLooking, declineReplacement, refusesSave].some(r => r.test(text)) || newRentalIntent(text)) return;
+  const prompt = unsupportedRent(text) ? undefined : await openPrompt(db, input, input.userId);
+  if (prompt?.confirmation.payload.version === 1 && (await detailsAdded(db, input, text, prompt))?.loose) return "loose";
+  if (!(isHousing(text) || /\b(?:flat|studio)\b/i.test(text)) || interestIntent(text) || readHomesDetails(text, now)) return;
   const { criteria } = extractHomesFollowUpDemandCriteria(text, now);
-  if (criteria.maxRentMinorUnits || criteria.unresolvedBudgetMinorUnits) return false;
-  return !!(await current(db, input) || await asksAboutHome(db, input, input.userId, now));
+  if (criteria.maxRentMinorUnits || criteria.unresolvedBudgetMinorUnits) return;
+  return await current(db, input) || await asksAboutHome(db, input, input.userId, now) ? "aside" : undefined;
 }
 
 // A planner hint can display the existing versioned control, never press it or advance a step.

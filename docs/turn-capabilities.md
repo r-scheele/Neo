@@ -81,6 +81,10 @@ also fails when this table and the code differ.
 - Most home messages are answered by fixed rules without the planner. When someone has a home search or an open home question and
   writes ordinary words about a home, without home details alone, an amount or a command, the planner is asked first. Only `leave_home`
   and `stop_home` change the answer. With any other plan, or if the planner fails, the fixed rules answer as before.
+- The planner is also asked first right after Neo asked for the details of a home, when the message is more than those details: “My friend pays
+  2m a year for a two bedroom flat in Yaba”. If it is about the home they want, the planner's values are shown. If not, it gets an ordinary
+  answer and Neo's question stays open. If the planner fails, a fixed rule offers what it read: “Should I look for this: …?”. Such words never
+  save a search without a yes. Details alone, such as “Yaba, 2 bedroom, 1.5m”, need no planner. The turn uses this same reading, so there is one planner call.
 - Checkout, a payment claim and the shop attention list are offered only when they can be used: checkout is available, an
   order is waiting for payment, or the attention list is switched on.
 - Exact shop commands such as "View orders" go straight to their handler without a model call. The handler refuses anyone who

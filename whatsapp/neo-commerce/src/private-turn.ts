@@ -2,7 +2,7 @@ import { operationErrorMetadata } from "../../../platform/neo-api/src/neo-core/o
 import { maskLongNumbers } from "../../../platform/neo-api/src/shared/conversation-about-neo";
 import { fixtureIntent, fixtureReply } from "./fixture-turn";
 import { simulatedWatchRegistration } from "./property-watch-worker";
-import { type HomeChange, type TurnFocus, maySetHomeAside, openHomes, reviewHomeFocus, propertyWatch, propertyWatchIntent, stopMonitoring } from "./property-watch";
+import { type HomeChange, type TurnFocus, homeWords, openHomes, reviewHomeFocus, propertyWatch, propertyWatchIntent, stopMonitoring } from "./property-watch";
 import { taskConversation, taskConversationIntent } from "./task-conversation";
 import { redactSecretsDeep } from "../../../platform/neo-api/src/shared/secret-redaction";
 import type { OpenItem } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
@@ -74,7 +74,7 @@ export async function openItemsFor(db: AppDatabase, event: WhatsAppInboundWebhoo
 
 // Only an intent read may run before the inbox duplicate check. A tap is never inferred from typed text.
 export async function preparePrivateTurn(db: AppDatabase, event: WhatsAppInboundWebhookEvent, now: string,
-  options: PrivateTurnOptions & { focus?: TurnFocus; provider?: { name: string }; assistantToolsEnabled?: boolean; stagingCommerceEnv?: RuntimeEnv; homesBrowseTenantId?: string; inboxEvent?: { id: string }; setsHomeAside?: () => Promise<{ purpose: "leave_home" | "stop_home"; item?: string } | undefined> },
+  options: PrivateTurnOptions & { focus?: TurnFocus; provider?: { name: string }; assistantToolsEnabled?: boolean; stagingCommerceEnv?: RuntimeEnv; homesBrowseTenantId?: string; inboxEvent?: { id: string }; readsHome?: () => Promise<{ purpose?: "start_home" | "change_home" | "leave_home" | "stop_home"; home?: HomeChange } | undefined> },
   review?: "start_home" | "resume_home" | "leave_home" | "change_home" | "stop_home" | "request_home_alert", homeChange?: HomeChange,
 ): Promise<((tx: AppDatabase, userId: string, focus?: TurnFocus) => Promise<ReturnType<typeof presentPrivateReply>>) | undefined> {
   const route = event.channelRoute;
@@ -113,9 +113,11 @@ export async function preparePrivateTurn(db: AppDatabase, event: WhatsAppInbound
         : "I can’t check rentals on this number yet. Nothing was saved.";
       return async () => presentPrivateReply("property", { body });
     }
-    if (workflow === "property" && !review && options.setsHomeAside && await maySetHomeAside(db, probe)) {
-      const aside = await options.setsHomeAside();
-      if (aside) { review = aside.purpose; homeChange = { item: aside.item }; }
+    const words = workflow === "property" && !review && options.readsHome && await homeWords(db, probe);
+    if (words) {
+      const read = await options.readsHome!();
+      if (words === "loose" && read && !read.purpose) continue;
+      if (read?.purpose && (words === "loose" || read.purpose === "leave_home" || read.purpose === "stop_home")) { review = read.purpose; homeChange = read.home; }
     }
     return async (tx: AppDatabase, userId: string, focus?: TurnFocus) => {
       if (focus) focus.answeredBy = workflow;

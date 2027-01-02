@@ -862,15 +862,21 @@ export async function ingestWhatsAppWebhook(
     });
   }
   const canStartPrivateTurn = canRoutePrivateTurn && privateEnabled;
+  /** The reading of this message, when the home rules asked for it. The turn then uses the same one. */
+  let turnPlan: Promise<ConversationPlan> | undefined;
   const ordinaryPrivateTurn = (turn: WhatsAppInboundWebhookEvent) => preparePrivateTurn(db, turn, now, {
     ...input, focus: existingSession && { sessionId: existingSession.id, current: sale?.commerceState?.focus },
-    // The planner only says whether the person is leaving their home search for later or ending it. Otherwise, or when it fails, the home answer stands.
-    setsHomeAside: async () => {
+    // What the planner understood of ordinary words about a home. Undefined when it fails, so the home rules answer alone.
+    readsHome: async () => {
       if (conversationSupportHold || lexicalSupportRequested || input.lateEvent || event.forwarded || hasSensitiveIdentityEvent(event)) return;
       try {
         await readOpenItems();
-        const plan = withinCapabilities(await conversationPlanner.plan({ ...plannerInput, body: turn.body }), offered);
-        return (plan.purpose === "leave_home" || plan.purpose === "stop_home") && choosesOnlyPurpose(plan) ? { purpose: plan.purpose, item: plan.openItem } : undefined;
+        const reading = (async () => conversationPlanner.plan({ ...plannerInput, body: turn.body }))();
+        if (turn.body === event.body) turnPlan = reading;
+        const plan = withinCapabilities(await reading, offered), purpose = plan.purpose;
+        if (!purpose) return;
+        return (purpose === "start_home" || purpose === "change_home" || purpose === "leave_home" || purpose === "stop_home") && choosesOnlyPurpose(plan)
+          ? { purpose, home: homeWanted(plan) } : {};
       } catch { return; }
     },
   });
@@ -1001,7 +1007,7 @@ export async function ingestWhatsAppWebhook(
   } else {
     try {
       await readOpenItems();
-      const proposed = await conversationPlanner.plan(plannerInput);
+      const proposed = await (turnPlan ?? conversationPlanner.plan(plannerInput));
       proposedIntent = proposed.intent;
       // Owning a shop is not asking about it. A shop read the planner did not spell out is ordinary conversation too.
       const within = withinCapabilities(proposed, offered);
@@ -1145,8 +1151,7 @@ export async function ingestWhatsAppWebhook(
       && !requestedOrderRemedy && !nativeReturnContinuation && !nativePaymentReceipt && !explicitOrderTracking
       && !plannerRecovery) {
     if (purpose === "start_home" || purpose === "resume_home" || purpose === "leave_home" || purpose === "change_home" || purpose === "stop_home" || purpose === "request_home_alert") {
-      const { location: area, size: kind, maximumPriceNaira, otherWishes: others } = plan.extractedEntities ?? {};
-      privateTurn = await preparePrivateTurn(db, event, now, input, purpose, { item: plan.openItem, area, kind, others, rent: maximumPriceNaira && maximumPriceNaira * 100 });
+      privateTurn = await preparePrivateTurn(db, event, now, input, purpose, homeWanted(plan));
     }
     privateTurn ??= async () => ({ messageType: "text", body: purpose === "request_reminder"
       ? "What should I remind you about, and when? Nothing was saved."
@@ -9997,6 +10002,11 @@ function buyerReturnLaterRecapMessage(session: ChatSessionRecord, metadata: Chat
     { id: "Continue current task", title: "Continue" },
     { id: "Cancel this task", title: "Cancel this task" },
   ]);
+}
+
+/** What the plan says about a home: which open one it means, and what they want. */
+function homeWanted({ openItem: item, extractedEntities: { location: area, size: kind, maximumPriceNaira, otherWishes: others } = {} }: ConversationPlan) {
+  return { item, area, kind, others, rent: maximumPriceNaira && maximumPriceNaira * 100 };
 }
 
 /** The plan names a purpose and asks for nothing else: no task, tool, change, choice or question. */
