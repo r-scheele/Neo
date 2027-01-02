@@ -449,6 +449,10 @@ const commerceHandler = defineHandler({
         + (SELECT COUNT(*) FROM carts WHERE buyer_id = $1)
         + (SELECT COUNT(*) FROM orders WHERE buyer_id = $1)
         + (SELECT COUNT(*) FROM merchants WHERE owner_user_id = $1)
+        + (SELECT COUNT(*) FROM creators WHERE user_id = $1)
+        + (SELECT COUNT(*) FROM whatsapp_flow_submissions WHERE user_id = $1)
+        + (SELECT COUNT(*) FROM payout_verification_attempts WHERE requested_by_user_id = $1)
+        + (SELECT COUNT(*) FROM commerce_retention_events WHERE actor_user_id = $1)
         + (SELECT COUNT(*) FROM commerce_demand_ledger_entries WHERE buyer_id = $1) AS count`,
       [subject.userId],
     );
@@ -904,7 +908,10 @@ async function fulfilPrivacyRequest(db: AppDatabase, input: RunPrivacyFulfilment
     const handler = privacyFulfilmentRegistry.find((candidate) => candidate.category === category)!;
     const tasks = (await privacyFulfilmentTasksForRequest(db, input.subject.requestId)).filter((task) => task.category === category);
     for (const task of tasks) {
-      if (task.status === "completed" || task.status === "cancelled") continue;
+      if (task.status === "cancelled") continue;
+      const holdScope = task.provider ?? task.subjectReference;
+      const held = await activeLegalHold(db, input.subject.requestId, category, holdScope, input.now);
+      if (task.status === "completed" && !(input.executionEnabled && await leftSinceCompleted(db, handler, input, task, held))) continue;
       if (!input.executionEnabled) {
         await updateTask(db, task, "blocked", "execution_disabled", input.now, input.actor, {});
         continue;
@@ -915,8 +922,7 @@ async function fulfilPrivacyRequest(db: AppDatabase, input: RunPrivacyFulfilment
         await updateTask(db, task, "blocked", "homes_participant_shared", input.now, input.actor, { homesParticipantIds: sharedHomes });
         continue;
       }
-      const holdScope = task.provider ?? task.subjectReference;
-      if (await activeLegalHold(db, input.subject.requestId, category, holdScope, input.now)) {
+      if (held) {
         await updateTask(db, task, "completed", "legal_hold_applied", input.now, input.actor, { holdScope });
         continue;
       }
@@ -936,7 +942,7 @@ async function fulfilPrivacyRequest(db: AppDatabase, input: RunPrivacyFulfilment
           `UPDATE privacy_fulfilment_tasks
            SET status = 'processing', attempt_count = attempt_count + 1, lease_owner = 'privacy-inline',
                lease_expires_at = $1, reason_code = NULL, updated_at = $2
-           WHERE id = $3 AND status IN ('pending', 'retry', 'blocked')`,
+           WHERE id = $3 AND status IN ('pending', 'retry', 'blocked', 'completed')`,
           [input.now, input.now, task.id],
         );
         if (claimed.changes !== 1) continue;
@@ -1004,6 +1010,19 @@ async function fulfilPrivacyRequest(db: AppDatabase, input: RunPrivacyFulfilment
   }
 
   return await privacyFulfilmentTasksForRequest(db, input.subject.requestId);
+}
+
+/**
+ * While a deletion waits on a later step, the account can still be used. A step that already completed then runs again when its proof
+ * no longer holds. The identity step comes last, so nothing follows it. A new upload gets its own step, and so does the first record of a
+ * kind that had none, each with its own hold: repeating the older step would delete a record that only the new step knows is held.
+ */
+async function leftSinceCompleted(
+  db: AppDatabase, handler: PrivacyDomainHandler, { subject, now }: RunPrivacyFulfilmentInput, task: PrivacyFulfilmentTask, held: boolean,
+): Promise<boolean> {
+  if (handler === identityHandler || handler === uploadHandler || task.operation === "verify_postcondition") return false;
+  if (held && task.reasonCode === "legal_hold_applied") return false;
+  return !(await handler.postcondition(db, { subject, task, now })).fulfilled;
 }
 
 export async function privacyFulfilmentTasksForRequest(db: AppDatabase, requestId: string): Promise<PrivacyFulfilmentTask[]> {

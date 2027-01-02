@@ -267,6 +267,12 @@ proofs are purged hourly. The same identity step deletes the account's scoped we
 (`platform_pending_confirmations`, domain `web-handoff`) and what Neo asked about their home search on WhatsApp, such as “Confirm change”
 (the same table, `HOMES_CHAT_QUESTIONS`). Its proof fails while one of these, or an unerased participant from their chat, remains.
 
+A deletion can be blocked while it waits for something, usually the provider evidence for WhatsApp messages. The account can still be used
+until the identity step finishes. So each run checks the steps that already completed again (`leftSinceCompleted`), and repeats one when
+chat, shopping records, preferences or a provider connection came back in the meantime. Files added later get their own step. A legal hold
+also covers what was added after it. Provider evidence is not asked for again: it covers what the provider held when staff reviewed it, so
+staff check the provider shortly before the run that finishes the request.
+
 ### Ownership
 
 Authorization is derived from backend relationships:

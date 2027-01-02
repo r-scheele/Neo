@@ -545,6 +545,107 @@ test("privacy fulfilment resumes safely after an upload-provider failure", async
   });
 });
 
+for (const held of [false, true]) {
+  test(`a deletion that was blocked ${held ? "keeps what a legal hold covers" : "also removes what the person added while it waited"}`, async () => {
+    await withPrivacyDb(async (db) => {
+      const buyer = await createUser(db, { phoneNumber: "+2348011100007", roles: ["buyer"], name: "Waiting Buyer" });
+      const neighbour = await createUser(db, { phoneNumber: "+2348011100008", roles: ["buyer"], name: "Neighbour" });
+      const storage = memoryStorage();
+      const admin = { actorType: "admin", actorId: (await createAdmin(db, "7")).id } as const;
+      const address = (id: string, userId: string, phone: string) => db.execute(
+        `INSERT INTO addresses (id, user_id, recipient_name, phone_number, line_1, city, state, country, created_at, updated_at)
+         VALUES ($1, $2, 'Private Name', $3, '1 Private Street', 'Lagos', 'Lagos', 'Nigeria', $4, $4)`, [id, userId, phone, "2026-07-28T00:00:00.000Z"]);
+      const upload = (ownerUserId: string) => createPrivateUpload(db, storage, {
+        ownerUserId, purpose: "dispute_evidence", file: { contentType: "image/png", fileName: "late.png", data: minimalPng() },
+      });
+      const chat = async (phone: string, suffix: string, userId: string) => {
+        await seedConversation(db, userId, phone, suffix, "meta");
+        await receiveInboxEvent(db, { provider: "meta", eventType: "whatsapp_message", providerEventId: `waiting-${suffix}`,
+          conversationKey: phone, payload: { from: phone, text: `Chat ${suffix}` }, now: "2026-07-28T00:00:00.000Z" });
+      };
+      const left = async (userId: string, phone: string) => (await db.queryOne<Record<string, number>>(
+        `SELECT (SELECT COUNT(*) FROM chat_sessions WHERE user_id = $1 OR phone_number = $2)::int AS sessions,
+          (SELECT COUNT(*) FROM message_events m JOIN chat_sessions s ON s.id = m.chat_session_id WHERE s.phone_number = $2)::int AS messages,
+          (SELECT COUNT(*) FROM inbox_events WHERE conversation_key = $2 OR position($2 in payload_json) > 0)::int AS inbox,
+          (SELECT COUNT(*) FROM addresses WHERE user_id = $1 AND line_1 <> 'Redacted')::int AS addresses,
+          (SELECT COUNT(*) FROM private_uploads WHERE owner_user_id = $1)::int AS uploads`, [userId, phone]))!;
+      const review = (requestId: string, now: string) => reviewPrivacyRequest(db, {
+        actor: admin, requestId, status: "completed", notes: "Finish the deletion.", executionEnabled: true, uploadStorage: storage, now });
+
+      for (const user of [buyer, neighbour]) {
+        await chat(user.phoneNumber, `before-${user.id}`, user.id);
+        await address(`before-${user.id}`, user.id, user.phoneNumber);
+        await upload(user.id);
+      }
+      const { request } = await createPrivacyDeletionRequest(db, { userId: buyer.id, phoneNumber: buyer.phoneNumber });
+      const tasks = () => privacyFulfilmentTasksForRequest(db, request.id);
+      const step = async (reference: string) => (await tasks()).find(task => task.subjectReference === reference)!;
+      assert.equal((await review(request.id, "2026-07-28T01:00:00.000Z")).status, "fulfilment_blocked");
+      const gone = { sessions: 0, messages: 0, inbox: 0, addresses: 0, uploads: 0 };
+      assert.deepEqual(await left(buyer.id, buyer.phoneNumber), gone);
+
+      // The account can still be used while Neo waits for the provider's evidence.
+      await chat(buyer.phoneNumber, "waiting", buyer.id);
+      await address("waiting", buyer.id, buyer.phoneNumber);
+      const { id: late } = await upload(buyer.id);
+      const conversation = `user:${buyer.id}`;
+      const conversationStep = async () => (await tasks()).find(task => task.category === "conversation_records" && task.subjectReference === conversation)!;
+      if (held) for (const [category, scopeReference] of [["conversation_records", conversation], ["private_uploads", late]] as const) {
+        await applyPrivacyLegalHold(db, { actor: admin, requestId: request.id, category, legalBasis: "court_order", scopeReference, notes: "Keep it.",
+          now: "2026-07-28T01:30:00.000Z" });
+      }
+
+      // Still blocked: the new records go now, and a step with nothing new does not run again.
+      const attempts = (await step(`meta:${buyer.id}`)).attemptCount;
+      assert.equal((await review(request.id, "2026-07-28T02:00:00.000Z")).status, "fulfilment_blocked");
+      const kept = held ? { ...gone, sessions: 1, messages: 1, inbox: 1, uploads: 1 } : gone;
+      assert.deepEqual(await left(buyer.id, buyer.phoneNumber), kept);
+      assert.equal((await step(`meta:${buyer.id}`)).attemptCount, attempts + 1);
+      assert.deepEqual([(await conversationStep()).status, (await conversationStep()).reasonCode, (await conversationStep()).attemptCount],
+        ["completed", held ? "legal_hold_applied" : "handler_complete", held ? 1 : 2]);
+
+      const provider = await step(`meta:${buyer.id}`);
+      await recordPrivacyProviderFulfilmentEvidence(db, { actor: admin, taskId: provider.id, outcome: "deleted", providerReference: "case-1", notes: "Reviewed." });
+      if (!held) await chat(buyer.phoneNumber, "last", buyer.id);
+      const events = async () => Number((await db.queryOne<{ count: number }>(
+        "SELECT COUNT(*) AS count FROM privacy_fulfilment_task_events WHERE privacy_fulfilment_task_id = $1", [(await conversationStep()).id]))!.count);
+      const before = await events();
+      assert.equal((await review(request.id, "2026-07-28T03:00:00.000Z")).status, "completed");
+      assert.equal(await events(), held ? before : before + 1);
+      assert.deepEqual(await left(buyer.id, buyer.phoneNumber), kept);
+      assert.deepEqual(await left(neighbour.id, neighbour.phoneNumber), { sessions: 1, messages: 1, inbox: 1, addresses: 1, uploads: 1 });
+    });
+  });
+}
+
+for (const held of [false, true]) {
+  test(`the first chat and shop record added while a deletion is blocked are ${held ? "kept when held" : "deleted"}`, async () => {
+    await withPrivacyDb(async (db) => {
+      const buyer = await createUser(db, { phoneNumber: "+2348011100009", roles: ["buyer"], name: "New Buyer" });
+      const admin = { actorType: "admin", actorId: (await createAdmin(db, "8")).id } as const;
+      const storage = memoryStorage();
+      await createPrivateUpload(db, storage, { ownerUserId: buyer.id, purpose: "dispute_evidence", file: { contentType: "image/png", fileName: "one.png", data: minimalPng() } });
+      const { request } = await createPrivacyDeletionRequest(db, { userId: buyer.id, phoneNumber: buyer.phoneNumber });
+      const review = async (uploadStorage: UploadStorage, now: string) => (await reviewPrivacyRequest(db, {
+        actor: admin, requestId: request.id, status: "completed", notes: "Finish the deletion.", executionEnabled: true, uploadStorage, now })).status;
+
+      // No chat or shop yet, so those steps complete with nothing to do. Only the upload is blocked.
+      assert.equal(await review({ ...storage, remove: async () => { throw new Error("storage is down"); } }, "2026-07-28T01:00:00.000Z"), "fulfilment_blocked");
+      await seedConversation(db, buyer.id, buyer.phoneNumber, "first");
+      await db.execute(`INSERT INTO creators (id, user_id, display_name, handle, verification_status, payout_account_status, created_at, updated_at)
+        VALUES ('waiting-creator', $1, 'Private Name', 'private-name', 'unverified', 'missing', $2, $2)`, [buyer.id, "2026-07-28T01:30:00.000Z"]);
+      if (held) for (const category of ["conversation_records", "commerce_records"] as const) {
+        await applyPrivacyLegalHold(db, { actor: admin, requestId: request.id, category, legalBasis: "court_order", scopeReference: `user:${buyer.id}`,
+          notes: "Keep it.", now: "2026-07-28T01:30:00.000Z" });
+      }
+
+      assert.equal(await review(storage, "2026-07-28T02:00:00.000Z"), "completed");
+      const left = await db.queryOne("SELECT (SELECT COUNT(*) FROM chat_sessions WHERE user_id = $1)::int AS chats, (SELECT display_name FROM creators WHERE user_id = $1) AS creator", [buyer.id]);
+      assert.deepEqual({ ...left }, held ? { chats: 1, creator: "Private Name" } : { chats: 0, creator: "Deleted creator" });
+    });
+  });
+}
+
 test("historical terminal completions are re-evaluated under the current plan", async () => {
   await withPrivacyDb(async (db) => {
     const buyer = await createUser(db, { phoneNumber: "+2348011100006", roles: ["buyer"], name: "Historical Buyer" });
