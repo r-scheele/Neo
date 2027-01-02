@@ -22,6 +22,8 @@ Use the canonical parent Neo artwork exactly as provided for Meta profiles, prov
 | Neo Commerce | `assets/brand/neo/neo-logo.png` | `assets/brand/neo/neo-mark.png` |
 | Neo Homes | `assets/brand/neo/neo-logo.png` | `assets/brand/neo/neo-mark.png` |
 
+Web pages load smaller copies of the same mark. The homepage, policy pages, docs and not-found page show it at 30 px and use `assets/brand/neo/neo-mark-128.png` (10 KB). Store pages show it at 51 px, so screens with three pixels per point get `neo-mark-256.png` (28 KB) and all others get the 128 px copy. The 512 px mark stays for provider profiles, the checkout picture and the local Lab. Make both copies again when the mark changes.
+
 `src/brand.ts` is the executable source of truth for names, routes, provider asset URLs, theme colours, and expected WhatsApp display names. Provider-route health and the Meta audit consume that map instead of maintaining separate labels.
 
 All Neo-owned surfaces use the same parent Neo logo and mark. The adjacent product name (`Neo Commerce` or `Neo Homes`), product accent colour, route, and WhatsApp display name distinguish the product; the logo artwork does not change. Legacy Commerce and Homes image files remain served only so older cached clients do not break, and are not selected by the executable brand map.
@@ -63,6 +65,7 @@ Public store, product, checkout and order pages, protected buyer, seller and ope
 - pill navigation and actions where the control is short, with larger cards reserved for real product proof or working tools;
 - Neo blue, Commerce orange, and Homes teal used as identity signals rather than full-page decoration;
 - functional screenshots, conversations, state, and evidence instead of decorative mock dashboards or invented proof;
+- on a store page the first four product photos load at once and the rest load as the buyer scrolls near them;
 - generous whitespace and responsive layouts that remove framing before they compress content, plus visible focus and reduced-motion support;
 - staggered rise-ins, slow marquee rails, proof-card clip reveals, a single bright scan, and view-based section reveals using the same restrained spring easing; reduced-motion users receive the static composition.
 
