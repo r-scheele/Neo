@@ -215,11 +215,24 @@ export async function deleteHomesParticipantData(db: AppDatabase, input: {
     : await db.transaction(erase));
 }
 
-/** Erases the Homes participant linked to a canonical user, for canonical account erasure. */
+/**
+ * Participants a user ($1) got by starting a home search in the WhatsApp chat, which does not link them. The first event of that
+ * search names the user who sent the signed message. The same number alone is not enough.
+ */
+export const CHAT_HOME_PARTICIPANTS = `FROM homes_participants p WHERE p.user_id IS NULL AND p.erased_at IS NULL
+  AND EXISTS (SELECT 1 FROM homes_search_subscriptions s JOIN homes_search_events e ON e.subscription_id = s.id AND e.tenant_id = s.tenant_id
+    WHERE s.tenant_id = p.tenant_id AND s.participant_id = p.id AND e.event_type = 'search_draft_created' AND e.actor_id = $1)`;
+
+/** Erases the Homes participant of a canonical user, for canonical account erasure: the linked one, or the one from their WhatsApp chat. */
 export async function eraseLinkedHomesParticipant(
   db: AppDatabase,
   input: { userId: string; requestId: string; now: string },
 ): Promise<HomesErasureResult | undefined> {
+  await db.execute(
+    `UPDATE homes_participants SET user_id = $1 WHERE id = (SELECT p.id ${CHAT_HOME_PARTICIPANTS} ORDER BY p.created_at DESC LIMIT 1)
+       AND NOT EXISTS (SELECT 1 FROM homes_participants WHERE user_id = $1)`,
+    [input.userId],
+  );
   const linked = await db.queryOne<{ id: string; tenant_id: string }>(
     "SELECT id, tenant_id FROM homes_participants WHERE user_id = $1 AND erased_at IS NULL",
     [input.userId],

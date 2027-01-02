@@ -237,11 +237,14 @@ owns the schema, so the routine's `REVOKE ... FROM PUBLIC` only keeps other role
 check is what makes a call outside erasure harmless. The routines and the history, inspection-offer,
 inspection-event and staff-action trigger functions pin `search_path` to their schema with `pg_temp` last, so
 neither a temporary table nor a function planted earlier on the session path can fake that state. Canonical account erasure erases the linked
-Homes participant first, before any fulfilment category and while queue keys still hold the number
+Homes participant first. A home search started in the WhatsApp chat does not link its participant. Erasure
+finds that one from the search's first event, which names the user who sent the message, and never from a
+matching number alone. This comes before any fulfilment category and while queue keys still hold the number
 (keys are read from `conversation_key` and `aggregate_id`, never from payloads), then deletes
 checkout identity proofs and sets `identity_state = 'erased'`. Expired
 proofs are purged hourly. The same identity step deletes the account's scoped web handoff records
-(`platform_pending_confirmations`, domain `web-handoff`), and its proof fails while one remains.
+(`platform_pending_confirmations`, domain `web-handoff`) and what Neo asked about their home search on WhatsApp, such as “Confirm change”
+(the same table, `HOMES_CHAT_QUESTIONS`). Its proof fails while one of these, or an unerased participant from their chat, remains.
 
 ### Ownership
 
