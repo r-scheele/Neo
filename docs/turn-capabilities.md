@@ -87,6 +87,17 @@ Offering a capability is not permission to act. Each handler checks ownership, v
 7. One transaction reads the session again, saves the inbound message, runs the handler, saves the reply and the decision, and
    updates the session. A `seller` label is not saved for someone without a shop.
 
+### What the model reads from earlier messages
+
+Before an earlier message goes back to a model, links become `[link]` and long numbers (six digits or more, however they are spaced)
+become `[number]`. That covers phone, account, card, BVN and NIN numbers and codes. Sums of money stay readable, so Neo can use a
+budget somebody stated or corrected earlier. The rule is in `maskLongNumbers` in `platform/neo-api/src/shared/conversation-about-neo.ts`.
+
+A number counts as money by its shape: after ₦, N, NGN, $, £ or €, before "naira", grouped with commas as in `150,000`, or a round figure
+ending in 000 such as `150000`. It has at most nine digits, or twelve when grouped after a sign. A number that starts with 0, follows a
+dialling code or belongs to a longer number is not money, so `₦08031234567` stays hidden. A round figure given as a code, account or ID
+is hidden too. An amount with no sign, no commas and no round ending, such as `155500`, is still hidden, and so is a date such as `2026-12-25`.
+
 ## What assumed commerce before
 
 This is the state at `9146ba973`, in `whatsapp/neo-commerce/src/commerce-conversation.ts` unless another file is named.
@@ -124,6 +135,8 @@ measured: the tests use scripted plans.
 ```bash
 cd platform/neo-api
 npm run test:postgres:sharded -- test/turn-capabilities.test.ts
+# What earlier messages keep and hide
+node --import tsx --test test/conversation-about-neo.test.ts test/assistant-turn.test.ts
 # The "No" to an unmade payment, and the payment offer before and after certification
 npm run test:postgres:sharded -- test/neutral-entry-boundary.test.ts test/reply-preferences-live.test.ts
 ```

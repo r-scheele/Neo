@@ -106,11 +106,38 @@ export type ConversationHistory = {
   recent: ReadonlyArray<{ from: "person" | "neo"; text: string }>;
 };
 
-/** Links and long numbers (phones, accounts, codes) never travel back to the model with old messages. */
+const SEPARATORS = String.raw`[\s.,:•*()+_\/\p{Pd}-]{0,8}`;
+const LONG_NUMBER = /\p{Nd}(?:[\s.,:•*()+_\/\p{Pd}-]*\p{Nd}){5,}/gu;
+/**
+ * A sum of money, by the shape of the number: after a currency sign, before "naira", grouped as in 150,000, or a round
+ * figure such as 150000. It has at most nine digits, or twelve when grouped after a sign, and never starts with 0. So a
+ * phone, account, card, BVN or NIN number is not one, even after "₦" or "budget". Nor is a part of a longer number.
+ */
+const MONEY = (() => {
+  const grouped = (most: number) => String.raw`[1-9][0-9]{0,2}(?:,[0-9]{3}){1,${most}}(?:\.[0-9]{1,2})?`;
+  // A plain round figure has no sign of its own, so one given as a code, account or ID is not taken for a sum.
+  const labelled = String.raw`\b(?:code|otp|pin|token|account|acct|a\/c|id|bvn|nin|number|num|no\.|ref|reference|passport|licen[cs]e|meter|policy)[\s:#.=-]{0,4}(?:(?:is|was|na)\s{1,3})?`;
+  const round = `(?<!${labelled})[1-9][0-9]{0,5}000`;
+  const signed = String.raw`(?:[₦$£€]|(?<![\p{L}\p{Nd}])(?:NGN|USD|N))\s?(?:${grouped(3)}|[1-9][0-9]{0,8}(?:\.[0-9]{1,2})?)`;
+  const named = String.raw`[1-9][0-9]{0,8}\s?(?:naira|ngn|usd)\b`;
+  const sum = `(?:${signed}|${named}|${grouped(2)}|${round})`;
+  // "01 7741000" and "+234 1 7741000" are phone numbers, so nothing that follows a dialling code is a sum.
+  const dialled = String.raw`(?:\+|(?<!\p{Nd})0)[\p{Nd}\s.,:•*()_\/\p{Pd}-]{0,16}`;
+  const startsAlone = String.raw`(?<![\p{L}\p{Nd}+]|[0-9][.,])(?<!\p{Nd}{3}${SEPARATORS})(?<!${dialled})`;
+  const endsAlone = String.raw`(?![\p{L}\p{Nd}]|[.,][0-9])(?!${SEPARATORS}\p{Nd}{3})`;
+  // Sums may follow one another: "150,000 - 250,000", "150000, 200000 or 250000".
+  return new RegExp(String.raw`(${startsAlone}${sum}(?:(?:\s?[\p{Pd}\/-]\s?|\s?,\s|\s)${sum}){0,8}${endsAlone})`, "giu");
+})();
+
+/** Long numbers (phones, accounts, codes) are replaced. Sums of money stay readable, so a stated budget is not lost. */
+function maskLongNumbers(text: string): string {
+  return text.split(MONEY).map((part, index) => index % 2 ? part : part.replace(LONG_NUMBER, "[number]")).join("");
+}
+
+/** Links and long numbers never travel back to the model with old messages. */
 function promptHistory(history: ConversationHistory) {
-  const clean = (text: string) => Array.from(redactSecrets(text)
-    .replace(/(?:https?:\/\/|www\.)\S+|\b[\w-]+(?:\.[\w-]+)+[\/?]\S+/giu, "[link]")
-    .replace(/\p{Nd}(?:[\s.,:•*()+_\/\p{Pd}-]*\p{Nd}){5,}/gu, "[number]"))
+  const clean = (text: string) => Array.from(maskLongNumbers(redactSecrets(text)
+    .replace(/(?:https?:\/\/|www\.)\S+|\b[\w-]+(?:\.[\w-]+)+[\/?]\S+/giu, "[link]")))
     .slice(0, 300).join("");
   return {
     ...(history.firstMessage ? { firstMessage: clean(history.firstMessage) } : {}),
