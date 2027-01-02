@@ -5,6 +5,7 @@ type CacheEntry<T> = { expiresAt: number; value: T };
 type ProviderCache = {
   routes: Map<string, CacheEntry<HomesRawRouteProviderResult>>;
   amenities: Map<string, CacheEntry<HomesRawAmenitiesProviderResult>>;
+  pending: Map<string, Promise<unknown>>;
 };
 
 const CACHE_KEY = Symbol.for("neo.homes.maps.provider-cache");
@@ -12,7 +13,7 @@ const CACHE_KEY = Symbol.for("neo.homes.maps.provider-cache");
 function cache(): ProviderCache {
   const store = globalThis as unknown as Record<symbol, ProviderCache | undefined>;
   if (!store[CACHE_KEY]) {
-    store[CACHE_KEY] = { routes: new Map(), amenities: new Map() };
+    store[CACHE_KEY] = { routes: new Map(), amenities: new Map(), pending: new Map() };
   }
   return store[CACHE_KEY]!;
 }
@@ -51,6 +52,16 @@ export function homesCachedAmenities(key: string): HomesRawAmenitiesProviderResu
 export function homesStoreAmenities(key: string, value: HomesRawAmenitiesProviderResult, ttlMs: number): void {
   if (cache().amenities.size >= 1000) cache().amenities.delete(cache().amenities.keys().next().value!);
   cache().amenities.set(key, { expiresAt: Date.now() + ttlMs, value });
+}
+
+/** The same question asked again while its answer is on the way waits for that one request. Nothing is kept once it settles. */
+export function homesSharedProviderRequest<T>(key: string, request: () => Promise<T>): Promise<T> {
+  const { pending } = cache();
+  const running = pending.get(key) as Promise<T> | undefined;
+  if (running) return running;
+  const started = request().finally(() => { pending.delete(key); });
+  pending.set(key, started);
+  return started;
 }
 
 /** Coordinates are rounded to roughly a metre before they key a cache entry. */

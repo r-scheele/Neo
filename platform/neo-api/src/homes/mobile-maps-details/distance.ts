@@ -2,7 +2,7 @@ import type { AppDatabase } from "../../shared/db";
 import { recordHomesTravelEvidence } from "../homes-matching";
 import { homesSafeViewportFor } from "./location";
 import { homesGreatCircleDistanceKm } from "./geo";
-import { homesCachedRoute, homesCoordinateKey, homesStoreRoute } from "./providers/cache";
+import { homesCachedRoute, homesCoordinateKey, homesSharedProviderRequest, homesStoreRoute } from "./providers/cache";
 import type {
   HomesDistanceComparisonSummary,
   HomesRouteDistanceEstimate,
@@ -127,14 +127,15 @@ async function privateRouteEstimate(
   const cacheKey = `${context.tenantId}:${provider.provider}:${travelMode}:${homesCoordinateKey(context.searchLatitude, context.searchLongitude)}:${homesCoordinateKey(context.listingLatitude, context.listingLongitude)}`;
   const cachedCandidate = homesCachedRoute(cacheKey);
   const cached = cachedCandidate && Date.parse(cachedCandidate.observedAt) <= Date.parse(options.now ?? new Date().toISOString()) ? cachedCandidate : undefined;
-  const result = cached ?? await provider.computeRoute({
+  const route = {
     originLatitude: context.searchLatitude,
     originLongitude: context.searchLongitude,
     destinationLatitude: context.listingLatitude,
     destinationLongitude: context.listingLongitude,
     travelMode,
     ...(options.now ? { now: options.now } : {}),
-  });
+  };
+  const result = cached ?? await homesSharedProviderRequest(`route:${cacheKey}:${options.now ?? ""}`, () => provider.computeRoute(route));
   if (!cached && result.status === "ok") {
     homesStoreRoute(cacheKey, result, (options.freshnessSeconds ?? 900) * 1000);
   }

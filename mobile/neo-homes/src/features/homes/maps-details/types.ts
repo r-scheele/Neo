@@ -184,6 +184,10 @@ export type HomesApartmentDetailProjection = {
   };
 };
 
+/** What the apartment screen asks for first. A server that does not know the short answer still sends both travel parts. */
+export type HomesApartmentCoreProjection = Omit<HomesApartmentDetailProjection, "distanceComparison" | "nearbyAmenities">
+  & Partial<Pick<HomesApartmentDetailProjection, "distanceComparison" | "nearbyAmenities">>;
+
 export type HomesMapsConfig = {
   tileAttribution: string;
   travelModes: HomesTravelMode[];

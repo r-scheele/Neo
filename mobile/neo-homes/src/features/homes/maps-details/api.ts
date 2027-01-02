@@ -1,7 +1,7 @@
 import { apiJson, apiUrl, LocalApiError } from "@/lib/local-api";
 
 import type {
-  HomesApartmentDetailProjection,
+  HomesApartmentCoreProjection,
   HomesApprovedMediaProjection,
   HomesAreaCatalogEntry,
   HomesListingLocationOwnerProjection,
@@ -78,9 +78,9 @@ export function homesSaveListingLocation(input: {
   );
 }
 
-export function homesApartmentDetail(matchId: string): Promise<{ apartment: HomesApartmentDetailProjection }> {
-  return apiJson<{ apartment: HomesApartmentDetailProjection }>(
-    `/api/homes/maps-details/apartment?matchId=${encodeURIComponent(matchId)}`,
+export function homesApartmentDetail(matchId: string): Promise<{ apartment: HomesApartmentCoreProjection }> {
+  return apiJson<{ apartment: HomesApartmentCoreProjection }>(
+    `/api/homes/maps-details/apartment?matchId=${encodeURIComponent(matchId)}&travel=separate`,
   );
 }
 
@@ -88,22 +88,23 @@ export function homesPrepareMedia(matchId: string, mediaId: string): Promise<{ m
   return apiJson("/api/homes/maps-details/media", { method: "POST", body: JSON.stringify({ matchId, mediaId }) });
 }
 
-export function homesRouteEstimate(matchId: string, travelMode?: HomesTravelMode): Promise<{
+export function homesRouteEstimate(matchId: string, travelMode?: HomesTravelMode, signal?: AbortSignal): Promise<{
   estimate: HomesRouteDistanceEstimate;
   straightLine: HomesStraightLineDistanceSummary;
   activeTravelMode: HomesTravelMode;
+  routesByMode?: Record<HomesTravelMode, HomesRouteDistanceEstimate>;
 }> {
   const query = travelMode ? `&travelMode=${encodeURIComponent(travelMode)}` : "";
-  return apiJson(`/api/homes/routes/estimate?matchId=${encodeURIComponent(matchId)}${query}`);
+  return apiJson(`/api/homes/routes/estimate?matchId=${encodeURIComponent(matchId)}${query}`, { signal });
 }
 
 export function homesRefreshTravelEvidence(matchId: string): Promise<{ estimate: HomesRouteDistanceEstimate; evidenceId: string | null }> {
   return apiJson("/api/homes/routes/refresh-evidence", { method: "POST", body: JSON.stringify({ matchId }) });
 }
 
-export function homesNearbyAmenities(matchId: string, radiusMeters?: number): Promise<{ amenities: HomesNearbyAmenitiesResult }> {
+export function homesNearbyAmenities(matchId: string, radiusMeters?: number, signal?: AbortSignal): Promise<{ amenities: HomesNearbyAmenitiesResult }> {
   const query = radiusMeters ? `&radiusMeters=${encodeURIComponent(String(radiusMeters))}` : "";
-  return apiJson<{ amenities: HomesNearbyAmenitiesResult }>(`/api/homes/amenities/nearby?matchId=${encodeURIComponent(matchId)}${query}`);
+  return apiJson<{ amenities: HomesNearbyAmenitiesResult }>(`/api/homes/amenities/nearby?matchId=${encodeURIComponent(matchId)}${query}`, { signal });
 }
 
 /**

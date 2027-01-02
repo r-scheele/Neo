@@ -111,6 +111,8 @@ export default function InterestReviewScreen() {
         {detail.data ? (
           <ApartmentBody
             detail={detail.data}
+            routes={detail.routes}
+            places={detail.places}
             mode="driving"
             tileAttribution={config.data?.tileAttribution}
           />

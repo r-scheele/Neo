@@ -1,6 +1,7 @@
 import { confirmFixtureRentalCosts } from "./homes-rental-cost-fixture";
 import assert from "node:assert/strict";
 import test from "node:test";
+import { randomUUID } from "node:crypto";
 import { readFileSync } from "node:fs";
 
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
@@ -23,7 +24,7 @@ import {
 import { evaluateHomesListingMatches } from "../src/homes/homes-matching";
 import { readEnv } from "../src/shared/env";
 import { homesNativeMediaAllowed } from "../src/homes/homes-native-media";
-import { homesApartmentDetailProjection, homesPrepareApartmentMedia } from "../src/homes/mobile-maps-details/apartment-detail";
+import { homesApartmentCoreProjection, homesApartmentDetailProjection, homesPrepareApartmentMedia } from "../src/homes/mobile-maps-details/apartment-detail";
 import { homesListingDisclosure } from "../src/homes/mobile-maps-details/disclosure";
 import { homesNearbyAmenities } from "../src/homes/mobile-maps-details/amenities";
 import { homesClientDistanceContext, homesDistanceComparison, homesStraightLineSummary, homesRefreshSearchTravelEvidence, homesRefreshTravelEvidence } from "../src/homes/mobile-maps-details/distance";
@@ -703,5 +704,141 @@ test("PN-R01 contact and exact-location switches are independent, owner/staff un
       const result = await homesListingDisclosure(db, ownerOrStaff, listing.id); assert.equal(result.contact.visible, true); assert.equal(result.exactLocationVisible, true);
     }
     assert.deepEqual((await homesListingDisclosure(db, { ...viewer, tenantId: "other-tenant", authorizedStaff: true }, listing.id)).contact, denied);
+  } finally { await db.close(); }
+});
+
+/** Counts every question that would leave the machine, and what it carried. */
+function countedProviders(answers = true) {
+  const asked: Array<Record<string, unknown>> = [];
+  const never = new Promise<never>(() => {});
+  const providers = {
+    routing: { ...stubRouting, provider: `counted-${randomUUID()}`, computeRoute(input: Parameters<HomesRoutingProviderAdapter["computeRoute"]>[0]) { asked.push(input); return answers ? stubRouting.computeRoute(input) : never; } },
+    amenities: { ...stubAmenities, provider: `counted-${randomUUID()}`, searchNearby(input: Parameters<HomesAmenitiesProviderAdapter["searchNearby"]>[0]) { asked.push(input); return answers ? stubAmenities.searchNearby(input) : never; } },
+    routeFreshnessSeconds: 900, amenityFreshnessSeconds: 3600, amenitySearchRadiusMeters: 1500, amenityResultLimit: 30,
+  };
+  return { providers, asked };
+}
+
+type MapsProviders = ReturnType<typeof countedProviders>["providers"];
+
+async function mapsGet(db: AppDatabase, path: string, viewer: { tenantId: string; participantId: string } | null, providers: MapsProviders) {
+  let answer: { status: number; payload: Record<string, any> } | undefined;
+  const url = new URL(`http://127.0.0.1${path}`);
+  const handled = await homesMobileMapsDetailsHandler({
+    req: {} as never, res: {} as never, url, method: "GET", pathname: url.pathname, db,
+    requireSession: async () => {
+      if (!viewer) throw new Error("test authentication required");
+      return { ...viewer, canonicalPhone: SEEKER_PHONE, conversationIdentity: `whatsapp:${SEEKER_PHONE}`, sessionId: "session" };
+    },
+    readJsonBody: async <T,>() => ({}) as T,
+    sendJson: (status: number, payload: unknown) => { answer = { status, payload: payload as Record<string, any> }; },
+  }, providers);
+  assert.equal(handled, true); assert.ok(answer);
+  return answer;
+}
+
+async function seedCurrentMatch(db: AppDatabase) {
+  const listing = await seedListing(db, LISTING_PHONE);
+  const search = await seedSearch(db, SEEKER_PHONE, SEARCH_LATITUDE, SEARCH_LONGITUDE);
+  const match = await createMatch(db, listing.id, search.id);
+  await db.execute("UPDATE homes_listings SET expires_at = '2036-01-01T00:00:00.000Z', matched_media_permission = TRUE WHERE id = $1", [listing.id]);
+  await db.execute("UPDATE homes_search_subscriptions SET expires_at = '2036-01-01T00:00:00.000Z' WHERE id = $1", [search.id]);
+  return { listing, search, match, viewer: { tenantId: TENANT, participantId: search.participantId } };
+}
+
+/** A travel mode nobody publishes is stamped with the moment it was asked for. */
+const withoutTimes = (value: unknown) => JSON.parse(JSON.stringify(value, (key, field) => key === "observedAt" || key === "freshUntil" ? undefined : field));
+
+const APARTMENT = "/api/homes/maps-details/apartment";
+const ROUTES = "/api/homes/routes/estimate";
+const PLACES = "/api/homes/amenities/nearby";
+
+test("MD-13 an apartment asked for with separate travel never waits for a map service, and every other client keeps the full answer", { timeout: 120_000 }, async () => {
+  const db = openTestDatabase(); await runMigrations(db);
+  try {
+    const { match, viewer } = await seedCurrentMatch(db);
+    const silent = countedProviders(false);
+    const short = await mapsGet(db, `${APARTMENT}?matchId=${match.id}&travel=separate`, viewer, silent.providers);
+    assert.equal(short.status, 200);
+    assert.deepEqual(silent.asked, []);
+    // Left out, so no client can read "not asked yet" as "no route".
+    assert.equal("distanceComparison" in short.payload.apartment, false);
+    assert.equal("nearbyAmenities" in short.payload.apartment, false);
+    assert.deepEqual(short.payload.apartment, JSON.parse(JSON.stringify(await homesApartmentCoreProjection(db, viewer, match.id))));
+
+    const { providers, asked } = countedProviders();
+    for (const query of ["", "&travel=", "&travel=true", "&travel=SEPARATE"]) {
+      const full = (await mapsGet(db, `${APARTMENT}?matchId=${match.id}${query}`, viewer, providers)).payload.apartment;
+      assert.equal(full.distanceComparison.routesByMode.driving.status, "ok");
+      assert.equal(full.nearbyAmenities.status, "ok");
+      const { distanceComparison, nearbyAmenities, ...rest } = full;
+      assert.deepEqual(rest, short.payload.apartment);
+      // The two cards show exactly what the page used to carry.
+      const routes = (await mapsGet(db, `${ROUTES}?matchId=${match.id}`, viewer, providers)).payload;
+      assert.deepEqual(withoutTimes(routes.routesByMode), withoutTimes(distanceComparison.routesByMode));
+      assert.deepEqual(routes.straightLine, distanceComparison.straightLine);
+      assert.deepEqual(routes.estimate, routes.routesByMode[routes.activeTravelMode]);
+      assert.deepEqual((await mapsGet(db, `${PLACES}?matchId=${match.id}`, viewer, providers)).payload.amenities, nearbyAmenities);
+    }
+    assert.equal(asked.filter((input) => "travelMode" in input && input.travelMode !== "transit").length, 2);
+    assert.equal(asked.filter((input) => "radiusMeters" in input).length, 1);
+  } finally { await db.close(); }
+});
+
+test("MD-13 the short apartment, its routes and its places refuse the same people, before any map service is asked", { timeout: 120_000 }, async () => {
+  const db = openTestDatabase(); await runMigrations(db);
+  try {
+    const { listing, search, match, viewer } = await seedCurrentMatch(db);
+    const { providers, asked } = countedProviders();
+    const paths = [`${APARTMENT}?travel=separate`, `${APARTMENT}?`, `${ROUTES}?`, `${PLACES}?`];
+    for (const path of paths) {
+      for (const [who, stranger] of [["the lister", { ...viewer, participantId: listing.ownerParticipantId }], ["another person", { ...viewer, participantId: "someone-else" }], ["another tenant", { ...viewer, tenantId: "other-tenant" }]] as const) {
+        const refused = await mapsGet(db, `${path}&matchId=${match.id}`, stranger, providers);
+        assert.deepEqual(refused, { status: 404, payload: { error: "Record unavailable." } }, `${path} ${who}`);
+      }
+      assert.equal((await mapsGet(db, `${path}&matchId=no-such-match`, viewer, providers)).status, 404);
+      assert.equal((await mapsGet(db, path, viewer, providers)).status, 400);
+      await assert.rejects(() => mapsGet(db, `${path}&matchId=${match.id}`, null, providers), /authentication required/);
+    }
+    await db.execute("UPDATE homes_search_subscriptions SET status = 'deleted' WHERE id = $1", [search.id]);
+    for (const path of paths) assert.equal((await mapsGet(db, `${path}&matchId=${match.id}`, viewer, providers)).status, 404, `${path} deleted search`);
+    assert.deepEqual(asked, []);
+  } finally { await db.close(); }
+});
+
+test("MD-13 separate routes and places follow the page's rules for the private point, also after a listing is withdrawn", { timeout: 120_000 }, async () => {
+  const db = openTestDatabase(); await runMigrations(db);
+  try {
+    const { listing, search, match, viewer } = await seedCurrentMatch(db);
+    const secrets = new RegExp([LISTING_LATITUDE, LISTING_LONGITUDE, SEARCH_LATITUDE, SEARCH_LONGITUDE].join("|"));
+    const look = async () => {
+      const { providers, asked } = countedProviders();
+      const page = (await mapsGet(db, `${APARTMENT}?matchId=${match.id}`, viewer, providers)).payload.apartment;
+      const separate = countedProviders();
+      const short = await mapsGet(db, `${APARTMENT}?matchId=${match.id}&travel=separate`, viewer, separate.providers);
+      const routes = await mapsGet(db, `${ROUTES}?matchId=${match.id}`, viewer, separate.providers);
+      const places = await mapsGet(db, `${PLACES}?matchId=${match.id}`, viewer, separate.providers);
+      const basis = routes.payload.estimate.distanceBasis;
+      assert.equal(basis, page.distanceComparison.routesByMode.driving.distanceBasis);
+      assert.equal(places.payload.amenities.distanceBasis, page.nearbyAmenities.distanceBasis);
+      assert.doesNotMatch(JSON.stringify([page, short, routes, places]), secrets);
+      const pointOf = (inputs: typeof asked) => inputs.map((input) => [input.destinationLatitude ?? input.latitude, input.destinationLongitude ?? input.longitude]);
+      assert.deepEqual(pointOf(separate.asked), pointOf(asked));
+      return { basis, current: short.payload.apartment.current, phone: short.payload.apartment.privacyBoundary.contact.canonicalPhone, exact: pointOf(separate.asked).some(([latitude]) => latitude === LISTING_LATITUDE) };
+    };
+    assert.deepEqual(await look(), { basis: "public_area", current: true, phone: null, exact: false });
+
+    const at = "2026-10-21T12:00:00.000Z";
+    await db.execute("UPDATE homes_matches SET status = 'introduced' WHERE id = $1", [match.id]);
+    await db.execute(`INSERT INTO homes_interests (id, tenant_id, match_id, listing_id, listing_version, subscription_id, subscription_version, seeker_participant_id, status, review_digest, expressed_at, created_at, updated_at)
+      VALUES ('travel-interest', $1, $2, $3, $4, $5, $6, $7, 'expressed', 'digest', $8, $8, $8)`, [TENANT, match.id, listing.id, listing.version, search.id, search.version, search.participantId, at]);
+    await db.execute(`INSERT INTO homes_introductions (id, tenant_id, match_id, interest_id, listing_id, subscription_id, seeker_participant_id, lister_participant_id, status, introduction_digest, introduced_at, created_at)
+      VALUES ('travel-intro', $1, $2, 'travel-interest', $3, $4, $5, $6, 'introduced', 'digest', $7, $7)`, [TENANT, match.id, listing.id, search.id, search.participantId, listing.ownerParticipantId, at]);
+    await db.execute("INSERT INTO homes_mobile_privacy_settings (tenant_id, participant_id, exact_location_visible, contact_visible_after_introduction, updated_at) VALUES ($1,$2,TRUE,TRUE,$3)", [TENANT, listing.ownerParticipantId, at]);
+    assert.deepEqual(await look(), { basis: "property", current: true, phone: LISTING_PHONE, exact: true });
+
+    await db.execute("UPDATE homes_listings SET status = 'withdrawn' WHERE id = $1", [listing.id]);
+    const withdrawn = await look();
+    assert.deepEqual([withdrawn.basis, withdrawn.current, withdrawn.exact], ["public_area", false, false]);
   } finally { await db.close(); }
 });

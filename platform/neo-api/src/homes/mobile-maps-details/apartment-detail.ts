@@ -13,6 +13,7 @@ import { homesClientDistanceContext, homesDistanceComparison, type HomesMatchLoc
 import { homesSafeViewportFor } from "./location";
 import type {
   HomesAmenitiesProviderAdapter,
+  HomesApartmentCoreProjection,
   HomesApartmentDetailProjection,
   HomesApprovedMediaProjection,
   HomesDistanceComparisonSummary,
@@ -64,6 +65,48 @@ export async function homesApartmentDetailProjection(
   providers: { routing?: HomesRoutingProviderAdapter; amenities?: HomesAmenitiesProviderAdapter },
   options: { env?: RuntimeEnv; now?: string; routeFreshnessSeconds?: number; amenityFreshnessSeconds?: number; amenityRadiusMeters?: number; amenityLimit?: number } = {},
 ): Promise<HomesApartmentDetailProjection> {
+  return apartmentProjection(db, scope, matchId, options.env, async (clientContext, areaLabel) => {
+    const comparison: HomesDistanceComparisonSummary = await homesDistanceComparison(clientContext, providers.routing, {
+      ...(options.now ? { now: options.now } : {}),
+      ...(options.routeFreshnessSeconds ? { freshnessSeconds: options.routeFreshnessSeconds } : {}),
+    });
+    const nearbyAmenities: HomesNearbyAmenitiesResult = await homesNearbyAmenities(
+      {
+        tenantId: scope.tenantId,
+        matchId,
+        listingId: clientContext.listingId,
+        areaLabel,
+        distanceBasis: clientContext.distanceBasis,
+        ...(clientContext.listingLatitude !== undefined ? { listingLatitude: clientContext.listingLatitude } : {}),
+        ...(clientContext.listingLongitude !== undefined ? { listingLongitude: clientContext.listingLongitude } : {}),
+      },
+      providers.amenities,
+      {
+        ...(options.now ? { now: options.now } : {}),
+        ...(options.amenityRadiusMeters ? { radiusMeters: options.amenityRadiusMeters } : {}),
+        ...(options.amenityLimit ? { limit: options.amenityLimit } : {}),
+        ...(options.amenityFreshnessSeconds ? { freshnessSeconds: options.amenityFreshnessSeconds } : {}),
+      },
+    );
+    return { distanceComparison: { ...comparison, matchId, subscriptionId: comparison.subscriptionId }, nearbyAmenities };
+  });
+}
+
+/**
+ * The same apartment, answered without waiting for an outside map service. The
+ * travel parts are left out, not marked unavailable: `/api/homes/routes/estimate`
+ * and `/api/homes/amenities/nearby` answer them.
+ */
+export async function homesApartmentCoreProjection(
+  db: AppDatabase, scope: HomesApartmentDetailScope, matchId: string, options: { env?: RuntimeEnv } = {},
+): Promise<HomesApartmentCoreProjection> {
+  return apartmentProjection(db, scope, matchId, options.env, async () => ({}));
+}
+
+async function apartmentProjection<TTravel extends object>(
+  db: AppDatabase, scope: HomesApartmentDetailScope, matchId: string, env: RuntimeEnv | undefined,
+  readTravel: (clientContext: HomesMatchLocationContext, areaLabel: string) => Promise<TTravel>,
+): Promise<HomesApartmentCoreProjection & TTravel> {
   const detail = await homesPropertyDetail(db, scope, matchId);
   const row = await db.queryOne<LocationRow>(
     `SELECT m.status AS match_status, m.subscription_id, l.latitude AS listing_latitude, l.longitude AS listing_longitude, l.area_label AS listing_area_label,
@@ -99,32 +142,11 @@ export async function homesApartmentDetailProjection(
   const disclosure = await homesListingDisclosure(db, scope, detail.listingId, matchId);
   const disclosedListerPhone = disclosure.contact.canonicalPhone ?? undefined;
   const clientContext = homesClientDistanceContext(context, detail.current && disclosure.exactLocationVisible);
-  const comparison: HomesDistanceComparisonSummary = await homesDistanceComparison(clientContext, providers.routing, {
-    ...(options.now ? { now: options.now } : {}),
-    ...(options.routeFreshnessSeconds ? { freshnessSeconds: options.routeFreshnessSeconds } : {}),
-  });
-  const amenities: HomesNearbyAmenitiesResult = await homesNearbyAmenities(
-    {
-      tenantId: scope.tenantId,
-      matchId,
-      listingId: detail.listingId,
-      areaLabel,
-      distanceBasis: clientContext.distanceBasis,
-      ...(clientContext.listingLatitude !== undefined ? { listingLatitude: clientContext.listingLatitude } : {}),
-      ...(clientContext.listingLongitude !== undefined ? { listingLongitude: clientContext.listingLongitude } : {}),
-    },
-    providers.amenities,
-    {
-      ...(options.now ? { now: options.now } : {}),
-      ...(options.amenityRadiusMeters ? { radiusMeters: options.amenityRadiusMeters } : {}),
-      ...(options.amenityLimit ? { limit: options.amenityLimit } : {}),
-      ...(options.amenityFreshnessSeconds ? { freshnessSeconds: options.amenityFreshnessSeconds } : {}),
-    },
-  );
+  const travel = await readTravel(clientContext, areaLabel);
 
   const mediaPreferenceMode = await homesMediaPreferenceMode(db, scope);
   const media = await homesApprovedMedia(db, scope, detail.listingId);
-  const approvedMedia = await homesApprovedMediaProjection(db, scope, matchId, detail.listingId, row.listing_route_id, media, mediaPreferenceMode, options.env);
+  const approvedMedia = await homesApprovedMediaProjection(db, scope, matchId, detail.listingId, row.listing_route_id, media, mediaPreferenceMode, env);
 
 
   return {
@@ -152,8 +174,7 @@ export async function homesApartmentDetailProjection(
     matchedPhotoPermission: media.photosAllowed,
     matchedVideoPermission: media.videosAllowed,
     approvedMedia,
-    distanceComparison: { ...comparison, matchId, subscriptionId: comparison.subscriptionId },
-    nearbyAmenities: amenities,
+    ...travel,
     privacyBoundary: {
       exactCoordinatesWithheld: true,
       contact: disclosure.contact,
