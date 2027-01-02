@@ -460,9 +460,13 @@ export async function addHomesListingMedia(
   const validated = validateHomesMedia(input.file);
   const id = randomUUID();
   const storageKey = `homes/${safePathPart(input.tenantId)}/listings/${input.listingId}/${id}${validated.extension}`;
+  // Recorded before it is stored: a store that fails may still arrive. No cleanup takes the record in the first minute.
+  await db.execute("INSERT INTO homes_media_cleanup (storage_key,tenant_id,media_id,created_at) VALUES ($1,$2,$3,$4)", [storageKey, input.tenantId, id, new Date(Date.now() + 60_000).toISOString()]);
   await storage.put(storageKey, { contentType: validated.contentType, data: input.file.data });
   try {
     const listing = await mutateDraft(db, input, "listing_media_added", async (transaction, current, now) => {
+      const kept = await transaction.execute("DELETE FROM homes_media_cleanup WHERE storage_key=$1", [storageKey]);
+      if (kept.changes !== 1) throw new Error("The upload took too long. Send the file again.");
       await transaction.execute(
         `INSERT INTO homes_listing_media (
           id, tenant_id, listing_id, owner_participant_id, classification, media_type, status, provider,
@@ -483,7 +487,7 @@ export async function addHomesListingMedia(
     if (!media) throw new Error("Homes media persistence did not complete.");
     return { listing, media: mapMedia(media), duplicate: false };
   } catch (error) {
-    await storage.remove(storageKey).catch(() => undefined);
+    await storage.remove(storageKey).then(() => db.execute("DELETE FROM homes_media_cleanup WHERE storage_key=$1", [storageKey])).catch(() => undefined);
     throw error;
   }
 }

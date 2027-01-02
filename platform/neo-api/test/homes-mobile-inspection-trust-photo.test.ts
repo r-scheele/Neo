@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { openTestDatabase, runMigrations } from "../src/shared/db";
-import type { UploadStorage } from "../src/shared/uploads";
+import { UploadStorageTimeoutError, type UploadStorage } from "../src/shared/uploads";
 import { getOrCreateHomesParticipant } from "../src/homes/homes-listings";
 import { safePhoto } from "../src/homes/homes-media-variants";
 import { drainInspectionPhotoCleanup, cancelInspectionBooking, confirmInspectionBooking, requestInspection, resolveInspectionActor, submitInspectionEvidence, readInspectionEvidencePhoto, submitInspectionReport } from "../src/homes/mobile-inspection-trust/index";
@@ -88,6 +88,19 @@ test("new inspection photos persist privately with assigned inspector authority 
     assert.equal(objects.has(interrupted), false);
     assert.deepEqual(objects.get(row!.storage_key), safe);
     assert.equal((await db.query("SELECT * FROM homes_inspection_photo_cleanup")).length, 0);
+    // An upload that times out may still arrive after the answer. Its record waits for a later cleanup.
+    let late = "";
+    const slow: UploadStorage = { ...storage, async put(key) { late = key; throw new UploadStorageTimeoutError(); } };
+    await assert.rejects(() => submitInspectionEvidence(db, inspector, { ...input, sourceEventId: "timed-out-upload" }, slow), UploadStorageTimeoutError);
+    objects.set(late, safe);
+    assert.deepEqual((await db.query("SELECT storage_key FROM homes_inspection_photo_cleanup")).map(record => record.storage_key), [late]);
+    await db.execute("INSERT INTO homes_inspection_photo_cleanup (storage_key,tenant_id,created_at) VALUES ('1',$1,$2),('2',$1,$2)", [TENANT, NOW]);
+    let removals = 0, tried = "";
+    await drainInspectionPhotoCleanup(db, { ...storage, async remove(key) { removals++; tried = key; throw new UploadStorageTimeoutError(); } }, 5, 0);
+    assert.equal(removals, 1, "one unanswered removal ends the round");
+    assert.notEqual((await db.queryOne<{ storage_key: string }>("SELECT storage_key FROM homes_inspection_photo_cleanup ORDER BY created_at LIMIT 1"))!.storage_key, tried, "the next round starts with another file");
+    await drainInspectionPhotoCleanup(db, storage, 5, 0);
+    assert.equal(objects.has(late), false);
     const beforeClosed = puts;
     await submitInspectionReport(db, inspector, { bookingId: booking.id, summary: "Fixture report", findings: "No real inspection", checklist: { condition: "Test only" }, sourceEventId: "photo-report", traceId: "test", now: booking.startsAt });
     await assert.rejects(() => submitInspectionEvidence(db, inspector, { ...input, sourceEventId: "late-upload" }, storage), /closed/i);

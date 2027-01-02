@@ -3,7 +3,7 @@ import type { RentalCostBreakdown } from "../homes-rental-costs";
 import { createHash, randomUUID } from "node:crypto";
 
 import type { AppDatabase } from "../../shared/db";
-import type { IncomingUploadFile, UploadStorage } from "../../shared/uploads";
+import { UploadStorageTimeoutError, type IncomingUploadFile, type UploadStorage } from "../../shared/uploads";
 import {
   addHomesListingMedia,
   HOMES_MAX_PHOTO_BYTES,
@@ -567,6 +567,11 @@ export async function removeHomesMobileListingMedia(
     if (!media) throw new HomesListingsError("not_found", "That media is not available in your listing.", 404);
     removedStorageKey = media.storage_key;
     if (media.status === "removed") return;
+    // Lets the cleanup remove the file when storage cannot do it now.
+    await transaction.execute(
+      "INSERT INTO homes_media_cleanup (storage_key,tenant_id,media_id,created_at) VALUES ($1,$2,$3,$4) ON CONFLICT DO NOTHING",
+      [media.storage_key, owner.tenantId, media.id, now],
+    );
     await transaction.execute(
       "UPDATE homes_listing_media SET status = 'removed', removed_at = $1 WHERE id = $2 AND tenant_id = $3 AND status <> 'removed'",
       [now, input.mediaId, owner.tenantId],
@@ -589,7 +594,15 @@ export async function removeHomesMobileListingMedia(
         sourceEventId, `mobile:${session.sessionId}`, JSON.stringify({ mediaId: input.mediaId }), now],
     );
   });
-  if (storage && removedStorageKey) await storage.remove(removedStorageKey);
+  if (storage && removedStorageKey) {
+    try {
+      await storage.remove(removedStorageKey);
+      await db.execute("DELETE FROM homes_media_cleanup WHERE storage_key=$1", [removedStorageKey]);
+    } catch (error) {
+      // The photo is removed from the listing. The cleanup removes the file later.
+      if (!(error instanceof UploadStorageTimeoutError)) throw error;
+    }
+  }
   const updated = await findOwnedListing(db, { tenantId: owner.tenantId, ownerParticipantId: owner.participantId, listingId: listing.id });
   return await buildOwnerView(db, session, owner.participantId, updated);
 }
