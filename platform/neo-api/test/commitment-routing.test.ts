@@ -499,7 +499,15 @@ test("signed planner hints can open a review but never grant consent", async t =
       ["No wahala, is that flat expensive?", offer("two bedroom flat, Lekki, up to ₦2,000,000 a year")], ["No, that is my friend's flat", /^So far I have: Lekki, up to ₦900,000 a year\. What apartment type/]],
     // An area Neo does not know or two amounts keep the offer as well.
     [[friend, offer("two bedroom flat, Lekki, up to ₦2,000,000 a year")], ["in gbogbonla", offer("two bedroom flat, gbogbonla, up to ₦2,000,000 a year")], ["1m or 2m", /^I can only check one yearly rent limit\. Should I look for this: two bedroom flat, gbogbonla, up to ₦2,000,000 a year\?$/]],
-    // The person's own home with a must-have waits for a yes too, whatever comes in between.
+    // Nothing said about the offer mixes with what the person gave before, also when it holds an amount.
+    [["3 bedroom flat in Ikeja", /What yearly rent limit/], [friend, offer("two bedroom flat, Lekki, up to ₦2,000,000 a year")], ["Is 1m too much for that flat?", offer("two bedroom flat, Lekki, up to ₦2,000,000 a year")], ["My rent is 500k", offer("two bedroom flat, Lekki, up to ₦2,000,000 a year")],
+      ["No, 2m is what my friend pays for that flat", /^So far I have: 3 bedroom flat, Ikeja\. What yearly rent limit/]],
+    [[friend, /\?$/], ["Yes, find me that flat", offer("two bedroom flat, Lekki, up to ₦2,000,000 a year")], ["Nope, not that flat", /^What area, apartment type and yearly rent limit/]],
+    // An area Neo asked about before the offer is still asked about after it.
+    [["two bedroom flat in gbogbonla", /Is “gbogbonla” the area\?$/], ["the house rent is 500k", offer("two bedroom flat, up to ₦500,000 a year")], ["Is that flat expensive?", offer("two bedroom flat, up to ₦500,000 a year")], ["No", /Is “gbogbonla” the area\?$/], ["No", /^So far I have: two bedroom flat\. What area/]],
+    // One no is enough when the offer is the person's own home.
+    [["I need a two bedroom flat in Lekki, 900k a year, must have parking", /Should I search without that\?$/], ["Is that flat expensive?", offer("two bedroom flat, Lekki, up to ₦900,000 a year")], ["No", /^Okay\. I didn’t search, and nothing was saved\.$/]],
+    // The person's own home with a must-have waits for a yes too, through a correction, an aside or another offer.
     [["I need a two bedroom flat in Lekki, 900k a year, must have parking", /Should I search without that\?$/], ["Change the area", /^Should I look for this: two bedroom flat, Lekki, up to ₦900,000 a year\?$/], ["Lekki, 1m", offer("two bedroom flat, Lekki, up to ₦1,000,000 a year")], ["in Gbogbonla", offer("two bedroom flat, Gbogbonla, up to ₦1,000,000 a year")], ["No", /Should I search for this\?$/],
       [friend, offer("two bedroom flat, Lekki, up to ₦2,000,000 a year")], ["No, that is my friend's flat", /^Should I look for this: two bedroom flat, Lekki, up to ₦900,000 a year\?$/], ["Change the area", offer("two bedroom flat, Lekki, up to ₦900,000 a year")]],
     [["3 bedroom flat in Lekki", /What yearly rent limit/], [friend, offer("two bedroom flat, Lekki, up to ₦2,000,000 a year")], ["No, that is my friend's flat", /^So far I have: 3 bedroom flat, Lekki\. What yearly rent limit/]],
