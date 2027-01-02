@@ -81,7 +81,7 @@ import { isWatchRequest, outsideShopIntent, outsideShopTurn } from "./outside-sh
 import { asksForPriceWatch, handlePriceWatchTap, isPriceWatchControl, offerPriceWatch } from "./price-watch";
 import { listingIntent as ownListingIntent, listingView } from "./listing-view";
 import { privateSale, saleAction, saleFollowUp, saleFields, saleDescription, type SalePhoto } from "./private-sale";
-import { reminderReviewCancel, taskConversation } from "./task-conversation";
+import { REMINDER_WAITING, reminderReviewCancel, reminderWaiting, taskConversation } from "./task-conversation";
 import { presentPrivateReply } from "./private-presentation";
 import { asksAboutPhoto, recentPhoto } from "./shopping-photo-reference";
 import { expired as expiredPrivateReply, openItemsFor, preparePrivateTurn, privateRouteAllowed, verifiedPrivateHomesRoute, type PrivateTurnOptions } from "./private-turn";
@@ -450,6 +450,8 @@ function decidedPlan(decision: ReturnType<typeof nativeDecision>, input: Convers
     plannerTurn: decision.turn };
 }
 
+const PLANNER_TURNS_KEPT_MS = 3 * 24 * 60 * 60_000;
+
 function buildPlanner(config: OpenAiConversationPlannerConfig, native: boolean): ConversationPlanner {
   const fields = (input: ConversationPlannerInput) => plannerFormat(input).schema.properties;
   return { usesRecentHistory: native, usesSavedRecords: native, ...createOpenAiConversationPlannerProvider(config, native ? {
@@ -465,6 +467,8 @@ function buildPlanner(config: OpenAiConversationPlannerConfig, native: boolean):
           || (plan.savedRecord?.kind === "home_search" && plan.savedRecord.operation === "revise" && homes.length === 1);
         return needsDetails && plannerCapabilities(input).includes("homes") ? { input: { ...input, decided: plan } } : { plan };
       },
+      // The decision already stands, so losing the details costs only the details.
+      fallback: input => input.decided,
     },
     payload: (model, input) => nativePayload(model, input, askedFor(input), fields(input)),
     interpret: (output, input) => {
@@ -910,12 +914,13 @@ export async function ingestWhatsAppWebhook(
     const kinds = ["home_search", "reminder", "listing", ...(input.savedRequestsEnabled ? ["item_request" as const] : [])] as const;
     return savedRecords = await loadSavedRecords(db, savedRecordScope!, kinds);
   };
+  let listedRecords: TurnContinuityScope | undefined;
   let openedRecord: { scope: TurnContinuityScope; target: NonNullable<Parameters<typeof recordTurnOutcome>[2]["target"]> } | undefined;
   const inputForPlan = async () => {
     if (existingSession) plannerInput.neoAsked = await askedBecauseUnclear(db, existingSession.id, now);
     if (privateEnabled && homesHere) plannerInput.openItems = await (openItems ??= openItemsFor(db, event, now, homesHere, { sessionId: existingSession?.id, inboundEventId: input.inboxEvent?.id }));
     const saved = await readSavedRecords();
-    const memory = conversationPlanner.usesSavedRecords && existingSession ? readChatMetadata(existingSession).plannerTurns : undefined;
+    const memory = conversationPlanner.usesSavedRecords && existingSession && !event.forwarded ? rememberedTurns(readChatMetadata(existingSession), now) : undefined;
     // Keep history and records off the shared input recorded for replay.
     return conversationPlanner.usesRecentHistory ? { ...plannerInput, recent: nativeRecent(await readHistory()),
       ...(saved && { savedRecords: saved.records }), ...(memory && { earlierTurns: memory.lines, lastRecord: memory.last }) } : plannerInput;
@@ -1311,6 +1316,9 @@ export async function ingestWhatsAppWebhook(
       const phone = canonicalParticipantPhoneKeyOf(event.fromPhoneNumber);
       if (!phone || userId !== existingSession!.userId) return expiredPrivateReply("shopping");
       if (!choice && wanted === "reminders") {
+        if (await reminderWaiting(tx, { tenantId: route.tenantId, routeId: route.routeId, userId, now })) {
+          return { messageType: "text", body: REMINDER_WAITING };
+        }
         const list = await taskConversation(tx, { tenantId: route.tenantId, routeId: route.routeId, userId, now,
           context: canonicalEntryFromVerifiedRoute(route, phone, input.inboxEvent?.id)!, eventId: event.eventId, text: "show my reminders" });
         if (list) return presentPrivateReply("reminder", list);
@@ -1322,6 +1330,7 @@ export async function ingestWhatsAppWebhook(
       const shown = await savedRecordReply(tx, { event, scope: { ...scope, actorUserId: userId }, context: scope.context, userId, phone, loaded: loaded!, choice,
         focus, routeBinding: routeConversationIdentity ?? existingSession!.id, ownerEntry, listingTurn, alertsAvailable: Boolean(input.itemAlertsAvailable),
         deliveryAvailableAt: async dueAt => await input.reminderDeliveryAvailable?.(route, phone, dueAt, tx) === true });
+      if (shown.listed) listedRecords = { ...scope!, actorUserId: userId };
       if (shown.target) openedRecord = { scope: { ...scope, actorUserId: userId }, target: shown.target };
       return shown.message;
     };
@@ -3041,7 +3050,10 @@ export async function ingestWhatsAppWebhook(
       commerceState = previousCommerceState;
       outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider,
         await privateTurn(transaction, user.id, turnFocus), now);
-      if (openedRecord) nextMetadata = { ...metadata, turnContinuity: recordTurnOutcome(openedRecord.scope, metadata.turnContinuity,
+      // With Commerce off `metadata` is empty, and the earlier pointers are only on the session.
+      const pointers = metadata.turnContinuity ?? readChatMetadata(session).turnContinuity;
+      if (listedRecords) nextMetadata = { ...metadata, turnContinuity: recordTurnOutcome(listedRecords, pointers, { capability: "reminder", outcome: "switched" }) };
+      if (openedRecord) nextMetadata = { ...metadata, turnContinuity: recordTurnOutcome(openedRecord.scope, pointers,
         { capability: openedRecord.target.kind, outcome: "shown", target: openedRecord.target }) };
       // Delivery, retries and a text fallback keep this column, so a later quote can be matched to what the message showed.
       if (turnFocus.shows?.length) await transaction.execute(
@@ -3771,11 +3783,11 @@ export async function ingestWhatsAppWebhook(
     });
     commerceState.focus = turnFocus.next;
     nextMetadata = commerceEnabled ? { ...nextMetadata, commerceState }
-      : openedRecord ? { ...storedMetadata, turnContinuity: nextMetadata.turnContinuity } : storedMetadata;
+      : openedRecord || listedRecords ? { ...storedMetadata, turnContinuity: nextMetadata.turnContinuity } : storedMetadata;
     const plannerTurn = planned.plannerTurn;
     // What the planner decided this turn, so the next decision can read “that one” the same way.
-    if (plannerTurn) nextMetadata = { ...nextMetadata, plannerTurns: { last: plannerTurn.last,
-      lines: [...(nextMetadata.plannerTurns?.lines ?? storedMetadata.plannerTurns?.lines ?? []), plannerTurn.line].slice(-6) } };
+    if (plannerTurn) nextMetadata = { ...nextMetadata, plannerTurns: { last: plannerTurn.last, at: now,
+      lines: [...(rememberedTurns(storedMetadata, now)?.lines ?? []), plannerTurn.line].slice(-6) } };
     if (!commerceEnabled) {
       roleContext = "unknown";
       // A paused checkout must still accept its receipt after Commerce is switched back on.
@@ -3884,8 +3896,7 @@ export async function ingestWhatsAppWebhook(
           catalogueCart: Boolean(event.catalogOrder),
           flowType: event.flowResponse?.flow_type,
         },
-        plannerInput: { ...plannerInput, openItems: undefined, session: plannerInput.session && { ...plannerInput.session,
-          metadata: { ...(plannerInput.session.metadata as ChatMetadata | undefined), plannerTurns: undefined } } },
+        plannerInput: { ...plannerInput, openItems: undefined },
       },
       planner: {
         proposedOutput: { ...planned, openItem: undefined, savedRecord: undefined, plannerTurn: undefined, showSaved: undefined },
@@ -10197,8 +10208,14 @@ function isInactiveConversation(lastMessageAt: string, now: string): boolean {
 }
 
 /** What the planner may see of the stored chat: never which photo the person sent. */
+function rememberedTurns(metadata: ChatMetadata, now: string) {
+  const turns = metadata.plannerTurns;
+  return turns && Date.parse(now) - Date.parse(turns.at) < PLANNER_TURNS_KEPT_MS ? turns : undefined;
+}
+
 function metadataForPlanning(metadata: ChatMetadata): ChatMetadata {
-  const { pendingItemPhoto, ...rest } = withoutBoundChoiceState(metadata);
+  // Record pointers and Native's memory never reach a planner's session input or a replay record.
+  const { pendingItemPhoto, turnContinuity, plannerTurns, ...rest } = withoutBoundChoiceState(metadata);
   return rest;
 }
 

@@ -49,6 +49,13 @@ async function current(db: AppDatabase, t: Turn) {
 }
 const reviewChoiceId = (id: string, index: number) => "rt:" + id + ":" + index;
 
+export const REMINDER_WAITING = "You still have a reminder waiting to be saved. Confirm or cancel it first. Nothing was changed.";
+
+/** A new card replaces the one waiting for a yes, so a model's choice must not open another over an unsaved reminder. */
+export async function reminderWaiting(db: AppDatabase, actor: Turn): Promise<boolean> {
+  return Boolean((await current(db, actor))?.confirmation.payload.options.some(option => option.title === "Confirm reminder"));
+}
+
 /** A delayed rejection must never offer typed actions from a different review or task version. */
 export async function reminderFallbackText(db: AppDatabase, tenantId: string, routeId: string | undefined,
   phone: string, body: string, choices: { id: string; title: string }[]): Promise<string> {

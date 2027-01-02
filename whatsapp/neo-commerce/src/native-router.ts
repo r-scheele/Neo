@@ -114,7 +114,14 @@ function recordChoice(args: Fields, input: ConversationPlannerInput): SavedRecor
   const picked = args.record;
   const matches = input.savedRecords?.filter(record => option(record) === picked) ?? [];
   if (!operation || !(matches.length || picked === UNCLEAR || (picked === LAST && input.lastRecord))) throw new Error("Invalid Native choice");
-  if (picked === LAST) return { operation, focus: true };
+  // “That one” is the record this request named to the model, so the two can never differ.
+  if (picked === LAST) {
+    // Every reminder reads the same to the model; which one was opened is looked up when the card is.
+    if (input.lastRecord === "a reminder") return { operation, kind: "reminder", focus: true };
+    const meant = input.savedRecords?.filter(record => option(record) === input.lastRecord) ?? [];
+    if (!meant[0]) return { operation, id: "gone" };
+    return meant.length === 1 ? { operation, kind: meant[0].kind, id: meant[0].id } : { operation, kind: meant[0].kind, words: meant[0].label };
+  }
   const record = matches[0];
   if (!record) return { operation };
   if (record.kind !== "reminder") {

@@ -423,7 +423,7 @@ export type SavedRecordChoice = {
 };
 
 /** What Native's first decision remembers of a chat: its last few choices, and the record “it” can mean. */
-export type PlannerTurns = { lines: readonly string[]; last?: string };
+export type PlannerTurns = { lines: readonly string[]; last?: string; at: string };
 
 export type ConversationPlannerInput = {
   body?: string;

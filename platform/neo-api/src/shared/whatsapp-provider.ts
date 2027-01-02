@@ -351,7 +351,7 @@ export function createOpenAiJsonPlannerTransport(config: OpenAiConversationPlann
     throw new Error("OpenAI conversation planner exhausted its retry policy.");
   };
 
-  return { model, maximumAttempts, generate };
+  return { model, maximumAttempts, generate, limitMs: requestTimeoutMs * PLANNER_TOTAL_LIMIT_FACTOR };
 }
 
 /** A small first request that either settles the plan or narrows what the second one is asked for. */
@@ -360,10 +360,12 @@ export type PlannerFirstStep = {
   payload: (model: string, input: ConversationPlannerInput) => unknown | undefined;
   next: (output: Record<string, unknown>, input: ConversationPlannerInput) =>
     { plan: ConversationPlan } | { input: ConversationPlannerInput };
+  /** The plan that stands when the second request fails. */
+  fallback?: (input: ConversationPlannerInput) => ConversationPlan | undefined;
 };
 
 export function createOpenAiConversationPlannerProvider(config: OpenAiConversationPlannerConfig, bindings: { first?: PlannerFirstStep; payload: (model: string, input: ConversationPlannerInput) => unknown; interpret: (output: Record<string, unknown>, input: ConversationPlannerInput) => ConversationPlan; promptVersion: string; schemaVersion: string }): ConversationPlanner {
-  const { model, maximumAttempts, generate } = createOpenAiJsonPlannerTransport(config);
+  const { model, maximumAttempts, generate, limitMs } = createOpenAiJsonPlannerTransport(config);
   const capturePlan = async (input: ConversationPlannerInput): Promise<ConversationPlannerCapture> => {
     // Replay capture comes straight here with the stored body, so the webhook's own guard does not cover it.
     if (isWithheldMessage(input.body)) {
@@ -373,6 +375,7 @@ export function createOpenAiConversationPlannerProvider(config: OpenAiConversati
     }
     const first = bindings.first;
     const skips = !first || first.payload(model, input) === undefined;
+    const startedAt = performance.now();
     const opening = skips ? undefined : await generate((model) => first.payload(model, input));
     const step = opening && first!.next(opening.proposedOutput, input);
     if (step && "plan" in step) {
@@ -380,14 +383,23 @@ export function createOpenAiConversationPlannerProvider(config: OpenAiConversati
         effectiveOutput: { ...step.plan, providerResponseId: opening.providerResponseId, providerUsage: opening.providerUsage } };
     }
     const asked = step ? step.input : input;
-    const { proposedOutput, providerResponseId, providerUsage: answered } = await generate((model) => bindings.payload(model, asked));
-    const providerUsage = opening ? addedUsage(opening.providerUsage, answered) : answered;
-    return {
-      proposedOutput,
-      effectiveOutput: { ...bindings.interpret(proposedOutput, asked), providerResponseId, providerUsage },
-      providerResponseId,
-      providerUsage,
-    };
+    try {
+      // Both requests share one request's time limit, so a turn cannot outlast the claim on its message.
+      const signal = opening && AbortSignal.timeout(Math.max(1, Math.round(limitMs - (performance.now() - startedAt))));
+      const { proposedOutput, providerResponseId, providerUsage: answered } = await generate((model) => bindings.payload(model, asked), signal);
+      const providerUsage = opening ? addedUsage(opening.providerUsage, answered) : answered;
+      return {
+        proposedOutput,
+        effectiveOutput: { ...bindings.interpret(proposedOutput, asked), providerResponseId, providerUsage },
+        providerResponseId,
+        providerUsage,
+      };
+    } catch (error) {
+      const kept = opening && first!.fallback?.(asked);
+      if (!kept) throw error;
+      return { proposedOutput: opening.proposedOutput, providerResponseId: opening.providerResponseId, providerUsage: opening.providerUsage,
+        effectiveOutput: { ...kept, providerResponseId: opening.providerResponseId, providerUsage: opening.providerUsage } };
+    }
   };
   return {
     name: "openai",

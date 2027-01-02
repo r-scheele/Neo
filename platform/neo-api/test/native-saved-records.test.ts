@@ -3,7 +3,8 @@ import assert from "node:assert/strict";
 import { createHmac, randomUUID } from "node:crypto";
 import test from "node:test";
 import { createNativeConversationPlanner } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
-import { openTestDatabase, runMigrations } from "../src/shared/db";
+import { loadSavedRecords } from "../../../whatsapp/neo-commerce/src/saved-record-turn";
+import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 import { runDurableWorkerOnce } from "../src/shared/durable-queue";
 import { mockPaymentProvider } from "../src/shared/payments";
 import { createChannelRouteDirectory, defineChannelRoute } from "../src/shared/platform/channel-routing";
@@ -49,7 +50,11 @@ test("Native picks a saved record in one request and never accepts one it was no
   call = pick("a reminder", "complete", "the medicine");
   assert.deepEqual((await planner.plan(input)).savedRecord, { operation: "complete", kind: "reminder", words: "medicine" });
   call = pick("the one just discussed", "pause");
-  assert.deepEqual((await planner.plan({ ...input, lastRecord: "a reminder" })).savedRecord, { operation: "pause", focus: true });
+  assert.deepEqual((await planner.plan({ ...input, lastRecord: "a reminder" })).savedRecord, { operation: "pause", kind: "reminder", focus: true });
+  // “That one” is the record the request named, and one no longer listed is not swapped for another.
+  assert.deepEqual((await planner.plan({ ...input, lastRecord: "home search: 2 bedroom in Lekki" })).savedRecord,
+    { operation: "pause", kind: "home_search", id: "record_1" });
+  assert.deepEqual((await planner.plan({ ...input, lastRecord: "home search: Ikoyi" })).savedRecord, { operation: "pause", id: "gone" });
 
   for (call of [pick("home search: Ajah", "show"), pick("the one just discussed", "show"), pick("a reminder", "delete"),
     ["track_order"] as [string]]) {
@@ -74,6 +79,43 @@ test("Native reads a home change once more for its details, without changing the
   assert.deepEqual(asked, ["decision", "neo_native_route", "decision", "neo_native_route"]);
 });
 
+test("a change the safety rules read differently opens no record", async t => {
+  fakeModel(t, () => pick("home search: 2 bedroom in Lekki", "show"));
+  for (const body of ["Delete my data"]) {
+    const plan = await native().plan({ ...input, body });
+    assert.equal(plan.savedRecord, undefined, body);
+  }
+  const off = await Promise.resolve(native().plan({ ...input, offered: offered.filter(id => id !== "activities") })).catch(() => undefined);
+  assert.equal(off?.savedRecord, undefined);
+});
+
+test("the two requests add their usage, and a failed second one keeps the decision", async t => {
+  let fail = false;
+  t.mock.method(globalThis, "fetch", async (_url: string, init: RequestInit) => {
+    const request = JSON.parse(String(init.body)), usage = { input_tokens: 100, output_tokens: 10, total_tokens: 110 };
+    if (request.tools) return Response.json({ usage, output: [{ type: "function_call", name: "use_saved_record",
+      arguments: JSON.stringify({ record: "home search: 2 bedroom in Lekki", words: "", operation: "revise" }) }] });
+    if (fail) return new Response("no", { status: 500 });
+    return Response.json({ usage, output_text: JSON.stringify({ understood: false, decision: { name: "homes", args: { confidence: 0.9,
+      language: "en-NG", clarificationQuestion: "", purpose: "stop_home", openItem: "saved_home", extractedEntities: { productQuery: "",
+        productId: "", colour: "", size: "", quantity: 0, location: "Yaba", deliveryTiming: "", minimumPriceNaira: 0,
+        maximumPriceNaira: 0, orderReference: "", otherWishes: "", requestedVariants: [] } } } }) });
+  });
+  const both = await native().plan(input);
+  assert.match(JSON.stringify(both.providerUsage), /220/);
+  fail = true;
+  const kept = await native().plan(input);
+  assert.equal(kept.savedRecord?.id, "record_1");
+  assert.match(JSON.stringify(kept.providerUsage), /110/);
+});
+
+test("a record read that fails leaves the turn without records", async t => {
+  t.mock.method(console, "warn", () => {});
+  const broken = () => { throw new Error("database unavailable"); };
+  const db = { transaction: broken, query: broken, queryOne: broken, execute: broken } as unknown as AppDatabase;
+  assert.equal(await loadSavedRecords(db, { context: {} as never, chatSessionId: "s", now: new Date().toISOString() }, ["reminder"]), undefined);
+});
+
 test("signed Native turns open the sender's own records without changing them", async t => {
   const db = openTestDatabase();
   t.after(() => db.close());
@@ -88,13 +130,14 @@ test("signed Native turns open the sender's own records without changing them", 
   });
   const planner = createNativeConversationPlanner({ apiKey: "test", baseUrl: "https://model.invalid", maximumAttempts: 1 });
   let want: { kind: string; operation: string; words?: string } | undefined;
-  const seen: string[] = [];
+  const seen: string[] = [], sessions: string[] = [];
   fakeModel(t, request => {
     const text = request.input[1].content as string;
     seen.push(text);
     const listed: string[] = request.tools[0].name === "use_saved_record" ? request.tools[0].parameters.properties.record.enum : [];
     if (want?.kind === "OVERVIEW") return ["show_saved", { what: want.operation === "show" ? "everything" : "reminders" }];
     const record = want && listed.find(value => value.startsWith(want!.kind));
+    sessions.push(JSON.stringify(request));
     return record ? pick(record, want!.operation, want!.words) : ["talk"];
   }, () => ({ understood: true, decision: { name: "conversation", args: { confidence: 0.99, clarificationQuestion: "", language: "en-NG",
     purpose: "answer", conversationalAct: "chat" } } }));
@@ -110,11 +153,11 @@ test("signed Native turns open the sender's own records without changing them", 
     homesBrowseTenantId: "neo-homes", savedRequestsEnabled: true,
   });
   const phone = "+2348019700093";
-  async function send(body: string) {
+  async function send(body: string, from = phone, extra: Record<string, unknown> = {}) {
     t.mock.timers.tick(1000);
     const eventId = randomUUID();
-    const rawBody = JSON.stringify({ eventId, providerMessageId: eventId, fromPhoneNumber: phone,
-      messageType: "text", body, occurredAt: new Date().toISOString(),
+    const rawBody = JSON.stringify({ eventId, providerMessageId: eventId, fromPhoneNumber: from,
+      messageType: "text", body, ...extra, occurredAt: new Date().toISOString(),
       channelAddress: { businessAccountId: route.accountId, phoneNumberId: route.addressId } });
     const receipt = await receiveWhatsAppCallback(db, {
       provider: mockWhatsAppProvider, rawBody, environment: "test", allowMockNotificationRoute: true,
@@ -170,7 +213,37 @@ test("signed Native turns open the sender's own records without changing them", 
   assert.match(seen.at(-1)!, /Just discussed: home search: /);
   assert.deepEqual(await states(), before);
 
+  // A forwarded message is given no records, and neither is anyone else.
+  await send("any luck with the kettle", phone, { forwarded: true });
+  assert.doesNotMatch(seen.at(-1)!, /blue kettle|a reminder \(|Just discussed|Earlier messages/);
+  const other = "+2348019700094";
+  await send("hello", other);
+  want = { kind: "request to find an item", operation: "show" };
+  assert.doesNotMatch(await send("any luck with the kettle", other), /Status: draft/);
+  assert.doesNotMatch(seen.at(-1)!, /kettle under|a reminder \(|2 bedroom|Just discussed/);
+
+  // The reminder's own card changes its version, and “that one” still finds it.
+  assert.match(await send("Remind me every day at 8pm to call the bank"), /Confirm reminder/);
+  want = { kind: "a reminder", operation: "show", words: "bank" };
+  assert.match(await send("and the other one"), /waiting to be saved/);
+  assert.match(await send("Confirm reminder"), /Reminder saved/);
+  want = { kind: "a reminder", operation: "show", words: "bank" };
+  assert.match(await send("the bank one"), /call the bank/i);
+  assert.match(await send("Pause reminder"), /call the bank · paused/i);
+  want = { kind: "the one just discussed", operation: "show" };
+  assert.match(await send("that one again"), /call the bank · paused/i);
+
+  // A day later the choices are still remembered; after three they are not.
+  t.mock.timers.tick(24 * 60 * 60_000);
+  want = undefined;
+  await send("which river is the longest in Africa", phone);
+  assert.match(seen.at(-1)!, /Earlier messages:/);
+  t.mock.timers.tick(4 * 24 * 60 * 60_000);
+  await send("and the second longest");
+  assert.doesNotMatch(seen.at(-1)!, /Earlier messages:|Just discussed/);
+
   assert.match(JSON.stringify(await db.query("SELECT * FROM chat_sessions")), /turnContinuity/);
   const replay = await db.query<{ row: string }>("SELECT row_to_json(e)::text AS row FROM conversation_replay_envelopes e");
-  assert.deepEqual(/.{80}(savedRecords|savedRecord\b|plannerTurn|earlierTurns|record_1\b).{80}/.exec(replay.map(r => r.row).join())?.[0], undefined);
+  assert.doesNotMatch(sessions.join(), /turnContinuity|plannerTurns|actorUserId/);
+  assert.deepEqual(/.{80}(savedRecords|savedRecord\b|plannerTurn|earlierTurns|turnContinuity|record_1\b).{80}/.exec(replay.map(r => r.row).join())?.[0], undefined);
 });

@@ -266,8 +266,12 @@ reads them from the live records, at most ten of a kind.
 - Opening a record shows its existing card, and any change keeps that card’s button and confirmation:
   the reminder card, the saved request card (pause, resume, cancel and found ask to confirm) or the
   listing detail. A home search is shown, and its card’s buttons change or stop it.
-- “That one” follows the record the decision last picked, and opens the record last opened this way for
-  up to three days. Records shown by other replies are not remembered yet.
+- “That one” is the record the decision was told it means: the last one it picked. For a reminder it is
+  the reminder last opened, and after a list of reminders Neo asks again. Records shown by other
+  replies are not remembered yet. Choice lines are used for three days.
+- While a new reminder waits for your yes, Neo does not open or list others over it.
+- If the home-details request fails, the first decision stands without the details. The two requests
+  share one request’s time limit.
 - Saved records and the choice are left out of replay records.
 
 Check for `neo-native-router-v3` and `neo-native-decision-v2` in planner records. Run

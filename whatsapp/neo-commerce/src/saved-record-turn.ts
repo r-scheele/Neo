@@ -8,7 +8,7 @@ import { listingView } from "./listing-view";
 import { presentPrivateReply } from "./private-presentation";
 import { reviewHomeFocus, type TurnFocus } from "./property-watch";
 import { handleSavedRequestTurn } from "./saved-requests";
-import { taskConversation } from "./task-conversation";
+import { REMINDER_WAITING, reminderWaiting, taskConversation } from "./task-conversation";
 import { readTurnRecords, resolveTurnTarget, type TurnContinuityScope, type TurnGoal, type TurnTarget } from "./turn-continuity";
 
 // The sender's saved records on one turn: what the planner may point at, and what opening one shows.
@@ -16,7 +16,8 @@ import { readTurnRecords, resolveTurnTarget, type TurnContinuityScope, type Turn
 
 const PER_KIND = 10;
 
-export type SavedRecords = { records: SavedRecord[]; targets: Map<string, TurnTarget> };
+/** `reminder` is the one last opened, as it is now. */
+export type SavedRecords = { records: SavedRecord[]; targets: Map<string, TurnTarget>; reminder?: TurnTarget };
 
 const safe = (label: string) => maskLongNumbers(redactedConversationHistory({
   recent: [{ from: "person", text: label.replace(/\S+@\S+/g, "[email]") }] }).recent[0]!.text);
@@ -28,6 +29,9 @@ export async function loadSavedRecords(db: AppDatabase, scope: TurnContinuitySco
     const snapshot = await readTurnRecords(db, scope);
     if (!snapshot) return;
     const records: SavedRecord[] = [], targets = new Map<string, TurnTarget>(), counts = new Map<string, number>();
+    const focus = snapshot.state.focus;
+    const pointer = focus?.target ?? (focus?.targets.length === 1 ? focus.targets[0] : undefined);
+    let reminder: TurnTarget | undefined;
     for (const candidate of snapshot.candidates) {
       const kind = kinds.find(value => value === candidate.kind);
       const count = counts.get(candidate.kind) ?? 0;
@@ -37,8 +41,10 @@ export async function loadSavedRecords(db: AppDatabase, scope: TurnContinuitySco
       // Reminder text is never given to a model.
       records.push({ id, kind, label: kind === "reminder" ? "a reminder" : safe(candidate.label), state: candidate.state });
       targets.set(id, { kind, id: candidate.id, revision: candidate.revision });
+      // By id alone: its version moves when its own card or a delivery changes it.
+      if (kind === "reminder" && pointer?.kind === kind && pointer.id === candidate.id) reminder = targets.get(id);
     }
-    return records.length ? { records, targets } : undefined;
+    return records.length ? { records, targets, ...(reminder && { reminder }) } : undefined;
   } catch (error) {
     console.warn("whatsapp.saved_records.unread", operationErrorMetadata(error));
     return;
@@ -67,19 +73,22 @@ const gone = "I couldn’t find that one any more. Nothing was changed.";
 const VIEWS: ReadonlyArray<SavedRecordChoice["operation"]> = ["show", "continue"];
 const REQUEST_ACTIONS = { show: "show", continue: "show", revise: "show", pause: "pause", resume: "resume", cancel: "cancel", complete: "fulfil" } as const;
 
-export async function savedRecordReply(tx: AppDatabase, turn: SavedRecordTurn): Promise<{ message: WhatsAppOutboundMessagePayload; target?: TurnTarget }> {
+export async function savedRecordReply(tx: AppDatabase, turn: SavedRecordTurn): Promise<{ message: WhatsAppOutboundMessagePayload; target?: TurnTarget; listed?: boolean }> {
   const { choice, loaded, scope, userId, event } = turn;
-  const picked = choice.id ? loaded.targets.get(choice.id) : undefined;
+  const picked = choice.id ? loaded.targets.get(choice.id) : choice.focus ? loaded.reminder : undefined;
   if (choice.id && !picked) return { message: text(gone) };
   const reference: TurnGoal["reference"] = picked ? { type: "selected", target: picked }
-    : choice.focus ? { type: "focus" }
     : choice.words ? { type: "named", kind: choice.kind, hint: choice.words } : { type: "none", kind: choice.kind };
+  if (choice.kind === "reminder" && await reminderWaiting(tx, { tenantId: scope.context.tenantId, routeId: scope.context.routeId, userId, now: scope.now })) {
+    return { message: text(REMINDER_WAITING) };
+  }
   const found = await resolveTurnTarget(tx, scope, { operation: choice.operation, reference });
   if (choice.kind === "reminder" && found.status !== "resolved") {
     // Neo can’t tell which one, so it lists them to choose from. The list changes nothing.
     const list = await taskConversation(tx, { tenantId: scope.context.tenantId, routeId: scope.context.routeId, userId, now: scope.now,
       context: turn.context, eventId: event.eventId, deliveryAvailableAt: turn.deliveryAvailableAt, text: "show my reminders" });
-    return { message: list ? presentPrivateReply("reminder", list) : text("Which reminder do you mean? Nothing was changed.") };
+    // After a list, “that one” no longer means the reminder opened before it.
+    return { listed: true, message: list ? presentPrivateReply("reminder", list) : text("Which reminder do you mean? Nothing was changed.") };
   }
   if (found.status === "ambiguous") {
     const names = found.options.join(" or ");
