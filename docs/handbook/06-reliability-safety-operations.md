@@ -279,8 +279,15 @@ else by now, so the run does not use it. A message that arrives while the last r
 A legal hold belongs to one request and one scope. A hold on the chat (`user:<id>`), the shopping records or the identity also covers what is
 added later. A hold on a file covers that file only, so a file added later needs its own hold. When a hold expires while the request is
 still open, the next run deletes what it kept. When the request is already completed, nothing happens until staff release the hold and run
-the request again. For a chat that run is not enough yet: the account no longer has the number, so incoming messages, queued replies and
-mentions that are stored by number stay, although the request says completed (issue #1129). Staff do not treat such a chat as deleted.
+the request again.
+
+A chat can stay under its hold after the account was erased. The identity step then does two things. It keeps the number and the time of
+the erasure on the waiting chat step (`erasedNumber` and `erasedAt` in `evidence_json`), until that step has erased the chat. And it
+takes the number off the kept chat, so the number's next owner starts a new chat instead of continuing in it. When the hold is released,
+the run deletes what is stored by number up to that time: incoming messages, queued replies and mentions. What came later belongs to the
+next owner and stays. An account that was erased under a chat hold by an older release has no such note: its run can say completed while
+messages stored by number remain, so an engineer checks that chat.
+
 Provider evidence is not asked for again: it covers what the provider held when staff reviewed it, so staff check the
 provider shortly before the run that finishes the request.
 

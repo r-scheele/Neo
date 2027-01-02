@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import test from "node:test";
 
+import { ingestWhatsAppWebhook } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
 import { createUser, getUser } from "../src/commerce/commerce";
 import { createDemandRequest, openDemandReview } from "../src/neo-core/demand-requests";
 import { createNeoTask } from "../src/neo-core/tasks";
@@ -27,6 +28,7 @@ import {
 import { SEARCH_ACTIONS } from "../src/homes/homes-searches";
 import { HOMES_CHAT_QUESTIONS } from "../src/shared/privacy-fulfilment";
 import { createPrivateUpload, findPrivateUpload, type UploadStorage } from "../src/shared/uploads";
+import { createMockWhatsAppSignature } from "../src/shared/whatsapp-provider";
 
 test("privacy review loads the same latest assessments as individual reads in one query", async (t) => {
   await withPrivacyDb(async (db) => {
@@ -567,7 +569,7 @@ for (const held of [false, true]) {
       };
       const left = async (userId: string, phone: string) => (await db.queryOne<Record<string, number>>(
         `SELECT (SELECT COUNT(*) FROM chat_sessions WHERE user_id = $1 OR phone_number = $2)::int AS sessions,
-          (SELECT COUNT(*) FROM message_events m JOIN chat_sessions s ON s.id = m.chat_session_id WHERE s.phone_number = $2)::int AS messages,
+          (SELECT COUNT(*) FROM message_events m JOIN chat_sessions s ON s.id = m.chat_session_id WHERE s.user_id = $1 OR s.phone_number = $2)::int AS messages,
           (SELECT COUNT(*) FROM inbox_events WHERE conversation_key = $2 OR position($2 in payload_json) > 0)::int AS inbox,
           (SELECT COUNT(*) FROM addresses WHERE user_id = $1 AND line_1 <> 'Redacted')::int AS addresses,
           (SELECT COUNT(*) FROM private_uploads WHERE owner_user_id = $1)::int AS uploads`, [userId, phone]))!;
@@ -758,6 +760,59 @@ for (const ended of ["released", "expired"]) {
       await recordPrivacyProviderFulfilmentEvidence(db, { actor: admin, taskId: provider.id, outcome: "deleted", providerReference: "case-3", notes: "Reviewed." });
       assert.equal(await review("2026-07-30T00:00:00.000Z"), "completed");
       assert.deepEqual(await left(), { chats: 0, tasks: 0, mentions: 0 });
+    });
+  });
+}
+
+// The account is gone while its chat is kept. `second`: another request erased it. `reused`: the number has a new owner, who writes to Neo.
+for (const [ended, second, reused] of [["released", false, true], ["expired", false, true], ["released", true, true], ["released", false, false]] as const) {
+  test(`a chat kept after the account was erased${second ? " by a second request" : ""} goes when its hold ${ended === "released" ? "is released" : "expired and is released"}${reused ? ", and the number’s next owner keeps theirs" : ""}`, async () => {
+    await withPrivacyDb(async (db) => {
+      const phone = "+2348011100016", friend = "+2348011100017", buyer = await createUser(db, { phoneNumber: phone, roles: ["buyer"], name: "Held Buyer" });
+      const admin = { actorType: "admin", actorId: (await createAdmin(db, "11")).id } as const;
+      await seedConversation(db, buyer.id, phone, "kept");
+      const message = (from: string, text: string, now: string) => receiveInboxEvent(db, { provider: "meta", eventType: "whatsapp_message", providerEventId: text, conversationKey: `commerce-primary:${from}`, payload: { from, text }, now });
+      const queue = (to: string, body: string, now: string) => enqueueOutboxCommand(db, { provider: "meta", orderingSequence: 1, commandType: "whatsapp.send_message", aggregateType: "conversation", aggregateId: `commerce-primary:${to}`,
+        payload: { message: { body, toPhoneNumber: to } }, idempotencyKey: body, now });
+      const before = "2026-07-28T00:00:00.000Z";
+      await message(phone, "old own", before); await message(friend, `old mention ${phone}`, before); await queue(phone, "old reply", before); await queue(friend, `old answer ${phone}`, before);
+      const stored = async () => (await db.query<{ text: string }>(`SELECT substring(payload_json from '"text":"([a-z ]+)') AS text FROM inbox_events WHERE payload_json <> '{}'
+        UNION ALL SELECT substring(canonical_payload_json from '"body":"([a-z ]+)') FROM outbox_commands WHERE command_type = 'whatsapp.send_message' AND canonical_payload_json ~ '"body":"(old|new) ' ORDER BY 1`)).map(row => row.text.trim());
+      const old = ["old answer", "old mention", "old own", "old reply"], fresh = reused ? ["new mention", "new own", "new reply"] : [];
+      const ask = async () => (await createPrivacyDeletionRequest(db, { userId: buyer.id, phoneNumber: phone })).request.id;
+      const review = async (requestId: string, now: string) => (await reviewPrivacyRequest(db, { actor: admin, requestId, status: "completed", notes: "Finish the deletion.", executionEnabled: true, uploadStorage: memoryStorage(), now })).status;
+      const hold = (requestId: string, category: "conversation_records" | "identity_profile", scopeReference: string) => applyPrivacyLegalHold(db, { actor: admin, requestId, category, legalBasis: "court_order", scopeReference, notes: "Keep it.",
+        now: "2026-07-28T00:30:00.000Z", expiresAt: ended === "expired" ? "2026-07-29T00:00:00.000Z" : undefined });
+      const release = async (...holds: { id: string }[]) => { for (const { id } of holds) await releasePrivacyLegalHold(db, { actor: admin, holdId: id, notes: "Ended.", now: "2026-07-30T00:00:00.000Z" }); };
+      const numbers = async () => Number((await db.queryOne<{ count: number }>(`SELECT (SELECT COUNT(*) FROM privacy_fulfilment_tasks WHERE position($1 in evidence_json) > 0)
+        + (SELECT COUNT(*) FROM privacy_fulfilment_task_events WHERE position($1 in evidence_json) > 0) AS count`, [phone]))!.count);
+
+      const one = await ask(), holds = [await hold(one, "conversation_records", `user:${buyer.id}`), ...(second ? [await hold(one, "identity_profile", buyer.id)] : [])];
+      assert.equal(await review(one, "2026-07-28T01:00:00.000Z"), "completed");
+      const two = second ? await ask() : undefined, other = two ? [await hold(two, "conversation_records", `user:${buyer.id}`)] : [];
+      if (two) assert.equal(await review(two, "2026-07-28T02:00:00.000Z"), "completed");
+      assert.deepEqual([await stored(), (await getUser(db, buyer.id))?.name ?? null, await numbers()], [old, null, second ? 2 : 1]);
+
+      if (reused) {
+        const rawBody = JSON.stringify({ eventId: "next-owner", providerMessageId: "next-owner", fromPhoneNumber: phone, messageType: "text", body: "Hello" });
+        const { session } = await ingestWhatsAppWebhook(db, { rawBody, signature: createMockWhatsAppSignature(rawBody) });
+        assert.notEqual(session.id, "privacy-session-kept", "the next owner does not continue in the kept chat");
+        const later = "2026-07-28T03:00:00.000Z";
+        await message(phone, "new own", later); await message(friend, `new mention ${phone}`, later); await queue(phone, "new reply", later);
+      }
+      const chats = async () => (await db.query<{ id: string; messages: number }>(`SELECT s.id, COUNT(m.id)::int AS messages FROM chat_sessions s LEFT JOIN message_events m ON m.chat_session_id = s.id GROUP BY s.id`))
+        .map(chat => chat.id === "privacy-session-kept" ? `kept ${chat.messages}` : "new").sort();
+      assert.deepEqual(await chats(), ["kept 1", ...(reused ? ["new"] : [])]);
+
+      await release(...holds);
+      assert.equal(await review(one, "2026-07-30T01:00:00.000Z"), "completed");
+      // The second request still has its own hold. A hold counts only for its own request today (issue #1124).
+      assert.deepEqual([await stored(), await chats(), await numbers()], [fresh, reused ? ["new"] : [], two ? 1 : 0]);
+      if (two) {
+        await release(...other);
+        assert.equal(await review(two, "2026-07-30T02:00:00.000Z"), "completed");
+        assert.deepEqual([await stored(), await numbers()], [fresh, 0]);
+      }
     });
   });
 }
