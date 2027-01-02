@@ -608,15 +608,15 @@ test("earlier messages keep sums of money and lose phone, account, card and ID n
   const kept = ["My budget for a phone is ₦150,000.", "Actually, increase it to ₦250,000.", "N150,000 or NGN 1,500,000.00", "155500 naira", "my budget is 150000", "budget 155500",
     "make it 250000", "a phone for 150000", "no more than 150000", "between 150000 and 250000", "₦150,000-250,000", "150,000, 200,000 or 250,000", "iPhone 13, 350,000", "iPhone 13 350,000",
     "₦350,000, 2 bedrooms, 3 baths", "Budget ₦250,000, 128GB please", "₦150,000 + 5000 delivery", "₦120,000,000, 5 bedrooms", "₦1,500,000,000", "Order total ₦185,500", "#150,000", "$150,000",
-    "Budget ₦1,250,000 128GB please", "My budget is ₦150000-250000", "budget 150000 to 250000", "I want to order a phone at 150,000", "₦250,000 no wahala", "Budget: *₦250,000*"];
+    "Budget ₦1,250,000 128GB please", "My budget is ₦150000-250000", "budget 150000 to 250000", "I want to order a phone at 150,000", "₦250,000 no wahala", "Budget: *₦250,000*", "budget #150000"];
   for (const text of kept) assert.equal(earlier(text), text);
   const hidden = {
     phones: ["08031234567", "0803 123 4567", "+2348031234000", "8031234000", "803 123 4000", "+234(803)150,000", "01 7741000", "+234 1 7741000", "call me on 7741000", "80 31234000", "0803 150,000",
       "₦08031234567", "₦8031234567", "₦803 123 4567", "₦803,123,4567", "budget 08031234567", "08031234567 naira", "make it 08031234567", "٠٨٠٣١٢٣٤٥٦٧", "Call ٠١ 7741000"],
     accounts: ["my account is 2001234000", "2,001,500,000", "2,001,500,000 naira", "N2001234567", "Bank account: 20 12345000", "account 20-12345000", "account: 123456000", "4000 0000 0000 0000", "card 5399 8312 3400 0000",
       "Account number: ₦2,001,234,567", "wallet ID 1234567"],
-    ids: ["BVN 22212345678", "NIN 12345678000", "BVN 22 123,456,789", "ID: N12345678", "N12345678", "ID 7741000", "Order no 482000", "NEO-20261226-482913", "My order number is below: 482913", "Order number: *N482913*"],
-    codes: ["code 482913", "code 482000", "482000", "482000 is your verification code", "OTP 482,913", "482,913 is your OTP", "your OTP for Neo is 482,913", "Your verification code is below:\n482913", "Your code is below:\n482,913"],
+    ids: ["BVN 22212345678", "NIN 12345678000", "BVN 22 123,456,789", "ID: N12345678", "N12345678", "ID 7741000", "Order no 482000", "NEO-20261226-482913", "My order number is below: 482913", "Order number: *N482913*", "N482913 is my staff ID"],
+    codes: ["code 482913", "code 482000", "482000", "482000 is your verification code", "OTP 482,913", "482,913 is your OTP", "your OTP for Neo is 482,913", "Your verification code is below:\n482913", "Your code is below:\n482,913", "The code was wrong, make it 482913"],
   };
   for (const text of Object.values(hidden).flat()) {
     assert.ok(earlier(text).replace(/\P{Nd}/gu, "").length < 6, `${text} became ${earlier(text)}`);

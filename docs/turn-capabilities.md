@@ -94,7 +94,8 @@ become `[number]`. That hides phone, account, card, BVN, NIN and order numbers a
 budget somebody stated or corrected earlier. The rule is `maskLongNumbers` in `platform/neo-api/src/shared/number-mask.ts`.
 
 Hiding is the default. A number stays only when it is written as money: after ₦, $, £, €, N or NGN, before "naira", grouped with commas as in
-`150,000`, or straight after words such as "budget", "price", "up to" or "make it". After "for", it must be a round figure, as in "a phone for 150000".
+`150,000`, or straight after a word such as "budget" or "price". After looser words such as "for", "up to" or "make it", it must be a round
+figure, as in "a phone for 150000".
 
 Unless it has a currency sign and commas, such a number is still hidden when it starts with 0, follows a "+", has ten or more digits with those
 beside it, or has a word such as "code", "account", "ID" or "number" shortly before or right after it.
