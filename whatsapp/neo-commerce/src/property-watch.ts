@@ -24,7 +24,8 @@ export type TurnFocus = { sessionId: string; current?: ConversationFocus; next?:
   /** The private workflow that answered this turn. */
   answeredBy?: "property" | "reminder" };
 /** `item`: the open item it is about, as named in `openItemsFor`. `rent`: the most for a year, in kobo. `others`: anything else they want in the home. */
-export type HomeChange = { item?: string; area?: string; kind?: string; rent?: number; others?: string };
+/** `starts`: a home that is not open yet. */
+export type HomeChange = { starts?: true; item?: string; area?: string; kind?: string; rent?: number; others?: string };
 type Turn = {
   focus?: TurnFocus;
   inboundEventId?: string;
@@ -285,7 +286,8 @@ const listed = new Intl.ListFormat("en-GB");
 function missingDetails(given: HomeDetails) {
   return [!given.areaLabel && "area", !given.apartmentType && "apartment type", !given.maxRentMinorUnits && "yearly rent limit"].filter(part => typeof part === "string");
 }
-const yes = /^(?:yes|yeah|yep|correct|sure|ok|okay|that['’]?s right)(?:[\s,]+(?:please|pls|abeg|it is|o|sir|ma|thanks|thank you))*[\s.!]*$/i, no = /^(?:no|nope)(?:,? (?:please|thanks|thank you))?[.!]*$/i;
+// “Ok thanks” may only be polite, so it is not a yes.
+const yes = /^(?!ok(?:ay)?\b.*\bthank)(?:yes|yeah|yep|correct|sure|ok|okay|that['’]?s right)(?:[\s,]+(?:please|pls|abeg|it is|o|sir|ma|thanks|thank you))*[\s.!]*$/i, no = /^(?:no|nope)(?:,? (?:please|thanks|thank you))?[.!]*$/i;
 const yesButton = (token: string) => ({ title: "Yes", id: "pw:" + hash(token, "Yes").slice(0, 32) });
 /** “50k a month” right after Neo asked is about the home too, and gets the answer that only yearly rent can be checked. */
 const shorterRent = (text: string, now: string | undefined) => unsupportedRent(text) && !!readHomesDetails(text.replace(shortPeriod, ""), now)?.maxRentMinorUnits;
@@ -301,13 +303,16 @@ async function justAsked(db: AppDatabase, input: Pick<Intent, "focus" | "inbound
 
 /** The open question whether to stop looking, when this message answers it, and the answer. A typed answer counts only right after the question. */
 async function stopAnswered(db: AppDatabase, input: Intent | Turn, userId: string) {
-  const text = input.text?.trim().replace(/[.!]$/, "").toLowerCase() ?? "";
-  if (input.choiceId ? !input.choiceId.startsWith("pw:stop:") : !yes.test(text) && !no.test(text) && !/^(?:stop|only|pause|keep) /.test(text)) return;
+  // “Yes, stop looking please” is the answer “Stop looking”.
+  const text = input.text?.trim().toLowerCase().replace(/[.!]+$/, "").replace(/,? (?:please|pls|abeg)$/, "").replace(/^(?:yes|yeah|yep),? (?=stop\b|both$)/, "") ?? "";
+  const agreed = text === "stop" && !/^stop\b/i.test(input.text!.trim());
+  if (input.choiceId ? !input.choiceId.startsWith("pw:stop:") : !agreed && !yes.test(text) && !no.test(text) && !/^(?:both$|(?:stop|only|pause|keep) )/.test(text)) return;
   const question = await findOpenDomainConfirmation(db, stopHome, stopScope(input, userId));
   if (!question || question.confirmation.expiresAt <= (input.now ?? new Date().toISOString())) return;
   const { search, other } = question.confirmation.payload, one = !(search && other);
   const button = stopButtons(question.token, question.confirmation.payload).find(c => input.choiceId ? c.id === input.choiceId : c.title.toLowerCase() === text);
-  const answer = button?.title ?? (input.choiceId ? undefined : no.test(text) || (!one && text === "keep both") ? "Keep looking" : one && yes.test(text) && !/^ok(?:ay)?\b.*\bthank/.test(text) ? "Stop looking" : undefined);
+  const answer = button?.title ?? (input.choiceId ? undefined : no.test(text) || (!one && /^keep (?:both|looking)$/.test(text)) ? "Keep looking"
+    : !one && text === "both" ? "Stop both" : one && agreed ? "Stop looking" : one && yes.test(text) ? "Stop looking" : undefined);
   return answer && (input.choiceId || await justAsked(db, input, questionMark(question.confirmation.id))) ? { question, answer } : undefined;
 }
 
@@ -321,7 +326,8 @@ const answersKind = (text: string, now: string | undefined) => kindAnswer.test(t
   || (detailsAnswer(text) && extractHomesFollowUpDemandCriteria(text, now).criteria.maxRentPeriod === "annual");
 
 /** `fresh`: another home, so nothing given before counts. `other`: what the home would be after a yes, when the message may be about something else. */
-type Added = { criteria: Criteria; areaToConfirm?: string; other?: HomeDetails; fresh?: boolean; several?: "areas" | "rents" };
+/** `loose`: a detail read from words that say more than the details of a home, so they may be a question or about someone else. */
+type Added = { loose?: boolean; agreed?: true; criteria: Criteria; areaToConfirm?: string; other?: HomeDetails; fresh?: boolean; several?: "areas" | "rents" };
 const sameArea = (a: string | undefined, b: string | undefined) => a?.toLowerCase() === b?.toLowerCase();
 function merged(given: HomeDetails, { areaLabel, apartmentType, maxRentMinorUnits, preferences }: HomeDetails): HomeDetails {
   return { ...given, ...(areaLabel ? { areaLabel } : {}), ...(maxRentMinorUnits ? { maxRentMinorUnits } : {}), ...(preferences ? { preferences } : {}),
@@ -338,7 +344,7 @@ function checkedChange({ area, kind, rent, others }: HomeChange): { wanted: Home
   if (home) wanted.apartmentType = home;
   else if (clean(kind)) notes.push("I don’t know that kind of home, so I left it out. ");
   if (rent) wanted.maxRentMinorUnits = rent;
-  if (clean(others)) notes.push("I can only change the area, size and yearly rent here, so I left the rest out. ");
+  if (clean(others)) notes.push("I can only use the area, size and yearly rent here, so I left the rest out. ");
   return { wanted, note: notes.join("") };
 }
 /** The part of `wanted` that is new for a home with these details. “Apartment” alone leaves the number of bedrooms open. */
@@ -347,9 +353,14 @@ function newDetails(known: HomeDetails, wanted: HomeDetails): HomeDetails {
   const details = { ...wanted, apartmentType: type && !/^(?:flat|apartment|house|home)$/i.test(type) && !sameHomeKind(type, known.apartmentType) ? type : undefined };
   return Object.fromEntries(Object.entries(details).filter(([key, value]) => value && String(value).toLowerCase() !== String(known[key as keyof HomeDetails]).toLowerCase()));
 }
-/** What a yes to Neo's question adds. */
-const confirmedBy = ({ area, other }: PromptPayload): Added => other ? { criteria: other, fresh: true, areaToConfirm: other.areaLabel ? undefined : area } : { criteria: area ? { areaLabel: area } : {} };
+/** What a yes to Neo's question adds. `agreed`: it was a yes to the whole home. */
+const confirmedBy = ({ area, other }: PromptPayload): Added => !area && !other ? { criteria: {}, agreed: true } : other ? { criteria: other, fresh: true, areaToConfirm: other.areaLabel ? undefined : area } : { criteria: area ? { areaLabel: area } : {} };
 
+/**
+ * “Is” and “it's” are the only verbs that words made only of home details can have, so without one and without a question mark they just list what is wanted.
+ * “My budget is 2m” and “the area is Yaba” say what is wanted too. “The rent is 2m” may be what some home costs.
+ */
+const asksOrTells = /\?|\bit['’]?s\b|(?<!\b(?:area|location|type|budget|limit|max(?:imum)?)\s+)\b(?:is|costs?)\b/i;
 /**
  * What a message adds to the home Neo is asking about. Undefined when it is about something else.
  * After another topic only a message made of home details counts, and it must name the home.
@@ -369,23 +380,32 @@ async function detailsAdded(db: AppDatabase, input: Intent, text: string, prompt
   const more = asked && (area || other) && /^(?:yes|yeah|yep)[\s,.!]+(\S.*)$/is.exec(text)?.[1];
   const read = readHomesDetails(more || text, now), known = given.areaLabel ?? area;
   if (read && (asked || read.specific)) {
-    const { namesHome: home, plainBeds: _beds, specific: _specific, unsure, areaToConfirm, several, ...criteria } = read, place = criteria.areaLabel ?? areaToConfirm;
-    if (more && (other || !place)) { const agreed = confirmedBy(prompt.confirmation.payload); return { ...agreed, criteria: merged(agreed.criteria, criteria), areaToConfirm: areaToConfirm ?? (place ? undefined : agreed.areaToConfirm), several }; }
+    const { namesHome: home, plainBeds: _beds, specific: _specific, unsure: statesRent, areaToConfirm, several, ...criteria } = read, place = criteria.areaLabel ?? areaToConfirm;
+    // A question, or what a home costs (“Two bedroom in Lekki is 3m”), is not yet what they want, so the planner is asked and the home is only offered.
+    const unsure = statesRent || asksOrTells.test(text);
+    if (more && !unsure && (other || !place)) { const agreed = confirmedBy(prompt.confirmation.payload); return { ...agreed, criteria: merged(agreed.criteria, criteria), areaToConfirm: areaToConfirm ?? (place ? undefined : agreed.areaToConfirm), several }; }
+    // “Yes, the rent is 500k” confirms the area, and the home is shown with that rent.
+    if (more && !other && !place) return { criteria: {}, other: merged({ ...given, areaLabel: area }, criteria), several };
     const another = !!place && !!known && !sameArea(place, known);
     // So does a detail, unless it names the area given before.
     if (asked && other && !(home && place) && !unsure && !areaToConfirm && !several && !(place && sameArea(place, given.areaLabel))) return { criteria: {}, areaToConfirm: area, other: merged(other, criteria) };
-    // “My rent is 500k” and “Ojo 50k” may be about something else once the home has an area.
-    if (unsure || (another && !home && criteria.maxRentMinorUnits)) return { criteria: {}, areaToConfirm: area, other: merged(given, { ...criteria, areaLabel: place }) };
+    // “My rent is 500k” and “Ojo 50k” may be about something else once the home has an area. “It's three bedroom” is about the home on offer.
+    if (unsure || (another && !home && criteria.maxRentMinorUnits)) return { ...(unsure ? { loose: true } : {}), criteria: {}, areaToConfirm: area, other: merged(unsure && other && !(home && place) ? other : given, { ...criteria, areaLabel: place }) };
     return { criteria, areaToConfirm: place ? areaToConfirm : area, several, fresh: another && home };
   }
   if (!asked || !(detailsAnswer(text) || /\b(?:flat|studio)\b/i.test(text))) return;
   // Words about a home that are not only details: “a furnished flat in Ilorin with a balcony, 500k”.
   const { criteria } = extractHomesFollowUpDemandCriteria(text, now), found = criteria.areaLabel && !/^the\s+\p{Ll}/u.test(criteria.areaLabel) ? areaNamed(criteria.areaLabel) : undefined;
   const rent = criteria.maxRentMinorUnits ?? criteria.unresolvedBudgetMinorUnits, place = found?.place, another = !!place && !!known && !sameArea(place, known);
+  const loose = !!(place || rent || (criteria.apartmentType && !/^(?:flat|apartment|house|home)$/i.test(criteria.apartmentType)));
   // “The apartment I visited in Lekki was 3m” and a friend's flat in another area may not be what the person wants.
   if (found?.remark || another || (rent && !place))
-    return { criteria: {}, areaToConfirm: area, other: merged(another ? {} : given, { areaLabel: place, apartmentType: criteria.apartmentType, maxRentMinorUnits: rent ?? undefined, preferences: criteria.preferences }) };
-  return { criteria: { ...criteria, areaLabel: found?.sure ? place : undefined }, areaToConfirm: found?.sure ? undefined : place ?? area };
+    return { loose, criteria: {}, areaToConfirm: area, other: merged(another ? {} : given, { areaLabel: place, apartmentType: criteria.apartmentType, maxRentMinorUnits: rent ?? undefined, preferences: criteria.preferences }) };
+  // These words may also be a question or about someone else. So when they would complete the home, it is only offered, with a notice for what Neo cannot save.
+  const { areaLabel: _area, apartmentType, maxRentMinorUnits: _rent, unresolvedBudgetMinorUnits: _unresolved, preferences, ...notice } = criteria;
+  const home = merged(given, { areaLabel: place, apartmentType, preferences, maxRentMinorUnits: rent ?? undefined });
+  if (!missingDetails(home).length) return { loose, criteria: notice, other: home };
+  return { loose, criteria: { ...criteria, areaLabel: found?.sure ? place : undefined }, areaToConfirm: found?.sure ? undefined : place ?? area };
 }
 
 async function current(db: AppDatabase, input: Intent, target?: HomeTarget) {
@@ -700,16 +720,18 @@ function asksAboutHome(db: AppDatabase, input: Intent, userId: string, now: stri
 }
 
 /**
- * Ordinary words about a home while there is one to set aside: “let’s come back to this apartment later” or “I no longer need the flat”.
- * The rules here cannot tell that from a request, so the planner is asked. Commands, home details and a request with an amount are clear without it.
+ * Ordinary words about a home that the rules here cannot be sure of, so the planner is asked. Commands, home details and a request with an amount are clear without it.
+ * `loose`: a detail may be in them, right after Neo asked for one: “My friend pays 2m for a flat in Yaba”. `aside`: they may set a home aside: “I no longer need the flat”.
  */
-export async function maySetHomeAside(db: AppDatabase, input: Intent): Promise<boolean> {
+export async function homeWords(db: AppDatabase, input: Intent): Promise<"loose" | "aside" | undefined> {
   const text = input.text?.trim() ?? "", now = input.now ?? new Date().toISOString();
-  if (!input.userId || input.choiceId || !(isHousing(text) || /\b(?:flat|studio)\b/i.test(text)) || changesSaved(text, now) || interestIntent(text)
-      || [updates, catalogue, stopLooking, declineReplacement, refusesSave].some(r => r.test(text)) || newRentalIntent(text) || readHomesDetails(text, now)) return false;
+  if (!input.userId || input.choiceId || changesSaved(text, now) || [updates, catalogue, stopLooking, declineReplacement, refusesSave].some(r => r.test(text)) || newRentalIntent(text)) return;
+  const prompt = unsupportedRent(text) ? undefined : await openPrompt(db, input, input.userId);
+  if (prompt?.confirmation.payload.version === 1 && (await detailsAdded(db, input, rentalText(text), prompt))?.loose) return "loose";
+  if (!(isHousing(text) || /\b(?:flat|studio)\b/i.test(text)) || interestIntent(text) || readHomesDetails(text, now)) return;
   const { criteria } = extractHomesFollowUpDemandCriteria(text, now);
-  if (criteria.maxRentMinorUnits || criteria.unresolvedBudgetMinorUnits) return false;
-  return !!(await current(db, input) || await asksAboutHome(db, input, input.userId, now));
+  if (criteria.maxRentMinorUnits || criteria.unresolvedBudgetMinorUnits) return;
+  return await current(db, input) || await asksAboutHome(db, input, input.userId, now) ? "aside" : undefined;
 }
 
 // A planner hint can display the existing versioned control, never press it or advance a step.
@@ -861,9 +883,7 @@ async function askHome(db: AppDatabase, input: Turn, row: Row | undefined, given
   const kind = kindScope(input, input.userId), missing = missingDetails(given), confirms = !!area || !!other || !missing.length;
   const question = other ? "Should I look for this: " + list(other) + "?" : area ? "Is “" + area + "” the area?" : missing.length ? "What " + listed.format(missing) + " should I check?" : note ? "Should I search without that?" : "Should I search for this?";
   const body = first ?? (list(given) ? "So far I have: " + list(given) + ". " : "") + note + question;
-  // A yes to this question covers every detail it shows. Otherwise one that came from the planner still needs a yes.
-  const { unconfirmed, ...details } = given, waits = unconfirmed && (area || other || missing.length);
-  const pending = await createDomainConfirmation(db, prompts, { ...kind, payload: { version: 1, given: waits ? given : details, ...(area ? { area } : {}), ...(other ? { other } : {}) }, displayedSummary: body,
+  const pending = await createDomainConfirmation(db, prompts, { ...kind, payload: { version: 1, given, ...(area ? { area } : {}), ...(other ? { other } : {}) }, displayedSummary: body,
     expiresAt: new Date(Date.parse(input.now) + 24 * 60 * 60_000).toISOString(), now: input.now, idempotencyKey: kind.sessionId + ":" + input.eventId });
   return { body: body + (row?.complete ? " Your " + row.area + " search is unchanged." : ""), choices: confirms ? [yesButton(pending.token)] : undefined };
 }
@@ -941,10 +961,12 @@ async function changeHome(db: AppDatabase, input: Turn & { phone: string }, chos
   const { row, search: owned, live, prompt, other, replaces, dropOther, askAgain } = await homesOpen(db, input, item, answer && which?.confirmation.payload.about);
   if (row?.ambiguous) return severalSearches;
   const search = row?.complete ? owned : undefined, scope = search && savedScope(input, search);
-  const aboutSaved = savedItems.includes(item), aboutOther = otherItems.includes(item);
+  // The open home they mean gets the new details, also when the planner calls it a start. Without one they start another home.
+  const aboutSaved = savedItems.includes(item), wantsToRent = input.homeChange?.starts, starts = wantsToRent && !(aboutSaved ? search : otherItems.includes(item) && other), aboutOther = starts || otherItems.includes(item);
 
   const { wanted: saidNow, note } = checkedChange(input.homeChange ?? {});
-  const { about, ...waits } = which && (answer || await justAsked(db, input, questionMark(which.confirmation.id))) ? which.confirmation.payload : {};
+  // A change that waited for “Which home do you mean?” is not for a home they start now.
+  const { about, ...waits } = which && !starts && (answer || await justAsked(db, input, questionMark(which.confirmation.id))) ? which.confirmation.payload : {};
   const wanted = merged(waits, saidNow);
   if (search && other && !aboutSaved && !aboutOther && !(prompt && await justAsked(db, input, questionMark(prompt.confirmation.id)))) {
     const { given, other: offered } = other.confirmation.payload, place = offered?.areaLabel ?? given?.areaLabel;
@@ -957,16 +979,29 @@ async function changeHome(db: AppDatabase, input: Turn & { phone: string }, chos
   if (answer && (aboutOther ? !other || other.confirmation.id !== about?.other : !search || search.id !== about?.search?.id || search.version !== about.search.version)) return stale;
 
   if (other && !(search && aboutSaved)) {
-    const { given: before = {}, area, other: offered } = other.confirmation.payload, question = other.confirmation;
+    const { given: before = {}, area, other: offered } = other.confirmation.payload, question = other.confirmation, asksKind = !replaces && question.payload.version === 0;
+    // “To rent please, my lease is ending” answers whether they want to rent, buy or book a short stay.
+    if (wantsToRent && asksKind && !Object.keys(wanted).length) return askHome(db, input, row, before, { note });
     // A complete home is only offered, so a correction changes the offer and a no keeps the details given before.
-    const offering = offered ?? (missingDetails(before).length ? undefined : before), said = newDetails(offering ?? before, wanted), home = merged(offering ?? before, said);
+    const offering = offered ?? (missingDetails(before).length ? undefined : before);
+    // Another home takes nothing from this one and is only offered, so a no keeps this one.
+    const second = starts && !asksKind && !!(area || homeLimits(offering ?? before)), from = second ? {} : offering ?? before;
+    const said = newDetails(from, wanted), home = merged(from, said);
+    // The offer is the first home too, unless it is another one or changes what was given before.
+    const sameHome = offering && !Object.keys(newDetails(offering, { ...before, unconfirmed: undefined })).length;
+    const kept = second && offering ? { ...(sameHome ? offering : before), unconfirmed: true as const } : before;
     // From here this home has one question, like any other home that is not saved.
     if (replaces) await dropOther();
-    if (Object.keys(said).length) return offering || !missingDetails(home).length ? askHome(db, input, row, before, { area, other: home, note })
+    if (Object.keys(said).length) return second || offering || !missingDetails(home).length ? askHome(db, input, row, kept, { area, other: home, note })
       : askHome(db, input, row, { ...home, unconfirmed: true }, { area: said.areaLabel ? undefined : area, note });
     if (replaces) return askHome(db, input, row, before, { note });
     const again = askAgain();
     return { ...again, body: (note && question.displayedSummary.includes(note) ? "" : note || "I couldn’t tell what to add from that. ") + again.body };
+  }
+  // A new home. What the planner understood is shown, and nothing is saved before a yes. A saved search stays as it is.
+  if (starts) {
+    const home = newDetails({}, wanted), complete = !missingDetails(home).length;
+    return askHome(db, input, row, complete ? {} : { ...home, ...(Object.keys(home).length ? { unconfirmed: true as const } : {}) }, { note, ...(complete ? { other: home } : {}) });
   }
   if (!search || !scope) return;
   if (await otherHomeSearch(db, userId, now)) return { body: "Which home search do you mean? Nothing changed." };
@@ -1175,7 +1210,9 @@ async function propertyReply(db: AppDatabase, input: Turn, shown: { saved: boole
       if (change) {
         newSearch = true;
         ({ criteria, areaToConfirm, other, several } = change);
-        if (!change.fresh) given = before;
+        // Loose words may not be what the person wants, so a home with a detail from them is shown before it is saved.
+        // Only a yes to the whole home ends that, never another detail.
+        given = { ...(change.fresh ? {} : before), ...(change.agreed ? { unconfirmed: undefined } : {}), ...(change.loose && !other ? { unconfirmed: true as const } : {}) };
       }
     } else if (asked) {
       // “I need a duplex” right after the question adds to the same home. A request for another area is another home.

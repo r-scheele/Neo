@@ -46,6 +46,17 @@ also fails when this table and the code differ.
   read the message as a goodbye. Neo says the search is still saved, says so when its alerts are still on, shows no buttons and
   changes nothing. It names the search only when there is exactly one it can mean, and not while Neo is asking about another home.
   This covers home searches only.
+- Wanting a home to rent has the purpose `start_home`, whatever the wording and with or without details: “I want to move out of my
+  parents’ house by March, maybe a one bedroom in Yaba”. It applies when the fixed rules did not already answer the message. The planner
+  gives the area, size and yearly rent as it does for `change_home`. Neo asks for what is missing, then shows the whole home: “Should I
+  look for this: …?”. It is saved after a yes. “Ok thanks” may only be polite, so it is not a yes. “Yes, 900k” is a yes with a
+  correction, and saves the home with that rent. “Yes, is 2m okay?” is not, so the planner reads it. A saved search stays as it is until the person chooses “Replace search”.
+  The open home the plan names in `openItem` gets the new details and keeps its others, also when the planner calls it a start: “Yaba
+  would be better”. Without one it is another home, such as one for their mother. Neo holds the details of one unsaved home at a time,
+  so another home takes nothing from the first one and is only offered: a no keeps the first home, a yes starts the other one instead.
+  “To rent please, my lease is ending” also answers the question “rent, buy or a short stay?”, and what they gave before stays.
+  When the message also asks for something Neo cannot use here, such as a move-in date, a lowest rent or a fridge, Neo still takes the
+  home and says that it left the rest out, without naming it.
 - Changing an open home search, or answering Neo's question about a home, has the purpose `change_home`, whatever the wording: “Lekki is
   too far from my office, try Yaba”. It applies when the fixed rules did not already answer the message and a home is open. The planner
   gives what the person now wants (`extractedEntities`: `location`, `size`, the yearly `maximumPriceNaira`, and `otherWishes` for anything
@@ -77,6 +88,11 @@ also fails when this table and the code differ.
 - Most home messages are answered by fixed rules without the planner. When someone has a home search or an open home question and
   writes ordinary words about a home, without home details alone, an amount or a command, the planner is asked first. Only `leave_home`
   and `stop_home` change the answer. With any other plan, or if the planner fails, the fixed rules answer as before.
+- The planner is also asked first right after Neo asked for the details of a home, when the message is more than those details: “My friend pays
+  2m a year for a two bedroom flat in Yaba”, or when they are a question or a price: “Two bedroom flat in Yaba for 2m?”, “Two bedroom in Lekki is 3m”, “The rent is 2m …”. If it is about the home they want, the planner's values are shown. If not, it gets an ordinary
+  answer and Neo's question stays open. If the planner fails, a fixed rule offers what it read: “Should I look for this: …?”. Such words never
+  save a search without a yes. A later detail is not that yes: after “900k” Neo shows the whole home again and asks. A message with a request verb, such as “looking for” or
+  “find”, is still read by the fixed rules alone, and can save a draft even when it is about someone else. Details alone, such as “Yaba, 2 bedroom, 1.5m”, need no planner. The turn uses this same reading, so there is one planner call.
 - Checkout, a payment claim and the shop attention list are offered only when they can be used: checkout is available, an
   order is waiting for payment, or the attention list is switched on.
 - Exact shop commands such as "View orders" go straight to their handler without a model call. The handler refuses anyone who
@@ -135,7 +151,7 @@ A search made only in the app is not listed.
 - **Data only.** It is never a request or a confirmation.
 - **Not stored.** The replay record leaves it out, so a replayed turn is planned without it. The planner can still repeat part of it
   in its own `reason` and `responsePlan`, which are stored.
-- **Read only when a plan is about to be asked for**, once in a turn. PostgreSQL stops any of its queries after 150 ms. If it cannot be read, the
+- **Read only when a plan is about to be asked for**, once in a turn. PostgreSQL stops any of its queries after 1 second, and no query starts after 1.5 seconds. If it cannot be read, the
   planner works without it and `whatsapp.open_items.unread` is logged, with no content.
 
 Code: `openItemsFor` in `private-turn.ts` and `openHomes` in `property-watch.ts`.
