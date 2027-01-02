@@ -324,3 +324,25 @@ test("when earlier work has used up the time, no model is asked to plan or write
   await say(phone, "Hello", { greeter: () => { asked += 1; } });
   assert.equal(asked, 1, "with time left, the greeting is written by the model");
 });
+
+test("reading the chat saves nothing, and a slow read ends by itself so the person still gets a reply", async (t) => {
+  const phone = person();
+  const { session } = await say(phone, "Hello");
+  // A message whose connection is lost is tried again only when nothing was saved on it.
+  const other = db.openTelemetryPool!();
+  const lost = await db.withAdvisoryLock("history-test", async () => {
+    assert.equal((await readConversationHistory(db, session, phone))!.recent.length, 2);
+    const { pid } = (await db.queryOne<{ pid: number }>("SELECT pg_backend_pid() AS pid"))!;
+    await other.query("SELECT pg_terminate_backend($1)", [pid]);
+    await new Promise((done) => setTimeout(done, 100));
+  }).then(() => undefined, (error: { nothingSaved?: boolean }) => error);
+  await other.end();
+  assert.equal(lost?.nothingSaved, true);
+  const query = db.query.bind(db);
+  t.mock.method(db, "query", (async (sql: string, values?: unknown[]) => sql.includes("body IS NOT NULL AND (created_at, id) <") ? query("SELECT pg_sleep(20)") : query(sql, values)) as never);
+  const startedAt = performance.now();
+  const turn = await say(phone, "How you see am?", { assistant: ({ history }) => { assert.equal(history, undefined); } });
+  assert.ok(performance.now() - startedAt < 6_000);
+  assert.equal(turn.text, "Alright.");
+  assert.equal(turn.trace.history!.failed, true);
+});

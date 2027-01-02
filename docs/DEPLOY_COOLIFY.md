@@ -380,9 +380,11 @@ words, is still there many messages later (`readConversationHistory` in `whatsap
   second try share 26 seconds (`TURN_MODEL_MS`), because another worker may take the message after 30. Once they are used up no model
   is asked, and a call nobody waits for any more is stopped. If nothing is ready in time, the person gets a fixed reply.
 - **Size and time.** When a model was due to get the chat, the decision record keeps `history: {messages, tokens, readMs}` in
-  `tool_results_json`: what was read from the chat, before masking, not the size of a request. `failed` means the chat could not be
-  read. `retry` is the size the second try got, and is there only if a model was asked. The first try's time is in `assistant: {failed, latencyMs}` or
-  `conversationalReply.firstTry`. None of it holds words.
+  `tool_results_json`: what was read from the chat, before masking, not the size of a request. `failed` means the chat could not
+  be read, or that reading took over two seconds; the turn then goes on without it. Reading never commits, so a message whose
+  database connection is lost before anything was saved is still tried again. `retry` is the size the second try got, and is there
+  only if a model was asked. The first try's time is in `assistant: {failed, latencyMs}` or `conversationalReply.firstTry`. None
+  of it holds words.
 - **Storage at the provider.** The assistant, the writer and its check all send `store: false`. What the provider keeps beyond that
   is set by its own terms and was not checked.
 

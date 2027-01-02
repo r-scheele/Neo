@@ -7,6 +7,8 @@ import { isWithheldMessage } from "../../../platform/neo-api/src/shared/secret-r
 /** How much of a chat one model call may carry. A call may hold 200,000 tokens; the rest is for instructions, the message and tool results. */
 export const HISTORY_TOKEN_CEILING = 160_000;
 const PAGE = 500;
+/** How long reading a chat may take. It takes well under 100 ms even for 50,000 messages. */
+const READ_MS = 2_000;
 /** What a second try gets when a model call with the whole chat failed. */
 const RETRY_MESSAGES = 30, RETRY_TOKENS = 10_000;
 
@@ -26,8 +28,24 @@ export const latestHistory = (history: ConversationHistory): ConversationHistory
 /**
  * Everything said in this person's chat since their account was made, oldest first. Only the newest part is read when the chat is
  * larger than one model call can carry. Undefined when the chat is not theirs, their account is not active, or nothing was said.
+ *
+ * PostgreSQL ends a slow read itself: a turn holds one connection, so a query left running would keep the reply waiting. The read is
+ * rolled back, never committed: after a lost connection the worker retries a message only while its turn has saved nothing.
  */
 export async function readConversationHistory(db: AppDatabase, chatSessionId: string, phoneNumber: string, ceiling = HISTORY_TOKEN_CEILING): Promise<ConversationHistory | undefined> {
+  const done = new Error("The chat was read."), endsAt = performance.now() + READ_MS;
+  let history: ConversationHistory | undefined;
+  await db.transaction(async (tx) => {
+    history = await readMessages(tx, chatSessionId, phoneNumber, ceiling, async () => {
+      await tx.execute(`SET LOCAL statement_timeout = ${Math.max(1, Math.ceil(endsAt - performance.now()))}`);
+    });
+    throw done;
+  }, { requireTopLevel: true }).catch((error) => { if (error !== done) throw error; });
+  return history;
+}
+
+async function readMessages(db: AppDatabase, chatSessionId: string, phoneNumber: string, ceiling: number, beforeQuery: () => Promise<void>): Promise<ConversationHistory | undefined> {
+  await beforeQuery();
   const owner = await db.queryOne<{ created_at: string }>(
     `SELECT users.created_at FROM chat_sessions JOIN users ON users.id = chat_sessions.user_id
      WHERE chat_sessions.id = $1 AND users.phone_number = $2 AND users.identity_state = 'active'`,
@@ -43,6 +61,7 @@ export async function readConversationHistory(db: AppDatabase, chatSessionId: st
   const hidden = new Set<string>();
   let tokens = 0, olderLeftOut = false;
   for (let last: Row | undefined; !olderLeftOut;) {
+    await beforeQuery();
     const page: Row[] = await db.query<Row>(
       `SELECT id, direction, body, created_at FROM message_events
        WHERE chat_session_id = $1 AND created_at >= $2 AND body IS NOT NULL AND (created_at, id) < ($3, $4)

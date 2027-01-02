@@ -804,6 +804,14 @@ export async function ingestWhatsAppWebhook(
   const readOpenItems = async () => {
     if (privateEnabled && homesHere) plannerInput.openItems = await (openItems ??= openItemsFor(db, event, now, homesHere, { sessionId: existingSession?.id, inboundEventId: input.inboxEvent?.id }));
   };
+  // Every plan for one message shares one allowance, so asking twice adds no time.
+  let planEndsAt: number | undefined;
+  const planWithin = async (asked: ConversationPlannerInput) => {
+    planEndsAt ??= performance.now() + Math.min(PLAN_MS, timeLeftMs());
+    const planMs = planEndsAt - performance.now();
+    if (planMs <= 0) throw new Error("No time left to plan.");
+    return withinDeadline(async (signal) => conversationPlanner.plan(asked, signal), planMs);
+  };
   const activityTurn = personalRoute && (input.savedRequestsEnabled || privateEnabled) && activityIntent(event, privateEnabled);
   const sale = canNavigate && existingSession
     ? activeConversationMetadata(readChatMetadata(existingSession), existingSession.lastMessageAt, now) : undefined;
@@ -855,7 +863,7 @@ export async function ingestWhatsAppWebhook(
       if (conversationSupportHold || lexicalSupportRequested || input.lateEvent || event.forwarded || hasSensitiveIdentityEvent(event)) return false;
       try {
         await readOpenItems();
-        const plan = withinCapabilities(await conversationPlanner.plan({ ...plannerInput, body: turn.body }), offered);
+        const plan = withinCapabilities(await planWithin({ ...plannerInput, body: turn.body }), offered);
         return plan.purpose === "leave_home" && choosesOnlyPurpose(plan);
       } catch { return false; }
     },
@@ -1000,9 +1008,7 @@ export async function ingestWhatsAppWebhook(
   } else {
     try {
       await readOpenItems();
-      const planMs = Math.min(PLAN_MS, timeLeftMs());
-      if (planMs <= 0) throw new Error("No time left to plan.");
-      const proposed = await withinDeadline(async (signal) => conversationPlanner.plan(plannerInput, signal), planMs);
+      const proposed = await planWithin(plannerInput);
       proposedIntent = proposed.intent;
       // Owning a shop is not asking about it. A shop read the planner did not spell out is ordinary conversation too.
       const within = withinCapabilities(proposed, offered);
