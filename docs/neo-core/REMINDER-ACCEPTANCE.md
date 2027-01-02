@@ -10,6 +10,10 @@ Each case uses a temporary schema, a loopback port and a capture-only WhatsApp p
 
 The test stops the server, opens a fresh database pool and advances the worker to the saved due time. It checks the queued state before dispatch, then uses the mock reply to exercise Done, Snooze 15 mins and Reschedule. A closed service window, a disabled route and STOP must prevent a send. After a timeout the test advances both clocks by an hour and checks that the single attempt remains unknown and pending reconciliation. The review and save replies should warn when delivery is unavailable.
 
+On open staging with private turns enabled and no explicit WhatsApp routes, zero-charge evidence must name the default route and match both configured Meta IDs. An explicit route list takes precedence, even when its sender is disabled.
+
+On staging, the WhatsApp route certification must remain valid past the due time. If it expires at or before that time, review and confirmation warn that delivery is unavailable. The worker checks again before sending.
+
 Mock provider acceptance does not establish staging access or handset delivery.
 
 ## What can you do?
