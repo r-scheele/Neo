@@ -457,9 +457,10 @@ test("signed planner hints can open a review but never grant consent", async t =
   const stored = (phone: string) => db.query<{ area: string; type: string; rent: string }>(`SELECT s.area_label AS area, s.apartment_type AS type, s.max_rent_minor_units::text AS rent
     FROM homes_search_subscriptions s JOIN homes_participants p ON p.id=s.participant_id WHERE p.canonical_phone=$1`, [phone]);
   type Wanted = { area?: string; kind?: string; rent?: number; others?: string };
-  const wants = async (phone: string, words: string, openItem: string, { area = "", kind = "", rent = 0, others = "" }: Wanted = {}, purpose: Parameters<typeof tell>[2] = "change_home") => {
-    // A question the planner also wrote, or a detail it misses, does not stop the change from being shown.
-    override = { openItem, extractedEntities: { location: area, size: kind, maximumPriceNaira: rent, otherWishes: others }, needsClarification: true, clarificationQuestion: "Which area?", missingInformation: ["area"], requiresConfirmation: true };
+  const wants = async (phone: string, words: string, openItem: string, { area = "", kind = "", rent = 0, others = "" }: Wanted = {}, purpose: Parameters<typeof tell>[2] = "change_home", more = {}) => {
+    // A question the planner also wrote, a detail it misses or the area noted as a buyer detail does not stop the change from being shown.
+    override = { openItem, extractedEntities: { location: area, size: kind, maximumPriceNaira: rent, otherWishes: others }, needsClarification: true, clarificationQuestion: "Which area?", missingInformation: ["area"], requiresConfirmation: true,
+      proposedStateChanges: area ? [{ operation: "set", path: "buyer.location", value: area }] : [], ...more };
     try { return await tell(phone, words, purpose); } finally { override = {}; }
   };
   const titles = () => buttons.map(b => b.title), review = ["Confirm change", "Keep old search"];
@@ -803,6 +804,24 @@ test("signed planner hints can open a review but never grant consent", async t =
     assert.doesNotMatch(await tell(phone, words), /no longer current/, words);
     assert.deepEqual((await stored(phone)).map(({ area }) => area), [words === "Replace search" ? "Ikeja" : "Lekki"], words);
   }
+  // The words of the question are answers too, right after it. Later they are ordinary words.
+  for (const words of ["Both", "both please", "Yes, stop both"]) {
+    const phone = await pair();
+    await ends(phone, found); await tell(phone, "How do I boil rice?", "answer");
+    assert.equal(await tell(phone, words, "answer"), "General guidance.", words);
+    await ends(phone, found);
+    assert.match(await tell(phone, words, "answer"), /^I stopped looking for both homes\./, words);
+    assert.deepEqual(await statuses(phone), ["deleted"], words);
+  }
+  const keeps = await pair();
+  await ends(keeps, found);
+  assert.match(await tell(keeps, "Keep looking", "answer"), /^Okay, nothing changed\. .* Replace your Lekki search with this one\?/);
+  for (const words of ["Yes, stop looking", "Yes stop", "Stop looking please", "both"]) {
+    const phone = await searching();
+    await ends(phone, found);
+    assert.match(await tell(phone, words, "answer"), words === "both" ? /General guidance/ : ended, words);
+    assert.deepEqual(await statuses(phone), [words === "both" ? "draft" : "deleted"], words);
+  }
   // “Keep looking” shows the other home's question again, also when only the saved search was named.
   const onlySaved = await pair();
   await ends(onlySaved, "I no want the Lekki one again", "saved_home");
@@ -884,6 +903,10 @@ test("signed planner hints can open a review but never grant consent", async t =
     assert.deepEqual(await areas(phone), []);
     await tell(phone, "yes");
     assert.deepEqual(await areas(phone), ["Ibadan"]);
+  }
+  // A plan that also asks for a product or a delivery is about more than the home.
+  for (const path of ["buyer.productQuery", "buyer.deliveryTiming"]) {
+    assert.doesNotMatch(await wants(person(), leavingHome, "", yaba, "start_home", { proposedStateChanges: [{ operation: "set", path, value: "chairs" }] }), /^Should I look for this/, path);
   }
   // A saved search stays, also when the planner names it, until the person chooses to replace it.
   const bigger = await searching(), larger = { area: "Ikeja", kind: "three bedroom", rent: 3_000_000 };

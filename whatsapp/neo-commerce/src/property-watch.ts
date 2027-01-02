@@ -302,13 +302,16 @@ async function justAsked(db: AppDatabase, input: Pick<Intent, "focus" | "inbound
 
 /** The open question whether to stop looking, when this message answers it, and the answer. A typed answer counts only right after the question. */
 async function stopAnswered(db: AppDatabase, input: Intent | Turn, userId: string) {
-  const text = input.text?.trim().replace(/[.!]$/, "").toLowerCase() ?? "";
-  if (input.choiceId ? !input.choiceId.startsWith("pw:stop:") : !yes.test(text) && !no.test(text) && !/^(?:stop|only|pause|keep) /.test(text)) return;
+  // “Yes, stop looking please” is the answer “Stop looking”.
+  const text = input.text?.trim().toLowerCase().replace(/[.!]+$/, "").replace(/,? (?:please|pls|abeg)$/, "").replace(/^(?:yes|yeah|yep),? (?=stop\b)/, "") ?? "";
+  const agreed = text === "stop" && !/^stop\b/i.test(input.text!.trim());
+  if (input.choiceId ? !input.choiceId.startsWith("pw:stop:") : !agreed && !yes.test(text) && !no.test(text) && !/^(?:both$|(?:stop|only|pause|keep) )/.test(text)) return;
   const question = await findOpenDomainConfirmation(db, stopHome, stopScope(input, userId));
   if (!question || question.confirmation.expiresAt <= (input.now ?? new Date().toISOString())) return;
   const { search, other } = question.confirmation.payload, one = !(search && other);
   const button = stopButtons(question.token, question.confirmation.payload).find(c => input.choiceId ? c.id === input.choiceId : c.title.toLowerCase() === text);
-  const answer = button?.title ?? (input.choiceId ? undefined : no.test(text) || (!one && text === "keep both") ? "Keep looking" : one && yes.test(text) && !/^ok(?:ay)?\b.*\bthank/.test(text) ? "Stop looking" : undefined);
+  const answer = button?.title ?? (input.choiceId ? undefined : no.test(text) || (!one && /^keep (?:both|looking)$/.test(text)) ? "Keep looking"
+    : !one && text === "both" ? "Stop both" : one && agreed ? "Stop looking" : one && yes.test(text) && !/^ok(?:ay)?\b.*\bthank/.test(text) ? "Stop looking" : undefined);
   return answer && (input.choiceId || await justAsked(db, input, questionMark(question.confirmation.id))) ? { question, answer } : undefined;
 }
 
