@@ -93,7 +93,7 @@ import { bindChoices, choiceSubjectVersion, isBoundControlId, resolveBoundChoice
 import { AsyncLocalStorage } from "node:async_hooks";
 
 const CONVERSATION_HISTORY_MAX_AGE_MS = 90 * 86_400_000;
-export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v24" as const;
+export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v26" as const;
 
 const SHOP_PRODUCTS_CHOICE: FeatureChoice = { feature: "shopping", id: "Shop products", title: "Shop products" };
 
@@ -815,6 +815,7 @@ export async function ingestWhatsAppWebhook(
   // Read just before a plan is asked for, and once in a turn. Most fixed answers never need it.
   let openItems: ReturnType<typeof openItemsFor> | undefined;
   const readOpenItems = async () => {
+    if (existingSession) plannerInput.neoAsked = await askedBecauseUnclear(db, existingSession.id, now);
     if (privateEnabled && homesHere) plannerInput.openItems = await (openItems ??= openItemsFor(db, event, now, homesHere, { sessionId: existingSession?.id, inboundEventId: input.inboxEvent?.id }));
   };
   const activityTurn = personalRoute && (input.savedRequestsEnabled || privateEnabled) && activityIntent(event, privateEnabled);
@@ -862,6 +863,7 @@ export async function ingestWhatsAppWebhook(
     });
   }
   const canStartPrivateTurn = canRoutePrivateTurn && privateEnabled;
+  let unreadHomeMessage: ConversationPlan | undefined;
   const ordinaryPrivateTurn = (turn: WhatsAppInboundWebhookEvent) => preparePrivateTurn(db, turn, now, {
     ...input, focus: existingSession && { sessionId: existingSession.id, current: sale?.commerceState?.focus },
     // The planner only says whether the person is leaving their home search for later or ending it. Otherwise, or when it fails, the home answer stands.
@@ -870,12 +872,14 @@ export async function ingestWhatsAppWebhook(
       try {
         await readOpenItems();
         const plan = withinCapabilities(await conversationPlanner.plan({ ...plannerInput, body: turn.body }), offered);
+        if (plan.unclear) unreadHomeMessage = plan;
         return (plan.purpose === "leave_home" || plan.purpose === "stop_home") && choosesOnlyPurpose(plan) ? { purpose: plan.purpose, item: plan.openItem } : undefined;
       } catch { return; }
     },
   });
   let privateTurn = canStartPrivateTurn && !cancelSale && !ownListing
     ? await preparePreferenceTurn(event, now, input.inboxEvent?.id, ordinaryPrivateTurn) ?? await ordinaryPrivateTurn(event) : undefined;
+  if (unreadHomeMessage) privateTurn = undefined;
   // Read only when a model is about to write a reply.
   const replyPreferences = async () => privateTenant ? await replyPreferencesFor(db, event, now) : undefined;
   if (ownListing && channel) {
@@ -1001,7 +1005,8 @@ export async function ingestWhatsAppWebhook(
   } else {
     try {
       await readOpenItems();
-      const proposed = await conversationPlanner.plan(plannerInput);
+      // One reading per message: one already made for a home rule is used again.
+      const proposed = unreadHomeMessage ?? await conversationPlanner.plan(plannerInput);
       proposedIntent = proposed.intent;
       // Owning a shop is not asking about it. A shop read the planner did not spell out is ordinary conversation too.
       const within = withinCapabilities(proposed, offered);
@@ -1191,7 +1196,10 @@ export async function ingestWhatsAppWebhook(
   const noShopReply = "I haven’t opened a shop. Personal listings aren’t available here yet.";
   // A withheld message is answered with a fixed notice and nothing else: Neo never acts on altered text.
   const withheld = event.body === WITHHELD_MESSAGE;
-  const directReply = withheld || Boolean(navigation || itemSearch) || jobTurn || sellerContact || unprovenPayment || savedRequestOwned || Boolean(privateReply);
+  // Neo does not guess: a typed message the planner could not read gets one question, and nothing else happens.
+  // Exact commands, taps, waiting steps, support and protected requests are already decided above and stay as they are.
+  const notUnderstood = Boolean(planned.unclear) && openTurn && !navigation && !itemSearch && !explicitOrderTracking;
+  const directReply = withheld || notUnderstood || Boolean(navigation || itemSearch) || jobTurn || sellerContact || unprovenPayment || savedRequestOwned || Boolean(privateReply);
   // “Shoes like this on Jumia”, or “any cheaper ones?” after it, means the photo this person sent on this number a little earlier.
   const shownPhoto = ownPhoto && asksAboutPhoto(event, plan.intent === "buyer_discovery" && plan.aboutPhoto) ? ownPhoto : undefined;
   const assistantTurn = !directReply && openTurn && assistantMayAnswer && conversationPlanner.assist
@@ -1310,7 +1318,8 @@ export async function ingestWhatsAppWebhook(
   }
   const preparedConversationalReply: PreparedConversationalReply | undefined = directReply
     ? { kind: "chat", knownHelpPhrase: false, source: "fallback",
-        body: privateTurn ? "That option is no longer available. Please ask again."
+        body: notUnderstood ? await meaningQuestion(conversationPlanner, plan, event.body ?? "", chatCapabilities)
+          : privateTurn ? "That option is no longer available. Please ask again."
           : withheld ? "I removed that message because it may have had a password or PIN in it. Please don’t send those here. Send your request again without it."
           : stop ? notificationCommandReply(stop)
           : clarifyCancel ? "Which would you like to cancel? For a saved request, type My requests. For a listing, type My listings. Nothing has changed."
@@ -1382,32 +1391,32 @@ export async function ingestWhatsAppWebhook(
       || (plan.intent === "seller_registration" && plannedShopWork("read_seller_workspace_status"));
     const shopVerificationAsked = isSellerVerificationCommand(event.body)
       || (plan.intent === "seller_registration" && plannedShopWork("seller_protected_handoff_action"));
-    const sellerAttentionRequested = commerceEnabled
+    const sellerAttentionRequested = commerceEnabled && !notUnderstood
       && (merchantSystemSellerReadRequest?.kind === "low_stock"
         || (Boolean(input.retentionSellerAttentionEnabled)
           && (isSellerAttentionRequest(event.body) || (plan.intent === "seller_orders" && plannedShopWork("seller_attention_reads")))))
       && !supportRequested
       && !conversationSupportHold;
-    const buyerReorderRequested = commerceEnabled
+    const buyerReorderRequested = commerceEnabled && !notUnderstood
       && Boolean(input.retentionReorderEnabled)
       && isBuyerReorderRequest(event.body)
       && !supportRequested
       && !conversationSupportHold;
-    const purchaseHistory = commerceEnabled && isBuyerOrderHistoryRequest(event.body);
+    const purchaseHistory = commerceEnabled && !notUnderstood && isBuyerOrderHistoryRequest(event.body);
     const ambiguousOrders = purchaseHistory && route.intent === "seller_orders" && event.messageType === "text";
     const account = ambiguousOrders ? existingUserIdentity ?? await findUserByPhoneNumber(transaction, event.fromPhoneNumber) : undefined;
     const buyerPurchaseHistoryRequested = purchaseHistory && (ambiguousOrders
       ? !account || !await merchantForOwner(transaction, account.id)
       : route.roleContext !== "seller" && route.intent !== "seller_orders");
-    const buyerOrderHistoryRequested = commerceEnabled
+    const buyerOrderHistoryRequested = commerceEnabled && !notUnderstood
       && !buyerReorderRequested
       && (buyerPurchaseHistoryRequested || returnIssueMenuRequested || Boolean(returnIssueChoice) || (Boolean(input.retentionPostPurchaseEnabled) && Boolean(requestedPostPurchaseOperation)))
       && !supportRequested
       && !conversationSupportHold;
-    const boundedRequest = commerceEnabled ? parseBuyerProductReference(event.body) : undefined;
-    const buyerGoalTerminalRequest = commerceEnabled ? parseBuyerGoalTerminalRequest(event.body) : undefined;
-    const boundedWorkflowRequest = commerceEnabled ? parseBuyerWorkflowReference(event.body) : undefined;
-    const sellerWorkflowRequest = commerceEnabled ? parseSellerWorkflowReference(event.body) : undefined;
+    const boundedRequest = commerceEnabled && !notUnderstood ? parseBuyerProductReference(event.body) : undefined;
+    const buyerGoalTerminalRequest = commerceEnabled && !notUnderstood ? parseBuyerGoalTerminalRequest(event.body) : undefined;
+    const boundedWorkflowRequest = commerceEnabled && !notUnderstood ? parseBuyerWorkflowReference(event.body) : undefined;
+    const sellerWorkflowRequest = commerceEnabled && !notUnderstood ? parseSellerWorkflowReference(event.body) : undefined;
     const canUseBuyerReference = commerceEnabled && (route.intent === "buyer_discovery"
       || planningSession?.currentIntent === "buyer_discovery"
       || boundedRequest?.kind === "demonstrative"
@@ -1447,7 +1456,7 @@ export async function ingestWhatsAppWebhook(
     // A command that binds to real work (seller attention, reorder, order history, a product, cart, order, goal or seller
     // workflow reference, a shop status check or shop verification) always reaches its own handler, even when it also
     // sounds like a goodbye or a question about Neo.
-    let conversationalReply = preparedConversationalReply
+    let conversationalReply = notUnderstood ? preparedConversationalReply : preparedConversationalReply
       && !preparedConversationalReply.alongsideTask
       && !sellerAttentionRequested
       && !buyerReorderRequested
@@ -2265,7 +2274,20 @@ export async function ingestWhatsAppWebhook(
         })
       : undefined;
     const openCase = await openSupportCaseForSession(transaction, session.id);
-    if (supportRequested || (openCase?.automationScope === "conversation" && !pureGreetingRequested) || typedPostPurchaseRequest) {
+    if (notUnderstood && conversationalReply) {
+      currentIntent = chatIntentValue(session.currentIntent) ?? "unknown";
+      roleContext = commerceEnabled ? session.roleContext : "unknown";
+      state = isInactiveConversation(session.lastMessageAt, now) ? "identified" : session.state;
+      nextMetadata = activeMetadata;
+      commerceState = previousCommerceState;
+      // What Neo's last message had open stays open: a home question is matched on the latest reply's marks.
+      const before = await transaction.queryOne<{ marks: string | null }>(
+        "SELECT parsed_intent AS marks FROM message_events WHERE chat_session_id = $1 AND direction = 'outbound' ORDER BY created_at DESC, id DESC LIMIT 1", [session.id]);
+      outboundMessage = await insertOutboundWhatsAppMessage(transaction, session, provider, textInputPrompt(conversationalReply.body), now);
+      const marks = [...(before?.marks?.split(" ").filter((mark) => /^(?:home|question):/.test(mark)) ?? []), ASKED_MEANING];
+      await transaction.execute("UPDATE message_events SET parsed_intent = concat_ws(' ', parsed_intent, $2::text) WHERE id = $1", [outboundMessage.id, marks.join(" ")]);
+      conversationalReplySent = true;
+    } else if (supportRequested || (openCase?.automationScope === "conversation" && !pureGreetingRequested) || typedPostPurchaseRequest) {
       const supportAction = await executeRegisteredConversationAction({
         tool: "request_human_support",
         authorization: {
@@ -11505,6 +11527,28 @@ const INTENT_CLARIFICATION_QUESTIONS: Readonly<Record<ChatIntent, string>> = {
   unknown: "What would you like Neo to help you with?",
 };
 
+const SAY_IT_ANOTHER_WAY = "I’m not sure what you mean. Can you say it another way, or tell me what you want me to do?";
+/** Marks the reply that asked, so only that question is handed to the next reading. */
+const ASKED_MEANING = "asked_meaning";
+const ASKED_MEANING_LIFETIME_MS = 30 * 60 * 1000;
+
+/** The planner's own question when it passes the usual checks, otherwise a fixed one. */
+async function meaningQuestion(planner: ConversationPlanner, plan: ConversationPlan, body: string, capabilities: readonly NeoCapability[]): Promise<string> {
+  const question = plan.clarificationQuestion.trim();
+  if (safeClarificationQuestion(question, "unknown") !== question) return SAY_IT_ANOTHER_WAY;
+  const checked = await checkClarificationQuestion(planner.checkReply, { body, question, capabilities: [...capabilities], seller: false });
+  return checked.approved ? question : SAY_IT_ANOTHER_WAY;
+}
+
+async function askedBecauseUnclear(db: AppDatabase, chatSessionId: string, now: string): Promise<string | undefined> {
+  const last = await db.queryOne<{ body: string | null; parsed_intent: string | null }>(
+    `SELECT body, parsed_intent FROM message_events WHERE chat_session_id = $1 AND direction = 'outbound' AND created_at >= $2
+     ORDER BY created_at DESC, id DESC LIMIT 1`,
+    [chatSessionId, new Date(Date.parse(now) - ASKED_MEANING_LIFETIME_MS).toISOString()],
+  );
+  return last?.parsed_intent?.split(" ").includes(ASKED_MEANING) ? last.body ?? undefined : undefined;
+}
+
 function clarificationQuestion(intent: ChatIntent): string {
   return INTENT_CLARIFICATION_QUESTIONS[intent];
 }
@@ -11612,6 +11656,7 @@ export function normalizeConversationPlan(value: Record<string, unknown>): Conve
     ...(purpose ? { purpose } : {}),
     ...(stringValue(value.openItem)?.trim() ? { openItem: stringValue(value.openItem)!.trim() } : {}),
     ...(value.aboutPhoto === true ? { aboutPhoto: true } : {}),
+    ...(value.understood === false ? { unclear: true as const } : {}),
     conversationalAct,
     catalogueOverview: overviewRequested,
   };
@@ -12850,6 +12895,8 @@ function openAiConversationPlannerPayload(model: string, input: ConversationPlan
           type: "object",
           additionalProperties: false,
           properties: {
+            // First, so the model decides whether it understood before it chooses anything.
+            understood: { type: "boolean" },
             intent: { type: "string", enum: vocabulary.intents },
             roleContext: { type: "string", enum: CHAT_ROLE_CONTEXTS },
             confidence: { type: "number", minimum: 0, maximum: 1 },
@@ -12975,7 +13022,7 @@ function openAiConversationPlannerPayload(model: string, input: ConversationPlan
             },
           },
           required: [
-            "intent", "roleContext", "confidence", "replyMode", "action", "selectionIndex",
+            "understood", "intent", "roleContext", "confidence", "replyMode", "action", "selectionIndex",
             "needsClarification", "clarificationQuestion", "language", "reason", "intents",
             "extractedEntities", "proposedStateChanges", "requiredTools", "missingInformation",
             "requiresConfirmation", "confirmationProvided", "responsePlan", "semanticDelta", "conversationalAct", "purpose", "openItem",
@@ -12998,8 +13045,10 @@ function conversationPlannerMessages(input: ConversationPlannerInput): Array<{ r
         mediaUrl: input.mediaUrl,
         session: input.session ?? null,
         openItems: input.openItems ?? [],
+        neoAsked: input.neoAsked ?? "",
         neoCapabilities: input.capabilities ?? [],
         requiredOutput: {
+          understood: "false when you cannot tell what the person wants; then clarificationQuestion asks them",
           intent: "allowed intent",
           roleContext: "allowed role context",
           confidence: "number from 0 to 1",
