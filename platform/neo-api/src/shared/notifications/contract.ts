@@ -8,6 +8,8 @@ type NotificationEvent =
   | { eventType: "reminder"; data: { text: string; version: number } }
   /** A home that fits a saved rental search. `reference` is the Homes match, re-read before anything is sent. */
   | { eventType: "property_match"; data: { reference: string } }
+  /** A watched Neo variant is cheaper than when the watch began. `reference` is the watch, re-read before sending. */
+  | { eventType: "price_drop"; data: { reference: string } }
   | { eventType: "task_progress"; data: { phase: "started" | "completed" | "no_change"; count: number } }
   | { eventType: "task_action_required"; data: { action: "review" | "provide_input" } };
 
@@ -124,6 +126,10 @@ export function validateNotificationIntent(intent: NotificationIntent): Notifica
       || delivery.mode !== "immediate") throw bad();
   } else if (intent.eventType === "property_match") {
     if (!hasOnlyKeys(intent.data, ["reference"]) || !isKey(intent.data.reference) || intent.purpose !== "apartment_match_alerts"
+      || intent.priority !== "normal" || intent.sensitivity !== "private" || delivery.mode !== "immediate"
+      || intent.taskId || intent.workspaceId) throw bad();
+  } else if (intent.eventType === "price_drop") {
+    if (!hasOnlyKeys(intent.data, ["reference"]) || !isKey(intent.data.reference) || intent.purpose !== "price_drop_alerts"
       || intent.priority !== "normal" || intent.sensitivity !== "private" || delivery.mode !== "immediate"
       || intent.taskId || intent.workspaceId) throw bad();
   } else if (intent.eventType === "task_progress") {

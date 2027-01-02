@@ -88,7 +88,8 @@ class UnregisteredWhatsAppNumberError extends WebhookReceiptError {
   constructor() { super(400, "WhatsApp receiving number is not registered for this environment."); }
 }
 
-export type PersonalShoppingRuntime = Omit<PersonalShoppingOptions, "itemAlertsAvailable"> & {
+export type PersonalShoppingRuntime = Omit<PersonalShoppingOptions, "itemAlertsAvailable" | "priceAlertsAvailable"> & {
+  priceAlertsAvailable?: (route: ChannelRoute, phone: string) => boolean | Promise<boolean>;
   itemAlertsAvailable?: (route: ChannelRoute, phone: string) => boolean | Promise<boolean>;
 };
 
@@ -1180,6 +1181,7 @@ export function createRuntimeWorkerHandlers(db: AppDatabase, dependencies: Runti
         interestSite: dependencies.interestSite,
         deliveryUrl: dependencies.deliveryUrl,
         itemAlertsAvailable: inbound.channelRoute?.enabled && await dependencies.itemAlertsAvailable?.(inbound.channelRoute, inbound.fromPhoneNumber),
+        priceAlertsAvailable: inbound.channelRoute?.enabled && await dependencies.priceAlertsAvailable?.(inbound.channelRoute, inbound.fromPhoneNumber),
         provider,
         aiProvider: dependencies.aiProvider,
         conversationPlanner: dependencies.conversationPlanner,

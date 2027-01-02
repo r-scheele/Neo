@@ -78,6 +78,7 @@ import { DEFAULT_PRESENTATION_ROUTE_CAPABILITIES, offerIdFromControlId, renderPr
 import { TURN_PURPOSES, withoutBoundChoiceState } from "../../../platform/neo-api/src/shared/commerce-conversation-contracts";
 import { namesSelfContain, readHomesDetails } from "../../../platform/neo-api/src/homes/homes-language";
 import { isWatchRequest, outsideShopIntent, outsideShopTurn } from "./outside-shop-turn";
+import { asksForPriceWatch, handlePriceWatchTap, isPriceWatchControl, offerPriceWatch } from "./price-watch";
 import { listingIntent as ownListingIntent, listingView } from "./listing-view";
 import { privateSale, saleAction, saleFollowUp, saleFields, saleDescription, type SalePhoto } from "./private-sale";
 import { reminderReviewCancel } from "./task-conversation";
@@ -463,6 +464,8 @@ export type PersonalShoppingOptions = PrivateTurnOptions & {
   interestSite?: InterestDestination;
   deliveryUrl?: string;
   itemAlertsAvailable?: boolean;
+    /** True only where price drop notices are composed to run. */
+    priceAlertsAvailable?: boolean;
   publicItemLink?: (db: AppDatabase, reference: string, version: number) => Promise<string | undefined>;
 };
 
@@ -938,6 +941,27 @@ export async function ingestWhatsAppWebhook(
       body: "I can’t watch the price on that page or send a price alert. Which item should I save a request for? It covers Neo "
         + "listings only. Send it like this: Save request: iPhone 13, 128GB, used, Tanke only, under ₦370,000",
     });
+  }
+  // A watch on one selected Neo variant: asked for by text, agreed and stopped only by tapping what Neo sent.
+  const priceWatchTap = boundChoice.kind === "matched" && boundChoice.tapped && event.messageType === "interactive"
+    && isPriceWatchControl(event.body ?? "") ? event.body! : undefined;
+  // After a web search answer the ask is about that search, not an item selected earlier.
+  const priceWatchAsked = Boolean(input.priceAlertsAvailable) && !privateTurn && !linked && event.messageType === "text" && asksForPriceWatch(event.body);
+  if ((priceWatchAsked || priceWatchTap) && commerceEnabled && existingSession?.userId && !event.forwarded
+      && !input.lateEvent && !conversationSupportHold && !savedRequestPrompt && await db.queryOne(
+        "SELECT 1 FROM users WHERE id = $1 AND phone_number = $2 AND identity_state = 'active'",
+        [existingSession.userId, event.fromPhoneNumber])) {
+    const discovery = activeConversationMetadata(readChatMetadata(existingSession), existingSession.lastMessageAt, now).buyerDiscovery;
+    const variantId = discovery?.selectedVariantId
+      ?? (discovery?.recommendations?.length === 1 ? discovery.recommendations[0]!.variantId : undefined);
+    const offered = priceWatchAsked && variantId ? await offerPriceWatch(db, variantId, formatNaira) : undefined;
+    if (offered || priceWatchTap) privateTurn = async (tx, userId) => {
+      if (userId !== existingSession.userId) return expiredPrivateReply("shopping");
+      const reply = offered ?? await handlePriceWatchTap(tx, userId, priceWatchTap!, Boolean(input.priceAlertsAvailable), formatNaira);
+      return reply.buttons.length
+        ? { messageType: "interactive", body: reply.body, interactive: { type: "button", body: reply.body, buttons: reply.buttons } }
+        : { messageType: "text", body: reply.body };
+    };
   }
   let shopKeepsPhoto = false;
   if (!priceSearch && canStartPrivateTurn && !privateTurn && !unreadHomeMessage && existingSession?.userId && !savedRequestPrompt && outsideShopIntent(event)

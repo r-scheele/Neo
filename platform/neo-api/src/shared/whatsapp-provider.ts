@@ -413,6 +413,7 @@ const ACTION_ID = new RegExp(`^(?:${[
   `(?:confirm|edit|cancel)_follow_up:${UUID}`,
   `sale:(?:save|review|photo|discard|keep|cancel):(?:\\d+:)?${UUID}`,
   `delivery:(?:status|cancel):${UUID}`,
+  `price-watch:(?:start|stop):${UUID}`,
   `saved-request:(?:offer|confirm|discard|allow):${UUID}`,
   `saved-request:(?:show|edit|pause|resume|fulfil|silence|cancel|each|daily|budget:\\d+):${UUID}:\\d+`,
   `homes:(?:interest|decline|withdraw-interest|lister-decline|connection:not-now|lister-consent(?::${UUID})?):${UUID}`,

@@ -82,6 +82,10 @@ price. Where alerts are open, they include a matching Neo listing whose price co
 [price follow-ups](../neo-core/PRIVATE-DEMAND-REQUESTS.md#track-the-price-after-a-search-961-686).
 After a shopping search answered with web links, the bare ask offers to save that product, or asks which item; see
 [watching after a web search](../neo-core/PRIVATE-DEMAND-REQUESTS.md#watch-the-price-after-a-web-search-686).
+
+While you are looking at one Neo item, “watch the price” offers to message you once if its price on Neo drops, where
+those notices are switched on. It is off by default; see
+[price drop notices](../NEO_RETENTION_PLAN.md#price-drop-notices-for-a-watched-neo-item-686).
 STOP silences every request, and consenting again restores none.
 For older saved search alerts the final send claim is the cutoff: a STOP saved after it cannot recall that one
 attempt, but nothing is sent again, and an unknown result is settled only by WhatsApp's signed delivery receipt, and otherwise stays unknown.

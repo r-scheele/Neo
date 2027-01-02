@@ -1048,6 +1048,25 @@ Staging also needs private turns on, a passed certification for the route and a 
 
 Set the same value on web and worker and restart both. Evidence that expires stops offers and sends without stopping the server. To roll back, empty the setting; do so before removing `STAGING_PRIVATE_HOMES_ROUTE`, or startup fails. Check with `node --import tsx --test test/proactive-rental-acceptance.test.ts test/staging-env.test.ts`.
 
+## Price drop notices for a watched item
+
+`platform/neo-api/src/entry/price-drop-delivery.ts` sends the notices described in the
+[retention plan](NEO_RETENTION_PLAN.md#price-drop-notices-for-a-watched-neo-item-686). They are **disabled by default**.
+
+`STAGING_PRICE_DROP_ZERO_CHARGE` is empty by default, so nothing is composed, offered or sent. Set it only after
+verifying that this business account and number are not charged for these messages. It is one JSON object with exactly
+`routeId`, `accountId`, `phoneNumberId`, `verifiedAt` and `expiresAt` (UTC, ending `Z`; a span over 7 days fails
+startup). The account and number must equal the configured Meta account and number. It covers price drop notices only.
+
+Staging also needs private turns on, an enabled Commerce Meta route, a passed WhatsApp certification for it and a
+current service rate of exactly zero. The [recorded Nigerian service rate](neo-core/0517-provider-pricing.md) is
+positive, so with today's recorded pricing these notices stay off. Never enter a zero rate to stand for unused
+allowance. Production is never composed.
+
+Set the same value on web and worker and restart both. To roll back, empty the setting; saved watches and consent stay,
+and nothing is sent.
+
+
 A free-form item alert (no template button) now carries its public item link in the message text.
 
 Check it with `node --import tsx --test --test-concurrency=1 test/property-watch-sweep.test.ts` from `platform/neo-api`.

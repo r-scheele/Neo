@@ -31,12 +31,12 @@ const provider = Object.assign({}, mockWhatsAppProvider, { downloadMedia: async 
 
 let numbers = 22999000;
 const phone = () => `+23480${numbers++}`;
-async function send(body: string | undefined, from: string, messageType: "text" | "image" | "interactive" = "text", alerts = false, forwarded = false) {
+async function send(body: string | undefined, from: string, messageType: "text" | "image" | "interactive" = "text", alerts = false, forwarded = false, priceAlertsAvailable = false) {
   const eventId = randomUUID();
   return (await ingestWhatsAppWebhook(db, {
     verifiedEvent: { eventId, providerMessageId: eventId, fromPhoneNumber: from, channelRoute, body, messageType, rawPayload: {}, forwarded,
       ...(messageType === "image" ? { media: { id: "media-1", kind: "image" as const } } : {}) },
-    provider, conversationPlanner: planner, privateTurnsEnabled: true, commerceEnabled: true, assistantToolsEnabled: true, savedRequestsEnabled: true, itemAlertsAvailable: alerts,
+    provider, conversationPlanner: planner, privateTurnsEnabled: true, commerceEnabled: true, assistantToolsEnabled: true, savedRequestsEnabled: true, itemAlertsAvailable: alerts, priceAlertsAvailable,
   })).outboundMessage as any;
 }
 const text = (message: any) => String(message?.body);
@@ -131,6 +131,14 @@ test("an unclear message, a forwarded one or no search at all offers nothing", a
   }
   const own = await chat("find black sneakers");
   assert.equal(buttons(await send("Watch the price for me.", own, "text", false, true)).length, 0);
+});
+
+test("after a web answer, an item selected earlier is not what gets watched", async () => {
+  const from = await chat("find black sneakers");
+  await db.execute(`UPDATE chat_sessions SET metadata = jsonb_set(metadata::jsonb, '{buyerDiscovery}',
+    '{"step":"results","selectedVariantId":"no-such-variant"}'::jsonb)::text WHERE phone_number = $1`, [from]);
+  const asked = await send("Watch the price", from, "text", false, false, true);
+  assert.match(text(asked), /save a private request|Which item/i);
 });
 
 test("the photo Find similar button asks which item", async () => {

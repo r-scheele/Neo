@@ -3,6 +3,7 @@ import { composeItemAlerts, type ItemAlertPermission } from "./item-alerts";
 import { composeReminderDelivery, type ReminderDeliveryPermission } from "./reminder-delivery";
 import { notificationQueue, type NotificationRuntime } from "../shared/notifications/dispatch";
 import { sweepNotificationDigests } from "../shared/notifications/store";
+import { composePriceDropDelivery, stagingPriceDropQualification, type PriceDropQualification } from "./price-drop-delivery";
 import { composePropertyDelivery, stagingPropertyQualification, type PropertyDeliveryQualification } from "./property-delivery";
 import { createNotificationWhatsAppAdapter } from "../shared/notifications/whatsapp";
 import { observeLogisticsProvider, observePaymentProvider, observePayoutProvider, observeWhatsAppProvider } from "../shared/provider-operations";
@@ -199,7 +200,7 @@ export function personalSaleEntry(db: AppDatabase, env: RuntimeEnv, session?: im
   };
 }
 
-export function createAppServer(input: import("../shared/provider-runtime").PersonalShoppingRuntime & { itemAlertPermission?: ItemAlertPermission; reminderDeliveryPermission?: ReminderDeliveryPermission; propertyDeliveryQualification?: PropertyDeliveryQualification; db: AppDatabase; whatsAppSignIn?: WhatsAppSignInSite; publicItems?: PublicItemSite; ownerSession?: import("./owner-publication").OwnerSessionComposition; itemInterest?: import("./item-interest").InterestSite; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; inspectNeoDocument?: NeoDocumentInspection; neoApplicationVerification?: NeoApplicationVerificationReaders; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; savedRequestsEnabled?: boolean; webLookupProvider?: WebLookupProvider; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; neoCampaignMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; neoApplicationMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; ownerBodyTimeoutsMs?: { photo: number; form: number }; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void; neoApplicationMessageAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter> }) {
+export function createAppServer(input: import("../shared/provider-runtime").PersonalShoppingRuntime & { itemAlertPermission?: ItemAlertPermission; reminderDeliveryPermission?: ReminderDeliveryPermission; propertyDeliveryQualification?: PropertyDeliveryQualification; priceDropQualification?: PriceDropQualification; db: AppDatabase; whatsAppSignIn?: WhatsAppSignInSite; publicItems?: PublicItemSite; ownerSession?: import("./owner-publication").OwnerSessionComposition; itemInterest?: import("./item-interest").InterestSite; env?: RuntimeEnv; observability?: Observability; uploadStorage?: UploadStorage; inspectNeoDocument?: NeoDocumentInspection; neoApplicationVerification?: NeoApplicationVerificationReaders; identityProvider?: IdentityProvider; ninVerificationProvider?: NinVerificationProvider; payoutProvider?: PayoutProvider; logisticsProvider?: LogisticsProvider; paymentProvider?: PaymentProvider; whatsappProvider?: WhatsAppProvider; whatsappProvidersByRouteId?: ReadonlyMap<string, WhatsAppProvider>; conversationPlanner?: ConversationPlanner; sellerCatalogImportProvider?: SellerCatalogImportProvider; supplyOrchestrator?: CommerceSupplyOrchestrator; supplyComparisonEnabled?: boolean; savedRequestsEnabled?: boolean; webLookupProvider?: WebLookupProvider; capabilityScenarioEvidence?: readonly CapabilityScenarioEvidence[]; operationalClosureEvidence?: OperationalClosureInput; neoCampaignMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; neoApplicationMockAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter>; ownerBodyTimeoutsMs?: { photo: number; form: number }; workerEnabled?: () => boolean; onWorkerStateChange?: (running: boolean) => void; neoApplicationMessageAdapters?: ReadonlyMap<string, NeoApplicationMessageAdapter> }) {
   const env = input.env ?? readEnv();
   if (input.env?.APP_ENV === "staging") {
     const violations = validateEnvironmentIsolation(env);
@@ -449,8 +450,14 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
   const property = composePropertyDelivery(db, env, whatsappRoutesById, whatsappProvidersByRouteId,
     whatsappCertificationTargetsByRouteId, { runtime: composed, scope: notificationsEnabled ? true : reminders?.scope ?? itemAlerts?.scope ?? false },
     staging && !privateTurnsEnabled ? undefined : input.propertyDeliveryQualification, input.homesBrowseTenantId);
-  const notifications = property?.runtime ?? composed;
-  const notificationScope = property?.scope ?? (notificationsEnabled ? true : reminders?.scope ?? itemAlerts?.scope ?? false);
+  const propertyScope = property?.scope ?? (notificationsEnabled ? true : reminders?.scope ?? itemAlerts?.scope ?? false);
+  // Price drop notices for watched Neo variants, free-form inside the service window only.
+  const priceDrops = composePriceDropDelivery(db, env, whatsappRoutesById, whatsappProvidersByRouteId,
+    whatsappCertificationTargetsByRouteId, { runtime: property?.runtime ?? composed, scope: propertyScope },
+    staging && !privateTurnsEnabled ? undefined : input.priceDropQualification);
+  const notifications = priceDrops?.runtime ?? property?.runtime ?? composed;
+  const notificationScope = priceDrops?.scope ?? propertyScope;
+  let lastPriceDropSweep = 0;
   let lastNotificationSweep = 0;
   let lastPropertySweep = 0;
   const workerHandlers = createRuntimeWorkerHandlers(db, {
@@ -480,6 +487,7 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
     homesBrowseTenantId: input.homesBrowseTenantId,
     publicItemLink: fixtures ? input.publicItemLink : destination && site ? publicItemLink(site) : undefined,
     interestSite: fixtures ? input.interestSite : destination,
+    priceAlertsAvailable: priceDrops?.available,
     itemAlertsAvailable: input.itemAlertPermission ? itemAlerts?.available
       : fixtures ? input.itemAlertsAvailable : undefined,
     privateTurnsEnabled,
@@ -682,6 +690,15 @@ export function createAppServer(input: import("../shared/provider-runtime").Pers
           if (failed && env.APP_ENV !== "test") console.error("Property watch people failed", failed);
         }).catch((error: unknown) => {
           if (env.APP_ENV !== "test") console.error("Property watch sweep failed", durableWorkerFailureCode(error));
+        });
+      }
+      if (priceDrops && !shuttingDown && input.workerEnabled?.() !== false
+        && Date.now() - lastPriceDropSweep >= (env.APP_ENV === "test" ? 1_000 : 30_000)) {
+        lastPriceDropSweep = Date.now();
+        await priceDrops.sweep().then(({ failed }) => {
+          if (failed && env.APP_ENV !== "test") console.error("Price drop watches failed", failed);
+        }).catch((error: unknown) => {
+          if (env.APP_ENV !== "test") console.error("Price drop sweep failed", durableWorkerFailureCode(error));
         });
       }
       if ((notificationsEnabled || itemAlerts) && !shuttingDown && input.workerEnabled?.() !== false && Date.now() - lastNotificationSweep >= 1_000) {
@@ -1490,7 +1507,7 @@ if (import.meta.url === `file://${process.argv[1]}`) {
     server = createAppServer({ db, env, reminderDeliveryPermission: stagingReminderDelivery(stagingReminderPermission(env),
     stagingReminderBudgetPermission(env, process.env.STAGING_REMINDER_BUDGET_APPROVAL)),
     itemAlertPermission: stagingItemAlertPermission(env, process.env.STAGING_ITEM_ALERT_APPROVAL),
-    propertyDeliveryQualification: stagingPropertyQualification(env) });
+    propertyDeliveryQualification: stagingPropertyQualification(env), priceDropQualification: stagingPriceDropQualification(env) });
   }
   catch (error) { await db.close(); throw error; }
   server.once("close", () => { void db.close(); });

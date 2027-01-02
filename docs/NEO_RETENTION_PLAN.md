@@ -70,6 +70,25 @@ Each notification purpose has independent WhatsApp consent, withdrawal time, qui
 
 Eligible events come only from authoritative transitions: unavailable-to-available stock, explicit price-target crossing or snapshot price drop, owned pending-checkout quote expiry, and an exact saved-search match. Scheduling requires all four gates: feature enabled, privacy fulfilment complete, exact template approved, and exact target certified. Delivery uses the durable WhatsApp outbox. Its local record follows the outbox through `delivered`, `reconciling`, `failed`, or `cancelled` and stores no fabricated provider success.
 
+### Price drop notices for a watched Neo item (#686)
+
+This is a separate path from the retention templates above. It uses the Neo notification service, so it has the 24-hour
+window, cost and receipt checks, and it never sends a paid template. It is off unless a qualification is composed; see
+[price drop notices in the runbook](RUNBOOK.md#price-drop-notices-for-a-watched-item).
+
+1. A person looking at one Neo item sends “watch the price” (or “track the price”). Where notices are open and covered
+   for their number, Neo names the item and today's price and offers **Watch price**. Nothing is saved before the tap.
+2. The tap saves the variant with that price (`buyer_saved_intents`) and grants the `price_drop_alerts` purpose.
+3. A worker sweep publishes one `price_drop` notice when the published variant is cheaper than the saved price, the
+   person messaged in the last 24 hours, and the send is covered. The price is checked again just before sending.
+4. The message says the price of a watched item dropped and asks the person to search for it. It names no item or price.
+5. **Stop watching** removes one watch. “Stop price alerts” or STOP withdraws consent for all of them.
+
+A drop seen while the window is closed or the send is not covered waits for a later sweep. Each watch gets one notice;
+tapping **Watch price** again after it starts a new watch at the new price. Only Neo catalogue items are watched: other
+shops are not (#633, #497, #582, #583, #584). Check offline with
+`node --import tsx --test test/saved-variant-price-drop.test.ts` from `platform/neo-api`.
+
 ## Personalisation and measurement
 
 Ranking precedence is immutable:
