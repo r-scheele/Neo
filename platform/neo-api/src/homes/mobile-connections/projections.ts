@@ -1,7 +1,7 @@
 import type { AppDatabase } from "../../shared/db";
 import { homesContactVisible } from "../mobile-privacy-notifications/privacy";
 import { publicHomesAreaLabel } from "../homes-listings";
-import { homesCostBreakdown, type HomesCostFee } from "../homes-costs";
+import { homesCostBreakdown, readHomesCostFees, type HomesCostFee } from "../homes-costs";
 import type {
   HomesConnectionListingSummary,
   HomesConnectionConsentState,
@@ -119,13 +119,10 @@ export async function connectionListingSummary(
   scope: HomesConnectionsScope,
   row: HomesConnectionMatchRow,
 ): Promise<HomesConnectionListingSummary> {
-  const fees = await db.query<{
-    label: string; amount_minor_units: string | number; cadence: HomesCostFee["cadence"]; due_timing: HomesCostFee["dueTiming"];
-    refundable: boolean | null; upfront_periods: number | null; source_event_id: string;
-  }>(
-    "SELECT label, amount_minor_units, cadence, due_timing, refundable, upfront_periods, source_event_id FROM homes_listing_fees WHERE listing_id = $1 AND tenant_id = $2 ORDER BY created_at, id",
-    [row.listing_id, scope.tenantId],
-  );
+  return listingSummary(scope, row, await readHomesCostFees(db, scope.tenantId, [row.listing_id]));
+}
+
+function listingSummary(scope: HomesConnectionsScope, row: HomesConnectionMatchRow, fees: Map<string, HomesCostFee[]>): HomesConnectionListingSummary {
   const costs = homesCostBreakdown(
     {
       rentMinorUnits: row.rent_minor_units === null ? undefined : Number(row.rent_minor_units),
@@ -134,15 +131,7 @@ export async function connectionListingSummary(
       feesConfirmed: row.fees_confirmed,
       ...(row.rental_costs_json ? { rentalCosts: JSON.parse(row.rental_costs_json) } : {}),
     },
-    fees.map((fee) => ({
-      label: fee.label,
-      amountMinorUnits: Number(fee.amount_minor_units),
-      cadence: fee.cadence,
-      dueTiming: fee.due_timing,
-      refundable: fee.refundable ?? undefined,
-      periodsDueUpfront: fee.upfront_periods ?? undefined,
-      sourceEventId: fee.source_event_id,
-    })),
+    fees.get(row.listing_id) ?? [],
   );
   return {
     matchId: row.match_id,
@@ -201,13 +190,14 @@ export async function listSeekerInterestRequests(db: AppDatabase, scope: HomesCo
     `${REQUEST_SELECT} WHERE i.tenant_id = $1 AND i.seeker_participant_id = $2 ORDER BY i.updated_at DESC, i.id DESC LIMIT 50`,
     [scope.tenantId, scope.participantId],
   );
+  const fees = await readHomesCostFees(db, scope.tenantId, rows.map((row) => row.listing_id));
   const requests: HomesInterestRequest[] = [];
   for (const row of rows) {
     const status = connectionRequestStatus(row, now);
     requests.push({
       interestId: row.interest_id!,
       matchId: row.match_id,
-      listing: await connectionListingSummary(db, scope, row),
+      listing: listingSummary(scope, row, fees),
       status,
       listerConsent: connectionListerConsent(row),
       expressedAt: row.expressed_at,
@@ -225,13 +215,14 @@ export async function listInterestedPeople(db: AppDatabase, scope: HomesConnecti
       ORDER BY (i.expressed_at IS NULL), i.expressed_at DESC, i.id DESC LIMIT 50`,
     [scope.tenantId, scope.participantId],
   );
+  const fees = await readHomesCostFees(db, scope.tenantId, rows.map((row) => row.listing_id));
   const people: HomesInterestedPerson[] = [];
   for (const row of rows) {
     const status = connectionRequestStatus(row, now);
     people.push({
       interestId: row.interest_id!,
       matchId: row.match_id,
-      listing: await connectionListingSummary(db, scope, row),
+      listing: listingSummary(scope, row, fees),
       status,
       seeker: { label: maskedParticipantLabel(row.seeker_participant_id) },
       expressedAt: row.expressed_at,
@@ -271,6 +262,7 @@ export async function listIntroducedConnections(
     [scope.tenantId, scope.participantId],
   );
   const connections: Array<{ introductionId: string; matchId: string; interestId: string; viewerParty: "seeker" | "lister"; listing: HomesConnectionListingSummary; otherPartyPhone: string | null; contact: HomesConnectionContactProjection; introducedAt: string }> = [];
+  const fees = await readHomesCostFees(db, scope.tenantId, rows.map((row) => row.listing_id));
   for (const row of rows) {
     const otherPartyId = row.seeker_participant_id === scope.participantId ? row.lister_participant_id : row.seeker_participant_id;
     const contact = await readHomesConnectionContact(db, scope, otherPartyId);
@@ -279,7 +271,7 @@ export async function listIntroducedConnections(
       matchId: row.match_id,
       interestId: row.interest_id!,
       viewerParty: row.seeker_participant_id === scope.participantId ? "seeker" : "lister",
-      listing: await connectionListingSummary(db, scope, row),
+      listing: listingSummary(scope, row, fees),
       otherPartyPhone: contact.canonicalPhone,
       contact,
       introducedAt: row.introduced_at ?? row.interest_updated_at ?? row.match_id,

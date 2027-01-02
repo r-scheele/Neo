@@ -7,13 +7,25 @@ import { boundedText } from "./support";
 import type { ResolvedInspectionActor } from "./types";
 import { INSPECTION_CHECKS } from "./types";
 
+type ContextListing = { id: string; version: number; owner_participant_id: string; area_label: string | null; apartment_type: string | null; rental_costs_json: string | null };
+type ContextArrangement = { listing_id: string; available: boolean; access_note: string; viewing_charge_index: number | null; listing_version: number; version: number };
+type ViewingPolicy = { id: string; version: number };
+const LISTING_SELECT = "SELECT id,version,owner_participant_id,area_label,apartment_type,rental_costs_json FROM homes_listings";
+
 export async function inspectionListingContext(db: AppDatabase, actor: ResolvedInspectionActor, listingId: string) {
-  const listing = await db.queryOne<{ id: string; version: number; owner_participant_id: string; area_label: string | null; apartment_type: string | null; rental_costs_json: string | null }>(
-    "SELECT id,version,owner_participant_id,area_label,apartment_type,rental_costs_json FROM homes_listings WHERE tenant_id=$1 AND id=$2 AND status='published' AND (expires_at IS NULL OR expires_at>$3)", [actor.tenantId, listingId, new Date().toISOString()]);
+  const listing = await db.queryOne<ContextListing>(
+    `${LISTING_SELECT} WHERE tenant_id=$1 AND id=$2 AND status='published' AND (expires_at IS NULL OR expires_at>$3)`, [actor.tenantId, listingId, new Date().toISOString()]);
   if (!listing) throw inspectionNotFound("This apartment is no longer available.");
-  const arrangement = await db.queryOne<{ available: boolean; access_note: string; viewing_charge_index: number | null; listing_version: number; version: number }>("SELECT * FROM homes_inspection_arrangements WHERE tenant_id=$1 AND listing_id=$2", [actor.tenantId, listingId]);
+  const arrangement = await db.queryOne<ContextArrangement>("SELECT * FROM homes_inspection_arrangements WHERE tenant_id=$1 AND listing_id=$2", [actor.tenantId, listingId]);
+  return listingContext(actor, listing, arrangement, await viewingPolicies(db));
+}
+
+async function viewingPolicies(db: AppDatabase): Promise<ViewingPolicy[]> {
+  return await db.query<ViewingPolicy>("SELECT id,version FROM homes_rental_fee_types WHERE inspection_access=TRUE AND active=TRUE");
+}
+
+function listingContext(actor: ResolvedInspectionActor, listing: ContextListing, arrangement: ContextArrangement | undefined, policies: ViewingPolicy[]) {
   const costs = listing.rental_costs_json ? JSON.parse(listing.rental_costs_json) as RentalCostBreakdown : undefined;
-  const policies = await db.query<{ id: string; version: number }>("SELECT id,version FROM homes_rental_fee_types WHERE inspection_access=TRUE AND active=TRUE");
   const viewingChargeIndices = (costs?.charges ?? []).flatMap((charge,index) => policies.some(policy => policy.id===charge.feeTypeId && policy.version===charge.feePolicyVersion) ? [index] : []);
   const current = !arrangement || arrangement.listing_version === listing.version;
   const charge = !current || arrangement?.viewing_charge_index == null || !viewingChargeIndices.includes(arrangement.viewing_charge_index) ? null : costs?.charges[arrangement.viewing_charge_index] ?? null;
@@ -26,9 +38,11 @@ export async function inspectionListingContext(db: AppDatabase, actor: ResolvedI
 }
 
 export async function listerInspectionArrangements(db: AppDatabase, actor: ResolvedInspectionActor) {
-  const listings = await db.query<{ id: string }>("SELECT id FROM homes_listings WHERE tenant_id=$1 AND owner_participant_id=$2 AND status='published' AND (expires_at IS NULL OR expires_at>$3)", [actor.tenantId, actor.participantId, new Date().toISOString()]);
-  const contexts = [];
-  for (const listing of listings) contexts.push(await inspectionListingContext(db, actor, listing.id));
+  const listings = await db.query<ContextListing>(`${LISTING_SELECT} WHERE tenant_id=$1 AND owner_participant_id=$2 AND status='published' AND (expires_at IS NULL OR expires_at>$3)`, [actor.tenantId, actor.participantId, new Date().toISOString()]);
+  const saved = listings.length ? await db.query<ContextArrangement>("SELECT * FROM homes_inspection_arrangements WHERE tenant_id=$1 AND listing_id=ANY($2::text[])", [actor.tenantId, listings.map(listing => listing.id)]) : [];
+  const arrangements = new Map(saved.map(arrangement => [arrangement.listing_id, arrangement]));
+  const policies = listings.length ? await viewingPolicies(db) : [];
+  const contexts = listings.map(listing => listingContext(actor, listing, arrangements.get(listing.id), policies));
   const appointments = await db.query<{ request_id: string; listing_id: string; starts_at: string; ends_at: string; status: string }>(`SELECT b.request_id,b.listing_id,b.starts_at,b.ends_at,b.status
     FROM homes_inspection_bookings b JOIN homes_listings l ON l.id=b.listing_id AND l.tenant_id=b.tenant_id
     WHERE b.tenant_id=$1 AND l.owner_participant_id=$2 ORDER BY b.starts_at DESC LIMIT 100`, [actor.tenantId, actor.participantId]);

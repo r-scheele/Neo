@@ -404,7 +404,10 @@ test("MV-MOB-04 matches explain themselves and the interest decision is owner sc
 
     // SA-R1-003: a transient property read must fail, not become no matches.
     const faultDb = new Proxy(db, { get(target, key) {
-      if (key === "queryOne") return async () => { throw new Error("Temporary property read failure"); };
+      if (key === "query" || key === "queryOne") return async (sql: string, params?: unknown[]) => {
+        if (sql.includes("homes_shortlist")) throw new Error("Temporary property read failure");
+        return target[key](sql, params);
+      };
       const value = Reflect.get(target, key); return typeof value === "function" ? value.bind(target) : value;
     }});
     await assert.rejects(() => buildMatchesScreen(faultDb, seeker), /Temporary property read failure/);
