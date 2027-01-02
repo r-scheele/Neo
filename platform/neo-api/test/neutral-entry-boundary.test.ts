@@ -93,7 +93,7 @@ test("a casual question is still answered, also when planning fails", async () =
 
 // ---- `purpose` is the planner field named by Release B. It is a hint: it may choose a review or a question, never a write.
 
-type Purpose = "answer" | "resume_home" | "leave_home" | "request_home_alert" | "request_reminder" | "unclear_action";
+type Purpose = "answer" | "resume_home" | "leave_home" | "change_home" | "request_home_alert" | "request_reminder" | "unclear_action";
 const hint = (purpose: string) => ({ purpose } as unknown as Partial<ConversationPlan>);
 const writes = async () => [await count("neo_reminders"), await count("neo_demand_requests"),
   (await db.query("SELECT 1 AS found FROM homes_search_subscriptions")).length];
@@ -125,7 +125,7 @@ test("control: without a purpose the same words reach the assistant", async () =
     assert.deepEqual((await send(customer(), words)).calls, { planner: 1, assistant: 1 }, words);
 });
 
-for (const [purpose, words] of [["resume_home", "Back to that place I asked about"], ["leave_home", "Leave the flat for another day"], ["request_home_alert", "Please create an alert for this"],
+for (const [purpose, words] of [["resume_home", "Back to that place I asked about"], ["leave_home", "Leave the flat for another day"], ["change_home", "Something bigger would suit us"], ["request_home_alert", "Please create an alert for this"],
   ["request_reminder", "Nudge me about it later"], ["unclear_action", "Sort it out for me"]] as [Purpose, string][]) {
   test(`${purpose}: one model call, no generated reply, no write, nothing claimed`, async () => {
     const before = await writes();

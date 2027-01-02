@@ -14,7 +14,7 @@ import type { WhatsAppInboundWebhookEvent } from "../../../platform/neo-api/src/
 import { presentPrivateReply, recordPrivateTurn, type PrivateReply, type PrivateWorkflow } from "./private-presentation";
 
 type Probe = { focus?: TurnFocus; inboundEventId?: string; tenantId: string; routeId: string; phone: string; now: string; userId?: string; text?: string; choiceId?: string; homesBrowseTenantId?: string };
-type Turn = Probe & { registerWatch?: ReturnType<typeof simulatedWatchRegistration>; context: CanonicalParticipantContext; userId: string; eventId: string; deliveryAvailableAt?: (dueAt: string) => Promise<boolean>; deliveryAvailable?: boolean };
+type Turn = Probe & { changesHome?: boolean; registerWatch?: ReturnType<typeof simulatedWatchRegistration>; context: CanonicalParticipantContext; userId: string; eventId: string; deliveryAvailableAt?: (dueAt: string) => Promise<boolean>; deliveryAvailable?: boolean };
 type Handler = {
   accepts: (db: AppDatabase, input: Probe) => Promise<boolean>;
   reply: (tx: AppDatabase, input: Turn) => Promise<PrivateReply | undefined>;
@@ -75,7 +75,7 @@ export async function openItemsFor(db: AppDatabase, event: WhatsAppInboundWebhoo
 // Only an intent read may run before the inbox duplicate check. A tap is never inferred from typed text.
 export async function preparePrivateTurn(db: AppDatabase, event: WhatsAppInboundWebhookEvent, now: string,
   options: PrivateTurnOptions & { focus?: TurnFocus; provider?: { name: string }; assistantToolsEnabled?: boolean; stagingCommerceEnv?: RuntimeEnv; homesBrowseTenantId?: string; inboxEvent?: { id: string }; leavesHome?: () => Promise<boolean> },
-  review?: "resume_home" | "leave_home" | "request_home_alert",
+  review?: "resume_home" | "leave_home" | "change_home" | "request_home_alert",
 ): Promise<((tx: AppDatabase, userId: string, focus?: TurnFocus) => Promise<ReturnType<typeof presentPrivateReply>>) | undefined> {
   const route = event.channelRoute;
   const phone = canonicalParticipantPhoneKeyOf(event.fromPhoneNumber);
@@ -138,10 +138,11 @@ export async function preparePrivateTurn(db: AppDatabase, event: WhatsAppInbound
             registerWatch = simulatedWatchRegistration({ route, homesTenantId: homesBrowseTenantId, userId });
         } catch { /* Keep alerts hidden when delivery cannot be verified. */ }
       }
-      if (review) return presentPrivateReply("property", await reviewHomeFocus(tx,
+      if (review && review !== "change_home") return presentPrivateReply("property", await reviewHomeFocus(tx,
         { ...probe, userId, focus }, review, !!registerWatch));
       const deliveryAvailableAt = async (dueAt: string) => await options.reminderDeliveryAvailable?.(route, phone, dueAt, tx) === true;
-      const reply = await handler.reply(tx, { ...probe, focus, userId, context, eventId: event.eventId, deliveryAvailable: !!registerWatch, registerWatch, deliveryAvailableAt });
+      const reply = await handler.reply(tx, { ...probe, focus, userId, context, eventId: event.eventId, deliveryAvailable: !!registerWatch, registerWatch, deliveryAvailableAt, changesHome: review === "change_home" });
+      if (!reply && review) return presentPrivateReply("property", { body: "Which home search do you mean? Nothing changed." });
       return reply ? presentPrivateReply(workflow, reply) : expired(workflow);
     };
   }

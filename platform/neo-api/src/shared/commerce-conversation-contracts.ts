@@ -338,7 +338,7 @@ export type ConversationReplyMode = "text" | "button" | "list" | "cta_url";
 
 export type ConversationAction = "none" | "payment_mark_paid" | "share_group_deal";
 
-export const TURN_PURPOSES = ["answer", "resume_home", "leave_home", "request_home_alert", "request_reminder", "unclear_action", "unproven_payment"] as const;
+export const TURN_PURPOSES = ["answer", "resume_home", "leave_home", "change_home", "request_home_alert", "request_reminder", "unclear_action", "unproven_payment"] as const;
 
 export type ConversationPlan = {
   purpose?: typeof TURN_PURPOSES[number];

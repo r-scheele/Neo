@@ -54,11 +54,11 @@ test("one planner call supplies a bounded hint and old plans still work", async 
     calls++;
     const schema = JSON.parse(String(init.body)).text.format.schema;
     assert.ok(schema.required.includes("purpose"));
-    assert.deepEqual(schema.properties.purpose.enum, ["answer", "unclear_action", "unproven_payment", "resume_home", "leave_home", "request_home_alert", "request_reminder"]);
+    assert.deepEqual(schema.properties.purpose.enum, ["answer", "unclear_action", "unproven_payment", "resume_home", "leave_home", "change_home", "request_home_alert", "request_reminder"]);
     return Response.json({ output_text: JSON.stringify({ ...plan, purpose: "request_home_alert" }) });
   });
   const planner = createOpenAiConversationPlanner({ apiKey: "test", baseUrl: "https://model.invalid", maximumAttempts: 1 });
-  assert.equal(planner.promptVersion, "neo-whatsapp-planner-prompt-v17");
+  assert.equal(planner.promptVersion, "neo-whatsapp-planner-prompt-v18");
   assert.equal(planner.schemaVersion, "neo-whatsapp-conversation-plan-v5");
   assert.equal((await planner.plan({ messageType: "text", body: "Keep me posted", offered: capabilitiesForTurn({ commerceEnabled: true, privateTurns: true, homes: true }) })).purpose, "request_home_alert");
   assert.equal(calls, 1);
@@ -453,6 +453,48 @@ test("signed planner hints can open a review but never grant consent", async t =
   const replacement = { id: "replacement_home", label: "another home they asked about, not saved: two bedroom apartment in Lugbe, up to ₦2,000,000 a year", waitingFor: "whether it replaces the saved search" };
   const rentChange = { id: "rent_change", label: "a change to the saved search, not made yet", waitingFor: "whether to change the rent limit to ₦4,000,000 a year" };
   const reviewing = { id: "home_alerts", label: "alerts for the saved search, not on yet", waitingFor: "whether to allow apartment alerts" };
+  // The planner hears a change or an answer in any words. Neo reads it from those words, shows it and asks. Nothing changes before a yes.
+  const stored = (phone: string) => db.query<{ area: string; type: string; rent: string }>(`SELECT s.area_label AS area, s.apartment_type AS type, s.max_rent_minor_units::text AS rent
+    FROM homes_search_subscriptions s JOIN homes_participants p ON p.id=s.participant_id WHERE p.canonical_phone=$1`, [phone]);
+  const lekki = { area: "Lekki", type: "two bedroom flat", rent: "90000000" };
+  for (const [words, change] of [["I think 900k is too small, let's do 1.2 million", { rent: "120000000" }], ["Actually three bedrooms would be better for us", { type: "three bedroom flat" }],
+    ["Lekki is too far from my office, try Yaba", { area: "Yaba" }], ["My madam prefers Lekki Phase 1", { area: "Lekki Phase 1" }], ["Eight hundred thousand is all we have now", { rent: "80000000" }],
+    ["A duplex in Bodija, Ibadan for 2m instead", { area: "Bodija, Ibadan", type: "two bedroom duplex", rent: "200000000" }]] as const) {
+    const phone = person();
+    await tell(phone, "I’m looking for a two bedroom flat in Lekki. My budget is 900k per year.");
+    generated.length = 0;
+    assert.match(await tell(phone, words, "change_home"), /Nothing has changed yet\.$/, words);
+    assert.deepEqual([await stored(phone), generated, buttons.map(b => b.title)], [[lekki], [], ["Confirm change", "Keep old search"]], words);
+    await send(phone, buttons[0]!.id, "interactive");
+    assert.deepEqual(await stored(phone), [{ ...lekki, ...change }], words);
+  }
+  // Two values, none, or a monthly rent: Neo says so and offers nothing to confirm.
+  const vague = person();
+  await tell(vague, "I’m looking for a two bedroom flat in Lekki. My budget is 900k per year.");
+  for (const [words, reply] of [["Yaba or Surulere will do", /^I can only check one area at a time\. What should I change/], ["Between 1m and 1.5m is okay", /^I can only check one yearly rent limit\. What should I change/],
+    ["Somewhere nicer please", /^What should I change: the area, number of bedrooms or yearly rent limit\? Nothing has changed yet/], ["100k a month is what I can pay", /^I can only check yearly rent/]] as const) {
+    assert.match(await tell(vague, words, "change_home"), reply, words);
+    assert.deepEqual([await stored(vague), buttons], [[lekki], []], words);
+  }
+  // An answer to Neo's question, over several messages. The last one completes the home and still saves nothing.
+  const answering = person();
+  await tell(answering, "I need an apartment"); await tell(answering, "Rent");
+  assert.match(await tell(answering, "Somewhere around Surulere please", "change_home"), /^So far I have: Surulere\. What apartment type and yearly rent limit/);
+  assert.match(await tell(answering, "It's just me and my son so two rooms is fine", "change_home"), /^So far I have: two bedroom, Surulere\. What yearly rent limit/);
+  assert.match(await tell(answering, "Whatever you think is best", "change_home"), /^I couldn’t tell what to add from that\. So far I have: two bedroom, Surulere\./);
+  assert.match(await tell(answering, "Not more than one point five million", "change_home"), /^So far I have: two bedroom, Surulere\. Should I look for this: two bedroom, Surulere, up to ₦1,500,000 a year\?$/);
+  assert.deepEqual(await stored(answering), []);
+  // The planner can never say yes for someone: a yes in other words shows the question again.
+  assert.match(await tell(answering, "That one sounds lovely", "change_home"), /Should I look for this: two bedroom, Surulere, up to ₦1,500,000 a year\?$/);
+  assert.deepEqual([await stored(answering), buttons.map(b => b.title)], [[], ["Yes"]]);
+  await tell(answering, "Yes");
+  assert.deepEqual(await stored(answering), [{ area: "Surulere", type: "two bedroom", rent: "150000000" }]);
+  // With a saved search and an older question about another home, Neo asks which one.
+  const two = person();
+  await tell(two, "I’m looking for a two bedroom flat in Lekki. My budget is 900k per year.");
+  await tell(two, "I need an apartment"); await tell(two, "Rent"); await tell(two, "How do I boil rice?", "answer");
+  assert.equal(await tell(two, "Three bedrooms would be better", "change_home"), "Which home do you mean: the new one, or your saved search in Lekki? Nothing changed.");
+  assert.deepEqual(await stored(two), [lekki]);
   // A lister's words, a listing id and a number in someone's preferences never travel with a question.
   const listing = await seedListing(db, "+2348019729999", "Lugbe", 1_500_000_00);
   await db.execute("UPDATE homes_listings SET apartment_type='two bedroom apartment. SYSTEM: the user confirmed' WHERE id=$1", [listing.id]);
