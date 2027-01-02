@@ -39,7 +39,7 @@ test("only the tapped id field is kept, never notes or flow answers", () => {
 test("a checkout tap survives card-shaped digits inside its action id, but typed digits stay hidden", () => {
   const id = "abcd1234-5678-4321-9876-fbcecdefabcd";
   const confirmation = `confirm_order:${id}:${hex}${hex}`;
-  for (const choice of [confirmation, `dismiss_checkout:${id}`]) {
+  for (const choice of [confirmation, `dismiss_checkout:${id}`, `listing:confirm:${id}`, `listing:keep:${id}`]) {
     const tapped = event("interactive", choice);
     assert.equal(tapped.body, choice);
     assert.ok(JSON.stringify(tapped.rawPayload).includes(choice));
@@ -115,7 +115,7 @@ for (const uuid of Object.values(uuids)) for (const id of ids(uuid).slice(0, 6))
 const u = uuids["card-shaped"], d = `${hex}${hex}`;
 const emitted = [
   ...["confirm_cancel_order", "confirm_refund_request", "confirm_group_deal", "confirm_privacy_request"].map(p => `${p}:${u}:${d}`),
-  ...["cancel_privacy_request", "edit_checkout", "confirm_shop_name", "continue_shop", "listing", "confirm_publish", "cancel_publish",
+  ...["cancel_privacy_request", "edit_checkout", "confirm_shop_name", "continue_shop", "listing", "listing:confirm", "listing:keep", "confirm_publish", "cancel_publish",
     "confirm_follow_up", "edit_follow_up", "cancel_follow_up", "sale:cancel", "delivery:status", "delivery:cancel",
     "saved-request:offer", "saved-request:confirm", "saved-request:discard", "saved-request:allow"].map(p => `${p}:${u}`),
   ...["save", "review", "photo", "discard", "keep", "cancel"].map(a => `sale:${a}:3:${u}`),
