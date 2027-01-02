@@ -94,8 +94,12 @@ test("apartment choices return to the same search and unavailable alerts stay hi
   assert.deepEqual(review.controls.buttons.map(b => b.title), ["Rent", "Buy", "Short stay"]);
   assert.match((await send(review.controls.buttons[0].id, "interactive", other)).body, /yearly rent/i);
   const results = await send("I’m looking for a one-bedroom apartment in Karsana, preferably an estate. My budget is like 3m per year.", "text", other, randomUUID(), true);
+  // There are no inbox records here, so Neo cannot tell that nothing came in between, and asks before it saves.
   assert.ok(results.controls?.type === "button", results.body);
-  assert.deepEqual(results.controls.buttons.map(b => b.title), ["Edit search", "Nearby areas"]);
+  assert.deepEqual(results.controls.buttons.map(b => b.title), ["Yes"]);
+  const saved = await send(results.controls.buttons[0].id, "interactive", other);
+  assert.ok(saved.controls?.type === "button", saved.body);
+  assert.deepEqual(saved.controls.buttons.map(b => b.title), ["Edit search", "Nearby areas"]);
 });
 
 test("an uncaptioned image offers chat-bound choices without creating a listing", async () => {

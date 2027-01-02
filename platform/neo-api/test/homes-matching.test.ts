@@ -3222,7 +3222,11 @@ test("Commerce property watch keeps the rental criteria, verifies consent and ne
     }
     assert.equal(await propertyWatchIntent(db, { ...scope, text: "Buy" }), false);
     const short = "one-bedroom in Karsana, 3m";
-    assert.match((await turn(short, undefined, false))!.body, /Karsana.*3,000,000/);
+    // “Buy” and “Short stay” came in between, so the home is shown before it is saved.
+    const shown = await turn(short, undefined, false);
+    assert.match(shown!.body, /^Should I look for this: one-bedroom, Karsana, up to ₦3,000,000 a year\?$/);
+    assert.deepEqual(await searches(), []);
+    assert.match((await turn("", shown!.choices![0].id, false))!.body, /Karsana.*3,000,000/);
     for (const [text, expected] of [
       ["I need a 2 bed flat around Gwarinpa, budget 2m", /2 bed flat in Gwarinpa, up to ₦2,000,000/i],
       ["I'm looking for a 2 bed flat around Gwarinpa, budget 3m", /2 bed flat in Gwarinpa, up to ₦3,000,000/i],
@@ -3477,7 +3481,10 @@ test("Commerce property watch keeps the rental criteria, verifies consent and ne
     await setNotificationPreferences(db, userId, { optedOut: true });
     assert.match((await turn(resume))!.body, /unavailable/i);
     assert.match((await turn(stop))!.body, /stopped/i);
-    assert.match((await turn(question))!.body, /alerts aren’t available/i);
+    // A question about a home was still open from before, so this one is shown before it is saved.
+    const again = await turn(question);
+    assert.match(again!.body, /^Should I look for this: one-bedroom apartment, Karsana, up to ₦3,000,000 a year, preferably an estate\?$/);
+    assert.match((await turn("", again!.choices![0].id))!.body, /alerts aren’t available/i);
     await turn(stop);
     assert.equal(await propertyWatchIntent(db, { ...scope, text: edit }), false);
     assert.deepEqual(await db.query("SELECT id FROM homes_search_subscriptions WHERE status='paused'"), []);

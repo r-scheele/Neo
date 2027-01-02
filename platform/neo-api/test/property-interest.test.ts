@@ -1223,6 +1223,10 @@ test("a wish not to save belongs to one home, can be taken back, and is never re
   assert.equal(await state(third), undefined);
   await send(third, agreed);
   assert.partialDeepStrictEqual(await state(third), { area: "Yaba", rent: 2_000_000 });
+  // Taking the wish back holds after a no to that home too.
+  const taken = "+2348019706507";
+  for (const text of ["I need a two bedroom flat, don’t save it", back, "No"]) await send(taken, text);
+  assert.match(await send(taken, "Yaba, 1.8m a year"), /Should I look for this: two bedroom flat, Yaba, up to ₦1,800,000 a year\?$/);
   // “Don’t save his” is about the brother's home only.
   const brother = "My brother wants a one bedroom flat in Ikeja", fourth = "+2348019706503", fifth = "+2348019706504";
   understood.set(brother, { purpose: "start_home", extractedEntities: { location: "Ikeja", size: "one bedroom flat" } });
