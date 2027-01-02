@@ -103,8 +103,8 @@ A search made only in the app is not listed.
 - **Data only.** It is never a request or a confirmation.
 - **Not stored.** The replay record leaves it out, so a replayed turn is planned without it. The planner can still repeat part of it
   in its own `reason` and `responsePlan`, which are stored.
-- **Read only when a plan is about to be asked for**, once in a turn and for at most 300 ms. If it cannot be read in time, the planner
-  works without it and `whatsapp.open_items.unread` is logged, with no content.
+- **Read only when a plan is about to be asked for**, once in a turn. PostgreSQL stops any of its queries after 150 ms. If it cannot be read, the
+  planner works without it and `whatsapp.open_items.unread` is logged, with no content.
 
 Code: `openItemsFor` in `private-turn.ts` and `openHomes` in `property-watch.ts`.
 

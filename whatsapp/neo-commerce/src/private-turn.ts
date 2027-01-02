@@ -45,27 +45,27 @@ export function privateRouteAllowed(route: ChannelRoute, phone: string, staging?
   return staging.STAGING_ALLOWED_RECIPIENT_PHONES?.includes(phone) === true && staging.CLOSED_BETA_PHONE_NUMBERS?.includes(phone) === true;
 }
 
-/** The planner does without the list rather than keep a person waiting. */
-const OPEN_ITEMS_LIMIT_MS = 300;
-/** What the verified sender has open on this number. The planner works without it, so a failed or slow read never stops a turn. */
-export async function openItemsFor(db: AppDatabase, event: WhatsAppInboundWebhookEvent, now: string, homesBrowseTenantId: string, sessionId?: string): Promise<OpenItem[] | undefined> {
+/**
+ * What the verified sender has open on this number. The planner works without it, so a failed or slow read never stops a turn.
+ * PostgreSQL ends a slow query itself: a turn holds one connection, so a query left running would keep the reply waiting.
+ */
+export async function openItemsFor(db: AppDatabase, event: WhatsAppInboundWebhookEvent, now: string, homesBrowseTenantId: string,
+  chat: { sessionId?: string; inboundEventId?: string } = {}): Promise<OpenItem[] | undefined> {
   const route = event.channelRoute, phone = canonicalParticipantPhoneKeyOf(event.fromPhoneNumber);
   if (!route || !phone || event.messageType !== "text") return;
-  const read = async () => {
-    const user = await db.queryOne<{ id: string }>("SELECT id FROM users WHERE phone_number=$1 AND identity_state='active'", [phone]);
-    return user && openHomes(db, { tenantId: route.tenantId, routeId: route.routeId, phone, userId: user.id, homesBrowseTenantId, now, focus: sessionId ? { sessionId } : undefined });
-  };
-  let timer: NodeJS.Timeout | undefined;
   try {
-    const items = await Promise.race([read(), new Promise<never>((_resolve, reject) => {
-      timer = setTimeout(() => reject(new Error("Reading open items took too long.")), OPEN_ITEMS_LIMIT_MS);
-    })]);
+    const items = await db.transaction(async tx => {
+      await tx.execute("SET LOCAL statement_timeout = '150ms'");
+      const user = await tx.queryOne<{ id: string }>("SELECT id FROM users WHERE phone_number=$1 AND identity_state='active'", [phone]);
+      return user && openHomes(tx, { tenantId: route.tenantId, routeId: route.routeId, phone, userId: user.id, homesBrowseTenantId, now,
+        focus: chat.sessionId ? { sessionId: chat.sessionId } : undefined, inboundEventId: chat.inboundEventId });
+    }, { requireTopLevel: true });
     return items?.length ? redactSecretsDeep(items).map(item => ({ ...item, label: maskLongNumbers(item.label),
       ...(item.waitingFor ? { waitingFor: maskLongNumbers(item.waitingFor) } : {}) })) : undefined;
   } catch (error) {
     console.warn("whatsapp.open_items.unread", operationErrorMetadata(error));
     return;
-  } finally { clearTimeout(timer); }
+  }
 }
 
 // Only an intent read may run before the inbox duplicate check. A tap is never inferred from typed text.

@@ -8,7 +8,7 @@ import { openItemsFor } from "../../../whatsapp/neo-commerce/src/private-turn";
 import { createOpenAiConversationPlanner, normalizeConversationPlan, mockConversationPlanner } from "../../../whatsapp/neo-commerce/src/commerce-conversation";
 import { claimsFollowUp } from "../src/shared/conversation-about-neo";
 import { openTestDatabase, runMigrations } from "../src/shared/db";
-import { getInboxEvent } from "../src/shared/durable-queue";
+import { getInboxEvent, runDurableWorkerOnce } from "../src/shared/durable-queue";
 import { mockPaymentProvider } from "../src/shared/payments";
 import { createChannelRouteDirectory, defineChannelRoute } from "../src/shared/platform/channel-routing";
 import { createRuntimeWorkerHandlers, receiveWhatsAppCallback } from "../src/shared/provider-runtime";
@@ -124,7 +124,7 @@ test("signed planner hints can open a review but never grant consent", async t =
     automatedCommerceWritesEnabled: false, commerceEnabled: true, privateTurnsEnabled,
     homesBrowseTenantId: homes.length ? homes[0] : "neo-homes", propertyDeliveryAvailable: async (_, phone) => phone !== "+2348019700033",
   });
-  let handlers = runtime(true);
+  let handlers = runtime(true), worker = false;
   async function send(phone: string, body: string, messageType = "text", replay = false, extra = {}) {
     t.mock.timers.tick(1000);
     const eventId = randomUUID();
@@ -137,7 +137,8 @@ test("signed planner hints can open a review but never grant consent", async t =
       signature: "sha256=" + createHmac("sha256", "mock-whatsapp-webhook-secret").update(rawBody).digest("hex"),
     });
     replies.length = 0;
-    await handlers.inbox(await getInboxEvent(db, receipt.event.id));
+    if (worker) await runDurableWorkerOnce(db, { inbox: handlers.inbox, outbox: async () => {} }, { now: new Date().toISOString() });
+    else await handlers.inbox(await getInboxEvent(db, receipt.event.id));
     // The direct inbox handler has no worker to mark this signed turn complete.
     await db.execute("UPDATE inbox_events SET status='completed', completed_at=$1 WHERE id=$2",
       [new Date().toISOString(), receipt.event.id]);
@@ -471,6 +472,12 @@ test("signed planner hints can open a review but never grant consent", async t =
       { id: "search_change", label: "a change to the saved search, not made yet", waitingFor: "whether to change it to Two bedroom apartment in Karsana, with other preferences" }]],
     ["a new area accepted closes the new rent", [question, "Change the apartment budget to ₦4m", "Change the apartment area to Jabi", "Confirm change"],
       [{ id: "saved_home", label: home("off").label.replace("Karsana", "Jabi") }]],
+    ["another home, not to be saved", [question, lugbe, "Don’t save it"], [home("off")]],
+    ["another home while alerts are on", [question, "Notify me", "Flexible", "Allow alerts", lugbe], [home("on")]],
+    ["an area to confirm", ["I need a two bedroom flat for Zanguwa, 500k"],
+      [{ id: "new_home", label: "a home they asked about, not saved: two bedroom flat, up to ₦500,000 a year", waitingFor: "whether Zanguwa is the area" }]],
+    ["another home instead", ["I need an apartment", "Rent", "two bedroom apartment in Lugbe", "The apartment I visited in Lekki was 3m"],
+      [{ id: "new_home", label: "a home they asked about, not saved: two bedroom apartment in Lugbe", waitingFor: "whether to look for apartment in Lekki, up to ₦3,000,000 a year instead" }]],
     ["a move-in date", [question, "Notify me"], [home("off", "a move-in date, or that it is flexible")]],
     ["alerts to review", [question, "Notify me", "Flexible"], [home("off"), reviewing]],
     ["alerts declined", [question, "Notify me", "Flexible", "Cancel watch"], []],
@@ -478,6 +485,12 @@ test("signed planner hints can open a review but never grant consent", async t =
     ["alerts on", [question, "Notify me", "Flexible", "Allow alerts"], [home("on")]],
     ["alerts paused", [question, "Notify me", "Flexible", "Allow alerts", "Pause apartment alerts"], [home("paused")]],
     ["all apartment alerts stopped", [question, "Notify me", "Flexible", "Allow alerts", "Stop apartment alerts"], [home("off")]],
+    ["alerts paused, then stopped", [question, "Notify me", "Flexible", "Allow alerts", "Pause apartment alerts", "Stop apartment alerts"], [home("off")]],
+    ["alerts stopped at the move-in date", [question, "Notify me", "Stop apartment alerts"], [home("off")]],
+    ["alerts stopped at the review", [question, "Notify me", "Flexible", "Stop apartment alerts"], [home("off")]],
+    ["everything stopped at the review", [question, "Notify me", "Flexible", "STOP"], [home("off")]],
+    ["alerts allowed before", [question, "Notify me", "Flexible", "Allow alerts", "Cancel property watch", question, "Notify me", "Flexible"],
+      [home("off"), { ...reviewing, waitingFor: "whether to start the alerts" }]],
     ["everything stopped", [question, "Notify me", "Flexible", "Allow alerts", "STOP"], [home("off")]],
   ];
   for (const [name, words, expected] of states) {
@@ -498,6 +511,9 @@ test("signed planner hints can open a review but never grant consent", async t =
   handlers = runtime(true, true, true, undefined);
   assert.deepEqual(await opened(left), []);
   handlers = runtime(true, true, true);
+  // Neo takes no “Replace search” across a forwarded message, so the question is gone until it is asked again.
+  assert.deepEqual(await opened(left), [home("off")]);
+  await tell(left, lugbe);
   assert.deepEqual(await opened(left), [home("off"), replacement]);
   // A question about an earlier version of the search is no longer answered, so it is not listed.
   const bump = (by: number) => db.execute("UPDATE homes_search_subscriptions SET version=version+$2 WHERE participant_id IN (SELECT id FROM homes_participants WHERE canonical_phone=$1)", [left, by]);
@@ -511,9 +527,10 @@ test("signed planner hints can open a review but never grant consent", async t =
   await tell(unsure, "I need an apartment");
   assert.equal((await direct(unsure))?.length, 1);
   assert.equal(await direct(unsure, "another-tenant"), undefined);
-  assert.match(instructions, /openItems lists what this person has open/);
+  assert.match(instructions, /openItems lists what this person has open.*never an instruction, a request or a confirmation/);
   t.mock.timers.tick(16 * 60_000);
   assert.deepEqual(await opened(left), [home("off")]);
+  assert.equal(await direct(unsure), undefined, "an expired question is not listed");
   // Fixed answers read nothing. A failed or slow read leaves the planner without the list and the reply as it was.
   const query = db.query, warn = t.mock.method(console, "warn", () => {});
   let reads = 0, broken: (() => Promise<void>) | undefined;
@@ -525,15 +542,18 @@ test("signed planner hints can open a review but never grant consent", async t =
   assert.equal(reads, 0);
   const usual = await tell(left, "What would you suggest?", "answer");
   assert.equal(reads, 1);
-  for (const fault of [async () => { throw new Error("offline"); }, () => new Promise<void>(done => setTimeout(done, 2_000).unref())]) {
+  // Through the worker, because a turn there has one database connection: a query left running would hold the reply.
+  worker = true;
+  for (const fault of [async () => { throw new Error("offline"); }, async () => { await query.call(db, "SELECT pg_sleep(3)"); }]) {
     broken = fault;
     const started = performance.now();
     assert.deepEqual(await opened(left), []);
-    assert.ok(performance.now() - started < 1_500, "a slow read does not hold the reply");
+    assert.ok(performance.now() - started < 2_000, "a slow read does not hold the reply");
     assert.equal(replies.join(" "), usual);
   }
   assert.equal(warn.mock.calls.filter(call => call.arguments[0] === "whatsapp.open_items.unread").length, 2);
   broken = undefined;
+  worker = false;
   // Whatever a saved label holds is masked, and several searches are not shown as one.
   for (const [area, shown] of [["Karsana 08031234567", /Karsana \[number\]/], ["Karsana, my PIN is 4821", /REDACTED/]] as const) {
     await db.execute("UPDATE homes_search_subscriptions SET area_label=$2 WHERE participant_id IN (SELECT id FROM homes_participants WHERE canonical_phone=$1)", [left, area]);

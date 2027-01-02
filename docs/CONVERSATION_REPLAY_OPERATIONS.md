@@ -9,7 +9,7 @@ Every inbound provider event is durably received by the inbox first. A completed
 After a normal decision completes, `conversation_replay_envelopes` stores one integrity-hashed envelope containing:
 
 - the redacted inbound message, message type, media presence, and bounded context;
-- the planner input and proposed/effective structured output;
+- the planner input, without the list of what the person has open (`openItems`), and proposed/effective structured output;
 - previous and next conversation state;
 - the typed tool plan and frozen tool outcomes;
 - the grounded response and WhatsApp surface;

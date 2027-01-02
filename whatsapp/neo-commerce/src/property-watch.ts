@@ -554,11 +554,16 @@ export function propertyActivityChoices(search: { id: string; version: number; s
   return titles.map(title => ({ title, id: "pw:activity:" + hash(search.id, String(search.version), search.status, search.step!, title).slice(0, 32) }));
 }
 
-export async function propertyAlertsPaused(db: AppDatabase, userId: string, now: string): Promise<boolean> {
+/** What the person has chosen for apartment alerts. A stop also ends any question about turning them on. */
+async function alertChoice(db: AppDatabase, userId: string, now: string): Promise<"stopped" | "paused" | undefined> {
   const prefs = await getNotificationPreferences(db, userId);
   const permission = await getNotificationPermission(db, userId, "purpose", "apartment_match_alerts");
-  return prefs.optedOut || prefs.marketingOptedOut || permission?.granted === false
-    || [prefs.pausedUntil, permission?.pausedUntil].some(until => Boolean(until && Date.parse(until) > Date.parse(now)));
+  if (prefs.optedOut || prefs.marketingOptedOut || permission?.granted === false) return "stopped";
+  return [prefs.pausedUntil, permission?.pausedUntil].some(until => Boolean(until && Date.parse(until) > Date.parse(now))) ? "paused" : undefined;
+}
+
+export async function propertyAlertsPaused(db: AppDatabase, userId: string, now: string): Promise<boolean> {
+  return await alertChoice(db, userId, now) !== undefined;
 }
 
 const homeLimits = (home: HomeDetails) => [[home.apartmentType, home.areaLabel].filter(Boolean).join(" in "),
@@ -569,10 +574,11 @@ const homeLimits = (home: HomeDetails) => [[home.apartmentType, home.areaLabel].
  */
 export async function openHomes(db: AppDatabase, input: Intent & { userId: string; now: string }): Promise<OpenItem[]> {
   const row = await current(db, input);
-  const latest = await db.query<{ action_type: string; payload: string; expires_at: string }>(`SELECT DISTINCT ON (action_type) action_type, canonical_payload_json AS payload, expires_at
+  const latest = await db.query<{ action_type: string; payload: string; created_at: string; expires_at: string }>(`SELECT DISTINCT ON (action_type) action_type, canonical_payload_json AS payload, created_at, expires_at
     FROM platform_pending_confirmations WHERE tenant_id=$1 AND domain='homes' AND actor_id=$2 AND session_id=$3 AND status='awaiting_confirmation'
       AND subject_id=CASE WHEN action_type='property_kind' THEN $4 ELSE $5 END ORDER BY action_type, created_at DESC, id DESC`,
     [input.homesBrowseTenantId, input.userId, propertyWatchIdentity(input, input.userId), input.routeId, row && !row.ambiguous ? row.id : ""]);
+  const choice = row && !row.ambiguous && row.step !== "results" ? await alertChoice(db, input.userId, input.now) : undefined;
   const asked = <T extends { version: number }>(action: string) => {
     const question = latest.find(({ action_type, expires_at }) => action_type === action && expires_at > input.now);
     const payload = question && JSON.parse(question.payload) as T;
@@ -582,11 +588,11 @@ export async function openHomes(db: AppDatabase, input: Intent & { userId: strin
   const add = (id: string, label: string, waitingFor?: string) => items.push({ id, kind: "home_search", label, ...(waitingFor ? { waitingFor } : {}) });
   if (row?.ambiguous) add("saved_home", "more than one saved home search");
   else if (row) {
-    const alerts = row.status === "active" && !await propertyAlertsPaused(db, input.userId, input.now) ? "on" : row.status === "paused" ? "paused" : "off";
+    const alerts = row.status === "draft" || choice === "stopped" ? "off" : row.status === "paused" || choice ? "paused" : "on";
     // Leaving the search after “Edit search”, or any other topic, closes that question.
-    const editing = row.step === "details" && (!row.complete || await justAsked(db, { focus: input.focus, tenantId: input.tenantId }, homeMark(row)));
+    const editing = row.step === "details" && (!row.complete || await justAsked(db, input, homeMark(row)));
     add("saved_home", row.complete ? `saved search: ${row.home}, up to ${formatNaira(Number(row.rent))} a year, alerts ${alerts}` : "a home search without all its details",
-      editing ? "the area, number of bedrooms and yearly rent limit, or one of them to change" : row.step === "move" ? "a move-in date, or that it is flexible" : undefined);
+      editing ? "the area, number of bedrooms and yearly rent limit, or one of them to change" : row.step === "move" && choice !== "stopped" ? "a move-in date, or that it is flexible" : undefined);
   }
   const kind = asked<PromptPayload>("property_kind");
   if (kind) {
@@ -596,12 +602,14 @@ export async function openHomes(db: AppDatabase, input: Intent & { userId: strin
         : kind.area ? "whether " + kind.area + " is the area" : missing.length ? "the " + listed.format(missing) : "whether to search for it");
   }
   const replace = asked<PromptPayload>("replace_search");
-  if (replace) add("replacement_home", "another home they asked about, not saved: " + homeLimits(replace.given ?? {}), "whether it replaces the saved search");
+  // “Don’t save it” ends this question, as it does when the answer comes.
+  const since = replace && latest.find(({ action_type }) => action_type === "replace_search")!.created_at;
+  if (replace && !(await previousTurns(db, input, 16)).some(turn => turn.created_at > since! && (!turn.body || refusesSave.test(turn.body)))) add("replacement_home", "another home they asked about, not saved: " + homeLimits(replace.given ?? {}), "whether it replaces the saved search");
   const rent = asked<{ version: number; amount: number }>("change_rent");
   if (rent) add("rent_change", "a change to the saved search, not made yet", "whether to change the rent limit to " + formatNaira(rent.amount) + " a year");
   const change = asked<{ version: number; edit: SearchEdit }>("change_search");
   if (change) add("search_change", "a change to the saved search, not made yet", "whether to change it to " + homeLimits(change.edit) + (change.edit.preferences ? ", with other preferences" : ""));
-  const review = row?.step === "review" ? asked<PromptPayload>("property_watch") : undefined;
+  const review = row?.step === "review" && choice !== "stopped" ? asked<PromptPayload>("property_watch") : undefined;
   if (review) add("home_alerts", "alerts for the saved search, not on yet", review.askPermission ? "whether to allow apartment alerts" : "whether to start the alerts");
   return items;
 }

@@ -800,7 +800,7 @@ export async function ingestWhatsAppWebhook(
   // Read just before a plan is asked for, and once in a turn. Most fixed answers never need it.
   let openItems: ReturnType<typeof openItemsFor> | undefined;
   const readOpenItems = async () => {
-    if (privateEnabled && homesHere) plannerInput.openItems = await (openItems ??= openItemsFor(db, event, now, homesHere, existingSession?.id));
+    if (privateEnabled && homesHere) plannerInput.openItems = await (openItems ??= openItemsFor(db, event, now, homesHere, { sessionId: existingSession?.id, inboundEventId: input.inboxEvent?.id }));
   };
   const activityTurn = personalRoute && (input.savedRequestsEnabled || privateEnabled) && activityIntent(event, privateEnabled);
   const sale = canNavigate && existingSession
