@@ -270,8 +270,9 @@ proofs are purged hourly. The same identity step deletes the account's scoped we
 A deletion can be blocked while it waits for something, usually the provider evidence for WhatsApp messages. The account can still be used
 until the identity step finishes. So each run checks the steps that already completed again (`leftSinceCompleted`), and repeats one when
 chat, shopping records, preferences or a provider connection came back in the meantime. Files added later get their own step. A repeated
-step leaves a message in someone else's conversation alone, also when it mentions the number. If another request already erased the
-account, the number may belong to someone else by now, so the run does not use it.
+step leaves a message in someone else's conversation alone, also when it mentions the number. Only the run that first erases the chat
+clears such mentions, also when a legal hold delayed it. If another request already erased the account, the number may belong to someone
+else by now, so the run does not use it. A message that arrives while the last run is working can still be kept; the run does not see it.
 
 A legal hold belongs to one request and one scope. A hold on the chat (`user:<id>`), the shopping records or the identity also covers what is
 added later. A hold on a file covers that file only, so a file added later needs its own hold. When a hold expires while the request is

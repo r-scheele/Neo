@@ -6,6 +6,8 @@ import test from "node:test";
 
 import { createUser, getUser } from "../src/commerce/commerce";
 import { createDemandRequest, openDemandReview } from "../src/neo-core/demand-requests";
+import { createNeoTask } from "../src/neo-core/tasks";
+import { canonicalEntryFromVerifiedRoute } from "../src/shared/identity";
 import { openTestDatabase, runMigrations, type AppDatabase } from "../src/shared/db";
 import { confirmationWebHandoffStore } from "../src/shared/platform/web-handoff-store";
 import { issueScopedWebHandoff } from "../src/shared/presentation/web-handoff";
@@ -677,12 +679,13 @@ test("a deletion that runs again leaves a later owner of the number and other pe
     assert.equal(await review(one, "2026-07-28T01:00:00.000Z"), "completed");
     assert.equal(await review(await ask(first), "2026-07-28T02:00:00.000Z"), "completed");
     const later = await createUser(db, { phoneNumber: phone, roles: ["buyer"], name: "Later Owner" });
-    await seedConversation(db, later.id, phone, "later-owner");
+    await seedConversation(db, later.id, phone, "later-owner", "meta");
     await inbox(phone, "Hello Neo", "later-owner");
     await db.execute(`INSERT INTO waitlist_leads (id, raw_phone_number, phone_number, source, consent_text, status, created_at, updated_at)
       VALUES ('later-lead', $1, $1, 'seller_waitlist', 'Contact me about Neo.', 'joined', $2, $2)`, [phone, "2026-07-28T02:30:00.000Z"]);
     await releasePrivacyLegalHold(db, { actor: admin, holdId: held.id, notes: "Ended.", now: "2026-07-28T03:00:00.000Z" });
-    assert.equal(await review(one, "2026-07-28T04:00:00.000Z"), "completed");
+    assert.equal(await review(one, "2026-07-28T03:30:00.000Z", false), "fulfilment_blocked");
+    assert.equal(await review(one, "2026-07-28T04:00:00.000Z"), "completed", "the later owner's chat adds no step");
     assert.deepEqual([await count("chat_sessions WHERE user_id", later.id), await messages(phone), await count("waitlist_leads WHERE phone_number", phone), (await getUser(db, later.id))?.name],
       [1, 1, 1, "Later Owner"]);
 
@@ -698,21 +701,26 @@ test("a deletion that runs again leaves a later owner of the number and other pe
     // Someone else writes the number. Their message and Neo's queued reply to them stay, also when this person wrote again.
     const mention = `Call my friend on ${buyer.phoneNumber}`;
     await inbox(neighbour.phoneNumber, mention, "neighbour-mention");
-    for (const [id, aggregateId] of [["by-number", `commerce-primary:${neighbour.phoneNumber}`], ["by-chat", "privacy-session-neighbour"]]) {
-      await enqueueOutboxCommand(db, { provider: "meta", orderingSequence: 1, commandType: "whatsapp.send_message", aggregateType: "conversation", aggregateId: aggregateId!, payload: { body: mention }, idempotencyKey: id!, now: "2026-07-28T01:10:00.000Z" });
+    for (const [id, aggregateId, toPhoneNumber] of [["by-number", `commerce-primary:${neighbour.phoneNumber}`], ["by-chat", "privacy-session-neighbour"], ["by-recipient", "shop:buyer", neighbour.phoneNumber]]) {
+      await enqueueOutboxCommand(db, { provider: "meta", orderingSequence: 1, commandType: "whatsapp.send_message", aggregateType: "conversation", aggregateId: aggregateId!,
+        payload: { message: { body: mention, toPhoneNumber } }, idempotencyKey: id!, now: "2026-07-28T01:10:00.000Z" });
     }
     const conversation = async () => (await privacyFulfilmentTasksForRequest(db, two)).find(task => task.category === "conversation_records" && task.subjectReference === `user:${buyer.id}`)!;
     for (const [attempts, now] of [[1, "2026-07-28T02:00:00.000Z"], [2, "2026-07-28T03:00:00.000Z"]] as const) {
       if (attempts === 2) await inbox(buyer.phoneNumber, "Is it done?", "buyer-again");
       assert.equal(await review(two, now), "fulfilment_blocked");
       assert.deepEqual([(await conversation()).status, (await conversation()).attemptCount, await messages(buyer.phoneNumber), await messages(neighbour.phoneNumber)], ["completed", attempts, 0, 1]);
-      assert.equal(await count("outbox_commands WHERE canonical_payload_json::jsonb->>'body'", mention), 2);
+      assert.equal(await count("outbox_commands WHERE canonical_payload_json::jsonb#>>'{message,body}'", mention), 3);
     }
     assert.deepEqual([Boolean(await findPrivateUpload(db, file)), Boolean(await findPrivateUpload(db, other))], [true, false]);
     assert.equal((await getUser(db, buyer.id))?.name, "Buyer");
     const provider = (await privacyFulfilmentTasksForRequest(db, two)).find(task => task.provider === "meta")!;
     await recordPrivacyProviderFulfilmentEvidence(db, { actor: admin, taskId: provider.id, outcome: "deleted", providerReference: "case-2", notes: "Reviewed." });
+    // Another file's step comes first and erases the file whose hold ended. That file is then not recorded as kept.
+    await db.execute("UPDATE privacy_fulfilment_tasks SET created_at = '2026-07-31T00:00:00.000Z' WHERE subject_reference = $1", [file]);
+    await upload(buyer.id);
     assert.equal(await review(two, "2026-07-30T00:00:00.000Z"), "completed");
+    assert.deepEqual((await privacyFulfilmentTasksForRequest(db, two)).filter(task => task.reasonCode === "legal_hold_applied"), []);
     assert.deepEqual([await findPrivateUpload(db, file), storage.keys(), (await getUser(db, buyer.id))?.name ?? null], [undefined, [], null]);
 
     // Checked first while deletion is off. A chat that came and was held after that is not erased by the step that found none.
@@ -724,6 +732,35 @@ test("a deletion that runs again leaves a later owner of the number and other pe
     assert.equal(await count("chat_sessions WHERE user_id", quiet.id), 1);
   });
 });
+
+for (const ended of ["released", "expired"]) {
+  test(`the first deletion of a chat after its legal hold ${ended === "released" ? "was released" : "expired"} also clears the number from other people's messages`, async () => {
+    await withPrivacyDb(async (db) => {
+      const buyer = await createUser(db, { phoneNumber: "+2348011100014", roles: ["buyer"], name: "Held Buyer" });
+      const admin = { actorType: "admin", actorId: (await createAdmin(db, "10")).id } as const;
+      await seedConversation(db, buyer.id, buyer.phoneNumber, "held", "meta");
+      await createNeoTask(db, { kind: "participant", context: canonicalEntryFromVerifiedRoute({ routeId: "test-commerce", tenantId: "neo", domain: "commerce" }, buyer.phoneNumber)! },
+        { requestId: "held-task", purpose: "Saved task", definition: { version: 1, completion: { kind: "verified_fact" } } }, "2026-07-28T00:00:00.000Z");
+      await receiveInboxEvent(db, { provider: "meta", eventType: "whatsapp_message", providerEventId: "held-mention", conversationKey: "commerce-primary:+2348011100015",
+        payload: { from: "+2348011100015", text: `Call my friend on ${buyer.phoneNumber}` }, now: "2026-07-28T00:00:00.000Z" });
+      const { request } = await createPrivacyDeletionRequest(db, { userId: buyer.id, phoneNumber: buyer.phoneNumber });
+      const review = async (now: string) => (await reviewPrivacyRequest(db, {
+        actor: admin, requestId: request.id, status: "completed", notes: "Finish the deletion.", executionEnabled: true, uploadStorage: memoryStorage(), now })).status;
+      const left = async () => ({ ...await db.queryOne(`SELECT (SELECT COUNT(*) FROM chat_sessions WHERE user_id = $1)::int AS chats, (SELECT COUNT(*) FROM neo_tasks WHERE participant_id = $1)::int AS tasks,
+        (SELECT COUNT(*) FROM inbox_events WHERE position($2 in payload_json) > 0)::int AS mentions`, [buyer.id, buyer.phoneNumber]) });
+      const hold = await applyPrivacyLegalHold(db, { actor: admin, requestId: request.id, category: "conversation_records", legalBasis: "court_order", scopeReference: `user:${buyer.id}`,
+        notes: "Keep it.", now: "2026-07-28T00:30:00.000Z", expiresAt: ended === "expired" ? "2026-07-29T00:00:00.000Z" : undefined });
+      assert.equal(await review("2026-07-28T01:00:00.000Z"), "fulfilment_blocked");
+      assert.deepEqual(await left(), { chats: 1, tasks: 0, mentions: 1 });
+
+      if (ended === "released") await releasePrivacyLegalHold(db, { actor: admin, holdId: hold.id, notes: "Ended.", now: "2026-07-29T00:00:00.000Z" });
+      const provider = (await privacyFulfilmentTasksForRequest(db, request.id)).find(task => task.provider === "meta")!;
+      await recordPrivacyProviderFulfilmentEvidence(db, { actor: admin, taskId: provider.id, outcome: "deleted", providerReference: "case-3", notes: "Reviewed." });
+      assert.equal(await review("2026-07-30T00:00:00.000Z"), "completed");
+      assert.deepEqual(await left(), { chats: 0, tasks: 0, mentions: 0 });
+    });
+  });
+}
 
 test("historical terminal completions are re-evaluated under the current plan", async () => {
   await withPrivacyDb(async (db) => {

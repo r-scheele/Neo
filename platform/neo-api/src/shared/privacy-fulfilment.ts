@@ -104,7 +104,7 @@ type PrivacyExecutionContext = {
   task: PrivacyFulfilmentTask;
   now: string;
   uploadStorage?: UploadStorage;
-  /** This kind of record was already erased once. Someone else's new message that only mentions the number then stays. */
+  /** This step already erased what it covers. Someone else's new message that only mentions the number then stays. */
   again?: boolean;
 };
 
@@ -317,6 +317,8 @@ const identityHandler = defineHandler({
   },
 });
 
+/** Who a queued message is for. Without a recipient, its key names the conversation. */
+const QUEUED_FOR = `COALESCE(substring(canonical_payload_json from '"toPhoneNumber":"([^"]*)"'), aggregate_id)`;
 /** A message kept under someone else's number: conversation keys end with the number, and some queued messages use the chat's id. */
 const othersConversation = (key: string, phone: string) => `((regexp_replace(${key}, '^.*:', '') ~ '^[+][0-9]{7,15}$' AND regexp_replace(${key}, '^.*:', '') <> ${phone})
   OR ${key} IN (SELECT id FROM chat_sessions WHERE phone_number <> ${phone}))`;
@@ -367,7 +369,7 @@ const conversationHandler = defineHandler({
        WHERE aggregate_id IN (
          SELECT id FROM chat_sessions WHERE user_id = $2 OR phone_number = $3
        ) OR ((position($3 in canonical_payload_json) > 0
-         OR position($3 in COALESCE(response_json, '')) > 0) AND NOT ($4::boolean AND ${othersConversation("aggregate_id", "$3")}))`,
+         OR position($3 in COALESCE(response_json, '')) > 0) AND NOT ($4::boolean AND ${othersConversation(QUEUED_FOR, "$3")}))`,
       [subject.requestId, subject.userId, subject.phoneNumber, again],
     );
     await db.execute(
@@ -395,7 +397,7 @@ const conversationHandler = defineHandler({
             OR position($2 in COALESCE(result_json, '')) > 0) AND NOT ($3::boolean AND ${othersConversation("conversation_key", "$2")}))
         + (SELECT COUNT(*) FROM outbox_commands
           WHERE (position($2 in canonical_payload_json) > 0
-            OR position($2 in COALESCE(response_json, '')) > 0) AND NOT ($3::boolean AND ${othersConversation("aggregate_id", "$2")})) AS count`,
+            OR position($2 in COALESCE(response_json, '')) > 0) AND NOT ($3::boolean AND ${othersConversation(QUEUED_FOR, "$2")})) AS count`,
       [subject.userId, subject.phoneNumber, again],
     );
     return outcomeForCount(row?.count);
@@ -853,17 +855,14 @@ export const privacyFulfilmentRegistry: readonly PrivacyDomainHandler[] = [
 ];
 
 export async function runPrivacyFulfilment(db: AppDatabase, input: RunPrivacyFulfilmentInput): Promise<PrivacyFulfilmentTask[]> {
-  if (!input.executionEnabled) return await fulfilPrivacyRequest(db, input);
   const { userId, requestId, phoneNumber } = input.subject;
   const run = async (transaction: AppDatabase, canonicalPhone?: string) => {
     // Another request already erased this account, so the number may be someone else's by now. Only the account's own id is used then.
-    if (await transaction.queryOne("SELECT 1 AS erased FROM users WHERE id = $1 AND identity_state = 'erased' AND phone_number <> $2", [userId, phoneNumber])) {
-      await stopPersonalNeoTasks(transaction, userId, requestId, input.now);
-      return await fulfilPrivacyRequest(transaction, { ...input, subject: { ...input.subject, phoneNumber: deletedSubjectReference(input.subject) } });
-    }
-    await stopPersonalNeoTasks(transaction, userId, requestId, input.now, canonicalPhone);
-    return await fulfilPrivacyRequest(transaction, input);
+    const erased = !!await transaction.queryOne("SELECT 1 AS erased FROM users WHERE id = $1 AND identity_state = 'erased' AND phone_number <> $2", [userId, phoneNumber]);
+    if (input.executionEnabled) await stopPersonalNeoTasks(transaction, userId, requestId, input.now, erased ? undefined : canonicalPhone);
+    return await fulfilPrivacyRequest(transaction, erased ? { ...input, subject: { ...input.subject, phoneNumber: deletedSubjectReference(input.subject) } } : input);
   };
+  if (!input.executionEnabled) return await run(db);
   return canonicalParticipantPhoneKeyOf(phoneNumber)
     ? await withCanonicalParticipantLock(db, phoneNumber, run)
     : await db.transaction(run);
@@ -923,7 +922,6 @@ async function fulfilPrivacyRequest(db: AppDatabase, input: RunPrivacyFulfilment
   ] satisfies PrivacyFulfilmentCategory[]) {
     const handler = privacyFulfilmentRegistry.find((candidate) => candidate.category === category)!;
     const tasks = (await privacyFulfilmentTasksForRequest(db, input.subject.requestId)).filter((task) => task.category === category);
-    const again = tasks.some((task) => task.status === "completed");
     for (const task of tasks) {
       if (task.status === "cancelled") continue;
       const holdScope = task.provider ?? task.subjectReference;
@@ -982,7 +980,7 @@ async function fulfilPrivacyRequest(db: AppDatabase, input: RunPrivacyFulfilment
           },
         });
         const processingTask = (await privacyFulfilmentTasksForRequest(db, input.subject.requestId)).find((candidate) => candidate.id === task.id) ?? currentTask;
-        const context = { subject: input.subject, task: processingTask, now: input.now, uploadStorage: input.uploadStorage, again };
+        const context = { subject: input.subject, task: processingTask, now: input.now, uploadStorage: input.uploadStorage, again: await erasedBefore(db, task) };
         await handler.execute(db, context);
         const result = await handler.postcondition(db, {
           ...context,
@@ -1042,9 +1040,15 @@ async function fulfilPrivacyRequest(db: AppDatabase, input: RunPrivacyFulfilment
 async function leftSinceCompleted(
   db: AppDatabase, handler: PrivacyDomainHandler, { subject, now }: RunPrivacyFulfilmentInput, task: PrivacyFulfilmentTask, held: boolean,
 ): Promise<boolean> {
-  const heldBefore = task.reasonCode === "legal_hold_applied";
-  if (task.operation === "verify_postcondition" || (held && heldBefore)) return false;
-  return handler === identityHandler ? heldBefore : !(await handler.postcondition(db, { subject, task, now, again: true })).fulfilled;
+  if (task.reasonCode === "legal_hold_applied") return !held;
+  if (task.operation === "verify_postcondition" || handler === identityHandler) return false;
+  return !(await handler.postcondition(db, { subject, task, now, again: true })).fulfilled;
+}
+
+/** Whether this step erased its records in an earlier run. Stopping for a legal hold is not that. */
+async function erasedBefore(db: AppDatabase, task: PrivacyFulfilmentTask): Promise<boolean> {
+  return !!await db.queryOne(`SELECT 1 AS erased FROM privacy_fulfilment_task_events
+    WHERE privacy_fulfilment_task_id = $1 AND event_type = 'completed' AND evidence_json::jsonb->>'reasonCode' = 'handler_complete' LIMIT 1`, [task.id]);
 }
 
 export async function privacyFulfilmentTasksForRequest(db: AppDatabase, requestId: string): Promise<PrivacyFulfilmentTask[]> {
