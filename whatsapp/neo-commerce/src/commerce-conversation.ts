@@ -864,7 +864,9 @@ export async function ingestWhatsAppWebhook(
   }
   const canStartPrivateTurn = canRoutePrivateTurn && privateEnabled;
   let unreadHomeMessage: ConversationPlan | undefined;
-  const ordinaryPrivateTurn = (turn: WhatsAppInboundWebhookEvent) => preparePrivateTurn(db, turn, now, {
+  const ordinaryPrivateTurn = async (turn: WhatsAppInboundWebhookEvent) => {
+    let unread = false;
+    const answer = await preparePrivateTurn(db, turn, now, {
     ...input, focus: existingSession && { sessionId: existingSession.id, current: sale?.commerceState?.focus },
     // The planner only says whether the person is leaving their home search for later or ending it. Otherwise, or when it fails, the home answer stands.
     setsHomeAside: async () => {
@@ -872,14 +874,16 @@ export async function ingestWhatsAppWebhook(
       try {
         await readOpenItems();
         const plan = withinCapabilities(await conversationPlanner.plan({ ...plannerInput, body: turn.body }), offered);
+        unread = Boolean(plan.unclear);
         if (plan.unclear && turn.body === event.body) unreadHomeMessage = plan;
         return (plan.purpose === "leave_home" || plan.purpose === "stop_home") && choosesOnlyPurpose(plan) ? { purpose: plan.purpose, item: plan.openItem } : undefined;
       } catch { return; }
     },
-  });
+    });
+    return unread ? undefined : answer;
+  };
   let privateTurn = canStartPrivateTurn && !cancelSale && !ownListing
     ? await preparePreferenceTurn(event, now, input.inboxEvent?.id, ordinaryPrivateTurn) ?? await ordinaryPrivateTurn(event) : undefined;
-  if (unreadHomeMessage) privateTurn = undefined;
   // Read only when a model is about to write a reply.
   const replyPreferences = async () => privateTenant ? await replyPreferencesFor(db, event, now) : undefined;
   if (ownListing && channel) {
@@ -12764,7 +12768,9 @@ async function personalSaleGuidance(db: AppDatabase, event: WhatsAppInboundWebho
     && /(?:₦|\bn(?:gn)?)\s*\d|\b(?!(?:19|20)\d{2}\b)\d{4,}\b|\b\d+(?:,\d{3})+\b|\b\d+(?:\.\d+)?(?:k|m|\s*naira)\b/i.test(text)
     && !/\b(?:buy|find|show me|order|search|track|rent|apartments?|flats?|bedrooms? houses?|looking for)\b|^show\b|\?/i.test(text)
     && !buyerWant(text) && !leavesSavedRequestPrompt(text);
-  if (prompt === "private" && (saleDetails || event.messageType === "image" || /^(?:yes|publish|confirm|edit)$|^(?:actually|correction)\b/i.test(text))) {
+  const bareAnswer = /^(?:yes|publish|confirm|edit)$|^(?:actually|correction)\b/i.test(text)
+    && !(prompt === "private" && session && await askedBecauseUnclear(db, session.id, now));
+  if (prompt === "private" && (saleDetails || event.messageType === "image" || bareAnswer)) {
     const entry = event.channelRoute && await ownerEntry?.(event.channelRoute);
     if (entry && saleDetails) return { prompt, body: `Nothing was listed. Sign in to enter the details for review or continue your draft. Chat details aren’t copied.\n${entry}` };
     if (entry) return { prompt, body: `Nothing was listed. Enter the details and photos separately on the site.\n${entry}` };

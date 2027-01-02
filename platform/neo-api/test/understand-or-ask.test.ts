@@ -148,11 +148,24 @@ test("with assistant tools on, the assistant never reads an unclear message", as
 });
 
 test("a home rule gives up a message the planner could not read", async () => {
+  const LATER = "I need to think about the apartment, let’s come back to it later";
+  for (const body of [LATER, "Remember my reply length: brief. " + LATER]) {
+    const phone = person();
+    await send(phone, "I need a 2 bedroom flat to rent in Yaba under 1,500,000 a year");
+    const seen: ConversationPlannerInput[] = [];
+    const reply = await send(phone, body, { plan: UNCLEAR, seen });
+    assert.equal(seen.length, 1, body);
+    assert.doesNotMatch(reply.text, /rent, buy or book/, body);
+    assert.match(reply.text, body === LATER ? /change your price/ : /haven’t done the rest/, body);
+  }
+});
+
+test("a bare yes to Neo's question does not answer an earlier sale prompt", async () => {
   const phone = person();
+  await send(phone, "I want to sell");
+  await send(phone, "abeg do that one", { plan: UNCLEAR });
   const seen: ConversationPlannerInput[] = [];
-  await send(phone, "I need a flat to rent");
-  // Loose words right after Neo asked for details, which the home rules would otherwise take.
-  const reply = await send(phone, "somewhere like that other side abeg", { plan: UNCLEAR, seen });
-  assert.equal(reply.text, ASK);
-  assert.equal(seen.length, 1);
+  const reply = await send(phone, "yes", { plan: { intent: "unknown", conversationalAct: "chat", needsClarification: false }, seen });
+  assert.doesNotMatch(reply.text, /Nothing was listed/);
+  assert.equal(seen[0]?.neoAsked, ASK);
 });
