@@ -564,8 +564,8 @@ WhatsApp price and a current USD quote.
    `NEO_WHATSAPP_ACCOUNT_TIMEZONE` and restarts. Confirm exactly one reminder afterwards. The page is headed "Staging test" and shows the same UTC minute that the operator and signed approval use. The cutoff rounds down before signing.
 
 **Withdraw approval** on the same page records a zero limit. Afterwards unset these settings. Check with
-`node --import tsx --test test/staging-reminder-test-approval.test.ts` from `platform/neo-api`. It passes at any hour; the page's own
-walk-through is skipped in the last 20 minutes of a UTC day, when no approval can be offered.
+`node --import tsx --test test/staging-reminder-test-approval.test.ts` from `platform/neo-api`. No approval is offered
+in the last 15 minutes of a UTC day. The test passes at any hour; it skips the page's own walk-through in the last 20 minutes.
 
 ### Paid reminder spending approval (#517)
 
