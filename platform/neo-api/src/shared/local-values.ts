@@ -105,7 +105,7 @@ function writtenGroup(input: string): string {
 }
 
 const smallWritten = `(?:${numberWords.join("|")})`;
-const underHundred = `(?:${smallWritten}|(?:${tensWords.filter(Boolean).join("|")})(?:[- ](?:${numberWords.slice(1, 10).join("|")}))?)`;
+const underHundred = String.raw`(?:${smallWritten}|(?:${tensWords.filter(Boolean).join("|")})(?:(?:-|\s+)(?:${numberWords.slice(1, 10).join("|")}))?)`;
 const writtenToken = new RegExp(String.raw`\b(?:(?:${numberWords.slice(1, 10).join("|")})\s+hundred(?:\s+(?:and\s+)?${underHundred})?|${underHundred})\s+(?:(?:thousand|millions?)(?:\s+naira)?|naira)\b`, "gi");
 const amountToken = /(?:(?:₦|#|(?<!\w)(?:NGN|N))\s*)?\d(?:[\d,]*\d)?(?:\.\d+)?(?:\s*(?:millions?|milion|miliion|millon|mill?|mln|thousand|[km])\b)?(?:\s*naira\b)?(?!\w|\.\d|(?<=\d),\d)/gi;
 export function localMoneyTokens(text: string) {
@@ -297,7 +297,8 @@ function isNigerianPhoneDigits(value: string): boolean {
 }
 
 function moneyParts(text: string, market: Market) {
-  const input = text.trim().toLowerCase();
+  // A message can break a written amount over two lines.
+  const input = text.trim().toLowerCase().replace(/\s+/g, " ");
   const denomination = input.replace(market.currencyLabel, "").trim();
   const suffix = denomination.match(/[a-z]+$/)?.[0];
   const multiplier = suffix && Object.hasOwn(market.shorthand, suffix) ? market.shorthand[suffix] : undefined;

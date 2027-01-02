@@ -21,7 +21,7 @@ flowchart LR
 
 ### Problem
 
-People do not speak in API parameters. They omit details, correct themselves, refer to earlier results, and combine requests.
+People do not speak in API parameters. They omit details, correct themselves, refer to earlier results, and combine requests. They also break a message over lines, sometimes in the middle of an amount: “one hundred”, new line, “fifty thousand naira” is ₦150,000.
 
 ### Neo’s solution
 

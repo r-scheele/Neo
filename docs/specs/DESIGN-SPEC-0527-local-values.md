@@ -98,6 +98,7 @@ values and supply the original event time on both delivery and replay.
 | Friday quote keeps its source date after midnight, and alternatives stay unresolved | “delayed Homes turns keep their source-local date and leave ambiguous dates unset” in `neo-local-values-replay.test.ts`, plus “source-local days and times are stable through Lagos midnight” in `neo-local-values.test.ts` |
 | Equivalent mobile forms converge with partial input and extensions refused | “synthetic mobile inputs normalize without turning partial input into a recipient” in `neo-local-values.test.ts` |
 | Money that is not the customer's budget is never saved as a limit | “messages quoted in reviews four to six, and 150 written before this rule, read as expected” and the R6 conversation tests in `neo-money-evidence.test.ts` |
+| A written amount may continue on the next line: “one hundred”, new line, “fifty thousand naira” is ₦150,000 | “a written amount may continue on the next line” in `neo-local-values.test.ts` |
 | Commerce and Homes entry points retain supported existing behavior | Existing Commerce price, Homes search, cost, mobile and WhatsApp conversation tests, plus the signed isolated Lab text and synthetic transcript fixtures |
 
 ## Build plan
