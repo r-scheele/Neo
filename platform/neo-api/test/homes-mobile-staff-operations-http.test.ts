@@ -55,7 +55,11 @@ test("canonical HTTP sign-in enforces staff permissions, audit persistence, inpu
     assert.equal((await request("staff-operations/passes", support)).status, 403);
     const staff = await signIn("+2348000000901", true);
     assert.equal((await request("staff-operations/overview", staff)).status, 403);
+    assert.equal((await request("auth/session?view=restore", staff)).body.session.isStaff, false);
     await elevate(staff, "+2348000000901");
+    const restored = await request("auth/session?view=restore", staff);
+    assert.equal(restored.body.session.isStaff, true);
+    assert.deepEqual(restored.body.session, (await request("auth/session", staff)).body.session);
     const overview = await request("staff-operations/overview", staff);
     assert.equal(overview.status, 200); assert.equal(overview.body.capability.tenantId, "neo-homes"); assert.equal(overview.body.listings.length, 1);
     assert.equal((await request("staff-operations/actions/reject_listing/stage", ordinary, { subjectId: runtime.draft.listing.id, reason: "Escalate", staffRole: "super_admin" })).status, 403);

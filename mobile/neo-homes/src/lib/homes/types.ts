@@ -52,26 +52,16 @@ export type HomesOverviewListing = {
   status: string;
   apartmentType: string | null;
   rentMinorUnits: number | null;
-  currency: string | null;
   rentPeriod: string | null;
   areaLabel: string | null;
-  hasExactLocation: boolean;
-  version: number;
-  publishedAt: string | null;
-  createdAt: string;
-  updatedAt: string;
 };
 
 export type HomesOverviewMatch = {
   id: string;
-  listingId: string;
-  subscriptionId: string;
   role: "seeker" | "lister";
-  status: string;
   annualTotalMinorUnits: number;
   distanceKm: number | null;
   distanceEvidenceType: string | null;
-  createdAt: string;
 };
 
 export type HomesOverviewInterest = {
@@ -118,28 +108,15 @@ export type HomesOverviewAccessGrant = {
 };
 
 export type HomesParticipantOverview = {
-  participantId: string;
-  tenantId: string;
-  canonicalPhone: string;
   maskedPhone: string;
-  displayName: string | null;
-  participantCreatedAt: string;
   searches: HomesOverviewSearch[];
   listings: HomesOverviewListing[];
   matches: HomesOverviewMatch[];
-  interests: HomesOverviewInterest[];
-  consents: HomesOverviewConsent[];
-  introductions: HomesOverviewIntroduction[];
   visits: HomesOverviewVisit[];
-  accessGrants: HomesOverviewAccessGrant[];
   counts: {
     searches: number;
     listings: number;
     matches: number;
-    interests: number;
-    introductions: number;
-    visits: number;
-    activeAccessGrants: number;
   };
 };
 

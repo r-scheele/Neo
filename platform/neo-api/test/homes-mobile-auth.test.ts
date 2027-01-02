@@ -7,7 +7,8 @@ import { openDatabase, openTestDatabase, runMigrations, testPostgresDatabaseUrl,
 import { createAppServer } from "../src/entry/dev-server";
 import type { RuntimeEnv } from "../src/shared/env";
 import { processHomesConversation } from "../../../whatsapp/neo-homes/src/homes-conversation";
-import { HomesMobileAuthError, consumeHomesMobileAuthChallenge, createHomesMobileAuthChallenge, resolveHomesMobileSession } from "../src/homes/homes-mobile-auth";
+import { distanceMoverFixture } from "./homes-distance-mover-fixture";
+import { type HomesParticipantOverview, HomesMobileAuthError, consumeHomesMobileAuthChallenge, createHomesMobileAuthChallenge, resolveHomesMobileSession } from "../src/homes/homes-mobile-auth";
 import { createOrResumeHomesListingDraft, updateHomesListingDetails } from "../src/homes/homes-listings";
 import { registerHomesDeviceToken } from "../src/homes/mobile-privacy-notifications/devices";
 import { mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
@@ -90,7 +91,7 @@ test("a WhatsApp Homes conversation shows the same records in the mobile account
       token: string;
       session: { sessionId: string; participantId: string; canonicalPhone: string; conversationIdentity: string; isStaff: boolean };
       user: { id: string; participantId: string };
-      overview: { counts: { searches: number }; searches: Array<{ id: string; status: string; apartmentType: string | null; areaLabel: string | null; notificationConsent: boolean }> };
+      overview: { maskedPhone: string; counts: { searches: number }; searches: Array<{ id: string; status: string; apartmentType: string | null; areaLabel: string | null; notificationConsent: boolean }> };
     };
     assert.equal(verifiedBody.session.participantId, participantBefore.id);
     assert.equal(verifiedBody.session.canonicalPhone, PHONE_A);
@@ -108,12 +109,23 @@ test("a WhatsApp Homes conversation shows the same records in the mobile account
     const meBody = (await me.json()) as { overview: { searches: Array<{ id: string }> } };
     assert.equal(meBody.overview.searches[0]?.id, verifiedBody.overview.searches[0]?.id);
 
+    const restore = () => fetch(`${baseUrl}/api/homes/auth/session?view=restore`, { headers: { Authorization: `Bearer ${verifiedBody.token}` } });
+    const restored = await restore();
+    assert.equal(restored.headers.get("cache-control"), "no-store");
+    const compact = await restored.json() as { overview: unknown };
+    assert.deepEqual(compact.overview, {
+      maskedPhone: verifiedBody.overview.maskedPhone,
+      counts: { searches: 1, listings: 0, matches: 0 },
+      searches: verifiedBody.overview.searches, visits: [], listings: [], matches: [],
+    });
+
     const anonymous = await fetch(`${baseUrl}/api/homes/me`);
     assert.equal(anonymous.status, 401);
 
     const device = await registerHomesDeviceToken(db, { tenantId: TENANT_ID, participantId: verifiedBody.session.participantId, sessionId: verifiedBody.session.sessionId, platform: "ios", pushToken: "local-signout-device-proof" });
     const signOut = await postJson(`${baseUrl}/api/homes/auth/sign-out`, {}, { Authorization: `Bearer ${verifiedBody.token}` });
     assert.equal(signOut.status, 200);
+    assert.deepEqual(await (await restore()).json(), { ok: true, user: null, session: null, overview: null });
     const deviceAfter = await db.queryOne<{ status: string }>("SELECT status FROM homes_mobile_device_tokens WHERE id = $1", [device.token.id]);
     assert.equal(deviceAfter?.status, "revoked", "sign-out must revoke the session's device registration in the same transaction");
     const afterSignOut = await fetch(`${baseUrl}/api/homes/me`, { headers: { Authorization: `Bearer ${verifiedBody.token}` } });
@@ -191,6 +203,25 @@ test("each mobile participant only sees their own Homes records", async () => {
     assert.equal(overviewA.listings[0]?.id, listing.listing.id);
     assert.equal(overviewA.listings[0]?.areaLabel, "Wuse 2, Abuja");
     assert.equal(overviewA.listings[0]?.hasExactLocation, false);
+
+    await distanceMoverFixture(db, listing.participant.id);
+    await distanceMoverFixture(db, listing.participant.id);
+    const sessionOverview = async (token: string, query = "") => {
+      const response = await fetch(`${baseUrl}/api/homes/auth/session${query}`, { headers: { Authorization: `Bearer ${token}` } });
+      return (await response.json() as { overview: HomesParticipantOverview }).overview;
+    };
+    const full = await sessionOverview(tokenA);
+    const compact = await sessionOverview(tokenA, "?view=restore");
+    assert.equal(full.matches.length, 2);
+    assert.equal(compact.counts.matches, 2);
+    assert.deepEqual(compact.matches, full.matches.slice(0, 1).map(({ id, role, annualTotalMinorUnits, distanceKm, distanceEvidenceType }) => ({
+      id, role, annualTotalMinorUnits, distanceKm, distanceEvidenceType,
+    })));
+    assert.equal(full.listings.length, 3);
+    assert.deepEqual(compact.listings, full.listings.map(({ id, status, apartmentType, areaLabel, rentMinorUnits, rentPeriod }) => ({
+      id, status, apartmentType, areaLabel, rentMinorUnits, rentPeriod,
+    })));
+    assert.deepEqual((await sessionOverview(tokenB, "?view=restore")).listings, []);
 
     const overviewB = await meOverview(baseUrl, tokenB);
     assert.equal(overviewB.counts.listings, 0);
