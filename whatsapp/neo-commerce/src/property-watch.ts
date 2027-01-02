@@ -293,10 +293,12 @@ async function detailsAdded(db: AppDatabase, input: Intent, text: string, prompt
   if (supply(text) || begins(text)) return;
   const asked = await justAsked(db, input, questionMark(prompt.confirmation.id));
   if (asked && (yes.test(text) || no.test(text)) && (area || other || !missingDetails(given).length)) return yes.test(text) ? confirmedBy(prompt.confirmation.payload) : { criteria: {}, areaToConfirm: other && area };
-  const edit = asked ? areaEdit(text, now, given) : undefined;
-  if (edit) return "unclear" in edit ? { criteria: {}, areaToConfirm: area } : { criteria: edit.criteria };
+  // Right after “Should I look for this: …?” a correction changes the home on offer.
+  const change = (criteria: Criteria): Added => other ? { criteria: {}, areaToConfirm: area, other: merged(other, criteria) } : { criteria, areaToConfirm: criteria.areaLabel ? undefined : area };
+  const edit = asked ? areaEdit(text, now, other ?? given) : undefined;
+  if (edit) return change("unclear" in edit ? {} : edit.criteria);
   const amount = asked && editRent.exec(homeBudget(text) ?? text)?.[1];
-  if (amount) return { criteria: extractHomesFollowUpDemandCriteria("budget " + amount + " per year", now).criteria, areaToConfirm: area };
+  if (amount) return change(extractHomesFollowUpDemandCriteria("budget " + amount + " per year", now).criteria);
   // “Yes, 500k” confirms the question and adds the rent.
   const more = asked && (area || other) && /^(?:yes|yeah|yep)[\s,.!]+(\S.*)$/is.exec(text)?.[1];
   const read = readHomesDetails(more || text, now), known = given.areaLabel ?? area;
@@ -304,7 +306,7 @@ async function detailsAdded(db: AppDatabase, input: Intent, text: string, prompt
     const { namesHome: home, plainBeds: _beds, specific: _specific, unsure, areaToConfirm, several, ...criteria } = read, place = criteria.areaLabel ?? areaToConfirm;
     if (more && (other || !place)) { const agreed = confirmedBy(prompt.confirmation.payload); return { ...agreed, criteria: merged(agreed.criteria, criteria), areaToConfirm: areaToConfirm ?? (place ? undefined : agreed.areaToConfirm), several }; }
     const another = !!place && !!known && !sameArea(place, known);
-    // Right after “Should I look for this: …?” a detail changes the home on offer, unless it names the area given before.
+    // So does a detail, unless it names the area given before.
     if (asked && other && !(home && place) && !unsure && !areaToConfirm && !several && !(place && sameArea(place, given.areaLabel))) return { criteria: {}, areaToConfirm: area, other: merged(other, criteria) };
     // “My rent is 500k” and “Ojo 50k” may be about something else once the home has an area.
     if (unsure || (another && !home && criteria.maxRentMinorUnits)) return { criteria: {}, areaToConfirm: area, other: merged(given, { ...criteria, areaLabel: place }) };

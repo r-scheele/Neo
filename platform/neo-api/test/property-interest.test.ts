@@ -898,7 +898,9 @@ test("furniture is never a home, and every yes or no answers the question Neo as
   assert.match(await send(kept, "No"), /^So far I have: flat, Lekki, up to ₦2,000,000 a year\. Should I search for this\?/);
   assert.match(await send(kept, "Sure"), /flat in Lekki, up to ₦2,000,000/);
   for (const [n, [answer, reply]] of ([["Yes, Lekki", /two bedroom flat in Lekki, up to ₦900,000/], ["Yes, thank you", /two bedroom flat in Lekki, up to ₦900,000/], ["Ok", /two bedroom flat in Lekki, up to ₦900,000/],
-    ["Yes, 3 bedroom", /3 bedroom flat in Lekki, up to ₦900,000/], ["1m", /^So far I have: two bedroom flat, Abuja\. Should I look for this: two bedroom flat, Lekki, up to ₦1,000,000/]] as const).entries()) {
+    ["Yes, 3 bedroom", /3 bedroom flat in Lekki, up to ₦900,000/], ["1m", /^So far I have: two bedroom flat, Abuja\. Should I look for this: two bedroom flat, Lekki, up to ₦1,000,000/],
+    ["Change my budget to ₦1m", /Should I look for this: two bedroom flat, Lekki, up to ₦1,000,000/], ["Change the area to Ikeja", /Should I look for this: two bedroom flat, Ikeja, up to ₦900,000/],
+    ["I meant Ikeja", /Should I look for this: two bedroom flat, Ikeja, up to ₦900,000/]] as const).entries()) {
     const phone = "+234801970082" + n;
     await send(phone, "I need a two bedroom flat in Abuja"); await send(phone, "Lekki, 900k");
     assert.match(await send(phone, answer), reply, answer);
