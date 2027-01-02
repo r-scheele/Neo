@@ -428,12 +428,15 @@ An earlier photo is used again in two cases only, and always for the same person
   and item words, and none of those can turn a photo down, so “never find shoes like this” or “buy different from my photo” is not a request. An item
   that is not listed counts as other words too, and they send the photo again. To support another item, add its word to `ITEMS`.
 
-**Any other message ends the photo**, whatever it says, a caption on another photo, video or file included. Only a button tap does not: “I do not want that used”, “use my photo? no, use my description”, “any cheaper
+**Any other message ends the photo**, whatever it says, a caption on another photo, video or file included. Examples: “I do not want that used”, “use my photo? no, use my description”, “any cheaper
 ones?”, a reminder, STOP, “listing: …”, or a button's label typed instead of tapped, such as “Identify item”. The photo is not downloaded, its reference is removed in the same transaction as the reply (`forgetPhoto`), and its old buttons stop
 working. Nothing has to recognise a refusal. The cost is that “any cheaper ones?” or “do they have it in red” no longer looks at the photo,
-and they have to send it again. “Find similar ones” does look at it. One exception: a cart reply that is a single
+and they have to send it again. “Find similar ones” does look at it. One exception: a typed cart reply that is a single
 request, item, size, count or position, with only known cart words and the searched item, such as “please add two to my cart” or “the black
 sneakers?”, keeps the photo for the next short request. “Please add two to my cart. How much is delivery?” ends it.
+
+Of the button taps, a size or item tap keeps the photo and an out-of-date button changes nothing. **Find similar** and **Identify item** look at the
+photo once and then end it. **Sell this** ends it.
 
 No planner decides this. `shown_photo`, which let the planner pick the photo from the meaning (#1097), is switched off in
 `commerce-conversation.ts`, because it could read a refusal as a request. #1121 holds the work on asking first, for when it is taken up again.

@@ -274,7 +274,8 @@ export async function outsideShopTurn(
   const said = current.rows.filter(row => row.direction === "inbound");
   const texts = [request.text, current.search, ...said.map(row => row.body ?? "")];
   const named = current.search;
-  const photoLinked = pointsAtPhoto(named) && (event.messageType !== "text" || onlyAboutCart(typed, named));
+  // Only a size or item tap, or typed words that are all about the cart. A caption on another photo or file never keeps the earlier one.
+  const photoLinked = pointsAtPhoto(named) && (event.messageType === "interactive" || (event.messageType === "text" && onlyAboutCart(typed, named)));
   const shop = SHOPS[SHOP.exec(named)![1].toLowerCase()];
 
   const price = texts.map(text => PRICE_LIMIT.exec(text)?.[0]).find(Boolean);

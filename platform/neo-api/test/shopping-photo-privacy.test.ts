@@ -95,6 +95,23 @@ test("a caption that gets a quick “out of date” reply ends the earlier photo
   }
 });
 
+test("a cart request in a caption ends the earlier photo, whatever it is sent on", async () => {
+  for (const kind of ["image", "video", "document"]) for (const caption of ["Add two to my cart. Leave my earlier photo out", "Please add two to my cart"]) for (const next of ["typed", "tap"]) {
+    const { send, tap, photo, stored, downloads, answered } = chat();
+    await send("Hi Neo");
+    const similar = (await photo()).button("Find similar");
+    await send("Find shoes like this on Jumia");
+    assert.deepEqual(downloads, ["shoe-photo"]);
+    const from = answered.length, words = `${kind} ${caption} ${next}`;
+    const reply = await send(caption, { messageType: kind, mediaId: "second-file", kind });
+    assert.match(reply.text, /nothing has been added to any cart/, words);
+    assert.doesNotMatch(reply.text, /photo you sent/, words);
+    assert.doesNotMatch(await stored(), /shoe-photo/, words);
+    await (next === "tap" ? tap(similar) : send("Find a bag like this on Jumia"));
+    assert.deepEqual([downloads.filter((id) => id === "shoe-photo").length, answered.slice(from).some((call) => call.image)], [1, false], words);
+  }
+});
+
 test("the photo button and a whole short request still use the photo", async () => {
   for (const ask of ["tap", "Find shoes like this on Jumia", "How much is this?", "abeg find similar ones", "find the shoe in my photo", "Find similar", "red leather shoes like this on Konga"]) {
     const { send, tap, photo, downloads, images } = chat();
