@@ -411,7 +411,7 @@ test("issue #152: one role matrix across generated surfaces and the durable work
 
   await t.test("queued schedules recheck the stored recipient's scope when the worker runs", async () => {
     const schedules = await db.query<{ id: string; recipient_user_id: string; due: string }>(
-      `SELECT s.id, s.recipient_user_id, c.next_attempt_at AS due FROM neo_report_schedules s
+      `SELECT c.id, s.recipient_user_id, c.next_attempt_at AS due FROM neo_report_schedules s
        JOIN neo_report_deliveries d ON d.workspace_id = s.workspace_id AND d.schedule_id = s.id
        JOIN outbox_commands c ON c.id = d.outbox_id ORDER BY c.next_attempt_at`,
     );
@@ -424,9 +424,16 @@ test("issue #152: one role matrix across generated surfaces and the durable work
       outbox: () => { throw new Error("Expected the scheduled outbox worker."); },
       scheduledOutbox: withNeoMonthlyReportOutbox(buildNeoScheduledOutboxHandler({ closeProgramme: closeNeoProgrammeFromScheduledAction })),
     };
-    for (const { due } of schedules) {
-      assert.equal((await runDurableWorkerOnce(db, handlers, { now: due })).outbox?.status, "completed");
+    // Other programme actions can fall due before the next monthly report.
+    const due = schedules.at(-1)!.due;
+    const remaining = new Set(schedules.map(({ id }) => id));
+    const pending = await db.query("SELECT id FROM outbox_commands WHERE next_attempt_at <= $1", [due]);
+    for (let i = 0; i < pending.length && remaining.size; i++) {
+      const { outbox } = await runDurableWorkerOnce(db, handlers, { now: due });
+      assert.equal(outbox?.status, "completed");
+      remaining.delete(outbox.id);
     }
+    assert.equal(remaining.size, 0);
     const delivered = await db.query<{ recipient_user_id: string; status: string; has_report: boolean }>(
       `SELECT s.recipient_user_id, d.status, d.report_json IS NOT NULL AS has_report
        FROM neo_report_schedules s JOIN neo_report_deliveries d ON d.workspace_id = s.workspace_id AND d.schedule_id = s.id

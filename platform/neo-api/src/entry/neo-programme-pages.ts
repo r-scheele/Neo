@@ -1,4 +1,4 @@
-import { TYPOGRAPHY_CSS } from "../shared/typography";
+import { NEO_FONT_SANS } from "../shared/typography";
 import { NeoApplicationLifecycleError } from "../neo-core/application-lifecycle";
 import type { NeoFieldDefinition } from "../neo-core/application-definition";
 import { exportNeoDocumentChecklist, getNeoDocumentChecklist, listNeoApplicantDocumentProgrammes, listNeoDocumentApplicants, NeoDocumentCollectionError } from "../neo-core/document-collection";
@@ -452,10 +452,9 @@ export function programmeHtmlResponse(status: number, body: string, title: strin
     },
     body: `<!doctype html><html lang="${escapeHtml(copy.locale)}" dir="${copy.direction}"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
       <title${englishFallbackAttributes(titleMessage)}>${escapeHtml(titleMessage.value)} · Neo</title><style>
-    ${TYPOGRAPHY_CSS}h1,h2,h3,th,strong,b{font-weight:600}
-      *{box-sizing:border-box}body{margin:0;background:#f4f6f8;color:#182730;font:var(--neo-text-body)/1.55 var(--neo-font-sans)}
+      *{box-sizing:border-box}body{margin:0;background:#f4f6f8;color:#182730;font:1.0625rem/1.55 ${NEO_FONT_SANS}}h1,h2,h3,th,strong{font-weight:600}
       main{max-inline-size:72rem;margin-inline:auto;min-inline-size:0;overflow-wrap:anywhere;padding:clamp(1rem,4vw,3rem)}header{margin-bottom:1.5rem}header>p:first-child{color:#49626e;margin:0}
-      h1,h2,p,dl{margin:.25rem 0 1rem}h1{font-size:clamp(1.85rem,4vw,2.75rem);line-height:1.15;letter-spacing:var(--neo-tracking-heading)}h2{font-size:var(--neo-text-subhead)}h1,h2{font-weight:600}
+      h1,h2,p,dl{margin:.25rem 0 1rem}h1{font-size:clamp(1.85rem,4vw,2.75rem);line-height:1.15}h2{font-size:1.25rem}
       .panel{background:#fff;border:1px solid #dce4e9;border-radius:.75rem;margin:1rem 0;padding:clamp(.9rem,2vw,1.4rem)}
       .metrics,.board{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,10rem),1fr));gap:1rem;margin-bottom:0}
       .metrics>div,.board>div{border-inline-start:3px solid #087a69;padding-inline-start:.75rem}dt{color:#49626e}dd{font-size:1.25rem;font-weight:600;margin:0}
