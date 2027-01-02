@@ -69,7 +69,8 @@ also fails when this table and the code differ.
   With a saved search and another home open, and no sign which one they mean, one question offers “Stop both”, “Only the new one” and “Only my saved one”.
   A typed answer, including yes or no, counts only right after the question. “Ok thanks” is not taken as a yes. A button counts for 15
   minutes, or until the offer to replace the saved search ends, while the homes are as the question showed them. After “Keep looking” Neo
-  shows the question about the other home again. Other open questions, such as the move-in date, stay open but are not shown again. “Stop looking for the flat …” with other words after it gets the same question without the planner. The exact
+  shows the question about the other home again. A home that was only offered in place of a saved search ends with that search, and Neo
+  says so. Other open questions, such as the move-in date, stay open but are not shown again. “Stop looking for the flat …” with other words after it gets the same question without the planner. The exact
   commands “Cancel property watch” and “Stop looking for the apartment”, and STOP, still act at once. A wrong reading by the planner costs
   one question. A message it reads as something else gets an ordinary answer, and nothing stops.
 - Most home messages are answered by fixed rules without the planner. When someone has a home search or an open home question and

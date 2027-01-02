@@ -177,7 +177,7 @@ const replaceAnswer = /^(replace search|keep search)[.!]?$/i;
 const replaceButtons = (token: string) => ["Replace search", "Keep search"].map(title => ({
   title, id: "pw:replace:" + hash(token, title).slice(0, 32),
 }));
-const refusesSave = /\b(?:(?:do\s+not|don['’]?t|never|no need to|not to|must not|should not)\b(?:\s+\w+){0,5}\s+(?:sav(?:e|ed|ing)|stor(?:e|ed|ing)|keep(?! (?:looking|searching|checking|watching)\b)|kept|remember(?:ed)?|record(?:ed)?)\b|without\s+(?:saving|storing|keeping|recording)|no sav(?:e|ing)\b)/i;
+const refusesSave = /\b(?:(?:do\s+not|don['’]?t|never|no need to|not to|must not|should not)\b(?:\s+\w+){0,5}\s+(?:sav(?:e|ed|ing)|stor(?:e|ed|ing)|keep|kept|remember(?:ed)?|record(?:ed)?)\b|without\s+(?:saving|storing|keeping|recording)|no sav(?:e|ing)\b)/i;
 function unsupportedRent(text: string) {
   // A move-in delay is not the period covered by the quoted rent.
   const rent = text.replace(/\b(?:wait|move in|move-in|moving in)\s+(?:for|in)\s+(?:six|\d+)[ -](?:months?|weeks?)\b/gi, "");
@@ -685,7 +685,7 @@ export async function openHomes(db: AppDatabase, input: Intent & { userId: strin
     if (["saved_home", "new_home", "replacement_home"].includes(item.id)) item.waitingFor = `whether the change they just asked for${homeLimits(unplaced) && ` (${homeLimits(unplaced)})`} is for this home`;
   const stop = latest.find(({ action_type }) => action_type === "stop_home"), ending = asked<ShownHomes & { version?: number }>("stop_home");
   if (stop && ending && await justAsked(db, input, questionMark(stop.id))) for (const item of items)
-    if (item.id === "saved_home" ? ending.search : ["new_home", "replacement_home"].includes(item.id) && ending.other) item.waitingFor = "whether to stop looking for this home";
+    if (item.id === "saved_home" ? ending.search : latest.some(q => q.id === ending.other && { property_kind: "new_home", replace_search: "replacement_home" }[q.action_type] === item.id)) item.waitingFor = "whether to stop looking for this home";
   return items;
 }
 /** “Don’t save it” ends the question whether another home replaces the saved search, as it does when the answer comes. */
@@ -922,7 +922,7 @@ async function homesOpen(db: AppDatabase, input: Turn & { phone: string }, item 
   /** The open question about the other home, shown again. */
   const askAgain = ({ confirmation: { id, payload, displayedSummary }, token } = other!): Reply => ({ body: displayedSummary, choices: replaces ? replaceButtons(token)
     : payload.version === 0 ? buttons({ id, version: 0 }, "kind") : payload.area || payload.other || !missingDetails(payload.given ?? {}).length ? [yesButton(token)] : undefined });
-  return { row, search, live, prompt, other, replaces, dropOther, askAgain };
+  return { row, search, live, prompt, other, replacement, replaces, dropOther, askAgain };
 }
 const savedItems = ["saved_home", "search_change", "rent_change", "home_alerts"], otherItems = ["new_home", "replacement_home"];
 const severalSearches = { body: "You have more than one apartment search. I can’t select one here. Nothing changed. Say “Show me everything I’m tracking” to review them." };
@@ -989,7 +989,7 @@ async function changeHome(db: AppDatabase, input: Turn & { phone: string }, chos
  */
 async function stopLookingFor(db: AppDatabase, input: Turn & { phone: string }, answered: Awaited<ReturnType<typeof stopAnswered>>, shown: { saved: boolean }): Promise<Reply> {
   const item = input.homeStop?.item ?? "", { userId, now } = input, scope = stopScope(input, userId);
-  const { row, search: saved, other, replaces, dropOther, askAgain } = await homesOpen(db, input, item, answered?.question.confirmation.payload);
+  const { row, search: saved, other, replacement, replaces, dropOther, askAgain } = await homesOpen(db, input, item, answered?.question.confirmation.payload);
   if (row?.ambiguous) return severalSearches;
   const named = saved && row?.complete ? homeNamed(saved) : undefined;
   if (answered) {
@@ -1000,7 +1000,8 @@ async function stopLookingFor(db: AppDatabase, input: Turn & { phone: string }, 
     if (answer === "Keep looking") {
       await cancelDomainConfirmation(db, stopHome, bound);
       const kept = "Okay, nothing changed." + (seen && named ? " Your search is still saved: " + named + "." : "");
-      if (!seenOther || other?.confirmation.id !== seenOther) return { body: kept };
+      if (seen && saved) rememberHome(input, saved);
+      if (!other || (seenOther && other.confirmation.id !== seenOther)) return { body: kept };
       const again = askAgain();
       return { ...again, body: kept + " " + again.body };
     }
@@ -1011,12 +1012,14 @@ async function stopLookingFor(db: AppDatabase, input: Turn & { phone: string }, 
     // A home that was to replace the search Neo just stopped is now a home of its own.
     if (stopsOther || (stopsSaved && replaces)) await dropOther();
     await completeDomainConfirmation(db, stopHome, { tenantId: scope.tenantId, id: claimed.id, now, result: { version: after?.version ?? 0 } });
-    if (answer === "Pause alerts") { shown.saved = true; return { body: alertsPaused(after!) }; }
+    if (answer === "Pause alerts") { shown.saved = true; rememberHome(input, after!); return { body: alertsPaused(after!) }; }
     if (!stopsSaved) return { body: "Okay, I won’t look for that home. It was not saved." + (named ? " Your saved search is unchanged: " + named + "." : "") };
-    if (stopsOther) return { body: "I stopped looking for both homes. You won’t get more alerts for your saved search." };
+    // A third home that was only offered in place of the saved search ends with it.
+    const ended = replacement && !replaces ? " The home I offered in its place is closed too: " + homeLimits(replacement.confirmation.payload.given ?? {}) + "." : "";
+    if (stopsOther) return { body: "I stopped looking for both homes. You won’t get more alerts for your saved search." + ended };
     if (!other) return { body: stoppedLooking };
     const next = replaces ? await askHome(db, input, undefined, other.confirmation.payload.given ?? {}) : askAgain();
-    return { ...next, body: stoppedLooking + " " + next.body };
+    return { ...next, body: stoppedLooking + ended + " " + next.body };
   }
   const search = saved && !(other && otherItems.includes(item)) ? { id: saved.id, version: saved.version } : undefined;
   const second = other && !(saved && savedItems.includes(item)) ? other.confirmation : undefined;
