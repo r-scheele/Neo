@@ -14,7 +14,7 @@ type Market = {
 export const nigeria = {
   locale: "en-NG",
   currency: "NGN",
-  currencyLabel: /^(?:₦|NGN(?=\s|\d)|N(?=\s*\d)|#)\s*|\s*naira$/gi,
+  currencyLabel: /^(?:₦|NGN(?=\s|\d)|N(?=\s*\d)|#)\s*|naira$/gi,
   minorScale: 100n,
   shorthand: { k: 1_000n, thousand: 1_000n, m: 1_000_000n, mil: 1_000_000n, mill: 1_000_000n, milion: 1_000_000n, miliion: 1_000_000n, millions: 1_000_000n, millon: 1_000_000n, mln: 1_000_000n, million: 1_000_000n },
   dateOrder: "day-first",
@@ -107,27 +107,31 @@ function writtenGroup(input: string): string {
 const smallWritten = `(?:${numberWords.join("|")})`;
 const underHundred = `(?:${smallWritten}|(?:${tensWords.filter(Boolean).join("|")})(?:[- ](?:${numberWords.slice(1, 10).join("|")}))?)`;
 const writtenToken = new RegExp(String.raw`\b(?:(?:${numberWords.slice(1, 10).join("|")})\s+hundred(?:\s+(?:and\s+)?${underHundred})?|${underHundred})\s+(?:(?:thousand|millions?)(?:\s+naira)?|naira)\b`, "gi");
-const amountToken = /(?:(?:₦|#|(?<!\w)(?:NGN|N))\s*)?\d(?:[\d,]*\d)?(?:\.\d+)?(?:\s*(?:millions?|milion|miliion|millon|mill?|mln|thousand|[km])\b)?(?:\s*naira\b)?(?!\w|\.\d|(?<=\d),\d)/gi;
+// A number that fails from its first digit also fails from every later digit, so those are not tried again.
+const amountToken = /(?:(?:₦|#|(?<!\w)(?:NGN|N))\s*)?\d(?<!\d,?\d)(?:[\d,]*\d)?(?:\.\d+)?(?:\s*(?:millions?|milion|miliion|millon|mill?|mln|thousand|[km])\b)?(?:\s*naira\b)?(?!\w|\.\d|(?<=\d),\d)/gi;
 export function localMoneyTokens(text: string) {
   return [...text.matchAll(amountToken), ...text.matchAll(writtenToken)].sort((a, b) => a.index - b.index);
 }
 
 const months = "january february march april may june july august september october november december".split(" ");
 const numericDate = /(?<![\w#])(?:\d{4}-\d{2}-\d{2}|\d{1,2}[/.-]\d{1,2}[/.-](?:\d{4}|\d{2}))(?!\w|\.\d)/g;
-const namedDate = new RegExp(String.raw`^\s*(\d{1,2})(?:st|nd|rd|th)?\s+(?:${months.join("|")})(?:\s+\d{4})?\s*[.!?]?\s*$`, "i");
+const namedDate = new RegExp(String.raw`^\s*(\d{1,2})(?:st|nd|rd|th)?\s+(?:${months.join("|")})(?:\s+\d{4})?\s*(?:[.!?]\s*)?$`, "i");
 const moneyLead = new RegExp(String.raw`(?<!\w)(?:(?<approx>around|about|like|approximately|roughly)|(?<name>budget|limit|price|total(?: package)?|(?<rent>rent|upfront))|i (?:get|have)`
   + String.raw`|(?<cap>under|below|less than|up to|at most|max(?:imum)?(?: (?:rent|budget))?)|(?<floor>at least|min(?:imum)?|from)|(?<over>above|over|beyond|more than|exceed(?:ing)?|pass))`
-  + String.raw`(?: (?:of|is|na))?\s*[:=–—-]?\s*$`, "i");
+  + String.raw`(?: (?:of|is|na))?\s*(?:[:=–—-]\s*)?$`, "i");
 export const negation = /\b(?:no|not|nothing|never|without|cannot|unable|refuse|(?:ca|wo|do|does|did|could|should|would|must|is|are|was|has|have)n['’]?t)\b/i;
 export const amountUncertainty = /\b(?:pending|unknown|negotiable|uncertain|unsure|tbc|tbd|maybe|(?:not(?:\s+yet)?|to be)\s+(?:sure|fixed|decided|confirmed|discussed)|or\s+so|(?:i|we)\s+(?:think|guess|suppose)|approximately|roughly|estimated)\b/i;
 const spending = String.raw`(?:pay|spend|go|afford|buy|exceed)(?:ing)?`;
-const wanting = new RegExp(String.raw`\b(?:${spending}|cost|get|have|want|need|take|be|do|suppose|show|send)\b`, "i");
-const helpers = new RegExp(String.raw`^(?:\s|\b(?:${spending}|cost|get|have|be|do|suppose|able|to|ready|willing|fit|show|send|me|us|it|even|anything)\b)*$`, "i");
-const clauseJoin = /\b(?:but|and|abeg|please|pls)\b/i;
-const spendingVerb = new RegExp(String.raw`\b${spending}\b`, "i");
+const wanting = new RegExp(String.raw`\b(?:${spending}|cost|get|have|want|need|take|be|do|suppose|show|send)\b`, "gi");
+const helpers = new RegExp(String.raw`(?:\s|\b(?:${spending}|cost|get|have|be|do|suppose|able|to|ready|willing|fit|show|send|me|us|it|even|anything)\b)+`, "gi");
+const clauseJoin = /\b(?:but|and|abeg|please|pls)\b/gi;
+const spendingVerb = new RegExp(String.raw`\b${spending}\b`, "gi");
+const willing = new RegExp(String.raw`\b(?:can|could|will|fit|mind|(?:ready|willing|able|want|like|love|happy|prepared) to)\s+${spending}\b`, "gi");
+const welcome = /\b(?:mind|problem|wahala|issue)\b/gi;
 
 const belief = String.raw`(?:think|believe|expect|suppose|reckon)`;
 const spendingStatement = String.raw`(?:(?:(?:i|we)\s+)?(?:can(?:not|['’]?t)?|could(?:n['’]?t)?|will|won['’]?t|fit)\s+)?${spending}`;
+const believing = new RegExp(String.raw`\b${belief}\b`, "gi");
 const suspendedSpending = new RegExp(String.raw`\b(?:${belief}(?:\s+that)?|can|could|will|fit|cannot|${spending})\s*$`, "i");
 const spendingContinuation = new RegExp(String.raw`^\s*(?:that\s+)?${spendingStatement}\b|^\s*(?:more than|less than|above|over|beyond|under|below|at least|at most)\b`, "i");
 const standaloneSpending = new RegExp(String.raw`^\s*(?:(?:(?:i|we)\s+)?(?:do not|don['’]?t)\s+${belief}\s+(?:that\s+)?)?${spendingStatement}\s*$`, "i");
@@ -153,29 +157,41 @@ function standalonePriceClause(text: string): boolean {
   return explicitLead && !!secondLead && /^(?:and|but|,)?\s*$/i.test(gap.slice(0, secondLead.index));
 }
 
-function searchMoneyScope(value: string): string {
-  const blank = (start: number, end: number) => {
-    value = value.slice(0, start) + " ".repeat(end - start) + value.slice(end);
+function searchMoneyScope(message: string): string {
+  // Every piece keeps its length, so a position in the result is the same position in the message.
+  const pieces: string[] = [];
+  let read = 0, said = "";
+  const add = (piece: string) => {
+    pieces.push(piece);
+    read += piece.length;
+    // Only the last words before a bracket matter, and only as words: keep a few, with each run of spaces as one.
+    said = (said + piece).replace(/\s+/g, " ").slice(-40);
   };
   // A standalone price can be a separate clause. Side context inside a spending clause cannot add a bound.
   let opening = 0, depth = 0;
-  for (const mark of value.matchAll(/[()]/g)) {
+  for (const mark of message.matchAll(/[()]/g)) {
     if (mark[0] === "(") {
       if (depth++ === 0) opening = mark.index;
     } else if (depth && --depth === 0) {
-      const continues = suspendedSpending.test(value.slice(0, opening));
-      const after = value.slice(mark.index + 1);
-      if ((continues && spendingContinuation.test(after)) || !standalonePriceClause(value.slice(opening + 1, mark.index))) {
-        blank(opening, mark.index + 1);
+      add(message.slice(read, opening));
+      const continues = suspendedSpending.test(said);
+      const inside = message.slice(opening + 1, mark.index);
+      if ((continues && spendingContinuation.test(message.slice(mark.index + 1))) || !standalonePriceClause(inside)) {
+        add(" ".repeat(inside.length + 2));
       } else {
         const boundary = continues ? " " : ";";
-        value = value.slice(0, opening) + boundary + value.slice(opening + 1, mark.index) + boundary + after;
+        add(boundary + inside + boundary);
       }
     }
   }
-  if (depth) blank(opening, value.length);
+  if (depth) {
+    add(message.slice(read, opening));
+    add(" ".repeat(message.length - opening));
+  }
+  const value = pieces.join("") + message.slice(read);
 
   const commas = [-1, ...Array.from(value.matchAll(/(?<!\d),|,(?!\d)/g), match => match.index), value.length];
+  let joined = "", copied = 0;
   for (let index = 1; index < commas.length - 2; index++) {
     const open = commas[index]!, close = commas[index + 1]!;
     const left = value.slice(commas[index - 1]! + 1, open);
@@ -183,61 +199,135 @@ function searchMoneyScope(value: string): string {
     const right = value.slice(close + 1, commas[index + 2]);
     // Join the two pieces of a spending expression before looking for amounts.
     if (suspendedSpending.test(left) && spendingContinuation.test(right)
-      && !/^\s*(?:and|but)\b/i.test(middle) && !spendingContinuation.test(middle)) blank(open, close + 1);
+      && !/^\s*(?:and|but)\b/i.test(middle) && !spendingContinuation.test(middle)) {
+      joined += value.slice(copied, open) + " ".repeat(close + 1 - open);
+      copied = close + 1;
+      index++; // The next comma now follows a blank, so it cannot join anything.
+    }
   }
-  return value;
+  return joined + value.slice(copied);
 }
+
+type Span = readonly [start: number, end: number];
+
+/** Runs each pattern over the text once, when first asked. An answer is a match that lies completely inside the part asked about. */
+class TextMatches {
+  /** The last comma that was checked for a refusal before it, with the answer. */
+  refusal?: { comma: number; found: ReturnType<typeof refusalBefore> };
+  private readonly found = new Map<RegExp, Span[]>();
+  constructor(readonly text: string) {}
+
+  first(pattern: RegExp, from: number, to = this.text.length): Span | undefined {
+    const spans = this.all(pattern), span = spans[countBefore(spans, from)];
+    return span && span[1] <= to ? span : undefined;
+  }
+
+  last(pattern: RegExp, from: number, to: number): Span | undefined {
+    const spans = this.all(pattern), span = spans[countBefore(spans, to) - 1];
+    return span && span[0] >= from ? span : undefined;
+  }
+
+  private all(pattern: RegExp): Span[] {
+    let spans = this.found.get(pattern);
+    if (!spans) {
+      this.found.set(pattern, spans = []);
+      pattern.lastIndex = 0;
+      for (let match = pattern.exec(this.text); match; match = pattern.exec(this.text)) spans.push([match.index, match.index + match[0].length]);
+    }
+    return spans;
+  }
+}
+
+function countBefore(spans: Span[], position: number): number {
+  let low = 0, high = spans.length;
+  while (low < high) {
+    const middle = (low + high) >> 1;
+    if (spans[middle]![0] < position) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+
+const every = (pattern: RegExp) => new RegExp(pattern, "gi");
+const everyPeriod = periods.map(([, pattern]) => every(pattern));
+const everyNegation = every(negation), everyUncertainty = every(amountUncertainty);
+const sentenceEnd = /[;.!?\n]/g, comma = /,/g, condition = /\bif\b/gi, searchCondition = /\b(?:if|whether)\b/gi;
 
 type Qualifier = "exact" | "cap" | "floor" | "approximate";
 
-/** Reads the words that lead into an amount. A minimum needs clear support; an unclear direction is dropped by the caller. */
-function readLead(before: string, after = "", search = false) {
-  const lead = moneyLead.exec(before);
+const within = (matches: TextMatches, pattern: RegExp, parts: Span[]) => parts.some(([from, to]) => matches.first(pattern, from, to));
+
+// A conjunction inside paired commas does not cut the surrounding clause.
+// A new clause or a previous amount does end the scope of the refusal.
+function refusalBefore(matches: TextMatches, end: number, opening: number) {
+  for (;;) {
+    const previous = matches.last(comma, opening, end);
+    const start = previous?.[1] ?? opening;
+    const fragment = matches.text.slice(start, end);
+    if (/^\s*(?:but|and)\b/i.test(fragment) || localMoneyTokens(fragment).length) return undefined;
+    const from = matches.last(clauseJoin, start, end)?.[1] ?? start;
+    const negative = matches.first(everyNegation, from, end);
+    if (negative && (matches.first(spendingVerb, negative[1], end) || matches.first(believing, negative[1], end))) return { from, negative, end };
+    if (!previous) return undefined;
+    end = previous[0];
+  }
+}
+
+/**
+ * Reads the words that lead into the amount at a position. A minimum needs clear support; an unclear direction is dropped by the caller.
+ * The patterns read the text once for all its amounts, so the work grows in step with the length of the text.
+ */
+function readLead(matches: TextMatches, at: number, after = "", search = false) {
+  const { text } = matches;
+  // A lead is a few words and perhaps one mark. Only the spaces around the mark can make it long.
+  let near = 0;
+  if (at > 80) {
+    const spoken = text.slice(0, at).trimEnd();
+    const words = /[:=–—-]/.test(spoken.slice(-1)) ? spoken.slice(0, -1).trimEnd() : spoken;
+    near = Math.max(0, words.length - 80);
+  }
+  const lead = moneyLead.exec(text.slice(near, at));
   if (!lead || (search && lead.groups!.rent)) return undefined;
   const { approx, cap, floor, over, name } = lead.groups!;
-  const sentence = before.slice(0, lead.index).split(/[;.!?\n]/).at(-1)!;
-  const parts = sentence.split(",");
-  const tail = parts.pop()!;
-  const nearest = tail.split(clauseJoin).at(-1)!;
-  // A conjunction inside paired commas does not cut the surrounding clause.
-  // A new clause or a previous amount does end the scope of the refusal.
-  let refusal: string | undefined;
-  for (const fragment of nearest === tail ? parts.reverse() : []) {
-    if (/^\s*(?:but|and)\b/i.test(fragment) || localMoneyTokens(fragment).length) break;
-    const part = fragment.split(clauseJoin).at(-1)!;
-    const negative = negation.exec(part);
-    if (!negative) continue;
-    const scope = part.slice(negative.index + negative[0].length);
-    if (spendingVerb.test(scope) || /\b(?:think|believe|expect|suppose|reckon)\b/i.test(scope)) {
-      refusal = part;
-      break;
-    }
+  const start = near + lead.index;
+  const opening = matches.last(sentenceEnd, 0, start)?.[1] ?? 0;
+  const aside = matches.last(comma, opening, start);
+  const join = matches.last(clauseJoin, aside?.[1] ?? opening, start);
+  let refused: ReturnType<typeof refusalBefore>;
+  if (aside && !join) {
+    // Amounts after the same comma share the same refusal.
+    if (matches.refusal?.comma !== aside[0]) matches.refusal = { comma: aside[0], found: refusalBefore(matches, aside[0], opening) };
+    refused = matches.refusal.found;
   }
+  const nearest: Span = [join?.[1] ?? aside?.[1] ?? opening, start];
   // A comma can introduce an aside inside the spending clause. Keep the governing refusal.
-  const clause = refusal ? [refusal, nearest].join(",") : nearest;
-  const negative = negation.exec(clause);
-  const governed = negative ? clause.slice(negative.index + negative[0].length) : "";
-  const welcome = /\b(?:mind|problem|wahala|issue)\b/i.test(governed);
+  const clause: Span[] = refused ? [[refused.from, refused.end], nearest] : [nearest];
+  const negative = refused?.negative ?? matches.first(everyNegation, ...nearest);
+  const governed: Span[] = !negative ? [] : refused ? [[negative[1], refused.end], nearest] : [[negative[1], start]];
+  const help = negative && !refused ? matches.first(helpers, negative[1]) : undefined;
+  const helpersOnly = !!help && help[0] === negative![1] && help[1] >= start;
   let qualifier: Qualifier | "unclear" = approx ? "approximate" : cap ? "cap" : floor ? "floor" : "exact";
   let negated = false;
   if (cap && negative && /^(?:under|below|less than)$/i.test(cap)) {
-    if (helpers.test(governed)) {
+    if (helpersOnly) {
       qualifier = "floor";
       negated = true;
     }
-  } else if ((over || floor) && negative && !welcome) {
-    if (over && (!governed.trim() || wanting.test(governed))) {
+  } else if ((over || floor) && negative && !within(matches, welcome, governed)) {
+    if (over && (within(matches, wanting, governed) || (helpersOnly && !text.slice(negative[1], start).trim()))) {
       qualifier = "cap";
-      negated = helpers.test(governed);
+      negated = helpersOnly;
     } else qualifier = "unclear";
   } else if (over) {
-    const willing = new RegExp(String.raw`\b(?:can|could|will|fit|mind|(?:ready|willing|able|want|like|love|happy|prepared) to)\s+${spending}\b`, "i");
-    qualifier = /^\s+no\s*[.!?]*$/i.test(after) ? "cap" : /^(?:exceed|pass)/i.test(over) || (search ? /\b(?:if|whether)\b/i : /\bif\b/i).test(clause) || /^\s*(?:is|na|be|are)\b/i.test(after)
-      || (spendingVerb.test(clause) && !willing.test(clause)) ? "unclear" : "floor";
+    qualifier = /^\s+no\s*[.!?]*$/i.test(after) ? "cap" : /^(?:exceed|pass)/i.test(over) || within(matches, search ? searchCondition : condition, clause) || /^\s*(?:is|na|be|are)\b/i.test(after)
+      || (within(matches, spendingVerb, clause) && !within(matches, willing, clause)) ? "unclear" : "floor";
   }
-  if (qualifier === "floor" && amountUncertainty.test(clause)) qualifier = "unclear";
-  return { qualifier, named: !!name, length: before.length - lead.index + (negated ? clause.length - negative!.index : 0) };
+  if (qualifier === "floor" && within(matches, everyUncertainty, clause)) qualifier = "unclear";
+  return { qualifier, named: !!name, length: at - start + (negated ? start - negative![0] : 0) };
 }
+
+// Looks back from one position only: "2 to", "2 rooms to".
+const countedTo = /(?<=\d\s?[a-z]*\s+to)/iy;
 
 export function scanLocalValues(source: string, mode?: "search" | "reply" | "listing") {
   const reply = mode === "reply" || mode === "listing", search = mode === "search";
@@ -249,11 +339,14 @@ export function scanLocalValues(source: string, mode?: "search" | "reply" | "lis
   if (namedDate.test(searchable)) dates.push(searchable.trim().replace(/[.!?]$/, ""));
   const undated = searchable.replace(numericDate, mask).replace(namedDate, mask);
   const text = search ? searchMoneyScope(undated) : undated;
+  const matches = new TextMatches(text);
+  const alone = reply && /^\s*\d+(?:\.\d+)?[.!?]?\s*$/.test(text);
   const found = localMoneyTokens(text).flatMap(match => {
     const token = match[0], at = match.index, end = at + token.length;
     const before = text.slice(search ? 0 : Math.max(0, at - 80), at), after = text.slice(end);
-    const lead = readLead(before, after, search);
-    if (!lead && /[\w.#]$|\d,$/.test(before) && !/\d\s?[a-z]*\s+to$/i.test(before)) return [];
+    const lead = search ? readLead(matches, at, after, true) : readLead(new TextMatches(before), before.length, after);
+    countedTo.lastIndex = before.length;
+    if (!lead && /[\w.#]$|\d,$/.test(before.slice(-2)) && !countedTo.test(before)) return [];
     const { labelled, multiplier, digits } = moneyParts(token, nigeria);
     if (isNigerianPhoneDigits(digits) || (!labelled && /m$/i.test(token) && /^\s+(?:from|away|off|apart|outside|inside|of|walk|radius|drive|square|to(?!\s+[₦#\d]))\b/i.test(after))) return [];
     // A written scale might be a count. Keep the token for ranges, but require money evidence to use it alone.
@@ -261,13 +354,14 @@ export function scanLocalValues(source: string, mode?: "search" | "reply" | "lis
     const explicit = labelled || (!!multiplier && (!written || !!lead || reply));
     if (!explicit && /^(?:19|20)\d{2}$/.test(digits)) return [];
     const size = Number(digits.replaceAll(",", "")), grouped = digits.includes(",");
-    const period = localPeriod(after);
-    const attached = !!period && /^[\s,(]*(?:for\s+)?$/i.test(after.slice(0, period.start));
+    // The same choice as localPeriod: a month anywhere later comes before a nearer year.
+    let period: Span | undefined;
+    for (const unit of everyPeriod) if ((period = matches.first(unit, end))) break;
+    const attached = !!period && /^[\s,(]*(?:for\s+)?$/i.test(text.slice(end, period[0]));
     const bound = !!lead && (search || lead.named || lead.qualifier === "cap");
     if (token.startsWith("#") && !lead && !search && !(reply && size >= 1000) && before.trim()) return [];
     const zero = mode === "listing" && size === 0;
     const plain = zero || (size >= minimum && (bound || attached || reply));
-    const alone = reply && /^\s*\d+(?:\.\d+)?[.!?]?\s*$/.test(text);
     return [{ token, at, end, start: at - (lead?.length ?? 0), lead: !!lead, qualifier: lead?.qualifier ?? "exact" as const,
       explicit, clear: bound || attached, evidence: explicit || plain || alone, grouped, declared: plain || grouped }];
   });
@@ -332,7 +426,7 @@ export function parseLocalMoney(
   if (period) text = text.slice(0, cadence!.start).trimEnd();
   const common = { currency: market.currency, ...(period ? { period } : {}), needsPeriod: !!options.salary && !period };
   const words = /^[a-z'’ ]*(?=\s*(?:₦|#|\d|ngn\s*\d|n\s*\d))|^(?:[a-z'’]+ )*?(?=(?:one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|\w+teen|\w+ty)\b)/.exec(text)?.[0] ?? "";
-  const lead = readLead(words);
+  const lead = readLead(new TextMatches(words), words.length);
   const rawAmount = lead ? text.slice(words.length) : text;
   const rangeText = lead ? rawAmount : text.replace(/^between /, "");
   const range = /^(.+?)\s*(?:[–—]|(?<=\d|k|m)-(?=[₦#\d\s])|\s-\s|\s(?:to|reach|and)\s)\s*(.+)$/.exec(rangeText);

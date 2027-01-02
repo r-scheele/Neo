@@ -35,6 +35,18 @@ A structured proposal can be normalized, versioned, rejected, replayed, and comp
 
 The planner may be wrong. Backend policy and tools remain authoritative.
 
+## Reading amounts in a message
+
+`scanLocalValues` in `src/shared/local-values.ts` finds the prices, budgets and dates in Commerce and Homes messages. The rules for what counts as money are in [design spec 0527](../specs/DESIGN-SPEC-0527-local-values.md).
+
+There is no limit on the length of a message, and one process answers everybody. So the work must grow in step with the length of the text, whatever the text says. When you change this file:
+
+- Do not run a pattern over the rest of the text, or over everything before an amount, once for each amount. Ask `TextMatches`. It runs each pattern over the text once and answers for any part of it.
+- Do not cut the text at a fixed distance. A refusal or a period far from the amount can change what it means.
+- Avoid patterns that retry a long run of spaces or digits from each of its characters.
+
+`neo-local-values.test.ts` holds recorded readings for words far from their amount, and compares the work for a message with the work for one sixteen times as long.
+
 ## Goal management
 
 ### Problem

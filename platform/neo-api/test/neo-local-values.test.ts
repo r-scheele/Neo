@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { parseLocalDate, parseLocalMobile, parseLocalMoney } from "../src/shared/local-values";
+import { parseLocalDate, parseLocalMobile, parseLocalMoney, scanLocalValues } from "../src/shared/local-values";
 import { normalizeNigerianWhatsAppPhone } from "../src/shared/phone";
 import { parseNigerianPriceConstraint } from "../src/commerce/commerce-language";
 import { extractHomesFollowUpDemandCriteria } from "../src/homes/homes-language";
@@ -133,5 +133,86 @@ test("WhatsApp numbers from other countries are kept, and a number without + is 
   for (const source of ["447700900123", "+2341234", "+234601234567", "+0447700900123", "+4412", "+1234567890123456",
     "+44 7700 900123 ext 5", "+44 7700 900123 / 456"]) {
     assert.throws(() => normalizeNigerianWhatsAppPhone(source), /valid WhatsApp number/, source);
+  }
+});
+
+test("words, spaces and marks far from an amount keep the reading they had before the scan was made faster", () => {
+  const gap = " ".repeat(400), filler = "red ".repeat(120);
+  // Recorded from programme/neo-core at f019ce78: where each amount starts and ends, its direction, and its kobo.
+  const cases: [mode: "search" | "reply", message: string, amounts: string[]][] = [
+    ["search", `budget${gap}-${gap}5000 shoes`, ["0-811 exact 500000"]],
+    ["search", `I can't ${filler}pay more than 20k`, ["492-505 cap 2000000"]],
+    ["search", `not ${"pay ".repeat(120)}under 5k`, ["0-492 floor 500000"]],
+    ["search", `whether ${filler}above 5k`, ["488-496 unclear 500000"]],
+    ["search", `maybe ${filler}at least 5k`, ["486-497 unclear 500000"]],
+    ["search", `willing to${gap}spend ${filler}above 5k`, ["896-904 floor 500000"]],
+    ["search", `I don't think, ${"red, ".repeat(120)}it can go above 20k`, ["625-634 cap 2000000"]],
+    ["search", "I can't pay, 5k, red, above 20k", ["13-15 exact 500000", "22-31 floor 2000000"]],
+    ["search", "I can't pay, but red, above 20k", ["22-31 floor 2000000"]],
+    ["search", "I can't pay, red, above 20k above 30k", ["2-27 cap 2000000", "28-37 cap 3000000"]],
+    ["search", "I can't pay. above 20k", ["13-22 floor 2000000"]],
+    ["search", "not above 5k not above 6k above 7k", ["0-12 cap 500000", "17-25 unclear 600000", "26-34 unclear 700000"]],
+    ["search", `2 rooms${gap}to₦5000`, ["409-414 exact 500000"]],
+    ["search", "size₦12000", []],
+    ["search", "can (5000) pay (under 7k) above 9k", ["26-34 floor 900000"]],
+    ["search", "I think (red) that (under 5k) pay 6k", ["34-36 exact 600000"]],
+    ["search", "under 5k (above 6k (7k)", ["0-8 cap 500000"]],
+    ["search", "can, under 5k, pay, under 6k, under 7k", ["5-13 cap 500000", "20-28 cap 600000", "30-38 cap 700000"]],
+    ["search", "😀👨‍👩‍👧 under 5k 😀 ₦7000", ["11-19 cap 500000", "23-28 exact 700000"]],
+    ["reply", `₦2m a year ${filler}5k a month`, ["0-3 exact 200000000", "491-493 exact 500000"]],
+    ["reply", `cannot ${"pay ".repeat(17)}under 5000`, ["75-85 cap 500000"]],
+    ["reply", "1.5,,6000 5,00x 7,000 1.55x 12345x 8000", ["5-9 exact 600000", "16-21 exact 700000", "35-39 exact 800000"]],
+    ["reply", `5${gap}k and 6${gap}naira`, ["0-402 exact invalid_amount", "407-813 exact invalid_amount"]],
+  ];
+  for (const [mode, message, expected] of cases) {
+    const amounts = scanLocalValues(message, mode).amounts.map(({ start, end, qualifier, money }) =>
+      `${start}-${end} ${qualifier} ${!money.ok ? money.reason : money.value.qualifier === "range" ? "range" : money.value.minorUnits}`);
+    assert.deepEqual(amounts, expected, message.slice(0, 60));
+  }
+  assert.deepEqual(scanLocalValues(`5 january${gap}.${gap}`, "reply").dates, [`5 january${gap}`]);
+
+  // Rare wordings, each of which catches one mistake in the scan that the cases above let through.
+  const rare: [message: string, amounts: string[]][] = [
+    ["wont go,like5,over2naira", ["14-24 floor clear"]],
+    ["4m/yr monthly", ["0-2 exact"]],
+    ["cant suppose,please,over5naira", ["20-30 cap clear"]],
+    ["no'less thaN624", ["3-15 cap clear"]],
+    ["won’t negotiable go ,, mind over  5k", ["28-36 unclear clear"]],
+  ];
+  for (const [message, expected] of rare) {
+    const amounts = scanLocalValues(message, "search").amounts.map(({ start, end, qualifier, clear }) => `${start}-${end} ${qualifier}${clear ? " clear" : ""}`);
+    assert.deepEqual(amounts, expected, message);
+  }
+  assert.equal(scanLocalValues("(above9)", "search").text, ";above9;");
+});
+
+test("the work to read amounts grows in step with the length of the message", () => {
+  const repeat = (part: string) => (length: number) => part.repeat(Math.ceil(length / part.length)).slice(0, length);
+  const messages: [name: string, message: (length: number) => string][] = [
+    ["price list", length => Array.from({ length: length / 16 }, (_, row) => `Gown ${row} - ₦${5000 + row}`).join("\n").slice(0, length)],
+    ["sizes", repeat("size 12 red ")],
+    ["one long clause", repeat("under 5000 ")],
+    ["no refusal", repeat("above 5000 ")],
+    ["a clause for each comma", repeat("under 5k, ")],
+    ["commas, then amounts", length => repeat("a, ")(length / 2) + repeat("above 5k ")(length / 2)],
+    ["helper words, then amounts", length => "no " + repeat("pay ")(length / 2) + repeat("above 5k ")(length / 2)],
+    ["amounts glued to words", repeat("size12000 ")],
+    ["brackets", repeat("() ")],
+    ["digits that are not an amount", length => "1".repeat(length) + "x"],
+    ["spaces inside an amount", length => `5${" ".repeat(length)}k`],
+    ["spaces after a date", length => `5 january${" ".repeat(length)}x`],
+  ];
+  // CPU time of this thread, not time on the clock, so a busy machine does not count. Some machines count it in steps of a millisecond or
+  // more, so both sides read the same number of characters: one long message, or sixteen short ones. The best of a few runs leaves out one-off work.
+  const cost = (message: string, times: number) => Math.min(...Array.from({ length: 5 }, () => {
+    const before = process.threadCpuUsage();
+    for (let time = 0; time < times; time++) scanLocalValues(message, "search");
+    const { user, system } = process.threadCpuUsage(before);
+    return user + system;
+  }));
+  for (const [name, message] of messages) {
+    const short = cost(message(2_048), 16), long = cost(message(32_768), 1);
+    // The same work when it grows in step with the length. Reading the rest of the text for each amount makes the long one sixteen times as much.
+    assert.ok(long < Math.max(short, 5_000) * 4, `${name}: ${short} µs for sixteen messages of 2,048 characters, ${long} µs for one of 32,768`);
   }
 });
