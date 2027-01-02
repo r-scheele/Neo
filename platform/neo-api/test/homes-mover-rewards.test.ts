@@ -8,10 +8,12 @@ import {
   getHomesMoverReward, homesRewardHandoverReview, prepareHomesRewardDisclosure,
   reportHomesRewardProblem,
 } from "../src/homes/homes-mover-rewards";
+import { deleteHomesParticipantData } from "../src/homes/homes-privacy";
 import { createHomesRewardSandboxPaymentProvider, homesRewardEligibleNetBalance, initializeHomesRewardPayment, receiveHomesRewardPayment, processHomesRewardPaymentInbox, txBalance } from "../src/homes/homes-mover-payments";
 import { claimNextInboxEvent, completeInboxEvent } from "../src/shared/durable-queue";
 import { homesMoverThankYouStatus } from "../src/homes/homes-mover-status";
 import { distanceMoverFixture, fixtureEvidence, sandboxAmountMinorUnits, sandboxPolicyVersion } from "./homes-distance-mover-fixture";
+import { homesErasureAuthority } from "./homes-erasure-fixture";
 
 const secret = "sk_test_offline_fixture_only";
 
@@ -162,6 +164,17 @@ test("signed sandbox capture allocates every minor unit once; invalid signatures
     assert.ok(notifications.every((row) => row.target_id === reward.introduction_id && row.payload_json === "{}"));
     assert.ok(notifications.every((row) => !/workplace|fraud|1000|1,000|earned/i.test(row.title + row.body)));
     await assert.rejects(f.db.execute("UPDATE financial_journal_entries SET amount=1 WHERE journal_transaction_id=$1", [reward.capture_journal_id]), /immutable/);
+  } finally { await f.db.close(); }
+});
+
+test("a problem reported after the other person was erased leaves that person no notification", async () => {
+  const f = await distanceMoverFixture();
+  try {
+    const review = await reviewed(f);
+    await deleteHomesParticipantData(f.db, { ...f.mover, actorId: "fixture", sourceEventId: "erase-mover", traceId: "test", authority: await homesErasureAuthority(f.db, f.tenantId, f.mover.participantId) });
+    await reportHomesRewardProblem(f.db, { ...f.seeker, rewardId: review.rewardId, disclosureDigest: review.digest, confirmed: true, sourceEventId: "problem-after-erasure" });
+    const rows = await f.db.query<{ participant_id: string }>("SELECT participant_id FROM homes_mobile_notifications WHERE tenant_id=$1", [f.tenantId]);
+    assert.deepEqual(rows.map((row) => row.participant_id), [f.seeker.participantId]);
   } finally { await f.db.close(); }
 });
 

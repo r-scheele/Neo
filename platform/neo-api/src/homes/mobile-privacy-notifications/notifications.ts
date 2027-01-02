@@ -86,6 +86,12 @@ export async function updateHomesNotificationPreference(
 }
 
 /**
+ * The canonical search consent a match alert needs, for a search row named s at the time in $4. Expiry values
+ * are ISO strings and compare as plain text, whatever the database collation is.
+ */
+export const HOMES_SEARCH_ALERTS_LIVE_SQL = `s.notification_consent AND s.status='active' AND (COALESCE(s.expires_at,'')='' OR s.expires_at COLLATE "C" > $4)`;
+
+/**
  * Adds one device notification to the outbox.
  *
  * The idempotency key is the duplicate guard, so the same event never creates
@@ -114,14 +120,10 @@ export async function enqueueHomesDeviceNotification(
   if (!preferences.find((preference) => preference.kind === kind)?.enabled) return { id: null, created: false, suppressed: true };
   if (kind === "match_alert") {
     if (!input.searchId) return { id: null, created: false, suppressed: true };
-    const consented = await db.queryOne<{ notification_consent: boolean; status: string; expires_at: string | null }>(
-      "SELECT notification_consent, status, expires_at FROM homes_search_subscriptions WHERE id = $1 AND tenant_id = $2 AND participant_id = $3",
-      [input.searchId, input.tenantId, input.participantId],
+    const live = await db.queryOne(
+      `SELECT s.id FROM homes_search_subscriptions s WHERE s.id=$1 AND s.tenant_id=$2 AND s.participant_id=$3 AND ${HOMES_SEARCH_ALERTS_LIVE_SQL}`,
+      [input.searchId, input.tenantId, input.participantId, now],
     );
-    const live = !!consented
-      && consented.notification_consent
-      && consented.status === "active"
-      && (!consented.expires_at || consented.expires_at > now);
     if (!live) return { id: null, created: false, suppressed: true };
   }
   const existing = await db.queryOne<{ id: string }>(
@@ -133,10 +135,12 @@ export async function enqueueHomesDeviceNotification(
   const copy = HOMES_DEVICE_NOTIFICATION_COPY[kind];
   const deepLink = `/homes/privacy-notifications/notification/${id}`;
   const inserted = await db.execute(
-    `INSERT INTO homes_mobile_notifications (
+    // The person is locked as in the list sync, so an erased person gets no row, whichever of the two commits first.
+    `WITH person AS (SELECT id FROM homes_participants WHERE id = $3 AND tenant_id = $2 AND erased_at IS NULL FOR KEY SHARE)
+     INSERT INTO homes_mobile_notifications (
        id, tenant_id, participant_id, kind, title, body, deep_link, target_type, target_id, payload_json,
        idempotency_key, status, delivery_channel, attempts, created_at, updated_at
-     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, '{}', $10, 'queued', 'local', 0, $11, $12)
+     ) SELECT $1, $2, person.id, $4, $5, $6, $7, $8, $9, '{}', $10, 'queued', 'local', 0, $11, $12 FROM person
      ON CONFLICT (tenant_id, idempotency_key) DO NOTHING`,
     [id, input.tenantId, input.participantId, kind, copy.title, copy.body, deepLink, input.targetType, input.targetId,
       input.idempotencyKey, now, now],
