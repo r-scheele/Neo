@@ -80,6 +80,10 @@ here. Combined acceptance and native checks must run after that lane integrates.
 
 ## Verification
 
+On WhatsApp, the time to read a landlord's fee message or a renter's budget grows in step with the length of the
+message, so one long message does not hold up the server for everyone. `test/homes-fee-messages.test.ts` checks this,
+and that the fees, labels and questions stay the same.
+
 Backend tests are `platform/neo-api/test/homes-rental-costs*.test.ts`; mobile tests are
 `mobile/neo-homes/tests/homes-rental-costs.test.mjs` and `homes-search-create-budget.test.mjs`.
 Run them from their owning package with the inspected package scripts and an isolated

@@ -8,6 +8,8 @@ Provider callbacks are verified and stored before asynchronous work begins.
 
 The inbox records event type, provider identity, conversation or aggregate key, occurrence and receipt order, redacted payload, status, attempts, lease, and failure state.
 
+One statement looks for an earlier copy, takes the next receipt number and stores the event together with its STOP and reply-window facts, so either all of it is stored or nothing is. The number comes from one shared row that stays locked until the commit. Keep other work out of that statement, because every incoming webhook waits for it.
+
 Duplicate provider events converge on the existing record. A worker crash does not erase the callback.
 
 ## Transactional outbox
@@ -38,6 +40,15 @@ Not every failure is safe to retry.
 | Duplicate request | Return the current result |
 
 A timeout after sending a courier booking may mean the courier accepted it. Blind retry could book twice. Reconciliation asks what actually happened.
+
+### Time limits on model and WhatsApp calls
+
+`src/shared/whatsapp-provider.ts` gives each request 10 seconds unless its caller sets another limit. The limit covers the whole answer, not only its headers, because a provider that stalls half-way would otherwise hold a worker for five minutes.
+
+- **Plan request:** a silent or stalled answer is not retried; the person gets the "please send your request again" reply. After a 408, 409, 429 or 5xx answer Neo tries up to three times. It waits as long as `retry-after` asks, at most 10 seconds, or else 0.5 and then 1 second. All tries and waits together get 25 seconds, because the other conversations wait meanwhile and a worker may hold a message for 30 seconds: a later try gets only the time that is left.
+- **Media download:** the limit applies to each silence, not to the whole file. A large video on a slow connection may take longer than 10 seconds while data keeps arriving, up to 2 minutes in total. Size limits still apply.
+- **Creating an application:** the model may write up to 6,000 tokens, so this request has 60 seconds.
+- **WhatsApp send:** when WhatsApp answers but does not finish its answer, it may already have the message. Neo never sends it again by itself: an ordinary reply or a Homes notice becomes a dead letter, and later replies to that person continue. Sign-in codes, registrations, programme messages and proactive notifications go to reconciliation.
 
 ## Ordering and concurrency
 

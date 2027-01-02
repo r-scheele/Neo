@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
-import { referencedPhoto } from "../../../whatsapp/neo-commerce/src/shopping-photo-reference";
+import { asksAboutPhoto, recentPhoto } from "../../../whatsapp/neo-commerce/src/shopping-photo-reference";
 
 const NOW = "2027-01-01T06:00:00.000Z";
 const scope = { userId: "ada", tenantId: "neo", routeId: "commerce-primary" };
 const pending = { mediaId: "media-1", ...scope, expiresAt: Date.parse(NOW) + 60_000 };
 const text = (body: string, change = {}) => ({ messageType: "text" as const, body, ...change });
+const referencedPhoto = (event: Parameters<typeof asksAboutPhoto>[0], photo: typeof pending | undefined, owner: typeof scope, now: string, aboutPhoto?: boolean) =>
+  asksAboutPhoto(event, aboutPhoto) ? recentPhoto(photo, owner, now) : undefined;
 const ask = (body: string, change = {}, owner = scope, photo: typeof pending | undefined = pending, now = NOW) =>
   referencedPhoto(text(body, change), photo, owner, now);
 
@@ -69,4 +71,18 @@ test("a rejection, a competing link or anything said after the pointer gives no 
     "find a laptop like this Dell XPS on Jumia", "I like this on Jumia"]) {
     assert.equal(ask(body), undefined, body);
   }
+});
+
+test("the planner's reading decides in any wording, for this person's own recent photo and a typed message only", () => {
+  const told = (body: string, about: boolean, change = {}, owner = scope, now = NOW) => referencedPhoto(text(body, change), pending, owner, now, about);
+  for (const body of ["Can you find similar black sneakers?", "Can you find cheaper ones?", "abeg which shop get am for 20k", "Does Jumia sell these in red?",
+    "similar ones but not leather", "the same without laces", "no, cheaper ones", "don't show me Nike, find another brand", "compare these with example.com/shoe"]) {
+    assert.equal(told(body, true), "media-1", body);
+    assert.equal(told(body, false), undefined, `${body}: the words alone do not say so`);
+  }
+  for (const body of ["Find cheaper ones, but leave my photo out.", "Find cheaper ones, don't use the one I sent.", "find cheaper ones but ignore my photo", "I want to sell it"]) assert.equal(told(body, false), undefined, body);
+  assert.equal(told("cheaper ones?", true, { forwarded: true }), undefined);
+  assert.equal(told("cheaper ones?", true, { messageType: "interactive" }), undefined);
+  assert.equal(told("cheaper ones?", true, {}, { ...scope, userId: "bola" }), undefined);
+  assert.equal(told("cheaper ones?", true, {}, scope, "2027-01-01T07:00:00.000Z"), undefined);
 });

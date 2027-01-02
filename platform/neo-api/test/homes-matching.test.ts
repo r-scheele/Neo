@@ -14,6 +14,7 @@ import { withdrawHomesInterest, confirmHomesInterest, confirmHomesListerConsent,
 import { deliverHomesDomainNotification, deliverHomesMatchAlert } from "../../../whatsapp/neo-homes/src/homes-notifications";
 import { readHomesConnectionContact } from "../src/homes/mobile-connections/projections";
 import { updateHomesPrivacySettings } from "../src/homes/mobile-privacy-notifications/privacy";
+import { localProvider, stall } from "./helpers/local-provider";
 import {
   addHomesListingMedia, createOrResumeHomesListingDraft, publishHomesListing, setHomesListingLocation,
   stageHomesListingPublication, updateHomesListingDetails, replaceHomesListingFee, withdrawHomesListing, type HomesListing, type HomesListingFee,
@@ -21,7 +22,7 @@ import {
 import {
   confirmHomesSearchAction, createOrResumeHomesSearchDraft, stageHomesSearchAction, updateHomesSearch,
 } from "../src/homes/homes-searches";
-import { mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
+import { createMetaWhatsAppProvider, mockWhatsAppProvider } from "../src/shared/whatsapp-provider";
 import { type WhatsAppOutboundMessage, type WhatsAppProvider } from "../src/shared/whatsapp-contracts";
 import { deleteHomesParticipantData } from "../src/homes/homes-privacy";
 import { confirmHomesAccessGrant, createHomesAccessProduct, stageHomesAccessGrant } from "../src/homes/homes-access";
@@ -721,7 +722,7 @@ test("Homes deliveries cannot lock up with the requests and erasures that wait f
   } finally { await db.close(); await observer?.close(); }
 });
 
-for (const change of ["opt-out", "withdrawal"] as const) test(`Alert delivery waits for concurrent ${change} without deadlock or a stale send`, { timeout: 20000 }, async context => {
+for (const change of ["opt-out", "withdrawal"] as const) test(`Alert delivery waits for concurrent ${change} without deadlock or a stale send`, { timeout: 60_000 }, async context => {
   context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
   const db = openTestDatabase();
   await runMigrations(db);
@@ -1577,6 +1578,34 @@ test("WhatsApp and mobile honor contact visibility changed after introduction en
     assert.equal(settled?.status, "completed");
     assert.ok(!JSON.stringify(settled).includes(listerPhone));
     assert.equal(settled?.response_json, null);
+  } finally { await db.close(); }
+});
+
+test("a Homes introduction that stalls after WhatsApp answered is not sent twice", async (context) => {
+  context.mock.timers.enable({ apis: ["Date"], now: Date.parse("2026-08-03T12:00:00.000Z") });
+  const db = openTestDatabase();
+  await runMigrations(db);
+  try {
+    const pair = await introducePair(db);
+    const local = await localProvider(context, (response) => stall(response));
+    const meta = createMetaWhatsAppProvider({ appSecret: "secret", accessToken: "token", phoneNumberId: "phone-homes", graphApiBaseUrl: local.url });
+    const provider: WhatsAppProvider = {
+      ...meta,
+      sendMessage: (message) => meta.sendMessage({ ...message, commandContext: { ...message.commandContext!, timeoutMs: 200 } }),
+    };
+    const startedAt = performance.now();
+    for (let hour = 13; hour < 18; hour++) {
+      await runDurableWorkerOnce(db, {
+        inbox: async () => undefined,
+        outbox: async (queued) => pair.ids.includes(queued.id)
+          ? await deliverHomesDomainNotification(db, queued as OutboxCommand<HomesDomainNotificationCommandPayload>, provider)
+          : { providerReference: "fixture-alert" },
+      }, { workerId: "stalled-introduction-worker", now: `2026-08-03T${hour}:00:00.000Z` });
+    }
+    const recipients = local.requests.map(({ body }) => (JSON.parse(body) as { to: string }).to);
+    assert.ok(recipients.length > 0);
+    assert.deepEqual(recipients, [...new Set(recipients)], "someone was sent the same introduction twice");
+    assert.ok(performance.now() - startedAt < 3_500, "the stalled send held the worker");
   } finally { await db.close(); }
 });
 

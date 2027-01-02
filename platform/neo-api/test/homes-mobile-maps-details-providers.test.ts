@@ -11,6 +11,8 @@ import { homesGreatCircleDistanceKm, homesCoordinateInTile, homesLooksLikeExactS
 import { createGoogleRoutingAdapter, createOsrmRoutingAdapter, createOpenRouteServiceRoutingAdapter } from "../src/homes/mobile-maps-details/providers/routing";
 import { createGooglePlacesAmenitiesAdapter, createOverpassAmenitiesAdapter } from "../src/homes/mobile-maps-details/providers/amenities";
 import { homesMapsProvidersFromEnv } from "../src/homes/mobile-maps-details/providers/registry";
+import { homesMapTile } from "../src/homes/mobile-maps-details/tiles";
+import { homesMapsProviders } from "../src/homes/mobile-maps-details/providers/instance";
 
 type StubRequest = { url: string; method: string; body: string };
 
@@ -344,4 +346,46 @@ test("S2 public maps labels suppress legacy street values in ids, catalogues and
   const db = { query: async () => [...unsafe, "Wuse 2", "Lekki Phase 1"].map(area_label => ({ area_label, latitude: 9.0765, longitude: 7.3986 })) };
   const catalogue = await homesAreaCatalog(db as unknown as Parameters<typeof homesAreaCatalog>[0], { tenantId: "qa", participantId: "qa" });
   assert.deepEqual(catalogue.map(area => area.label), ["Lekki Phase 1", "Wuse 2"]);
+});
+
+test("overlapping public tiles share one provider call per source and retry after failure", async (t) => {
+  const providers = homesMapsProviders();
+  const original = providers.tiles;
+  t.after(() => { providers.tiles = original; });
+  const source = (name: string) => ({
+    tileUrlTemplate: `https://${name}.invalid/{z}/{x}/{y}.png`, attribution: name, userAgent: "test", maxZoom: 16,
+  });
+  let fail = true;
+  const fetchTile = t.mock.method(globalThis, "fetch", async (url: string) => {
+    if (fail) throw new Error("connection lost");
+    return new Response(url, { headers: { "content-type": "image/png" } });
+  });
+  async function get(x: number) {
+    let status = 0;
+    let body = "";
+    await homesMapTile({
+      writeHead(code: number) { status = code; },
+      end(data: Buffer | string) { body = data.toString(); },
+    } as ServerResponse, 12, x, 20);
+    return { status, body };
+  }
+
+  providers.tiles = source("first");
+  const error = { status: 502, body: "The tile provider could not be reached." };
+  assert.deepEqual(await Promise.all([get(1), get(1)]), [error, error]);
+  assert.equal(fetchTile.mock.callCount(), 1);
+  fail = false;
+  const first = get(1);
+  const duplicate = get(1);
+  const neighbor = get(2);
+  providers.tiles = source("second");
+  const second = get(1);
+  const ok = (name: string, x: number) => ({ status: 200, body: `https://${name}.invalid/12/${x}/20.png` });
+  assert.deepEqual(await Promise.all([first, duplicate, neighbor, second]), [
+    ok("first", 1), ok("first", 1), ok("first", 2), ok("second", 1),
+  ]);
+  assert.deepEqual(await get(1), ok("second", 1));
+  providers.tiles = source("first");
+  assert.deepEqual(await get(1), ok("first", 1));
+  assert.equal(fetchTile.mock.callCount(), 4);
 });

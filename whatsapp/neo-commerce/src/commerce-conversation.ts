@@ -75,7 +75,7 @@ import { listingIntent as ownListingIntent, listingView } from "./listing-view";
 import { privateSale, saleAction, saleFollowUp, saleFields, saleDescription, type SalePhoto } from "./private-sale";
 import { reminderReviewCancel } from "./task-conversation";
 import { presentPrivateReply } from "./private-presentation";
-import { referencedPhoto } from "./shopping-photo-reference";
+import { asksAboutPhoto, recentPhoto } from "./shopping-photo-reference";
 import { expired as expiredPrivateReply, openItemsFor, preparePrivateTurn, privateRouteAllowed, verifiedPrivateHomesRoute, type PrivateTurnOptions } from "./private-turn";
 import { preparePreferenceTurn, replyPreferencesFor } from "./preference-turn";
 import { activityIntent, activityView } from "./activity-turn";
@@ -89,7 +89,7 @@ import { bindChoices, choiceSubjectVersion, isBoundControlId, resolveBoundChoice
 import { AsyncLocalStorage } from "node:async_hooks";
 
 const CONVERSATION_HISTORY_MAX_AGE_MS = 90 * 86_400_000;
-export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v19" as const;
+export const CONVERSATION_PLANNER_PROMPT_VERSION = "neo-whatsapp-planner-prompt-v24" as const;
 
 const SHOP_PRODUCTS_CHOICE: FeatureChoice = { feature: "shopping", id: "Shop products", title: "Shop products" };
 
@@ -770,6 +770,16 @@ export async function ingestWhatsAppWebhook(
     ? verifiedPrivateHomesRoute(input.privateHomesRoute, channel)?.homesTenantId : input.homesBrowseTenantId);
   if (privateTenant) chatCapabilities.unshift({ id: "reminders", summary: "Save, change or cancel reminders. WhatsApp delivery is not guaranteed." });
   if (homesHere) chatCapabilities.unshift({ id: "apartment_search", summary: "Search for apartments by area and budget" });
+  // What is known before planning about whether the assistant may answer this turn. The plan can still give it to someone else.
+  const assistantMayAnswer = Boolean(input.assistantToolsEnabled && conversationPlanner.assist) && event.messageType === "text" && !event.forwarded && !input.lateEvent
+    && (!existingUserIdentity || existingUserIdentity.identity_state === "active") && !conversationSupportHold && !hasSensitiveIdentityEvent(event)
+    && !pureGreetingRequested && !isGeneralHelpRequest(event.body) && !asksAboutWebAccess(event.body ?? "")
+    && (!commerceEnabled || (leavesWorkflowsAlone(existingSession, event.body, now) && !(existingSession && (buyerPendingConversationAction(event.body ?? "", existingSession)
+      || awaitsTypedStepAnswer(existingSession, activeConversationMetadata(readChatMetadata(existingSession), existingSession.lastMessageAt, now), now)))));
+  // Code answers this one whatever the plan says, so the planner isn't told about a photo.
+  const privacyDeletionStatusRequested = isPrivacyDeletionStatusRequest(event.body, existingSession?.state);
+  const ownPhoto = assistantMayAnswer && !privacyDeletionStatusRequested && privateEnabled && channel && sender && existingSession?.userId === sender.id && provider.downloadMedia
+    ? recentPhoto(readChatMetadata(existingSession).pendingItemPhoto, { userId: sender.id, tenantId: channel.tenantId, routeId: channel.routeId }, now) : undefined;
   const offered = capabilitiesForTurn({
     commerceEnabled, ownsShop,
     isCreator: Boolean(sender && await creatorForUser(db, sender.id)),
@@ -780,6 +790,7 @@ export async function ingestWhatsAppWebhook(
     savedItems: Boolean(input.retentionSavedIntentsEnabled),
     shopAttention: Boolean(input.retentionSellerAttentionEnabled),
     paymentPending: existingSession?.state === "buyer_order_payment_pending",
+    shownPhoto: Boolean(ownPhoto),
   });
   // A shop command typed or tapped by name needs no model. The handler checks ownership and refuses everyone else.
   const shopCommand = commerceEnabled && !event.forwarded && (event.messageType === "text" || event.messageType === "interactive")
@@ -825,7 +836,8 @@ export async function ingestWhatsAppWebhook(
   const heldSale = existingSession && saleButton && !choosingProduct && (existingSession.state === "buyer_checkout_discovery_flow_pending"
     || (event.messageType === "interactive" && (existingSession.state === "buyer_order_payment_pending" || awaitsTypedStepAnswer(existingSession, readChatMetadata(existingSession), now))));
   const listingControl = event.body?.trim().startsWith("listing:");
-  const ownListing = canRoutePrivateTurn && privateEnabled && ownListingIntent(event);
+  const listingTurn = { now, previous: privateTenant ? sale?.listingPrice : undefined, next: undefined as ChatMetadata["listingPrice"] };
+  const ownListing = canRoutePrivateTurn && privateEnabled && ownListingIntent(event, listingTurn.previous);
   // Retired controls must never answer the next question in another workflow.
   if (commerceEnabled && ((listingControl && !ownListing) || heldSale || (saleControl && !saleTap && !draftTap) || (!activityTurn && event.messageType === "interactive" && event.body?.startsWith("activity:")))) {
     return answerTapWithoutTurn(db, {
@@ -865,7 +877,7 @@ export async function ingestWhatsAppWebhook(
   if (ownListing && channel) {
     const entry = await input.ownerEntry?.(channel);
     privateTurn = async (tx, userId) => {
-      const reply = entry && await listingView(tx, event, userId, entry);
+      const reply = entry && await listingView(tx, event, userId, entry, listingTurn);
       return reply ? presentPrivateReply("listing", reply) : { messageType: "text", body: "I couldn’t open your listings. Please try again later." };
     };
   }
@@ -1016,7 +1028,6 @@ export async function ingestWhatsAppWebhook(
   const pendingOrderRemedyConfirmation = commerceEnabled ? parsePendingOrderRemedyConfirmation(event.body) : undefined;
   const pendingPrivacyDeletionConfirmation = parsePendingPrivacyDeletionConfirmation(event.body);
   const pendingPrivacyDeletionCancellation = parsePendingPrivacyDeletionCancellation(event.body);
-  const privacyDeletionStatusRequested = isPrivacyDeletionStatusRequest(event.body, existingSession?.state);
   const requestedOrderRemedy = commerceEnabled ? buyerOrderRemedyRequest(event.body) : undefined;
   const nativePaymentReceipt = commerceEnabled && existingSession?.state === "buyer_order_payment_pending" && Boolean(event.media) && (event.messageType === "image" || event.messageType === "document");
   const nativeCheckoutLocation = commerceEnabled && existingSession?.state === "buyer_order_address_pending" && event.messageType === "location" && Boolean(event.location);
@@ -1177,15 +1188,10 @@ export async function ingestWhatsAppWebhook(
   // A withheld message is answered with a fixed notice and nothing else: Neo never acts on altered text.
   const withheld = event.body === WITHHELD_MESSAGE;
   const directReply = withheld || Boolean(navigation || itemSearch) || jobTurn || sellerContact || unprovenPayment || savedRequestOwned || Boolean(privateReply);
-  // “Shoes like this on Jumia” means the photo this person sent on this number a little earlier.
-  const shownPhoto = privateEnabled && existingSession?.userId && existingSession.userId === existingUserIdentity?.id && channel
-    ? referencedPhoto(event, readChatMetadata(existingSession).pendingItemPhoto,
-      { userId: existingSession.userId, tenantId: channel.tenantId, routeId: channel.routeId }, now)
-    : undefined;
-  const assistantTurn = !directReply && input.assistantToolsEnabled && conversationPlanner.assist && openTurn && !event.forwarded
-    && (!existingUserIdentity || existingUserIdentity.identity_state === "active")
-    && plan.action === "none" && plan.selectionIndex === 0 && !asksAboutWebAccess(event.body ?? "")
-    && (!commerceEnabled || leavesWorkflowsAlone(existingSession, event.body, now))
+  // “Shoes like this on Jumia”, or “any cheaper ones?” after it, means the photo this person sent on this number a little earlier.
+  const shownPhoto = ownPhoto && asksAboutPhoto(event, plan.intent === "buyer_discovery" && plan.aboutPhoto) ? ownPhoto : undefined;
+  const assistantTurn = !directReply && openTurn && assistantMayAnswer && conversationPlanner.assist
+    && plan.action === "none" && plan.selectionIndex === 0
     && (Boolean(plannerRecovery)
       || (plan.intent === "unknown" && plan.conversationalAct === "chat")
       || (commerceEnabled && plan.intent === "buyer_discovery" && !plan.catalogueOverview
@@ -1358,7 +1364,7 @@ export async function ingestWhatsAppWebhook(
     if (categoryResolution.kind === "matched" && !(await isCategoryBrowsePromptCurrent(transaction, session))) {
       throw new Error("Conversation state conflict; retry this inbox event.");
     }
-    if ((boundChoice.kind === "matched" || priceSearch || cancelSale || followSale) && (session.id !== existingSession?.id || session.stateVersion !== existingSession.stateVersion)) {
+    if ((boundChoice.kind === "matched" || priceSearch || cancelSale || followSale || (ownListing && listingTurn.previous)) && (session.id !== existingSession?.id || session.stateVersion !== existingSession.stateVersion)) {
       throw new Error("Conversation state conflict; retry this inbox event.");
     }
     turnChoices.sessionId = session.id;
@@ -3834,6 +3840,7 @@ export async function ingestWhatsAppWebhook(
       // A search or lookup that found nothing leaves no label either.
       else if (roleContext === "buyer" && (isOrderTracking ? !order : state === "buyer_discovery_no_results")) roleContext = "unknown";
     }
+    if (storedMetadata.listingPrice || listingTurn.next) nextMetadata = { ...nextMetadata, listingPrice: listingTurn.next };
     const stateUpdate = await transaction.execute(
       `UPDATE chat_sessions
        SET user_id = $1, role_context = $2, current_intent = $3, state = $4, metadata_json = $5, last_message_at = $6,
@@ -11638,6 +11645,7 @@ export function normalizeConversationPlan(value: Record<string, unknown>): Conve
     semanticDelta,
     ...(purpose ? { purpose } : {}),
     ...(stringValue(value.openItem)?.trim() ? { openItem: stringValue(value.openItem)!.trim() } : {}),
+    ...(value.aboutPhoto === true ? { aboutPhoto: true } : {}),
     conversationalAct,
     catalogueOverview: overviewRequested,
   };
@@ -12863,6 +12871,7 @@ function isUnsafePaymentMutationRequest(body: string): boolean {
 
 function openAiConversationPlannerPayload(model: string, input: ConversationPlannerInput): Record<string, unknown> {
   const vocabulary = offeredVocabulary(plannerCapabilities(input));
+  const photoShown = plannerCapabilities(input).includes("shown_photo");
   return {
     model,
     input: conversationPlannerMessages(input),
@@ -12952,6 +12961,7 @@ function openAiConversationPlannerPayload(model: string, input: ConversationPlan
             responsePlan: { type: "string" },
             purpose: { type: "string", enum: vocabulary.purposes },
             openItem: { type: "string" },
+            ...(photoShown ? { aboutPhoto: { type: "boolean" } } : {}),
             conversationalAct: { type: "string", enum: CONVERSATIONAL_ACTS },
             catalogueOverview: { type: "boolean" },
             semanticDelta: {
@@ -13003,7 +13013,7 @@ function openAiConversationPlannerPayload(model: string, input: ConversationPlan
             "needsClarification", "clarificationQuestion", "language", "reason", "intents",
             "extractedEntities", "proposedStateChanges", "requiredTools", "missingInformation",
             "requiresConfirmation", "confirmationProvided", "responsePlan", "semanticDelta", "conversationalAct", "purpose", "openItem",
-            "catalogueOverview",
+            "catalogueOverview", ...(photoShown ? ["aboutPhoto"] : []),
           ],
         },
       },

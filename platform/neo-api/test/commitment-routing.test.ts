@@ -58,7 +58,7 @@ test("one planner call supplies a bounded hint and old plans still work", async 
     return Response.json({ output_text: JSON.stringify({ ...plan, purpose: "request_home_alert" }) });
   });
   const planner = createOpenAiConversationPlanner({ apiKey: "test", baseUrl: "https://model.invalid", maximumAttempts: 1 });
-  assert.equal(planner.promptVersion, "neo-whatsapp-planner-prompt-v19");
+  assert.equal(planner.promptVersion, "neo-whatsapp-planner-prompt-v24");
   assert.equal(planner.schemaVersion, "neo-whatsapp-conversation-plan-v6");
   assert.equal((await planner.plan({ messageType: "text", body: "Keep me posted", offered: capabilitiesForTurn({ commerceEnabled: true, privateTurns: true, homes: true }) })).purpose, "request_home_alert");
   assert.equal(calls, 1);
